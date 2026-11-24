@@ -3,10 +3,12 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } f
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveJavac } from "./resolve-javac.mjs";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const SOURCE = path.join(ROOT, "lib", "adapters", "cli", "kotlin-symbol-jvm", "ExtractKotlinSymbols.java");
 const OUTPUT_DIR = path.join(ROOT, "dist", "adapters", "cli", "kotlin-symbol-jvm");
+const REQUIRED_JAVA_MAJOR = 17;
 const REQUIRED_KOTLIN_ARTIFACTS = Object.freeze([
   "kotlin-compiler-embeddable",
   "kotlin-stdlib",
@@ -141,10 +143,12 @@ if (resolved.missing.length > 0) {
   fail(`missing required Kotlin JVM artifacts: ${resolved.missing.join(", ")}`);
 }
 
-const javaHome = process.env.JAVA_HOME?.trim();
-const javac = javaHome !== undefined && javaHome.length > 0
-  ? path.join(javaHome, "bin", "javac")
-  : "javac";
+let javac;
+try {
+  javac = resolveJavac(process.env, REQUIRED_JAVA_MAJOR);
+} catch (error) {
+  fail(error instanceof Error ? error.message : String(error));
+}
 const classpath = resolved.jars.join(path.delimiter);
 const clean = args.includes("--clean");
 mkdirSync(path.join(ROOT, "dist"), { recursive: true });

@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveJavac } from "../scripts/resolve-javac.mjs";
 
 const TESTS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = dirname(TESTS_DIR);
@@ -18,11 +19,22 @@ function envWithoutExplicitJars() {
   return env;
 }
 
+function envForDefaultJdkSelection() {
+  const env = envWithoutExplicitJars();
+  delete env.JAVA_HOME;
+  delete env.NN_CODE_JAVAC_BIN;
+  delete env.NN_CODE_JAVA_BIN;
+  delete env.NN_CODE_KOTLIN_JAVA_BIN;
+  env.PATH = "/opt/homebrew/bin:/usr/bin:/bin";
+  return env;
+}
+
 test("clean build compiles Kotlin JVM driver and public symbols route parses fixture", () => {
+  const buildEnv = envForDefaultJdkSelection();
   const build = spawnSync(process.execPath, [BUILDER, "--clean"], {
     cwd: REPO_ROOT,
     encoding: "utf8",
-    env: envWithoutExplicitJars(),
+    env: buildEnv,
     maxBuffer: 16 * 1024 * 1024,
   });
   assert.equal(build.status, 0, build.stderr || build.stdout);
@@ -33,6 +45,8 @@ test("clean build compiles Kotlin JVM driver and public symbols route parses fix
   assert.ok(classNames.includes("ExtractKotlinSymbols$OwnerInfo.class"));
   assert.ok(classNames.some(name => /^ExtractKotlinSymbols\$\d+\.class$/.test(name)));
 
+  const consumerEnv = envWithoutExplicitJars();
+  consumerEnv.NN_CODE_KOTLIN_JAVA_BIN = join(dirname(resolveJavac(buildEnv, 17)), "java");
   const result = spawnSync(process.execPath, [
     BIN,
     "symbols",
@@ -43,7 +57,7 @@ test("clean build compiles Kotlin JVM driver and public symbols route parses fix
   ], {
     cwd: REPO_ROOT,
     encoding: "utf8",
-    env: envWithoutExplicitJars(),
+    env: consumerEnv,
     maxBuffer: 16 * 1024 * 1024,
   });
   assert.equal(result.status, 0, result.stderr);

@@ -3,9 +3,10 @@
 // --add-opens because the Java driver only uses the publicly exported
 // javax.tools and com.sun.source packages.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveJavac } from "./resolve-javac.mjs";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const SOURCE = path.join(ROOT, "lib", "adapters", "cli", "java-symbol-jvm", "ExtractJavaSymbols.java");
@@ -17,56 +18,17 @@ function fail(message) {
   process.exit(1);
 }
 
-function probeJavac(candidate) {
-  if (!existsSync(candidate)) return null;
-  const run = spawnSync(candidate, ["--version"], { encoding: "utf8", timeout: 5000 });
-  if (run.error !== undefined || run.status !== 0) return null;
-  const output = `${run.stdout ?? ""}\n${run.stderr ?? ""}`;
-  const match = /javac\s+(\d+)/i.exec(output) ?? /version\s+"?(\d+)/i.exec(output);
-  if (match === null) return null;
-  const major = Number.parseInt(match[1] ?? "0", 10);
-  if (!Number.isSafeInteger(major) || major < REQUIRED_JAVA_MAJOR) return null;
-  return candidate;
-}
-
-function resolveJavac() {
-  const candidates = [];
-  const explicit = process.env.NN_CODE_JAVAC_BIN;
-  if (explicit !== undefined && explicit.trim().length > 0) {
-    candidates.push({ path: explicit.trim(), explicit: true });
-  }
-  const javaBin = process.env.NN_CODE_JAVA_BIN ?? process.env.NN_CODE_KOTLIN_JAVA_BIN;
-  if (javaBin !== undefined && javaBin.length > 0) {
-    candidates.push({ path: path.join(path.dirname(javaBin), "javac"), explicit: false });
-  }
-  const javaHome = process.env.JAVA_HOME;
-  if (javaHome !== undefined && javaHome.trim().length > 0) {
-    candidates.push({ path: path.join(javaHome.trim(), "bin", "javac"), explicit: false });
-  }
-  candidates.push({ path: "/opt/homebrew/opt/openjdk@17/bin/javac", explicit: false });
-  candidates.push({ path: "/opt/homebrew/opt/openjdk/bin/javac", explicit: false });
-  const pathValue = process.env.PATH ?? "";
-  for (const dir of pathValue.split(path.delimiter)) {
-    if (dir.length === 0) continue;
-    candidates.push({ path: path.join(dir, "javac"), explicit: false });
-  }
-
-  for (const candidate of candidates) {
-    const found = probeJavac(candidate.path);
-    if (found !== null) return found;
-    if (candidate.explicit) {
-      fail(`invalid NN_CODE_JAVAC_BIN (${candidate.path}): expected JDK ${REQUIRED_JAVA_MAJOR}+ javac`);
-    }
-  }
-  fail(`missing required JDK ${REQUIRED_JAVA_MAJOR}+ compiler (javac): checked NN_CODE_JAVAC_BIN, JAVA_HOME, /opt/homebrew/opt/openjdk@17/bin/javac, and PATH`);
-}
-
 const args = process.argv.slice(2);
 if (args.some(arg => arg !== "--clean")) {
   fail(`unknown argument: ${args.find(arg => arg !== "--clean")}`);
 }
 const clean = args.includes("--clean");
-const javac = resolveJavac();
+let javac;
+try {
+  javac = resolveJavac(process.env, REQUIRED_JAVA_MAJOR);
+} catch (error) {
+  fail(error instanceof Error ? error.message : String(error));
+}
 
 mkdirSync(path.join(ROOT, "dist"), { recursive: true });
 const staging = clean
