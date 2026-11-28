@@ -14,6 +14,9 @@ export function createCliNativeInferClient(baseUrl, modelName) {
     decideCommand(payload) {
       return client.decide(modelName, payload);
     },
+    scoreCandidates(vectors64) {
+      return client.scoreBatch(modelName, vectors64);
+    },
   };
 }
 
