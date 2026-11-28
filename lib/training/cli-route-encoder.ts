@@ -10,6 +10,8 @@ export const CLI_ROUTE_DECISION_KIND = "A" as const;
 export const CLI_INPUT_SCHEMA = "nnanything.unified-step.v1" as const;
 export const CLI_ENCODER_VERSION =
   "nnanything.cli.command-policy.encoder.v1" as const;
+export const CLI_RAW_ENCODER_VERSION =
+  "nnanything.cli.command-policy.raw.encoder.v1" as const;
 
 export const CLI_ARCHITECTURE = Object.freeze({
   input: 64,
@@ -442,7 +444,11 @@ function activeCount(input: readonly number[], slots: readonly number[]): number
   return slots.reduce((count, slot) => count + (input[slot] === 1 ? 1 : 0), 0);
 }
 
-export function assertCliEncodedRouteVector(input: readonly number[], candidateRef: string): void {
+export function assertCliEncodedRouteVector(
+  input: readonly number[],
+  candidateRef: string,
+  isRaw = false,
+): void {
   if (!Array.isArray(input) || input.length !== 64) {
     throw new CliRouteEncoderError("ILLEGAL_CANDIDATE", `candidate ${candidateRef} must carry x[64]`);
   }
@@ -471,7 +477,15 @@ export function assertCliEncodedRouteVector(input: readonly number[], candidateR
   }
   const headSlots = CLI_STAGE0_HEADS.map(head => HEAD_SLOT[head]);
   const headMissingSlots = CLI_STAGE0_HEADS.map(head => HEAD_MISSING_SLOT[head]);
-  if (input[8] === 1) {
+  if (isRaw) {
+    if (input[8] === 1) {
+      if (activeCount(input, [12, 13, 14, 15, 16, 17, 18]) !== 1 || activeCount(input, [19, 20, 21]) !== 1) {
+        throw new CliRouteEncoderError("MISSING_FEATURE", `candidate ${candidateRef} has inconsistent raw Goal/State encoding`);
+      }
+    } else if (input[8] !== 0) {
+      throw new CliRouteEncoderError("MISSING_FEATURE", `candidate ${candidateRef} x[8] must be 0 or 1`);
+    }
+  } else if (input[8] === 1) {
     if (activeCount(input, headSlots) !== 1 || activeCount(input, headMissingSlots) !== 0) {
       throw new CliRouteEncoderError("MISSING_FEATURE", `candidate ${candidateRef} has inconsistent requested-head encoding`);
     }
@@ -572,11 +586,11 @@ export function encodeCliRouteGroup(input: CliRouteGroupInput): CliEncodedRouteG
   };
 }
 
-export function assertCliEncodedRouteGroup(group: CliEncodedRouteGroup): void {
+export function assertCliEncodedRouteGroup(group: CliEncodedRouteGroup, isRaw = false): void {
   const refs = new Set<string>();
   const state = group.candidates[0]?.input.slice(0, 40);
   for (const candidate of group.candidates) {
-    assertCliEncodedRouteVector(candidate.input, candidate.candidateRef);
+    assertCliEncodedRouteVector(candidate.input, candidate.candidateRef, isRaw);
     if (candidate.head !== readCliRouteCandidateHead(candidate.input)) {
       throw new CliRouteEncoderError(
         "ILLEGAL_CANDIDATE",
@@ -602,4 +616,162 @@ export function assertCliEncodedRouteGroup(group: CliEncodedRouteGroup): void {
   for (const ref of group.allowedCandidateRefs) {
     if (!refs.has(ref)) throw new CliRouteEncoderError("ILLEGAL_CANDIDATE", `A_g ref ${ref} is outside S_g for ${group.groupRef}`);
   }
+}
+
+export type CliRawPropertyGroup =
+  | "sessionCwd"
+  | "directoryEntries"
+  | "pathAbsolute"
+  | "pathRelative"
+  | "pathParts"
+  | "entryInspect"
+  | "unregistered";
+
+export type CliRawPredicateKind = "observe" | "equals" | "unregistered";
+
+export interface CliRawGoalStateObservation {
+  readonly propertyGroup: CliRawPropertyGroup | null;
+  readonly predicateKind: CliRawPredicateKind | null;
+  readonly hasFreshEvidence: boolean | null;
+  readonly requiredConditionHolds: boolean | null;
+  readonly hasUnresolvedBinding: boolean | null;
+  readonly hasDestinationRef: boolean | null;
+  readonly nativeSearchTool: CliNativeSearchObservation;
+  readonly followUpRead: boolean | null;
+  readonly goalStateObservationComplete: boolean;
+}
+
+export interface CliRawRouteGroupInput {
+  readonly groupRef: string;
+  readonly gate: CliGateContext;
+  readonly goalState: CliRawGoalStateObservation;
+  readonly candidates: readonly CliRouteCandidateInput[];
+  readonly allowedCandidateRefs: readonly string[];
+}
+
+const RAW_PROPERTY_SLOT: Readonly<Record<CliRawPropertyGroup, number>> = Object.freeze({
+  sessionCwd: 12,
+  directoryEntries: 13,
+  pathAbsolute: 14,
+  pathRelative: 15,
+  pathParts: 16,
+  entryInspect: 17,
+  unregistered: 18,
+});
+
+const RAW_PREDICATE_SLOT: Readonly<Record<CliRawPredicateKind, number>> = Object.freeze({
+  observe: 19,
+  equals: 20,
+  unregistered: 21,
+});
+
+export function encodeCliRawRouteCandidate(
+  gate: CliGateContext,
+  goalState: CliRawGoalStateObservation,
+  candidate: CliRouteCandidateInput,
+): readonly number[] {
+  assertCandidate(candidate);
+  if (goalState === null || typeof goalState !== "object") {
+    throw new CliRouteEncoderError("MISSING_FEATURE", "raw goal/state observation is not measured");
+  }
+  if (typeof goalState.goalStateObservationComplete !== "boolean") {
+    throw new CliRouteEncoderError("MISSING_FEATURE", "goalStateObservationComplete is not measured");
+  }
+  if (
+    goalState.goalStateObservationComplete
+    && (goalState.propertyGroup === null
+      || goalState.predicateKind === null
+      || goalState.hasFreshEvidence === null
+      || goalState.requiredConditionHolds === null
+      || goalState.hasUnresolvedBinding === null
+      || goalState.hasDestinationRef === null
+      || goalState.nativeSearchTool === null
+      || goalState.followUpRead === null)
+  ) {
+    throw new CliRouteEncoderError("MISSING_FEATURE", "goalStateObservationComplete=true requires all raw Goal/State fields");
+  }
+  assertGate(gate, candidate);
+
+  const x = new Array<number>(64).fill(0);
+  x[0] = 1;
+  x[1] = 1;
+  x[2] = 1;
+  x[3] = 1;
+  x[8] = goalState.propertyGroup !== null && goalState.predicateKind !== null ? 1 : 0;
+
+  if (goalState.propertyGroup === null) {
+    x[26] = 1;
+  } else {
+    const slot = RAW_PROPERTY_SLOT[goalState.propertyGroup];
+    if (slot === undefined) throw new CliRouteEncoderError("MISSING_FEATURE", `unknown propertyGroup ${String(goalState.propertyGroup)}`);
+    x[slot] = 1;
+  }
+  if (goalState.predicateKind === null) {
+    x[27] = 1;
+  } else {
+    const slot = RAW_PREDICATE_SLOT[goalState.predicateKind];
+    if (slot === undefined) throw new CliRouteEncoderError("MISSING_FEATURE", `unknown predicateKind ${String(goalState.predicateKind)}`);
+    x[slot] = 1;
+  }
+  const statePairs: readonly [boolean | null, number, number][] = [
+    [goalState.hasFreshEvidence, 22, 28],
+    [goalState.requiredConditionHolds, 23, 29],
+    [goalState.hasUnresolvedBinding, 24, 30],
+    [goalState.hasDestinationRef, 25, 31],
+  ];
+  for (const [val, valSlot, maskSlot] of statePairs) {
+    if (val === null) x[maskSlot] = 1;
+    else x[valSlot] = bit(val);
+  }
+
+  if (goalState.nativeSearchTool === null) {
+    x[9] = 0;
+    for (const tool of ["find", "rg", "grep"] as const) x[SEARCH_MISSING_SLOT[tool]] = 1;
+  } else {
+    x[9] = 1;
+    if (goalState.nativeSearchTool !== "none") x[SEARCH_SLOT[goalState.nativeSearchTool]] = 1;
+  }
+  x[10] = goalState.followUpRead === null ? 0 : 1;
+  x[11] = bit(goalState.goalStateObservationComplete);
+  if (goalState.followUpRead === null) x[39] = 1;
+  else x[38] = bit(goalState.followUpRead);
+
+  x[CONTROL_HEADS.has(candidate.head as CliStage0Head) ? 41 : 40] = 1;
+  if ((CLI_STAGE0_HEADS as readonly string[]).includes(candidate.head)) {
+    x[CANDIDATE_HEAD_SLOT[candidate.head as CliStage0Head]] = 1;
+  } else {
+    x[55] = ["find", "rg", "grep"].indexOf(candidate.head) + 1;
+  }
+  x[52] = bit(candidate.parameterSlotsComplete);
+  x[53] = bit(candidate.priorAttempted);
+  x[54] = bit(candidate.priorFailure);
+  x[56] = 1;
+  x[57] = 1;
+  x[58] = 1;
+  for (const slot of CLI_RESERVED_SLOTS) x[slot] = 0;
+  return x;
+}
+
+export function encodeCliRawRouteGroup(input: CliRawRouteGroupInput): CliEncodedRouteGroup {
+  if (!Array.isArray(input.candidates) || input.candidates.length === 0) {
+    throw new CliRouteEncoderError("ILLEGAL_CANDIDATE", `group ${input.groupRef} has no candidates`);
+  }
+  const encoded = input.candidates.map(candidate => ({
+    candidateRef: candidate.candidateRef,
+    head: candidate.head,
+    candidateKind: "action" as const,
+    optionSemantics: "select" as const,
+    input: [...encodeCliRawRouteCandidate(input.gate, input.goalState, candidate)],
+  }));
+  const greaterThanOne = encoded.length > 1 ? 1 : 0;
+  const equalsOne = encoded.length === 1 ? 1 : 0;
+  for (const candidate of encoded) {
+    candidate.input[59] = greaterThanOne;
+    candidate.input[60] = equalsOne;
+  }
+  return {
+    groupRef: input.groupRef,
+    candidates: encoded,
+    allowedCandidateRefs: [...input.allowedCandidateRefs],
+  };
 }

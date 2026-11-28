@@ -6,7 +6,7 @@ import {
 } from "./unified-forward.js";
 import { UNIFIED_INPUT_SCHEMA, UNIFIED_ENCODER_VERSION } from "./unified-encoder.js";
 import { BA1_ENCODER_VERSION } from "./b-a1-route-encoder.js";
-import { CLI_ENCODER_VERSION } from "./cli-route-encoder.js";
+import { CLI_ENCODER_VERSION, CLI_RAW_ENCODER_VERSION } from "./cli-route-encoder.js";
 
 export const BR_ENCODER_VERSION = "nnanything.browser.b-r-basic-kind.encoder.v1";
 export const L2_SEARCH_LINKS_ENCODER_VERSION = "nnanything.browser.l2-search-result-links.encoder.v1";
@@ -197,7 +197,7 @@ function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): vo
     return;
   }
   if (
-    encoderVersion === CLI_ENCODER_VERSION
+    (encoderVersion === CLI_ENCODER_VERSION || encoderVersion === CLI_RAW_ENCODER_VERSION)
     && route.domain === "cli"
     && route.decisionKind === "A"
   ) {

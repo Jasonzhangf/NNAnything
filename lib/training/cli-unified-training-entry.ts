@@ -13,15 +13,18 @@ import {
   CLI_ARCHITECTURE,
   CLI_ENCODER_VERSION,
   CLI_INPUT_SCHEMA,
+  CLI_RAW_ENCODER_VERSION,
   CLI_ROUTE_DECISION_KIND,
   CLI_ROUTE_DOMAIN,
   CLI_SLOT_CONTRACT,
   assertCliEncodedRouteGroup,
   decodeCliRouteCandidateHead,
+  encodeCliRawRouteGroup,
   encodeCliRouteGroup,
   type CliEncodedRouteGroup,
   type CliGateContext,
   type CliGoalStateObservation,
+  type CliRawRouteGroupInput,
   type CliRouteCandidateInput,
 } from "./cli-route-encoder.js";
 import {
@@ -85,6 +88,10 @@ export interface CliTrainResources {
   readonly slotMapRef: string;
 }
 
+export type CliSupportedEncoderVersion =
+  | typeof CLI_ENCODER_VERSION
+  | typeof CLI_RAW_ENCODER_VERSION;
+
 export interface CliTrainConfig {
   readonly schema: typeof CLI_TRAIN_CONFIG_SCHEMA;
   readonly route: {
@@ -92,7 +99,7 @@ export interface CliTrainConfig {
     readonly decisionKind: typeof CLI_ROUTE_DECISION_KIND;
   };
   readonly inputSchema: typeof CLI_INPUT_SCHEMA;
-  readonly encoderVersion: typeof CLI_ENCODER_VERSION;
+  readonly encoderVersion: CliSupportedEncoderVersion;
   readonly architecture: typeof CLI_ARCHITECTURE;
   readonly optimizer: "full_batch_sgd";
   readonly learningRate: number;
@@ -222,8 +229,11 @@ export function validateCliTrainConfig(config: CliTrainConfig): void {
     throw new TypeError(`CLI route must be ${CLI_ROUTE_DOMAIN}/${CLI_ROUTE_DECISION_KIND}`);
   }
   if (config.inputSchema !== CLI_INPUT_SCHEMA) throw new TypeError(`inputSchema must be ${CLI_INPUT_SCHEMA}`);
-  if (config.encoderVersion !== CLI_ENCODER_VERSION) {
-    throw new TypeError(`encoderVersion must be ${CLI_ENCODER_VERSION}`);
+  if (
+    config.encoderVersion !== CLI_ENCODER_VERSION
+    && config.encoderVersion !== CLI_RAW_ENCODER_VERSION
+  ) {
+    throw new TypeError(`encoderVersion must be ${CLI_ENCODER_VERSION} or ${CLI_RAW_ENCODER_VERSION}`);
   }
   if (
     config.architecture.input !== 64
@@ -274,9 +284,9 @@ function buildUnifiedConfig(config: CliTrainConfig): UnifiedTrainConfig {
   };
 }
 
-function toEncodedGroups(groups: readonly CliEncodedRouteGroup[]): readonly EncodedGroup[] {
+function toEncodedGroups(groups: readonly CliEncodedRouteGroup[], isRaw = false): readonly EncodedGroup[] {
   return groups.map(group => {
-    assertCliEncodedRouteGroup(group);
+    assertCliEncodedRouteGroup(group, isRaw);
     const candidates: EncodedCandidate[] = group.candidates.map(candidate => ({
       candidateRef: candidate.candidateRef,
       input: candidate.input,
@@ -424,7 +434,10 @@ function assertSlotMap(raw: unknown): void {
   if (!isRecord(raw) || raw.schema !== CLI_SLOT_MAP_SCHEMA) {
     throw new CliTrainDataError("CLI slot map resource schema mismatch");
   }
-  if (raw.route !== `${CLI_ROUTE_DOMAIN}/${CLI_ROUTE_DECISION_KIND}` || raw.encoderVersion !== CLI_ENCODER_VERSION) {
+  if (
+    raw.route !== `${CLI_ROUTE_DOMAIN}/${CLI_ROUTE_DECISION_KIND}`
+    || (raw.encoderVersion !== CLI_ENCODER_VERSION && raw.encoderVersion !== CLI_RAW_ENCODER_VERSION)
+  ) {
     throw new CliTrainDataError("CLI slot map route/encoder mismatch");
   }
   if (!Array.isArray(raw.slots) || raw.slots.length !== CLI_SLOT_CONTRACT.length) {
@@ -477,7 +490,11 @@ export async function validateCliResourceContent(
   if (thresholds.route !== undefined && thresholds.route !== "cli/A") {
     throw new CliTrainDataError("thresholds resource route must be cli/A");
   }
-  if (thresholds.encoderVersion !== undefined && thresholds.encoderVersion !== CLI_ENCODER_VERSION) {
+  if (
+    thresholds.encoderVersion !== undefined
+    && thresholds.encoderVersion !== CLI_ENCODER_VERSION
+    && thresholds.encoderVersion !== CLI_RAW_ENCODER_VERSION
+  ) {
     throw new CliTrainDataError("thresholds resource encoderVersion mismatch");
   }
   try {
@@ -578,7 +595,9 @@ export async function trainCliUnifiedCommandPolicy(options: {
       }
       nonEmptyString(group.sampleId, "sampleId");
       nonEmptyString(group.sourceGroup, "sourceGroup");
-      return encodeCliRouteGroup(group);
+      return options.config.encoderVersion === CLI_RAW_ENCODER_VERSION
+        ? encodeCliRawRouteGroup(group as unknown as CliRawRouteGroupInput)
+        : encodeCliRouteGroup(group);
     });
   } else {
     if (options.studentRowsPath === undefined || options.supervisionRowsPath === undefined) {
@@ -590,7 +609,8 @@ export async function trainCliUnifiedCommandPolicy(options: {
     );
   }
   if (encodedGroups.length === 0) throw new CliTrainDataError("no trainable groups");
-  const groups = toEncodedGroups(encodedGroups);
+  const isRaw = options.config.encoderVersion === CLI_RAW_ENCODER_VERSION;
+  const groups = toEncodedGroups(encodedGroups, isRaw);
   const dataValidationSeconds = monotonicSeconds(validationStartedNs);
 
   const trainConfig = buildUnifiedConfig(options.config);
@@ -606,7 +626,7 @@ export async function trainCliUnifiedCommandPolicy(options: {
     encoderVersion: options.config.encoderVersion,
     tensors: trained.tensors,
     resources: options.config.resources,
-    fixedStages: [CLI_ENCODER_VERSION],
+    fixedStages: [options.config.encoderVersion],
     calibration: "uncalibrated",
     adoption: "not_applied",
   });

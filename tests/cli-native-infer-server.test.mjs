@@ -158,6 +158,92 @@ test("shared nn-infer HTTP server preprocesses and decides cli/A models identica
     }
     const tsBest = tsScores.reduce((a, b) => (b.score > a.score ? b : a));
     assert.equal(decision.chosen.candidateRef, tsBest.candidateRef);
+
+    // P1-3 acceptance: explicit null missing observations match TS encoder
+    const missingGroup = {
+      ...groupInput,
+      goalState: {
+        goalStateObservationComplete: false,
+        requestedHead: null,
+        nativeSearchTool: null,
+        followUpRead: null,
+      },
+    };
+    const tsMissing = encodeCliRouteGroup(missingGroup).candidates.map((cand) =>
+      forwardUnifiedScore(cand.input, loaded.package.tensors),
+    );
+    const rustMissing = await cli.decideCommand({
+      gate: missingGroup.gate,
+      goalState: missingGroup.goalState,
+      candidates: missingGroup.candidates,
+    });
+    for (let i = 0; i < tsMissing.length; i += 1) {
+      assert.ok(Math.abs(rustMissing.candidates[i].score - tsMissing[i]) < 1e-12);
+    }
+
+    // P1-1/2/3 rejections: both TS and Rust reject fractional counts, bad candidate contract, and malformed types
+    const invalidPayloads = [
+      { ...groupInput, gate: { ...groupInput.gate, unassessedScopeCount: 0.5 } },
+      { ...groupInput, gate: { ...groupInput.gate, unassessedScopeCount: -0.5 } },
+      {
+        ...groupInput,
+        candidates: [
+          { ...groupInput.candidates[0], candidateRef: "" },
+          ...groupInput.candidates.slice(1),
+        ],
+      },
+      {
+        ...groupInput,
+        candidates: [
+          groupInput.candidates[0],
+          { ...groupInput.candidates[1], candidateRef: groupInput.candidates[0].candidateRef },
+        ],
+      },
+      {
+        ...groupInput,
+        candidates: [
+          { ...groupInput.candidates[0], candidateKind: "judge" },
+          ...groupInput.candidates.slice(1),
+        ],
+      },
+      {
+        ...groupInput,
+        goalState: {
+          goalStateObservationComplete: false,
+          requestedHead: false,
+          nativeSearchTool: null,
+          followUpRead: null,
+        },
+      },
+      {
+        ...groupInput,
+        goalState: {
+          goalStateObservationComplete: false,
+          requestedHead: null,
+          nativeSearchTool: 0,
+          followUpRead: null,
+        },
+      },
+      {
+        ...groupInput,
+        goalState: {
+          goalStateObservationComplete: false,
+          requestedHead: null,
+          nativeSearchTool: null,
+          followUpRead: "false",
+        },
+      },
+    ];
+    for (const bad of invalidPayloads) {
+      assert.throws(() => encodeCliRouteGroup(bad));
+      await assert.rejects(
+        cli.decideCommand({
+          gate: bad.gate,
+          goalState: bad.goalState,
+          candidates: bad.candidates,
+        }),
+      );
+    }
   } finally {
     if (server) server.close();
     await rm(root, { recursive: true, force: true });
