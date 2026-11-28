@@ -441,6 +441,145 @@ fn encode_comment_action(c: &JsonVal, opt_idx: usize) -> [f64; 64] {
 // Adaptive Dispatch by Model Encoder Version
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// CLI Encoder: nnanything.cli.command-policy.encoder.v1
+// ---------------------------------------------------------------------------
+
+const CLI_STAGE0_HEADS: [&str; 10] = [
+    "unsupported",
+    "DEFER",
+    "NOOP",
+    "pwd",
+    "cd",
+    "ls",
+    "path.resolve",
+    "path.relative",
+    "path.parts",
+    "entry.inspect",
+];
+
+fn stage0_head_index(head: &str) -> Option<usize> {
+    CLI_STAGE0_HEADS.iter().position(|&h| h == head)
+}
+
+fn native_search_tool_code(tool: &str) -> Option<usize> {
+    match tool {
+        "none" => Some(0),
+        "find" => Some(1),
+        "rg" => Some(2),
+        "grep" => Some(3),
+        _ => None,
+    }
+}
+
+fn encode_cli_command_candidate(
+    gate: &JsonVal,
+    goal_state: &JsonVal,
+    cand: &JsonVal,
+    scorable_count: usize,
+) -> Result<[f64; 64], &'static str> {
+    if gate.field_str("requestSchema") != Some("nnanything.unified-step.v1")
+        || gate.field_bool("candidateGroupEnumerationComplete") != Some(true)
+        || gate.field_i64("unassessedScopeCount") != Some(0)
+    {
+        return Err("cli_gate_rejected");
+    }
+    let allowed_scope = gate
+        .field_str("allowedSandboxScopeRef")
+        .ok_or("missing_allowed_scope")?;
+    let cand_scope = cand.field_str("scopeRef").ok_or("missing_candidate_scope")?;
+    if cand_scope.is_empty() || cand_scope != allowed_scope {
+        return Err("cli_scope_mismatch");
+    }
+
+    let gs_complete = goal_state
+        .field_bool("goalStateObservationComplete")
+        .ok_or("missing_goal_state_complete")?;
+    let req_head = goal_state.field_str("requestedHead");
+    let native_tool = goal_state.field_str("nativeSearchTool");
+    let follow_up = goal_state.field_bool("followUpRead");
+    if gs_complete && (req_head.is_none() || native_tool.is_none() || follow_up.is_none()) {
+        return Err("incomplete_goal_state_observation");
+    }
+
+    let head = cand.field_str("head").ok_or("missing_candidate_head")?;
+    let param_complete = cand
+        .field_bool("parameterSlotsComplete")
+        .ok_or("missing_parameter_slots_complete")?;
+    let prior_attempted = cand
+        .field_bool("priorAttempted")
+        .ok_or("missing_prior_attempted")?;
+    let prior_failure = cand
+        .field_bool("priorFailure")
+        .ok_or("missing_prior_failure")?;
+
+    let mut x = [0.0f64; 64];
+    x[0] = 1.0;
+    x[1] = 1.0;
+    x[2] = 1.0;
+    x[3] = 1.0;
+
+    match req_head {
+        None => {
+            x[8] = 0.0;
+            for i in 0..10 {
+                x[22 + i] = 1.0;
+            }
+        }
+        Some(h) => {
+            let idx = stage0_head_index(h).ok_or("unknown_requested_head")?;
+            x[8] = 1.0;
+            x[12 + idx] = 1.0;
+        }
+    }
+
+    match native_tool {
+        None => {
+            x[9] = 0.0;
+            x[35] = 1.0;
+            x[36] = 1.0;
+            x[37] = 1.0;
+        }
+        Some(t) => {
+            let code = native_search_tool_code(t).ok_or("unknown_native_search_tool")?;
+            x[9] = 1.0;
+            if code > 0 {
+                x[32 + (code - 1)] = 1.0;
+            }
+        }
+    }
+
+    x[10] = if follow_up.is_some() { 1.0 } else { 0.0 };
+    x[11] = if gs_complete { 1.0 } else { 0.0 };
+    match follow_up {
+        None => x[39] = 1.0,
+        Some(v) => x[38] = if v { 1.0 } else { 0.0 },
+    }
+
+    let is_control = matches!(head, "unsupported" | "DEFER" | "NOOP");
+    x[if is_control { 41 } else { 40 }] = 1.0;
+    if let Some(idx) = stage0_head_index(head) {
+        x[42 + idx] = 1.0;
+    } else if let Some(code) = native_search_tool_code(head) {
+        if code == 0 {
+            return Err("invalid_candidate_head");
+        }
+        x[55] = code as f64;
+    } else {
+        return Err("invalid_candidate_head");
+    }
+
+    x[52] = if param_complete { 1.0 } else { 0.0 };
+    x[53] = if prior_attempted { 1.0 } else { 0.0 };
+    x[54] = if prior_failure { 1.0 } else { 0.0 };
+    x[56] = 1.0;
+    x[57] = 1.0;
+    x[58] = 1.0;
+    x[59] = if scorable_count > 1 { 1.0 } else { 0.0 };
+    x[60] = if scorable_count == 1 { 1.0 } else { 0.0 };
+    Ok(x)
+}
+
 pub fn adaptive_decide<F: Fn(&[f64; 64]) -> f64>(
     encoder_version: &str,
     body: &JsonVal,
@@ -583,6 +722,50 @@ pub fn adaptive_decide<F: Fn(&[f64; 64]) -> f64>(
             let vecs: Vec<[f64; 64]> = (0..opts.len()).map(|i| encode_comment_action(st, i)).collect();
             let ranked = softmax_top(&opts, &vecs, forward);
             Ok(format!("{{\"action\":{},\"probability\":{:.17}}}", escape_json_str(ranked[0].0), ranked[0].1))
+        }
+        "nnanything.cli.command-policy.encoder.v1" => {
+            let gate = body.field("gate").ok_or("missing_gate")?;
+            let goal_state = body.field("goalState").ok_or("missing_goal_state")?;
+            let cands = body
+                .field("candidates")
+                .and_then(|v| v.as_arr())
+                .ok_or("missing_candidates")?;
+            if cands.is_empty() {
+                return Err("empty_candidates");
+            }
+            let scorable_count = cands.len();
+            let mut scored: Vec<(String, String, f64)> = Vec::with_capacity(scorable_count);
+            for cand in cands {
+                let vec = encode_cli_command_candidate(gate, goal_state, cand, scorable_count)?;
+                let score = forward(&vec);
+                let cref = cand.field_str("candidateRef").unwrap_or("").to_string();
+                let head = cand.field_str("head").unwrap_or("").to_string();
+                scored.push((cref, head, score));
+            }
+            let mut best_idx = 0usize;
+            for (i, item) in scored.iter().enumerate() {
+                if item.2 > scored[best_idx].2 {
+                    best_idx = i;
+                }
+            }
+            let json_items: Vec<String> = scored
+                .iter()
+                .map(|(cref, head, sc)| {
+                    format!(
+                        "{{\"candidateRef\":{},\"head\":{},\"score\":{:.17}}}",
+                        escape_json_str(cref),
+                        escape_json_str(head),
+                        sc
+                    )
+                })
+                .collect();
+            Ok(format!(
+                "{{\"chosen\":{{\"candidateRef\":{},\"head\":{},\"score\":{:.17}}},\"candidates\":[{}]}}",
+                escape_json_str(&scored[best_idx].0),
+                escape_json_str(&scored[best_idx].1),
+                scored[best_idx].2,
+                json_items.join(",")
+            ))
         }
         _ => Err("unsupported_encoder_version"),
     }
