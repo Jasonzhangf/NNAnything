@@ -353,6 +353,43 @@ test("event-runtime drives async operators via comparison watchers and guarantee
     });
     await assert.rejects(() => failingApp.run([{ type: "fail.now" }]), /boom/);
     assert.equal(errCleanup, 1);
+
+    // Verify local credentials table [{ email, password }] fills login locally via nn-infer controlRefs and never leaks password
+    const loginAcct = { controlRef: "el-login-acct", foregroundVisible: true, isInputElement: true, isPasswordType: false, isButtonOrSubmit: false, insideDialogOrModal: false, hasAccountOrEmailOrPhoneCue: true, hasPasswordCue: false, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: false, hasCheckinCue: false, hasDismissCue: false };
+    const loginPass = { controlRef: "el-login-pass", foregroundVisible: true, isInputElement: true, isPasswordType: true, isButtonOrSubmit: false, insideDialogOrModal: false, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: true, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: false, hasCheckinCue: false, hasDismissCue: false };
+    const loginSubmit = { controlRef: "el-login-submit", foregroundVisible: true, isInputElement: false, isPasswordType: false, isButtonOrSubmit: true, insideDialogOrModal: false, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: false, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: true, hasCheckinCue: false, hasDismissCue: false };
+    let loginStage = 0;
+    let filledLogin = null;
+    const loginSummary = await runXingchiSigninBatch(
+      [{ email: "login@example.com", profileId: "p-login" }],
+      async () => ({
+        goto: async () => {},
+        observeDashboard: async () => {
+          if (loginStage === 0) return { hasChallengeOrLogin: false, onAuthenticatedDashboard: false, claimedToday: false, controls: [loginAcct, loginPass, loginSubmit], evidenceText: "Login" };
+          if (loginStage === 1) return { hasChallengeOrLogin: false, onAuthenticatedDashboard: true, claimedToday: false, controls: [checkinBtn], evidenceText: "Dashboard" };
+          return { hasChallengeOrLogin: false, onAuthenticatedDashboard: true, claimedToday: true, controls: [], evidenceText: "Claimed today" };
+        },
+        fillAndSubmitLogin: async (payload) => {
+          filledLogin = { ...payload };
+          loginStage = 1;
+        },
+        clickControl: async (ref) => {
+          if (ref === "el-checkin-ready") loginStage = 2;
+        },
+        closeAndRelease: async () => true,
+      }),
+      {
+        inferClient: client,
+        credentials: [{ email: "login@example.com", password: "local-only-secret" }],
+        date: "2026-11-28",
+      },
+    );
+    assert.equal(loginSummary.claimed, 1);
+    assert.equal(loginSummary.results[0].closedSpace, true);
+    assert.equal(filledLogin.accountRef, "el-login-acct");
+    assert.equal(filledLogin.passwordRef, "el-login-pass");
+    assert.equal(filledLogin.submitRef, "el-login-submit");
+    assert.equal(JSON.stringify(loginSummary).includes("local-only-secret"), false);
   } finally {
     await client.close();
   }

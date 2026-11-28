@@ -49,10 +49,11 @@ async function decideWithInfer(inferClient, snap) {
   };
 }
 
-async function runAccountEventFlow({ email, profileId, driver, inferClient, onStatus }) {
+async function runAccountEventFlow({ email, profileId, password, driver, inferClient, onStatus }) {
   let finalResult = null;
   let closedSpace = false;
   let modalDismissed = false;
+  let loginAttempted = false;
 
   async function evaluateSnap(snap) {
     if (inferClient && Array.isArray(snap.controls)) {
@@ -114,6 +115,15 @@ async function runAccountEventFlow({ email, profileId, driver, inferClient, onSt
             };
           }
           if (decision.action === "fill_credentials_and_submit") {
+            if (loginAttempted) {
+              return {
+                status: "completed",
+                nextEvents: [{
+                  type: "flow.needs_human",
+                  payload: { snap, evidence: "login_did_not_reach_dashboard", inferredAction: decision.action },
+                }],
+              };
+            }
             return {
               status: "completed",
               nextEvents: [{ type: "auth.controls_needed", payload: { snap, inferredAction: decision.action } }],
@@ -158,9 +168,24 @@ async function runAccountEventFlow({ email, profileId, driver, inferClient, onSt
           const snap = event.payload.snap;
           const watchers = [
             createControlReadyWatcher({ id: "acct-ready", controlKind: "account_input", eventType: "auth.account_ready" }),
+            createControlReadyWatcher({ id: "pass-ready", controlKind: "password_input", eventType: "auth.password_ready" }),
             createControlReadyWatcher({ id: "submit-ready", controlKind: "submit_auth_button", eventType: "auth.submit_ready" }),
           ];
-          await evaluateWatchers(watchers, null, snap, { inferClient: ctx.inferClient });
+          const readyEvents = await evaluateWatchers(watchers, null, snap, { inferClient: ctx.inferClient });
+          const accountRef = readyEvents.find((e) => e.type === "auth.account_ready")?.payload?.control?.controlRef || null;
+          const passwordRef = readyEvents.find((e) => e.type === "auth.password_ready")?.payload?.control?.controlRef || null;
+          const submitRef = readyEvents.find((e) => e.type === "auth.submit_ready")?.payload?.control?.controlRef || null;
+
+          if (password && accountRef && passwordRef && submitRef && typeof driver.fillAndSubmitLogin === "function") {
+            loginAttempted = true;
+            await driver.fillAndSubmitLogin({ accountRef, passwordRef, submitRef, email, password });
+            const postLoginSnap = await driver.observeDashboard();
+            return {
+              status: "completed",
+              nextEvents: [{ type: "anchor.recheck", payload: { snap: postLoginSnap } }],
+            };
+          }
+
           return {
             status: "completed",
             nextEvents: [{
@@ -237,17 +262,25 @@ async function runAccountEventFlow({ email, profileId, driver, inferClient, onSt
 export async function runXingchiSigninBatch(accounts, driverFactory, options = {}) {
   const dateStr = options.date ?? new Date().toISOString().slice(0, 10);
   const results = [];
+  const credList = Array.isArray(options.credentials) ? options.credentials : [];
+  const credMap = new Map(
+    credList
+      .filter((c) => c && (c.email || c.username) && c.password)
+      .map((c) => [c.email || c.username, c.password]),
+  );
 
   for (const acc of accounts) {
     const email = acc.email;
     const profileId = acc.profileId || acc.profile?.id || email;
     const spaceId = acc.spaceId || acc.workspace?.id || null;
+    const password = credMap.get(email) || acc.password || "";
     let driver = null;
     try {
       driver = await driverFactory({ email, profileId, spaceId });
       const accountResult = await runAccountEventFlow({
         email,
         profileId,
+        password,
         driver,
         inferClient: options.inferClient || null,
         onStatus: options.onStatus,
@@ -290,6 +323,7 @@ function parseCliArgs(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--accounts" && argv[i + 1]) out.accountsPath = resolve(argv[++i]);
+    else if (argv[i] === "--credentials" && argv[i + 1]) out.credentialsPath = resolve(argv[++i]);
     else if (argv[i] === "--out" && argv[i + 1]) out.outputDir = resolve(argv[++i]);
     else if (argv[i] === "--model-dir" && argv[i + 1]) out.modelDir = resolve(argv[++i]);
     else if (argv[i] === "--infer-url" && argv[i + 1]) out.inferUrl = argv[++i];
@@ -302,11 +336,16 @@ function parseCliArgs(argv) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = parseCliArgs(process.argv.slice(2));
   if (!args.accountsPath) {
-    console.error("Usage: node application/xingchi-app/signin-app.mjs --accounts <accounts.json> [--out <dir>] [--model-dir <dir> | --infer-url <url>] [--take-over]");
+    console.error("Usage: node application/xingchi-app/signin-app.mjs --accounts <accounts.json> [--credentials <0600-creds.json>] [--out <dir>] [--model-dir <dir> | --infer-url <url>] [--take-over]");
     process.exit(1);
   }
   const raw = JSON.parse(await readFile(args.accountsPath, "utf8"));
   const accounts = Array.isArray(raw) ? raw : (raw.accounts || []);
+  let credentials = [];
+  if (args.credentialsPath) {
+    const rawCreds = JSON.parse(await readFile(args.credentialsPath, "utf8"));
+    credentials = Array.isArray(rawCreds) ? rawCreds : (rawCreds.accounts || []);
+  }
   const inferTarget = args.inferUrl || args.modelDir || process.env.NN_MODEL_DIR || DEFAULT_MODEL_DIR;
   const inferClient = await openAppInferClient(inferTarget);
 
@@ -430,6 +469,26 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
                 await new Promise((r) => setTimeout(r, 1500));
               }
             },
+            async fillAndSubmitLogin({ accountRef, passwordRef, submitRef, email: em, password: pw }) {
+              async function typeRef(ref, value) {
+                const idx = Number(ref.replace(/^(btn|el)-/, ""));
+                const rect = await page.evaluate((i) => {
+                  const el = document.querySelectorAll("input, button, a, [role='button']")[i];
+                  if (!el) return null;
+                  el.focus();
+                  const r = el.getBoundingClientRect();
+                  return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+                }, idx);
+                if (rect) {
+                  await page.mouse.click(rect.x, rect.y);
+                  await page.keyboard.type(value);
+                }
+              }
+              await typeRef(accountRef, em);
+              await typeRef(passwordRef, pw);
+              await this.clickControl(submitRef);
+              await new Promise((r) => setTimeout(r, 2500));
+            },
             async closeAndRelease() {
               if (finished) return false;
               finished = true;
@@ -450,7 +509,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
             },
           };
         },
-        { outputDir: args.outputDir, inferClient },
+        { outputDir: args.outputDir, inferClient, credentials },
       );
       console.log(JSON.stringify(summary, null, 2));
     });
