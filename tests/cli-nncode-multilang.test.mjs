@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import test from "node:test";
+
+import { compileUnifiedModelFileToBinary } from "../dist/training.js";
+import { UNIFIED_ENCODER_VERSION } from "../dist/training/unified-encoder.js";
+import { createXavierTensors } from "../dist/training/unified-forward.js";
+import {
+  createUnifiedModelPackage,
+  saveUnifiedModelPackageAtomic,
+} from "../dist/training/unified-model-package.js";
+
+const execFileAsync = promisify(execFile);
+const CLI_PATH = join(process.cwd(), "application/cli-runner/nn-code.mjs");
+
+async function runCli(args) {
+  const { stdout, stderr } = await execFileAsync("node", [CLI_PATH, ...args], {
+    maxBuffer: 10 * 1024 * 1024,
+  });
+  return { stdout: JSON.parse(stdout), stderr };
+}
+
+test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-infer scoring and replay/retrain logs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "nn-code-multilang-"));
+  try {
+    const repo = join(root, "repo");
+    const logDir = join(root, "logs");
+    const modelsDir = join(root, "models");
+    const resDir = join(root, "res");
+    await mkdir(join(repo, "src"), { recursive: true });
+    await mkdir(modelsDir, { recursive: true });
+    await mkdir(resDir, { recursive: true });
+
+    await writeFile(join(repo, "src/app.py"), [
+      "import os",
+      "from typing import List",
+      "",
+      "class Greeter:",
+      "    def greet(self, name: str) -> str:",
+      "        return name",
+      "",
+      "def helper(items: List[str]) -> int:",
+      "    return len(items)",
+      "",
+    ].join("\n"));
+
+    await writeFile(join(repo, "src/engine.cpp"), [
+      "#include <string>",
+      "namespace nn {",
+      "class Engine {",
+      "public:",
+      "  int step(int x) { return x + 1; }",
+      "};",
+      "int top_helper(int v) { return v; }",
+      "}",
+      "",
+    ].join("\n"));
+
+    await writeFile(join(repo, "src/lib.rs"), [
+      "pub struct Planner {",
+      "    pub depth: usize,",
+      "}",
+      "pub fn plan_step(x: i32) -> i32 { x + 1 }",
+      "",
+    ].join("\n"));
+
+    await writeFile(join(repo, "src/util.ts"), "export function createStepper(): number { return 1; }\n");
+    await writeFile(join(repo, "src/entry.ts"), "import { createStepper } from './util.js';\nexport const v = createStepper();\n");
+
+    // Prepare a valid .nnbin model for shared nn-infer --http
+    await writeFile(join(resDir, "thresholds.json"), JSON.stringify({
+      schema: "nnanything.feature-thresholds.v1",
+      buckets: {},
+    }));
+    await writeFile(join(resDir, "missing.json"), JSON.stringify({
+      schema: "nnanything.unified.missing-mode.v1",
+      entries: [],
+    }));
+    const pkgPath = join(root, "tsjs-symbols.package.json");
+    await saveUnifiedModelPackageAtomic(
+      pkgPath,
+      createUnifiedModelPackage({
+        modelId: "nn-code.tsjs.symbols.r",
+        version: "0.1.0-test",
+        route: { domain: "tsjs", decisionKind: "R" },
+        encoderVersion: UNIFIED_ENCODER_VERSION,
+        tensors: createXavierTensors(20261104),
+        resources: {
+          thresholdsRef: join(resDir, "thresholds.json"),
+          thresholdsSchema: "nnanything.feature-thresholds.v1",
+          missingModeTableRef: join(resDir, "missing.json"),
+          missingModeSchema: "nnanything.unified.missing-mode.v1",
+        },
+        fixedStages: [UNIFIED_ENCODER_VERSION],
+        calibration: "uncalibrated",
+        adoption: "not_applied",
+      }),
+    );
+    await compileUnifiedModelFileToBinary(pkgPath, join(modelsDir, "tsjs-symbols.nnbin"));
+
+    // 1. Python
+    const pyRes = await runCli(["symbols", "--repo", repo, "--language", "python", "--scope", "src", "--log-dir", logDir, "--compact"]);
+    assert.equal(pyRes.stdout.status, "ok");
+    assert.equal(pyRes.stdout.language, "python");
+    assert.ok(pyRes.stdout.symbols.some((s) => s.name === "Greeter" && s.kind === "class"));
+    assert.ok(pyRes.stdout.symbols.some((s) => s.name === "greet" && s.kind === "method" && s.ownerType === "Greeter"));
+    assert.ok(pyRes.stdout.symbols.some((s) => s.name === "helper" && s.kind === "function"));
+    assert.equal(pyRes.stdout.importCount, 2);
+    assert.equal(pyRes.stdout.unifiedFacts.languageAgnostic, true);
+
+    // 2. C++
+    const cppRes = await runCli(["symbols", "--repo", repo, "--language", "cpp", "--scope", "src", "--log-dir", logDir, "--compact"]);
+    assert.equal(cppRes.stdout.status, "ok");
+    assert.equal(cppRes.stdout.language, "cpp");
+    assert.ok(cppRes.stdout.symbols.some((s) => s.name === "nn" && s.kind === "namespace"));
+    assert.ok(cppRes.stdout.symbols.some((s) => s.name === "Engine" && s.kind === "class"));
+    assert.ok(cppRes.stdout.symbols.some((s) => s.name === "step" && s.kind === "method"));
+    assert.ok(cppRes.stdout.symbols.some((s) => s.name === "top_helper" && s.kind === "function"));
+    assert.equal(cppRes.stdout.importCount, 1);
+
+    // 3. Rust
+    const rsRes = await runCli(["symbols", "--repo", repo, "--language", "rust", "--scope", "src", "--log-dir", logDir, "--compact"]);
+    assert.equal(rsRes.stdout.status, "ok");
+    assert.equal(rsRes.stdout.language, "rust");
+    assert.ok(rsRes.stdout.symbols.some((s) => s.name === "Planner" && s.kind === "struct"));
+    assert.ok(rsRes.stdout.symbols.some((s) => s.name === "plan_step" && s.kind === "function"));
+
+    // 4. TS + shared nn-infer --http model scoring + replay/retrain log verification
+    const tsRes = await runCli([
+      "symbols", "--repo", repo, "--language", "ts", "--scope", "src",
+      "--symbol", "createStepper", "--models-dir", modelsDir, "--model", "tsjs-symbols",
+      "--log-dir", logDir, "--compact",
+    ]);
+    assert.equal(tsRes.stdout.status, "ok");
+    assert.equal(tsRes.stdout.language, "typescript");
+    assert.ok(tsRes.stdout.symbols.some((s) => s.name === "createStepper"));
+    assert.ok(tsRes.stdout.modelDecision !== null);
+    assert.equal(tsRes.stdout.modelDecision.candidates.length, 3);
+
+    const logDirPath = tsRes.stdout.replayLogDir;
+    for (const f of ["request.json", "facts.json", "candidates.jsonl", "response.json"]) {
+      await access(join(logDirPath, f));
+    }
+    const candLines = (await readFile(join(logDirPath, "candidates.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(candLines.length, 3);
+    for (const row of candLines) {
+      assert.equal(row.schema, "nnanything.nn-code.replay-candidate.v1");
+      assert.equal(row.x.length, 64);
+      assert.equal(typeof row.modelScore, "number");
+      assert.equal(row.trainingEligible, false);
+      assert.equal(row.goldLabel, null);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
