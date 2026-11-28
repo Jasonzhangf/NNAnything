@@ -76,3 +76,8 @@ nn-code symbols \
 ```bash
 node application/cli-runner/install-global.mjs
 ```
+
+## 错误与 Bug 反馈路由
+
+- 使用 `nn-code` 遇到使用错误、异常或 Bug 时，默认通过 Collab 投递给 `appsdk.Grace`（附复现命令、`~/.nn-node/logs/<runId>/` 路径与原始错误信息）。
+- 如果 `appsdk.Grace` 不可达或不可用，则通过 Collab 投递给 `appsdk.Jenny`。
