@@ -1,3 +1,6 @@
+mod json;
+mod preprocess;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
@@ -17,6 +20,7 @@ const TOTAL_FLOATS: usize = 64 * 64 + 64 + 64 * 64 + 64 + 64 + 1; // 8385
 
 struct Model {
     name: String,
+    encoder_version: String,
     input_dim: u32,
     hidden_dim: u32,
     output_dim: u32,
@@ -91,9 +95,14 @@ fn load_model(path: &Path) -> Result<Model, String> {
         .and_then(|s| s.to_str())
         .unwrap_or("model")
         .to_string();
+    let encoder_version = json::parse_json(&metadata_json)
+        .ok()
+        .and_then(|v| v.field_str("encoderVersion").map(|s| s.to_string()))
+        .unwrap_or_default();
 
     Ok(Model {
         name: stem,
+        encoder_version,
         input_dim,
         hidden_dim,
         output_dim,
@@ -287,6 +296,29 @@ fn handle_http_connection(mut stream: TcpStream, registry: Arc<HashMap<String, A
             .collect::<Vec<_>>()
             .join(",");
         write_http_response(&mut stream, "200 OK", &format!("{{\"models\":[{}]}}", items));
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/v1/models/") && path.ends_with("/decide") {
+        let model_name = &path["/v1/models/".len()..path.len() - "/decide".len()];
+        let model = match registry.get(model_name) {
+            Some(m) => m,
+            None => {
+                write_http_response(&mut stream, "404 Not Found", "{\"error\":\"model_not_found\"}");
+                return;
+            }
+        };
+        let parsed = match json::parse_json(&body_str) {
+            Ok(v) => v,
+            Err(()) => {
+                write_http_response(&mut stream, "400 Bad Request", "{\"error\":\"invalid_json\"}");
+                return;
+            }
+        };
+        match preprocess::adaptive_decide(&model.encoder_version, &parsed, &|vec| forward_one(model, vec)) {
+            Ok(res) => write_http_response(&mut stream, "200 OK", &res),
+            Err(code) => write_http_response(&mut stream, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", code)),
+        }
         return;
     }
 

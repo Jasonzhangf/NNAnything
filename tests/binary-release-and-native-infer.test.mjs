@@ -78,6 +78,16 @@ test("binary release model (.nnbin) + standalone native engine (nn-infer) match 
       assert.ok(Math.abs(n1 - ts1) < 1e-12, `native=${n1} vs ts=${ts1}`);
       assert.ok(Math.abs(batch[0] - ts1) < 1e-12);
       assert.ok(Math.abs(batch[1] - ts2) < 1e-12);
+
+      // Adaptive Rust preprocessing (/decide) directly from raw structured state
+      const dec1 = await server.decide("count-sat", {
+        state: { collectedRatio: 1, countMeetsOrExceedsTarget: true, validResultScoreMean: 0.9, bottomSemanticSignal: 0.8, nextControlSignal: 0.9, noNewUniqueItems: false, obstacleDetected: false },
+      });
+      assert.equal(dec1.state, "satisfied");
+      const dec2 = await server.decide("count-sat", {
+        state: { collectedRatio: 0.4, countMeetsOrExceedsTarget: false, validResultScoreMean: 0.85, bottomSemanticSignal: 0.5, nextControlSignal: 0.9, noNewUniqueItems: false, obstacleDetected: false },
+      });
+      assert.equal(dec2.state, "continue_collecting");
     } finally {
       server.close();
     }

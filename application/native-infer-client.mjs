@@ -54,6 +54,9 @@ export function connectNativeInferHttpClient(baseUrl) {
       });
       return res.scores;
     },
+    decide(modelName, payload) {
+      return requestJson("POST", `/v1/models/${encodeURIComponent(modelName)}/decide`, payload);
+    },
   };
 }
 
