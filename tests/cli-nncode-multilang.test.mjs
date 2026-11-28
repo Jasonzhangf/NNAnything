@@ -130,15 +130,17 @@ test("nn-code distinguishes unsupported call observation from symbol observation
     const tsCall = await query("ts", "src/call.ts");
     const tsCallReplay = await readCliReplay(tsCall);
     assertCliFactsAgree(tsCall, tsCallReplay);
-    const rawTsCall = tsCallReplay.facts.tableResult.lexicalCallSiteBindings.find(
+    const rawTsCalls = tsCallReplay.facts.tableResult.lexicalCallSiteBindings.filter(
       (binding) => binding.calleeName === "tsCallee",
     );
-    assert.ok(rawTsCall);
+    assert.equal(rawTsCalls.length, 1);
+    const rawTsCall = rawTsCalls[0];
     assert.equal(rawTsCall.calleeSpan.startLine, 2);
-    const unifiedTsCall = tsCall.stdout.unifiedFacts.callSites.find(
+    const unifiedTsCalls = tsCall.stdout.unifiedFacts.callSites.filter(
       (call) => call.calleeName.value === "tsCallee",
     );
-    assert.ok(unifiedTsCall);
+    assert.equal(unifiedTsCalls.length, 1);
+    const unifiedTsCall = unifiedTsCalls[0];
     assert.equal(unifiedTsCall.callSiteRef, rawTsCall.callSiteRef);
     assert.deepEqual(unifiedTsCall.calleeName.evidenceRefs, rawTsCall.evidenceRefs);
     assert.equal(unifiedTsCall.lexicalScope.state, "missing");
@@ -169,6 +171,8 @@ test("nn-code distinguishes unsupported call observation from symbol observation
     assert.equal(unifiedJsCall.callSiteRef, rawJsCall.callSiteRef);
     assert.deepEqual(unifiedJsCall.calleeName.evidenceRefs, rawJsCall.evidenceRefs);
     assert.equal(unifiedJsCall.observationStrength.value, "partial");
+    assert.ok(jsCall.stdout.symbols.some((symbol) => symbol.name === "jsCaller"));
+    assert.equal(jsCall.stdout.symbols.some((symbol) => symbol.name === "missingCallee"), false);
     assertSymbolOutcome(jsCallReplay, [1, 0, 0, 0]);
 
     const pyDecl = await query("python", "src/decl.py");
