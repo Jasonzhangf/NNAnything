@@ -14,6 +14,11 @@ export const L2_PAGE_ACTION_ENCODER_VERSION = "nnanything.browser.l2-page-action
 export const L2_PAGE_BOTTOM_ENCODER_VERSION = "nnanything.browser.l2-page-bottom.encoder.v1";
 export const L2_DEDUP_ENCODER_VERSION = "nnanything.browser.l2-dedup-relation.encoder.v1";
 export const L2_COUNT_SATISFACTION_ENCODER_VERSION = "nnanything.browser.l2-count-satisfaction.encoder.v1";
+export const L2_COMMENT_BLOCK_ENCODER_VERSION = "nnanything.browser.l2-comment-block.encoder.v1";
+export const L2_COMMENT_ROLE_ENCODER_VERSION = "nnanything.browser.l2-comment-role.encoder.v1";
+export const L2_COMMENT_CONTROL_ENCODER_VERSION = "nnanything.browser.l2-comment-control.encoder.v1";
+export const L2_COMMENT_BOTTOM_ENCODER_VERSION = "nnanything.browser.l2-comment-bottom.encoder.v1";
+export const L2_COMMENT_ACTION_ENCODER_VERSION = "nnanything.browser.l2-comment-action.encoder.v1";
 
 export const UNIFIED_MODEL_PACKAGE_SCHEMA = "nnanything.unified.model-package.v1";
 export const MODEL_NOT_FOUND = "MODEL_NOT_FOUND" as const;
@@ -198,6 +203,29 @@ function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): vo
   }
   if (
     encoderVersion === L2_PAGE_ACTION_ENCODER_VERSION
+    && route.domain === "browser"
+    && route.decisionKind === "A"
+  ) {
+    return;
+  }
+  if (
+    (encoderVersion === L2_COMMENT_BLOCK_ENCODER_VERSION
+      || encoderVersion === L2_COMMENT_ROLE_ENCODER_VERSION
+      || encoderVersion === L2_COMMENT_CONTROL_ENCODER_VERSION)
+    && route.domain === "browser"
+    && route.decisionKind === "R"
+  ) {
+    return;
+  }
+  if (
+    encoderVersion === L2_COMMENT_BOTTOM_ENCODER_VERSION
+    && route.domain === "browser"
+    && route.decisionKind === "E"
+  ) {
+    return;
+  }
+  if (
+    encoderVersion === L2_COMMENT_ACTION_ENCODER_VERSION
     && route.domain === "browser"
     && route.decisionKind === "A"
   ) {

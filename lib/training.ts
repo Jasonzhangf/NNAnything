@@ -7,4 +7,5 @@ export * from "./training/nn-code-usage-samples.js";
 export { trainBA1UnifiedRelationDecision } from "./training/b-a1-training-entry.js";
 export * from "./training/b-r-unified-training.js";
 export * from "./training/l2-search-result-links.js";
+export * from "./training/l2-detail-comments.js";
 export { migrateBasicKindProfile, LEGACY_BASIC_KIND_PROFILE } from "./filters/basic-kinds.js";
