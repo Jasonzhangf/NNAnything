@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { openAppInferClient, runWithEgoBrowser, writeStageJson } from "../sdk/app-runtime.mjs";
+import {
+  loadCredentialBook,
+  openAppInferClient,
+  runWithEgoBrowser,
+  writeStageJson,
+} from "../sdk/app-runtime.mjs";
 
 const REGISTER_URL = "https://xingchiapi.com/register";
 const DEFAULT_MODEL_DIR = "/Volumes/extension/playground/nnanything-runs/browser-training-20261127/release-models-bin";
@@ -124,6 +129,8 @@ function parseCliArgs(argv) {
     if (argv[i] === "--email" && argv[i + 1]) out.email = argv[++i];
     else if (argv[i] === "--profile" && argv[i + 1]) out.profileId = argv[++i];
     else if (argv[i] === "--invite" && argv[i + 1]) out.inviteCode = argv[++i];
+    else if (argv[i] === "--name-pool" && argv[i + 1]) out.namePoolPath = resolve(argv[++i]);
+    else if (argv[i] === "--credentials" && argv[i + 1]) out.credentialsPath = resolve(argv[++i]);
     else if (argv[i] === "--out" && argv[i + 1]) out.outputJsonPath = resolve(argv[++i]);
     else if (argv[i] === "--model-dir" && argv[i + 1]) out.modelDir = resolve(argv[++i]);
     else if (argv[i] === "--infer-url" && argv[i + 1]) out.inferUrl = argv[++i];
@@ -133,9 +140,14 @@ function parseCliArgs(argv) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = parseCliArgs(process.argv.slice(2));
-  const password = process.env.XINGCHI_PASSWORD || "";
+  const bookPath = args.credentialsPath || args.namePoolPath;
+  const book = bookPath ? await loadCredentialBook(bookPath) : null;
+  const bookEntry = args.email && book ? book.get(args.email) : null;
+  const password = process.env.XINGCHI_PASSWORD || (args.email && book ? book.getPassword(args.email) : "");
+  const effectiveProfileId = args.profileId || bookEntry?.profileId || args.email;
+  const effectiveInvite = args.inviteCode || bookEntry?.inviteCode || "";
   if (!args.email || !password) {
-    console.error("Usage: XINGCHI_PASSWORD=... node application/xingchi-app/register-app.mjs --email <email> [--profile <id>] [--invite <code>] [--out <file.json>] [--model-dir <dir> | --infer-url <url>]");
+    console.error("Usage: XINGCHI_PASSWORD=... node application/xingchi-app/register-app.mjs --email <email> [--name-pool <0600.json> | --credentials <0600.json>] [--profile <id>] [--invite <code>] [--out <file.json>] [--model-dir <dir> | --infer-url <url>]");
     process.exit(1);
   }
   const inferTarget = args.inferUrl || args.modelDir || process.env.NN_MODEL_DIR || DEFAULT_MODEL_DIR;
@@ -143,7 +155,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 
   try {
     await runWithEgoBrowser(fileURLToPath(import.meta.url), process.argv.slice(2), async ({ taskSpace }) => {
-      const profileId = args.profileId || args.email;
+      const profileId = effectiveProfileId;
       const task = await taskSpace(args.email, { profileId });
       const page = await task.newPage();
 
@@ -179,7 +191,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       }
 
       const receipt = await runXingchiRegister(
-        { email: args.email, profileId, password, inviteCode: args.inviteCode || "" },
+        { email: args.email, profileId, password, inviteCode: effectiveInvite },
         {
           async goto(url) {
             await page.goto(url, { waitUntil: "domcontentloaded" });

@@ -2,7 +2,13 @@
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { openAppInferClient, runWithEgoBrowser, writeStageJson } from "../sdk/app-runtime.mjs";
+import {
+  buildCredentialBook,
+  loadCredentialBook,
+  openAppInferClient,
+  runWithEgoBrowser,
+  writeStageJson,
+} from "../sdk/app-runtime.mjs";
 import {
   createControlReadyWatcher,
   createEventDrivenApp,
@@ -256,19 +262,11 @@ async function runAccountEventFlow({ email, profileId, password, driver, inferCl
 }
 
 export function buildCredentialMapFromPool(rawPoolOrList) {
-  if (!rawPoolOrList) return new Map();
-  const defaultPassword = typeof rawPoolOrList.defaultPassword === "string" ? rawPoolOrList.defaultPassword : "";
-  const list = Array.isArray(rawPoolOrList)
-    ? rawPoolOrList
-    : (rawPoolOrList.accounts || rawPoolOrList.pool || rawPoolOrList.entries || []);
+  const book = buildCredentialBook(rawPoolOrList);
   const map = new Map();
-  for (const item of list) {
-    if (!item) continue;
-    const key = item.email || item.username;
-    const pw = item.password || item.pass || defaultPassword;
-    if (key && pw) {
-      map.set(key, pw);
-    }
+  for (const entry of book.entries) {
+    const pw = book.getPassword(entry.account);
+    if (pw) map.set(entry.account, pw);
   }
   return map;
 }
@@ -280,13 +278,14 @@ export function buildCredentialMapFromPool(rawPoolOrList) {
 export async function runXingchiSigninBatch(accounts, driverFactory, options = {}) {
   const dateStr = options.date ?? new Date().toISOString().slice(0, 10);
   const results = [];
-  const credMap = buildCredentialMapFromPool(options.namePool ?? options.credentials);
+  const credBook = buildCredentialBook(options.namePool ?? options.credentials);
 
   for (const acc of accounts) {
     const email = acc.email;
-    const profileId = acc.profileId || acc.profile?.id || email;
-    const spaceId = acc.spaceId || acc.workspaceId || acc.workspace?.id || null;
-    const password = credMap.get(email) || acc.password || "";
+    const bookEntry = credBook.get(email);
+    const profileId = acc.profileId || acc.profile?.id || bookEntry?.profileId || email;
+    const spaceId = acc.spaceId || acc.workspaceId || acc.workspace?.id || bookEntry?.spaceId || null;
+    const password = credBook.getPassword(email) || acc.password || "";
     let driver = null;
     try {
       driver = await driverFactory({ email, profileId, spaceId });
@@ -353,13 +352,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.error("Usage: node application/xingchi-app/signin-app.mjs [--accounts <accounts.json>] [--name-pool <name-pool.json>] [--credentials <0600-creds.json>] [--out <dir>] [--model-dir <dir> | --infer-url <url>] [--take-over]");
     process.exit(1);
   }
-  const namePoolRaw = args.namePoolPath ? JSON.parse(await readFile(args.namePoolPath, "utf8")) : null;
-  const accountsSourcePath = args.accountsPath || args.namePoolPath;
-  const raw = accountsSourcePath === args.namePoolPath && namePoolRaw
-    ? namePoolRaw
-    : JSON.parse(await readFile(accountsSourcePath, "utf8"));
-  const accounts = Array.isArray(raw) ? raw : (raw.accounts || raw.pool || raw.entries || []);
-  let credentials = namePoolRaw;
+  const namePoolBook = args.namePoolPath ? await loadCredentialBook(args.namePoolPath) : null;
+  const accountsBook = args.accountsPath ? await loadCredentialBook(args.accountsPath) : namePoolBook;
+  const accounts = accountsBook ? accountsBook.entries : [];
+  let credentials = args.namePoolPath ? JSON.parse(await readFile(args.namePoolPath, "utf8")) : null;
   if (args.credentialsPath) {
     credentials = JSON.parse(await readFile(args.credentialsPath, "utf8"));
   }

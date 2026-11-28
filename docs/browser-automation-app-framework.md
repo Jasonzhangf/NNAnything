@@ -34,6 +34,7 @@
 ## 5. 异常退出清理与事件驱动节点运行时（`application/sdk/`）
 
 - **异常退出资源清理**：`application/sdk/app-runtime.mjs` 提供 `registerAppCleanup(fn)`，自动挂接 `exit`、`SIGINT`、`SIGTERM`；`openAppInferClient` 与 `runWithEgoBrowser` 在启动本地 `nn-infer` 或子进程时自动登记清理回调，确保异常退出也不残留后台 `nn-infer` 进程或受管子进程。
+- **标准本地密码本输入控件（`nnanything.credentials-book.v1`）**：`application/sdk/app-runtime.mjs` 提供 `buildCredentialBook(raw)` 与 `loadCredentialBook(path)`，统一兼容数组格式 `[{ email/username, password, profileId?, workspaceId? }]` 与对象格式 `{ defaultPassword?, accounts/pool/entries: [...] }`（如 `name-pool.json`）。密码仅保留在本地内存用于按 `nn-infer` 识别的控件索引填表，`toJSON()` 自动脱敏，绝不发往 `nn-infer` 或写入 Stage JSON。
 - **目标节点化与事件推动**：`application/sdk/event-runtime.mjs` 提供 `createEventDrivenApp({ operators, inferClient, onStatus, cleanup })`：
   - 每个业务能力拆成独立 `operator`（声明 `on` 触发事件与异步 `run(event, ctx)`），由事件队列驱动并实时通过 `onStatus` 回报 `running` / `completed` / `failed` / `stopped` 状态；
   - 无论正常结束、主动 `stopped` 还是异常抛出，`finally` 必然执行 `cleanup()`。

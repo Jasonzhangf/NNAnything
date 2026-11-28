@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openAppInferClient, registerAppCleanup } from "../application/sdk/app-runtime.mjs";
+import { buildCredentialBook, openAppInferClient, registerAppCleanup } from "../application/sdk/app-runtime.mjs";
 import {
   createControlReadyWatcher,
   createEventDrivenApp,
@@ -418,6 +418,16 @@ test("event-runtime drives async operators via comparison watchers and guarantee
     assert.equal(poolSummary.claimed, 1);
     assert.equal(poolSummary.results[0].closedSpace, true);
     assert.equal(JSON.stringify(poolSummary).includes("pool-shared-secret"), false);
+
+    // Verify standard SDK buildCredentialBook redacts passwords in toJSON() and resolves array + name-pool formats
+    const stdBook = buildCredentialBook({
+      defaultPassword: "book-secret-value",
+      accounts: [{ email: "u1@example.com", profileId: "p1", workspaceId: 42 }],
+    });
+    assert.equal(stdBook.schema, "nnanything.credentials-book.v1");
+    assert.equal(stdBook.getPassword("u1@example.com"), "book-secret-value");
+    assert.equal(stdBook.get("u1@example.com").spaceId, 42);
+    assert.equal(JSON.stringify(stdBook).includes("book-secret-value"), false);
   } finally {
     await client.close();
   }

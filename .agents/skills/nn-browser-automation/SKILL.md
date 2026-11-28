@@ -63,7 +63,7 @@ description: 基于 NNAnything 标准化框架（application/sdk + Rust nn-infer
    - 新建或恢复空间后使用 `await task.newPage()`（或 `adopt` 未托管页）；无论任务成功（`claimed`/`registered`/`already_claimed`）还是遇到门禁/未登录停止（`needs_human`），都必须先关闭本任务打开的目标标签（对 `adopt(tab.page)` 做 `try/catch` 跳过已托管页），再用幂等标志保证每个空间只调用一次 `await task.finish({ keep: [] })` 关闭后台空间并核对 `closedSpace: true`，避免后台空间常驻浪费运行资源。
 4. **障碍与凭据安全边界**
    - 遇到登录墙、CAPTCHA 或人工验证（`D`），立即停下并记录 `blocked_obstacle` / `needs_human`，交还用户，绝不绕过验证。
-   - 密码与 API Key 只能从本地 `0600` 私密凭据表（`[{ email/username, password }]` 数组）、环境变量或用户授权输入读取，由本地驱动按 `nn-infer` 识别出的 `account_input` / `password_input` / `submit_auth_button` 控件索引本地填充；严禁将密码传输给 `nn-infer` 推理请求、写入普通日志、账号本、CLI 参数或输出 JSON。
+   - 密码与 API Key 只能通过标准本地密码本控件 `loadCredentialBook` / `buildCredentialBook`（`nnanything.credentials-book.v1`，支持 `[{ email/username, password, profileId?, workspaceId? }]` 数组或 `{ defaultPassword?, accounts/pool/entries: [...] }` 如 `name-pool.json`）、环境变量或用户授权输入读取，由本地驱动按 `nn-infer` 识别出的 `account_input` / `password_input` / `submit_auth_button` 控件索引本地填充；严禁将密码传输给 `nn-infer` 推理请求、写入普通日志、账号本、CLI 参数或输出 JSON。
 5. **测试与交付后手工复盘**
    - 在 `tests/` 为新 App 编写离线 mock-driver 与 `nn-infer` REST 单元测试（验证节点流程、障碍分支、凭据不泄露与 JSON 交付）。
    - 实测运行后执行手工复盘：核对输出 JSON 字段、目录命名、提取完整度、错误计数与标签页清理情况，确认无误后再汇报完成。

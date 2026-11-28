@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import {
   connectNativeInferHttpClient,
@@ -50,6 +50,63 @@ export async function writeStageJson(filePath, data) {
   await mkdir(dirname(abs), { recursive: true });
   await writeFile(abs, `${JSON.stringify(data, null, 2)}\n`, "utf8");
   return abs;
+}
+
+/**
+ * Standard local credential-book primitive (`nnanything.credentials-book.v1`).
+ * Accepts either an array of `{ email/username, password, profileId?, workspaceId? }`
+ * or an object `{ defaultPassword?, accounts/pool/entries: [...] }` (e.g. `name-pool.json`).
+ * Passwords stay in local memory only and are omitted from `toJSON()`.
+ */
+export function buildCredentialBook(rawPoolOrList) {
+  const defaultPassword = typeof rawPoolOrList?.defaultPassword === "string" ? rawPoolOrList.defaultPassword : "";
+  const list = Array.isArray(rawPoolOrList)
+    ? rawPoolOrList
+    : (rawPoolOrList?.accounts || rawPoolOrList?.pool || rawPoolOrList?.entries || []);
+  const byAccount = new Map();
+  const entries = [];
+
+  for (const item of list) {
+    if (!item) continue;
+    const account = item.email || item.username || "";
+    const password = item.password || item.pass || defaultPassword;
+    const profileId = item.profileId || item.profile?.id || account;
+    const spaceId = item.spaceId ?? item.workspaceId ?? item.workspace?.id ?? null;
+    if (!account) continue;
+    const normalized = {
+      account,
+      email: item.email || account,
+      profileId,
+      spaceId,
+      inviteCode: item.inviteCode || "",
+      hasPassword: Boolean(password),
+    };
+    entries.push(normalized);
+    byAccount.set(account, { ...normalized, password });
+  }
+
+  return {
+    schema: "nnanything.credentials-book.v1",
+    entries,
+    get(accountKey) {
+      return byAccount.get(accountKey) || null;
+    },
+    getPassword(accountKey) {
+      return byAccount.get(accountKey)?.password || defaultPassword || "";
+    },
+    toJSON() {
+      return {
+        schema: "nnanything.credentials-book.v1",
+        count: entries.length,
+        entries,
+      };
+    },
+  };
+}
+
+export async function loadCredentialBook(filePath) {
+  const raw = JSON.parse(await readFile(resolve(filePath), "utf8"));
+  return buildCredentialBook(raw);
 }
 
 /**
