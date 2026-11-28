@@ -30,3 +30,21 @@
 针对授权测试目标的风控交互（如滑块移动、角度旋转等连续/离散动作研究，仍严格遵守不得绕过未授权真实站点的安全边界）：
 - **分工边界**：大模型负责从可见截图/DOM 识别目标区域与参照坐标提案；`nn-infer`（独立动作策略 `.nnbin`）负责结合轨迹、步长与随机人机节奏输出移动或旋转动作控制，不把自然语言大模型直接当底层高频运动控制器。
 - **状态**：当前仅作框架级边界设计，尚未实现或训练风控动作 `.nnbin` 模型。
+
+## 5. 异常退出清理与事件驱动节点运行时（`application/sdk/`）
+
+- **异常退出资源清理**：`application/sdk/app-runtime.mjs` 提供 `registerAppCleanup(fn)`，自动挂接 `exit`、`SIGINT`、`SIGTERM`；`openAppInferClient` 与 `runWithEgoBrowser` 在启动本地 `nn-infer` 或子进程时自动登记清理回调，确保异常退出也不残留后台 `nn-infer` 进程或受管子进程。
+- **目标节点化与事件推动**：`application/sdk/event-runtime.mjs` 提供 `createEventDrivenApp({ operators, inferClient, onStatus, cleanup })`：
+  - 每个业务能力拆成独立 `operator`（声明 `on` 触发事件与异步 `run(event, ctx)`），由事件队列驱动并实时通过 `onStatus` 回报 `running` / `completed` / `failed` / `stopped` 状态；
+  - 无论正常结束、主动 `stopped` 还是异常抛出，`finally` 必然执行 `cleanup()`。
+- **对比触发器（Watchers）**：在同一观察空间内对比前后快照 `(prevSnap, currSnap)` 或时间条件，满足时发出事件推动下游 `operator`：
+  - `createTextMatchWatcher`：文本/证据命中特定模式时触发；
+  - `createSnapshotDiffWatcher`：页面状态相对前次快照发生变化时触发；
+  - `createControlReadyWatcher`：结合 `nn-infer` 控件分类，当目标控件变为可见可用时触发（例如随后执行点击）；
+  - `createTimeReachedWatcher`：到达目标时间戳时触发。
+
+## 6. 后续浏览器训练方向
+
+1. **控件可用性与状态跃迁对比（`browser / E`）**：对比动作前后或轮询前后的控件特征，判断目标控件是否从加载/禁用转为可点击可用（`ready_enabled` vs `disabled_loading` vs `stale_unchanged`）。
+2. **多步表单与筛选组合策略（`browser / A`）**：将 `l2-auth-action` 扩展到通用表单、下拉选择、标签切换与等待触发器的多步动作选择。
+3. **动作后验效果核验（`browser / E`）**：对比执行前后的 DOM/文本快照，判定操作是否真正生效（`effect_confirmed` vs `no_effect_retry` vs `error_banner`）。

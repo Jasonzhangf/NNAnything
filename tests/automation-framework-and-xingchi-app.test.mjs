@@ -3,7 +3,15 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openAppInferClient } from "../application/sdk/app-runtime.mjs";
+import { openAppInferClient, registerAppCleanup } from "../application/sdk/app-runtime.mjs";
+import {
+  createControlReadyWatcher,
+  createEventDrivenApp,
+  createSnapshotDiffWatcher,
+  createTextMatchWatcher,
+  createTimeReachedWatcher,
+  evaluateWatchers,
+} from "../application/sdk/event-runtime.mjs";
 import { runXingchiSigninBatch } from "../application/xingchi-app/signin-app.mjs";
 import { runXingchiRegister } from "../application/xingchi-app/register-app.mjs";
 
@@ -241,6 +249,110 @@ test("l2-auth-control + l2-auth-action via nn-infer REST drive runXingchiSigninB
     );
     assert.equal(regInferBlocked.status, "needs_human");
     assert.equal(regInferBlocked.inferredAction, "pause_needs_human");
+  } finally {
+    await client.close();
+  }
+});
+
+test("event-runtime drives async operators via comparison watchers and guarantees cleanup", async () => {
+  const client = await openAppInferClient(RELEASE_BIN_DIR);
+  let cleanupCalled = 0;
+  let clickedRef = null;
+  const statuses = [];
+
+  try {
+    const app = createEventDrivenApp({
+      inferClient: client,
+      onStatus: (s) => statuses.push(`${s.operatorId}:${s.status}`),
+      cleanup: async () => {
+        cleanupCalled += 1;
+      },
+      operators: [
+        {
+          id: "watch-space",
+          on: "space.tick",
+          async run(event, ctx) {
+            const events = await evaluateWatchers(
+              event.payload.watchers,
+              event.payload.prevSnap,
+              event.payload.currSnap,
+              { inferClient: ctx.inferClient, nowMs: event.payload.nowMs },
+            );
+            return { status: "completed", nextEvents: events };
+          },
+        },
+        {
+          id: "click-ready-checkin",
+          on: "control.checkin_ready",
+          async run(event) {
+            clickedRef = event.payload.control.controlRef;
+            return { status: "stopped", detail: `clicked ${clickedRef}` };
+          },
+        },
+      ],
+    });
+
+    const checkinBtn = {
+      controlRef: "el-checkin-ready",
+      foregroundVisible: true,
+      isInputElement: false,
+      isPasswordType: false,
+      isButtonOrSubmit: true,
+      insideDialogOrModal: false,
+      hasAccountOrEmailOrPhoneCue: false,
+      hasPasswordCue: false,
+      hasVerifyCodeCue: false,
+      hasSendCodeCue: false,
+      hasLoginOrRegisterCue: false,
+      hasCheckinCue: true,
+      hasDismissCue: false,
+    };
+
+    const watchers = [
+      createTextMatchWatcher({ id: "w-text", pattern: /Dashboard/i, eventType: "page.dashboard_matched" }),
+      createSnapshotDiffWatcher({ id: "w-diff", field: "evidenceText", eventType: "page.changed" }),
+      createTimeReachedWatcher({ id: "w-time", targetAtMs: 1000, eventType: "timer.reached" }),
+      createControlReadyWatcher({ id: "w-ctrl", controlKind: "checkin_button", eventType: "control.checkin_ready" }),
+    ];
+
+    const result = await app.run([
+      {
+        type: "space.tick",
+        payload: {
+          watchers,
+          prevSnap: { evidenceText: "Loading...", classifiedControls: [] },
+          currSnap: { evidenceText: "Dashboard ready", controls: [checkinBtn] },
+          nowMs: 1500,
+        },
+      },
+    ]);
+
+    assert.equal(clickedRef, "el-checkin-ready");
+    assert.equal(result.stopped, true);
+    assert.equal(cleanupCalled, 1);
+    assert.ok(statuses.includes("watch-space:completed"));
+    assert.ok(statuses.includes("click-ready-checkin:stopped"));
+
+    // Verify cleanup runs even when an operator throws, and registerAppCleanup unregister works
+    let errCleanup = 0;
+    const unreg = registerAppCleanup(() => {});
+    unreg();
+    const failingApp = createEventDrivenApp({
+      cleanup: async () => {
+        errCleanup += 1;
+      },
+      operators: [
+        {
+          id: "boom",
+          on: "fail.now",
+          async run() {
+            throw new Error("boom");
+          },
+        },
+      ],
+    });
+    await assert.rejects(() => failingApp.run([{ type: "fail.now" }]), /boom/);
+    assert.equal(errCleanup, 1);
   } finally {
     await client.close();
   }

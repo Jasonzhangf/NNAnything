@@ -52,10 +52,11 @@ description: 基于 NNAnything 标准化框架（application/sdk + Rust nn-infer
 1. **定义输入、Stage JSON 与本地路径合同**
    - 明确 CLI 参数 / JSON 配置（如 `url`、`keyword` / `accountsFile`、`outputRoot`、`modelDir`、`inferUrl`）。
    - 明确每个节点的输出 JSON 与目录结构（例如 `<outputRoot>/<keyword>/<platform>/<YYYY-MM-DD>/` 或按业务日期组织的结果 JSON）。
-2. **接入 `application/sdk/app-runtime.mjs`**
+2. **接入 `application/sdk/app-runtime.mjs` 与 `event-runtime.mjs`**
    - 用 `runWithEgoBrowser(fileURLToPath(import.meta.url), process.argv.slice(2), async ({ taskSpace, claimTaskSpace, takeOverTaskSpace, listTaskSpaces }) => { ... })` 包装主流程。
    - 用 `openAppInferClient(inferUrl || modelDir)` 连接 Rust `nn-infer` REST 服务，通过 `decide(modelName, payload)` 获取语义决策；不要在 App 内手写 64 维编码或加载权重矩阵。
-   - 进程退出前在 `finally` 调用 `await inferClient.close()` 释放本地推理服务。
+   - `openAppInferClient` 与 `runWithEgoBrowser` 已通过 `registerAppCleanup` 挂接 `exit` / `SIGINT` / `SIGTERM` 自动清理，自定义后台资源（如临时空间或句柄）也应通过 `registerAppCleanup` 或 `createEventDrivenApp({ cleanup })` 登记，保证异常退出不留残留进程。
+   - 复杂多步或定时/状态触发流程使用 `application/sdk/event-runtime.mjs` 的 `createEventDrivenApp` 将目标拆成异步 `operator` 节点，并用 `createTextMatchWatcher`、`createSnapshotDiffWatcher`、`createControlReadyWatcher`（结合 `nn-infer` 控件识别）、`createTimeReachedWatcher` 在观察空间内做对比触发与状态回报。
 3. **Profile 隔离、空间恢复与幂等收尾**
    - 社交/单主号场景使用用户已登录的 `Default` profile；多账号场景为每个账号绑定独立 `profileId` / `spaceId` 串行执行。
    - 复用已有空间前先查 `listTaskSpaces()`，按 `ownership` 分流：`agent` 用 `taskSpace`、`user`（已结束）用 `claimTaskSpace`、`agentDelegatedToUser` 仅在用户明确允许接管时用 `takeOverTaskSpace`。

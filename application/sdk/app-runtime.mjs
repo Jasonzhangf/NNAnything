@@ -6,6 +6,45 @@ import {
   startNativeInferHttpServer,
 } from "../native-infer-client.mjs";
 
+const activeCleanups = new Set();
+let signalHooksInstalled = false;
+
+function runSyncCleanups() {
+  for (const fn of Array.from(activeCleanups)) {
+    activeCleanups.delete(fn);
+    try {
+      fn();
+    } catch {
+      // best-effort cleanup on abnormal exit
+    }
+  }
+}
+
+function installProcessCleanupHooks() {
+  if (signalHooksInstalled) return;
+  signalHooksInstalled = true;
+  process.once("exit", () => runSyncCleanups());
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.once(sig, () => {
+      runSyncCleanups();
+      process.exit(sig === "SIGINT" ? 130 : 143);
+    });
+  }
+}
+
+/**
+ * Registers a synchronous/best-effort cleanup callback executed on normal close
+ * as well as abnormal exit / SIGINT / SIGTERM. Returns an unregister function.
+ */
+export function registerAppCleanup(fn) {
+  if (typeof fn !== "function") return () => {};
+  installProcessCleanupHooks();
+  activeCleanups.add(fn);
+  return () => {
+    activeCleanups.delete(fn);
+  };
+}
+
 export async function writeStageJson(filePath, data) {
   const abs = resolve(filePath);
   await mkdir(dirname(abs), { recursive: true });
@@ -21,6 +60,12 @@ export async function openAppInferClient(modelDirOrUrl, options = {}) {
   const client = isHttp
     ? connectNativeInferHttpClient(modelDirOrUrl)
     : await startNativeInferHttpServer(modelDirOrUrl, options);
+  const closeInner = () => {
+    if (!isHttp && typeof client.close === "function") {
+      client.close();
+    }
+  };
+  const unregister = !isHttp ? registerAppCleanup(closeInner) : () => {};
   return {
     baseUrl: client.baseUrl,
     health: () => client.health(),
@@ -29,9 +74,8 @@ export async function openAppInferClient(modelDirOrUrl, options = {}) {
     scoreOne: (modelName, vec64) => client.scoreOne(modelName, vec64),
     scoreBatch: (modelName, vecs64) => client.scoreBatch(modelName, vecs64),
     close() {
-      if (!isHttp && typeof client.close === "function") {
-        client.close();
-      }
+      unregister();
+      closeInner();
     },
   };
 }
@@ -60,8 +104,19 @@ export async function runWithEgoBrowser(scriptUrlOrPath, argv, mainFn) {
     const child = spawn("ego-browser", ["nodejs", "-e", bootstrap], {
       stdio: "inherit",
     });
-    child.on("error", reject);
-    child.on("exit", (c) => resolveCode(c ?? 1));
+    const unregisterChild = registerAppCleanup(() => {
+      if (!child.killed) {
+        child.kill("SIGTERM");
+      }
+    });
+    child.on("error", (err) => {
+      unregisterChild();
+      reject(err);
+    });
+    child.on("exit", (c) => {
+      unregisterChild();
+      resolveCode(c ?? 1);
+    });
   });
   if (code !== 0) {
     process.exitCode = code;
