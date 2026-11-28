@@ -93,3 +93,22 @@ CLI/浏览器新四头实验沿[统一实验合同](../../../docs/l2-four-head-e
 ## 已有能力迁移
 
 迁移前在领域合同闭合旧入口/权重到目标合同的映射、旧输入拒绝边界、保留的独立概念职责和物理退役清单；新运行不能偷偷回退到旧模型。按名迁移只是离线起点，不证明新softmax或新语义无回归。先完成设计准入，再沿既有开发流程取得公开行为红测、迁移唯一实现、退役旧依赖和回归。训练与独立验收沿[训练Skill](../nnanything-training/SKILL.md)，Git交付沿全局流程；不为迁移新建平行运行链或治理台账。
+
+## 浏览器页面 Goal / Action / 逻辑 Anchor 设计与训练沉淀
+
+适用于浏览器的二层语义任务（如搜索采集、详情与结构化评论抓取）沿本节完成 Goal/Action/逻辑 Anchor 设计、训练与评估沉淀；算法与 64 维实现分别由 [L2 搜索合同](../../../docs/l2-search-result-links-design.md) 与 [L2 详情评论合同](../../../docs/l2-detail-comments-design.md) 维护。
+
+1. **页面 Goal 与当前页边界**
+   - 明确结构化输入（如 `pageUrl + keyword + targetLinkCount` 或 `detailUrl + targetCommentCount`）与结构化 JSON 输出。
+   - 仅在当前页面及其合法分页/展开状态内执行；遇到不可访问页、错误页（`isErrorPage` / HTTP `>=400`）、无可操作控件页或登录/风控障碍（`D`）时直接返回对应状态与空结果，不绕过障碍或猜测其他入口。
+
+2. **逻辑 Anchor 设计（零站点/选择器硬编码）**
+   - 学生向量（64 维）禁止使用 `selector`、`sourceFamily`、`sourceGroup` 或 URL 字符串，只编码通用结构与语义锚点：
+     - **前景与地标锚点**：`foregroundVisible`（前端先过滤 `occluded`）、主内容区 vs `nav/header/footer/aside/role=tab` 地标、重复列表/评论容器、相对父级缩进深度。
+     - **状态与变化锚点**：多锚点页面变化（`multiAnchorPageChanged`）、翻页/历史状态（`arrivedNewPage`、`canReturnToPreviousPage`）、滚动后高度/新增条目变化（`scrollHeightChanged`、`newItemsAfterScroll`）、显式结束线索。
+     - **角色与控件锚点**：控件意图线索（搜索输入、折叠评论触发如 `N 条评论`、展开回复、加载更多、分页下一页）、楼主/作者匹配与标识（`authorMatchesPostAuthor`、`hasExplicitOpBadge`）、语义去重（归一化路径/标题/卡片比对）。
+
+3. **Goal / Action 训练对比与评估沉淀**
+   - **状态对比完备**：`A` 头与 `E` 头训练必须同时覆盖首屏（`arrivedNewPage=false`）与翻页后（`arrivedNewPage=true`）、有下一页按钮与纯无限滚动（`hasNextPage=false` 且 `heightGrew=true`）、折叠评论展开前与展开后。
+   - **执行节奏与真实后验**：交互层通过 `L2HumanPacingConfig` 注入随机翻页/操作间隔与滚动/指针微抖动，点击前视口居中定位，动作后必须重新观测真实 DOM/URL 后验再交 `E`/`A` 决策。
+   - **跨平台实测与产物隔离**：在可见非无头浏览器（使用用户已登录的 `Default` profile）跨分页型与无限滚动/折叠评论型多平台实测，保存完整 JSON 轨迹与逐例结果；候选包保持 `calibrated=false`、`candidateAdoption="not_applied"` 直至独立评价与采用门禁通过。
