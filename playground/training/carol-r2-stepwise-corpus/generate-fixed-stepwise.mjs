@@ -757,13 +757,20 @@ function advanceObligation(pendingRelationRef, edge) {
   };
 }
 
-function observeObligation(pendingRelationRef, ref, targetRef, evidenceRefs, explanation) {
+function observeObligation(
+  pendingRelationRef,
+  ref,
+  targetRef,
+  evidenceRefs,
+  explanation,
+  targetType = "source_module",
+) {
   return {
     kind: "observe",
     ref,
     pendingRelationRef,
     skillRef: "skill:relation.observe",
-    arguments: [{ name: "target", type: "source_module", valueRef: targetRef }],
+    arguments: [{ name: "target", type: targetType, valueRef: targetRef }],
     informationGain: typedGain("advances_chain", evidenceRefs, explanation),
     informationGainExplanation: explanation,
     evidenceRefs,
@@ -2084,8 +2091,13 @@ function uniqueTopDeclaration(sourceFile, name) {
 function findLocalTableDynamicShape(parsed, calleeName) {
   const candidates = [];
   for (const call of parsed.calls) {
-    if (!ts.isElementAccessExpression(call.expression)) continue;
-    const access = call.expression;
+    if (
+      !ts.isCallExpression(call.expression)
+      || !ts.isElementAccessExpression(call.expression.expression)
+    ) {
+      continue;
+    }
+    const access = call.expression.expression;
     if (!ts.isIdentifier(access.expression) || !ts.isIdentifier(access.argumentExpression)) {
       continue;
     }
@@ -2124,6 +2136,12 @@ function findLocalTableDynamicShape(parsed, calleeName) {
   if (candidates.length === 1) return { kind: "resolved", ...candidates[0] };
   if (candidates.length === 0) return { kind: "missing" };
   return { kind: "ambiguous", count: candidates.length };
+}
+
+function callSiteRefForNode(parsed, call) {
+  const start = parsed.sourceFile.getLineAndCharacterOfPosition(call.getStart(parsed.sourceFile));
+  const end = parsed.sourceFile.getLineAndCharacterOfPosition(call.getEnd());
+  return `call:${parsed.rel}@${start.line + 1}:${start.character + 1}-${end.line + 1}:${end.character + 1}`;
 }
 
 function localTableDynamicSteps(sample, root) {
@@ -2184,8 +2202,7 @@ function localTableDynamicSteps(sample, root) {
       `local table/member/folded-key binding not observed for ${calleeName}`,
     );
   }
-  const derivedCallSiteRef =
-    `call:${entryParsed.rel}:${shape.tableName}[${shape.keyName}]`;
+  const derivedCallSiteRef = callSiteRefForNode(entryParsed, shape.call);
   const callSiteRef = request.relationObligation.callSiteRef ?? derivedCallSiteRef;
   request.relationObligation.callSiteRef = callSiteRef;
   const entryEvidence = [parseEvidenceRef(root, entryParsed)];
@@ -2196,6 +2213,7 @@ function localTableDynamicSteps(sample, root) {
       callSiteRef,
       entryEvidence,
       "The current entry module contains the local table and computed key.",
+      "call_site",
     ),
   ];
   const step0 = makeStep({
@@ -2223,7 +2241,7 @@ function localTableDynamicSteps(sample, root) {
     sampleId,
     "step1-entry-fold",
     "step-0",
-    OBSERVE_ENTRY_FOLD,
+    edge.sourceModule.value,
     [`fact:${sampleId}:entry-fold`],
     pendingRelationRef,
   );

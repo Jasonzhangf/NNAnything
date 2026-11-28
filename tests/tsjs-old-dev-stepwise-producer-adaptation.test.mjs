@@ -109,6 +109,24 @@ test("generates the three old DEV rows from AST-derived direct and computed bind
   );
   assert.equal(dynamic.readFiles.includes("sources/src/factory.ts"), true);
 
+  const dynamicRow = rows.find(
+    (row) => row.sampleId === "c-dev-unknown-dynamic-property",
+  );
+  assert.ok(dynamicRow);
+  const dynamicObserve = dynamicRow.steps[0].remainingObligations.find(
+    (obligation) => obligation.ref === "observe:entry-fold",
+  );
+  assert.ok(dynamicObserve);
+  assert.deepEqual(dynamicObserve.arguments, [{
+    name: "target",
+    type: "call_site",
+    valueRef: "call:sources/src/entry-dynamic.ts@6:23-6:48",
+  }]);
+  assert.equal(
+    dynamicRow.steps[1].previousExecution.value.targetRef,
+    "mod:sources/src/factory.ts",
+  );
+
   const episodes = await loadStepwiseEpisodeFamily(familyRoot);
   await assertStudentInputIsolated(familyRoot);
   assert.deepEqual(
