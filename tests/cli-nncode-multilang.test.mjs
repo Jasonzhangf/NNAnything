@@ -24,6 +24,211 @@ async function runCli(args) {
   return { stdout: JSON.parse(stdout), stderr };
 }
 
+async function readCliReplay(result) {
+  const replayLogDir = result.stdout.replayLogDir;
+  assert.equal(typeof replayLogDir, "string");
+  const [facts, response, candidateText] = await Promise.all([
+    readFile(join(replayLogDir, "facts.json"), "utf8").then(JSON.parse),
+    readFile(join(replayLogDir, "response.json"), "utf8").then(JSON.parse),
+    readFile(join(replayLogDir, "candidates.jsonl"), "utf8"),
+  ]);
+  return { facts, response, candidateText };
+}
+
+function assertCliFactsAgree(result, replay) {
+  assert.deepEqual(replay.facts.unifiedFacts, result.stdout.unifiedFacts);
+  assert.deepEqual(replay.response.unifiedFacts, result.stdout.unifiedFacts);
+  assert.equal(replay.response.runId, result.stdout.runId);
+}
+
+function assertSymbolOutcome(replay, expected) {
+  const candidates = replay.candidateText
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(candidates.length, 3);
+  for (const candidate of candidates) {
+    assert.equal(candidate.runId, replay.response.runId);
+    assert.deepEqual(candidate.x.slice(18, 22), expected);
+  }
+}
+
+function assertCallObservationUnsupported(result, replay, lang, expectedPrefix) {
+  for (const unifiedFacts of [result.stdout.unifiedFacts, replay.facts.unifiedFacts]) {
+    assert.deepEqual(unifiedFacts.callSites, []);
+    assert.ok(unifiedFacts.missing.some((missing) =>
+      missing.fieldRef === "callSites" && missing.reason === "unsupported_pattern",
+    ));
+    assert.ok(unifiedFacts.unsupported.some((unsupported) =>
+      unsupported.patternRef === `${lang}:call-sites:${unifiedFacts.episodeRef}`
+        && unsupported.reason === "unsupported_pattern",
+    ));
+  }
+  assert.ok(result.stdout.symbols.some((symbol) => symbol.name === expectedPrefix));
+}
+
+test("nn-code distinguishes unsupported call observation from symbol observation failures", async () => {
+  const root = await mkdtemp(join(tmpdir(), "nn-code-callsite-regression-"));
+  try {
+    const repo = join(root, "repo");
+    const logDir = join(root, "logs");
+    await mkdir(join(repo, "src"), { recursive: true });
+    await mkdir(join(repo, "partial"), { recursive: true });
+
+    await writeFile(join(repo, "src/decl.ts"), [
+      "export function tsDeclOnly(): number { return 1; }",
+      "",
+    ].join("\n"));
+    await writeFile(join(repo, "src/call.ts"), [
+      "export function tsCallee(value: number): number { return value + 1; }",
+      "export function tsCaller(): number { return tsCallee(41); }",
+      "",
+    ].join("\n"));
+    await writeFile(join(repo, "src/decl.js"), [
+      "export function jsDeclOnly() { return 1; }",
+      "",
+    ].join("\n"));
+    await writeFile(join(repo, "src/call.js"), [
+      "export function jsCaller() { return missingCallee(1); }",
+      "",
+    ].join("\n"));
+    await writeFile(join(repo, "src/decl.py"), "def py_decl_only():\n    return 1\n");
+    await writeFile(join(repo, "src/call.py"), [
+      "def py_helper(items):",
+      "    return len(items)",
+      "",
+    ].join("\n"));
+    await writeFile(join(repo, "src/decl.cpp"), "int cpp_decl_only() { return 1; }\n");
+    await writeFile(join(repo, "src/call.cpp"), [
+      "int cpp_helper(int value) { return value + 1; }",
+      "int cpp_caller() { return cpp_helper(1); }",
+      "",
+    ].join("\n"));
+    await writeFile(join(repo, "src/decl.rs"), "pub fn rs_decl_only() -> i32 { 1 }\n");
+    await writeFile(join(repo, "src/call.rs"), [
+      "pub fn rs_helper(value: i32) -> i32 { value + 1 }",
+      "pub fn rs_caller() -> i32 { rs_helper(1) }",
+      "",
+    ].join("\n"));
+    await writeFile(join(repo, "partial/good.py"), "def retained_helper():\n    return 1\n");
+    await writeFile(join(repo, "partial/broken.py"), "def broken(:\n");
+
+    const query = (language, scope) => runCli([
+      "symbols", "--repo", repo, "--language", language, "--scope", scope,
+      "--log-dir", logDir, "--compact",
+    ]);
+
+    const tsDecl = await query("ts", "src/decl.ts");
+    const tsDeclReplay = await readCliReplay(tsDecl);
+    assertCliFactsAgree(tsDecl, tsDeclReplay);
+    assert.ok(tsDecl.stdout.symbols.some((symbol) => symbol.name === "tsDeclOnly"));
+    assert.deepEqual(tsDeclReplay.facts.tableResult.lexicalCallSiteBindings, []);
+    assert.deepEqual(tsDecl.stdout.unifiedFacts.callSites, []);
+    assert.equal(tsDecl.stdout.unifiedFacts.missing.some((missing) => missing.fieldRef === "callSites"), false);
+    assertSymbolOutcome(tsDeclReplay, [1, 0, 0, 0]);
+
+    const tsCall = await query("ts", "src/call.ts");
+    const tsCallReplay = await readCliReplay(tsCall);
+    assertCliFactsAgree(tsCall, tsCallReplay);
+    const rawTsCall = tsCallReplay.facts.tableResult.lexicalCallSiteBindings.find(
+      (binding) => binding.calleeName === "tsCallee",
+    );
+    assert.ok(rawTsCall);
+    assert.equal(rawTsCall.calleeSpan.startLine, 2);
+    const unifiedTsCall = tsCall.stdout.unifiedFacts.callSites.find(
+      (call) => call.calleeName.value === "tsCallee",
+    );
+    assert.ok(unifiedTsCall);
+    assert.equal(unifiedTsCall.callSiteRef, rawTsCall.callSiteRef);
+    assert.deepEqual(unifiedTsCall.calleeName.evidenceRefs, rawTsCall.evidenceRefs);
+    assert.equal(unifiedTsCall.lexicalScope.state, "missing");
+    assert.equal(unifiedTsCall.observationStrength.value, "complete");
+    assert.equal(tsCall.stdout.unifiedFacts.callSites.some((call) => call.calleeName.value === "tsCaller"), false);
+    assertSymbolOutcome(tsCallReplay, [1, 0, 0, 0]);
+
+    const jsDecl = await query("js", "src/decl.js");
+    const jsDeclReplay = await readCliReplay(jsDecl);
+    assertCliFactsAgree(jsDecl, jsDeclReplay);
+    assert.ok(jsDecl.stdout.symbols.some((symbol) => symbol.name === "jsDeclOnly"));
+    assert.deepEqual(jsDeclReplay.facts.tableResult.lexicalCallSiteBindings, []);
+    assert.deepEqual(jsDecl.stdout.unifiedFacts.callSites, []);
+    assertSymbolOutcome(jsDeclReplay, [1, 0, 0, 0]);
+
+    const jsCall = await query("js", "src/call.js");
+    const jsCallReplay = await readCliReplay(jsCall);
+    assertCliFactsAgree(jsCall, jsCallReplay);
+    const rawJsCall = jsCallReplay.facts.tableResult.lexicalCallSiteBindings.find(
+      (binding) => binding.calleeName === "missingCallee",
+    );
+    assert.ok(rawJsCall);
+    assert.equal(rawJsCall.bindingKind, "unresolved");
+    const unifiedJsCall = jsCall.stdout.unifiedFacts.callSites.find(
+      (call) => call.calleeName.value === "missingCallee",
+    );
+    assert.ok(unifiedJsCall);
+    assert.equal(unifiedJsCall.callSiteRef, rawJsCall.callSiteRef);
+    assert.deepEqual(unifiedJsCall.calleeName.evidenceRefs, rawJsCall.evidenceRefs);
+    assert.equal(unifiedJsCall.observationStrength.value, "partial");
+    assertSymbolOutcome(jsCallReplay, [1, 0, 0, 0]);
+
+    const pyDecl = await query("python", "src/decl.py");
+    const pyDeclReplay = await readCliReplay(pyDecl);
+    assertCliFactsAgree(pyDecl, pyDeclReplay);
+    assertCallObservationUnsupported(pyDecl, pyDeclReplay, "python", "py_decl_only");
+    assertSymbolOutcome(pyDeclReplay, [1, 0, 0, 0]);
+
+    const pyCall = await query("python", "src/call.py");
+    const pyCallReplay = await readCliReplay(pyCall);
+    assertCliFactsAgree(pyCall, pyCallReplay);
+    assertCallObservationUnsupported(pyCall, pyCallReplay, "python", "py_helper");
+    assertSymbolOutcome(pyCallReplay, [1, 0, 0, 0]);
+
+    const cppDecl = await query("cpp", "src/decl.cpp");
+    const cppDeclReplay = await readCliReplay(cppDecl);
+    assertCliFactsAgree(cppDecl, cppDeclReplay);
+    assertCallObservationUnsupported(cppDecl, cppDeclReplay, "cpp", "cpp_decl_only");
+    assertSymbolOutcome(cppDeclReplay, [1, 0, 0, 0]);
+
+    const cppCall = await query("cpp", "src/call.cpp");
+    const cppCallReplay = await readCliReplay(cppCall);
+    assertCliFactsAgree(cppCall, cppCallReplay);
+    assertCallObservationUnsupported(cppCall, cppCallReplay, "cpp", "cpp_caller");
+    assertSymbolOutcome(cppCallReplay, [1, 0, 0, 0]);
+
+    const rsDecl = await query("rust", "src/decl.rs");
+    const rsDeclReplay = await readCliReplay(rsDecl);
+    assertCliFactsAgree(rsDecl, rsDeclReplay);
+    assertCallObservationUnsupported(rsDecl, rsDeclReplay, "rust", "rs_decl_only");
+    assertSymbolOutcome(rsDeclReplay, [1, 0, 0, 0]);
+
+    const rsCall = await query("rust", "src/call.rs");
+    const rsCallReplay = await readCliReplay(rsCall);
+    assertCliFactsAgree(rsCall, rsCallReplay);
+    assertCallObservationUnsupported(rsCall, rsCallReplay, "rust", "rs_caller");
+    assertSymbolOutcome(rsCallReplay, [1, 0, 0, 0]);
+
+    const pythonPartial = await query("python", "partial");
+    const pythonPartialReplay = await readCliReplay(pythonPartial);
+    assertCliFactsAgree(pythonPartial, pythonPartialReplay);
+    assert.ok(pythonPartial.stdout.symbols.some((symbol) => symbol.name === "retained_helper"));
+    assert.ok(pythonPartialReplay.facts.tableResult.coverage.scopeFilesFailed.some(
+      (failed) => failed.file.endsWith("broken.py"),
+    ));
+    assert.ok(pythonPartial.stdout.unifiedFacts.missing.some((missing) =>
+      missing.fieldRef === "parse" && missing.reason === "observation_failed",
+    ));
+    assertCallObservationUnsupported(
+      pythonPartial,
+      pythonPartialReplay,
+      "python",
+      "retained_helper",
+    );
+    assertSymbolOutcome(pythonPartialReplay, [0, 1, 0, 0]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-infer scoring and replay/retrain logs", async () => {
   const root = await mkdtemp(join(tmpdir(), "nn-code-multilang-"));
   try {

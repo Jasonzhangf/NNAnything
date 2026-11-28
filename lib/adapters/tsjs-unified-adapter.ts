@@ -97,14 +97,12 @@ function importFact(
 function lexicalCallSiteFact(
   binding: TsJsSymbolTableResult["lexicalCallSiteBindings"][number],
 ): UnifiedCallSiteFact {
-  const evidence = binding.evidenceRefs.length > 0
-    ? binding.evidenceRefs
-    : [`tsjs:call-site:${binding.callerFile}:${binding.callSiteRef}`];
+  const evidence = binding.evidenceRefs;
   return {
     factKind: "call_site",
     callSiteRef: binding.callSiteRef,
     calleeName: known(binding.calleeName, evidence),
-    lexicalScope: known(binding.callerModuleRef, evidence),
+    lexicalScope: missing("unsupported_pattern", evidence),
     observationStrength: known(
       binding.bindingKind === "unresolved" ? "partial" : "complete",
       evidence,

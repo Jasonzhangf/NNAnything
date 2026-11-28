@@ -143,7 +143,13 @@ function buildSymbolStepContext(runId, opts, facts) {
   const targetFile = opts.file ?? firstSym?.moduleRef?.value ?? opts.scope[0] ?? "unknown";
   const hasObservedSymbol = facts.symbols.length > 0;
   const hasImport = facts.imports.length > 0;
-  const hasMissing = facts.missing.some((m) => m.fieldRef !== "semanticBinding");
+  const hasMissing = facts.missing.some((m) =>
+    m.fieldRef !== "semanticBinding"
+    && !(
+      m.reason === "unsupported_pattern"
+      && (m.fieldRef === "callSites" || m.fieldRef === "importResolution")
+    )
+  );
 
   const declIdentity = firstSym
     ? {
