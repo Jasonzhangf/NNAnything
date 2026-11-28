@@ -190,7 +190,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
               const hasActiveChallenge = /Verify you are human|请完成安全验证|Just a moment\.\.\./i.test(txt.slice(0, 800))
                 || Boolean(cfFrame && cfFrame.getBoundingClientRect().height > 0);
               const onDashboard = !hasActiveChallenge
-                && /\/console|Console|控制台|Check in|签到/i.test(location.href + " " + txt.slice(0, 800))
+                && /\/dashboard|Dashboard|控制台|Check in|签到/i.test(location.href + " " + txt.slice(0, 800))
                 && !/\/register/i.test(location.href);
               const els = Array.from(document.querySelectorAll("input, button, a, [role='button']"));
               const controls = els.map((el, i) => {
@@ -243,7 +243,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
           async closeAndRelease() {
             for (const tab of await task.tabs()) {
               if ((tab.url || "").includes("xingchiapi.com")) {
-                await (await task.adopt(tab.page)).close();
+                try {
+                  await (await task.adopt(tab.page)).close();
+                } catch {
+                  // already managed; closed by task.finish
+                }
               }
             }
             const fin = await task.finish({ keep: [] });

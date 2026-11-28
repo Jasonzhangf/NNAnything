@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openAppInferClient, runWithEgoBrowser, writeStageJson } from "../sdk/app-runtime.mjs";
 
-const DASHBOARD_URL = "https://xingchiapi.com/console";
+const DASHBOARD_URL = "https://xingchiapi.com/dashboard";
 const DEFAULT_MODEL_DIR = "/Volumes/extension/playground/nnanything-runs/browser-training-20261127/release-models-bin";
 
 async function decideWithInfer(inferClient, snap) {
@@ -209,6 +209,7 @@ function parseCliArgs(argv) {
     else if (argv[i] === "--model-dir" && argv[i + 1]) out.modelDir = resolve(argv[++i]);
     else if (argv[i] === "--infer-url" && argv[i + 1]) out.inferUrl = argv[++i];
     else if (argv[i] === "--take-over") out.takeOver = true;
+    else if (argv[i] === "--debug") out.debug = true;
   }
   return out;
 }
@@ -226,26 +227,25 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 
   try {
     await runWithEgoBrowser(fileURLToPath(import.meta.url), process.argv.slice(2), async ({ taskSpace, claimTaskSpace, takeOverTaskSpace, listTaskSpaces }) => {
-      const existingSpaces = typeof listTaskSpaces === "function"
-        ? await listTaskSpaces().catch(() => [])
-        : [];
       const summary = await runXingchiSigninBatch(
         accounts,
         async ({ email, profileId, spaceId }) => {
+          const existingSpaces = typeof listTaskSpaces === "function"
+            ? await listTaskSpaces().catch(() => [])
+            : [];
           let task = null;
           const matched = existingSpaces.find((s) => s.id === spaceId || s.name === email || s.name === profileId);
           const targetId = spaceId || matched?.id;
           if (targetId !== undefined && targetId !== null) {
-            try {
-              task = await claimTaskSpace(targetId);
-            } catch {
+            const own = matched?.ownership;
+            if (own === "agent") {
+              task = await taskSpace(targetId);
+            } else if (own === "agentDelegatedToUser") {
               if (args.takeOver && typeof takeOverTaskSpace === "function") {
-                try {
-                  task = await takeOverTaskSpace(targetId);
-                } catch {
-                  task = null;
-                }
+                task = await takeOverTaskSpace(targetId);
               }
+            } else {
+              task = await claimTaskSpace(targetId);
             }
           }
           if (!task) {
@@ -259,7 +259,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
               }
             }
           }
+          if (task && task.ownership === "user") {
+            task = await claimTaskSpace(task.spaceId);
+          }
           const page = await task.newPage();
+          let finished = false;
           return {
             async goto(url) {
               await page.goto(url, { waitUntil: "domcontentloaded" });
@@ -273,7 +277,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
                   || Boolean(cfFrame && cfFrame.getBoundingClientRect().height > 0);
                 const claimedToday = /Claimed today|今日已签到/i.test(txt);
                 const onAuthenticatedDashboard = !hasChallengeOrLogin
-                  && /\/console|Console|控制台|Check in|签到/i.test(location.href + " " + txt.slice(0, 800))
+                  && /\/dashboard|Dashboard|控制台|Check in|签到/i.test(location.href + " " + txt.slice(0, 800))
                   && !/\/login|\/register/i.test(location.href);
                 const els = Array.from(document.querySelectorAll("input, button, a, [role='button']"));
                 const controls = [];
@@ -342,13 +346,24 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
               }
             },
             async closeAndRelease() {
+              if (finished) return false;
+              finished = true;
               for (const tab of await task.tabs()) {
                 if ((tab.url || "").includes("xingchiapi.com")) {
-                  await (await task.adopt(tab.page)).close();
+                  try {
+                    await (await task.adopt(tab.page)).close();
+                  } catch {
+                    // already managed; closed by task.finish
+                  }
                 }
               }
               const fin = await task.finish({ keep: [] });
               return Boolean(fin?.closedSpace);
+            },
+            async cleanupOnError() {
+              if (finished) return;
+              finished = true;
+              await task.finish({ keep: [] }).catch(() => {});
             },
           };
         },
