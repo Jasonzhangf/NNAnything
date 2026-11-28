@@ -342,55 +342,197 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         return { ok: true, authorName: found.authorName, authorUrl: navAuthor.url };
       },
       async observeAuthorTimeline(maxLinks) {
-        return page.evaluate((limit) => {
-          const authorName = (document.querySelector("[class*='ProfileHeader_name'], [class*='user-name'], h1, [class*='head_name']")?.innerText || document.title || "").trim();
-          const links = [];
-          const seen = new Set();
-          const anchors = Array.from(document.querySelectorAll("a[href]"));
-          for (const a of anchors) {
-            const href = a.href || "";
-            if (!href) continue;
-            const isPostLink = /https?:\/\/(www\.)?weibo\.com\/\d+\/[A-Za-z0-9]+/i.test(href)
-              || /https?:\/\/(www\.)?xiaohongshu\.com\/explore\/[A-Za-z0-9]+/i.test(href);
-            if (!isPostLink || seen.has(href)) continue;
-            seen.add(href);
-            links.push({
-              href,
-              url: href,
-              detailUrl: href,
-              title: (a.innerText || "").replace(/\s+/g, " ").trim().slice(0, 60),
-              author: authorName,
+        const collected = [];
+        const seen = new Set();
+        let staleRounds = 0;
+        let lastAuthorName = "";
+        let lastAuthorUrl = "";
+
+        for (let step = 0; step < 45 && collected.length < maxLinks && staleRounds < 4; step += 1) {
+          const snap = await page.evaluate(() => {
+            const authorName = (
+              document.querySelector("[class*='ProfileHeader_name'], [class*='user-name'], h1, [class*='head_name']")?.innerText
+              || document.title
+              || ""
+            ).replace(/\s*-?\s*微博.*$/, "").trim();
+            const anchors = Array.from(document.querySelectorAll("a[href]"));
+            const batch = [];
+            for (const a of anchors) {
+              const href = a.href || "";
+              if (!href) continue;
+              const isPostLink = /https?:\/\/(www\.)?weibo\.com\/\d+\/[A-Za-z0-9]+/i.test(href)
+                || /https?:\/\/(www\.)?xiaohongshu\.com\/explore\/[A-Za-z0-9]+/i.test(href);
+              if (!isPostLink) continue;
+              batch.push({
+                href: href.split("#")[0],
+                title: (a.innerText || "").replace(/\s+/g, " ").trim().slice(0, 60),
+              });
+            }
+            return { authorName, authorUrl: location.href, batch };
+          });
+          if (snap.authorName) lastAuthorName = snap.authorName;
+          lastAuthorUrl = snap.authorUrl;
+
+          let added = 0;
+          for (const item of snap.batch) {
+            if (seen.has(item.href)) continue;
+            seen.add(item.href);
+            collected.push({
+              href: item.href,
+              url: item.href,
+              detailUrl: item.href,
+              title: item.title,
+              author: lastAuthorName,
             });
-            if (links.length >= limit) break;
+            added += 1;
+            if (collected.length >= maxLinks) break;
           }
-          return { authorName, authorUrl: location.href, links };
-        }, maxLinks);
+          if (collected.length >= maxLinks) break;
+          staleRounds = added === 0 ? staleRounds + 1 : 0;
+          await page.evaluate(() => window.scrollBy({ top: 1100, behavior: "smooth" }));
+          await sleep(1400);
+        }
+
+        return { authorName: lastAuthorName, authorUrl: lastAuthorUrl, links: collected };
       },
-      async scrollBy(stepPx, pacing) {
-        await page.evaluate((dy) => window.scrollBy(0, dy), stepPx || 700);
-        await sleep(sampleHumanPacingStep(pacing).scrollDelayMs);
+      async scrollBy(deltaPx, delayMs) {
+        await page.evaluate((d) => window.scrollBy({ top: d, behavior: "smooth" }), deltaPx || 700);
+        await sleep(delayMs || 800);
       },
       async observeDetailPage() {
-        return page.evaluate(() => {
+        return await page.evaluate(() => {
           const vh = window.innerHeight || 800;
+          const scrollY = window.scrollY || 0;
           const scrollHeight = document.documentElement.scrollHeight || document.body.scrollHeight || vh;
-          const bodyText = (document.body?.innerText || "").slice(0, 8000);
-          const title = (document.querySelector("h1, [class*='title']")?.innerText || document.title || "").trim();
-          const postAuthor = (document.querySelector("[class*='head_name'], [class*='author'], [class*='username']")?.innerText || "").trim();
-          const imgs = Array.from(document.querySelectorAll("img[src]")).map((i) => i.src).filter((s) => /^https?:/i.test(s));
+          const bodyText = (document.body?.innerText || "").slice(0, 6000);
+          const title = (document.querySelector("h1, h2, .QuestionHeader-title, .title")?.innerText || document.title || "").trim();
+          const postAuthor = (document.querySelector(".AuthorInfo-name, main header a[href*='/u/'], main header [class*='_name_'], [class*='_name_'], .name, [class*='author'] a, [class*='username']")?.innerText || "").trim();
+          const mainBodyEl = document.querySelector("[class*='detail_wbtext'], [class*='_wbtext_'], .wbpro-feed-content, .RichContent-inner, [class*='note-content'], #detail-desc, article, main");
+          const mainBodyText = (mainBodyEl?.innerText || bodyText).trim().slice(0, 1500);
+          const images = Array.from(document.querySelectorAll(".wbpro-feed-content img, .RichContent-inner img, [class*='note-slider'] img, [class*='woo-picture'] img, article img"))
+            .filter((img) => {
+              if (img.closest("nav, header, footer, aside, [class*='recommend'], [class*='Recommend'], [class*='comment'], [class*='Comment'], [class*='avatar']")) return false;
+              const r = img.getBoundingClientRect();
+              return (img.naturalWidth >= 120 || r.width >= 80) && (img.naturalHeight >= 120 || r.height >= 80);
+            })
+            .map((img) => img.currentSrc || img.src || "")
+            .filter((src) => src.startsWith("http") && !/(avatar|icon|logo|emoji|face|qrcode|banner)/i.test(src));
+          const videos = Array.from(document.querySelectorAll("video, video source"))
+            .map((v) => v.currentSrc || v.src || "")
+            .filter((src) => src.startsWith("http"));
+
+          const commentScope = document.querySelector("[class*='comment'], [class*='Comment'], #comment, .Comments-container, .wbpro-list");
+          const commentScopeTop = commentScope ? commentScope.getBoundingClientRect().top + scrollY : vh * 0.4;
+          const contentBlockCandidates = [];
+          const blockEls = Array.from(document.querySelectorAll("h1, h2, [class*='detail_wbtext'], [class*='_wbtext_'], .wbpro-feed-content, .RichContent-inner, [class*='note-content'], #detail-desc, main header a[href*='/u/'], main header [class*='name'], [class*='_name_'], [class*='author'] a, [class*='username'], article p"));
+          for (let i = 0; i < blockEls.length && contentBlockCandidates.length < 30; i += 1) {
+            const el = blockEls[i];
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            const txt = (el.innerText || "").replace(/\s+/g, " ").trim();
+            if (!txt || txt.length > 1500) continue;
+            const inPageChrome = !!el.closest("nav, footer, aside, [role='navigation'], [role='banner'], [class*='nav'], [class*='Bar'], [class*='bar']")
+              || (!!el.closest("header") && !el.closest("main, article"));
+            const inComm = !!el.closest("[class*='comment'], [class*='Comment'], #comment, .wbpro-list, [class*='recommend'], [class*='Recommend']");
+            const isHeading = /^H[1-3]$/.test(el.tagName) || /title/i.test(el.className || "");
+            const isAuthorNode = !!el.closest("[class*='author'], .name, [class*='username'], [class*='_nick_']") || /_name_|author|username/i.test(el.className || "") || (!!el.closest("main header, article header") && el.tagName === "A" && /\/u\/\d+/.test(el.getAttribute("href") || ""));
+            const isBodyNode = /detail_wbtext|wbpro-feed-content|RichContent-inner|note-content|detail-desc/i.test(el.className || el.id || "") || el.tagName === "P";
+            const hasChrome = /^(返回|关注|公开|搜索结果|内容声明|转发|评论|赞)$/.test(txt) || /访问量/.test(txt.slice(0, 30));
+            contentBlockCandidates.push({
+              blockRef: "cb-" + i,
+              text: txt,
+              foregroundVisible: true,
+              inMainContentRegion: !inPageChrome && !inComm,
+              inNavOrHeaderOrChrome: inPageChrome || hasChrome,
+              inCommentOrRecommend: inComm,
+              isHeadingOrTitleTag: isHeading,
+              isAuthorLinkOrNameNode: isAuthorNode && !inComm,
+              isParagraphOrArticleText: isBodyNode && !inComm,
+              beforeCommentRegion: (r.top + scrollY) < commentScopeTop,
+              textLenBand: txt.length < 15 ? 0 : txt.length < 60 ? 1 : 2,
+              hasChromeControlWords: hasChrome,
+            });
+          }
+
+          const rawItems = Array.from(document.querySelectorAll("[class*='comment-item'], [class*='CommentItem'], [class*='comment_item'], [class*='list-item'], [class*='reply-item'], .CommentItemV2, .wbpro-list .item1, [class*='Comments'] [role='listitem'], [class*='Comment'] [data-id], [class*='comment'] [data-id]"));
+          const commentCandidates = [];
+          let prevLeft = null;
+          for (let i = 0; i < rawItems.length; i += 1) {
+            const el = rawItems[i];
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            const txt = (el.innerText || "").trim();
+            if (txt.length < 2) continue;
+            const author = (el.querySelector("[class*='author'], [class*='name'], a[href*='people'], a[href*='user'], a[href*='/u/']")?.innerText || "").trim();
+            const isReplySub = !!el.closest("[class*='sub-comment'], [class*='child'], [class*='reply-list'], [class*='Nested']");
+            const indented = prevLeft !== null && r.left - prevLeft > 16;
+            if (!isReplySub) prevLeft = r.left;
+            commentCandidates.push({
+              blockRef: "c-" + i,
+              commentKey: (author || "anon") + "::" + txt.slice(0, 48),
+              author,
+              text: txt.slice(0, 240),
+              parentKey: null,
+              foregroundVisible: true,
+              inCommentRegion: !!el.closest("[class*='comment'], [class*='Comment'], #comment") || (r.top + scrollY) >= commentScopeTop,
+              afterMainContent: (r.top + scrollY) >= commentScopeTop * 0.8,
+              inRepeatedItemList: rawItems.length > 1,
+              hasAuthorOrAvatarSibling: Boolean(author || el.querySelector("img")),
+              hasTimestampOrLikeSibling: /(\d+分钟前|\d+小时前|今天|昨天|\d{2}-\d{2}|赞|回复)/.test(txt),
+              inNavOrRecommendOrAd: !!el.closest("nav, header, footer, [class*='recommend'], [class*='Recommend']"),
+              textLenBand: txt.length < 8 ? 0 : txt.length < 60 ? 1 : 2,
+              indentDepthBand: isReplySub || indented ? 1 : 0,
+              roleFeatures: {
+                nestingDepthBand: isReplySub || indented ? 1 : 0,
+                indentedFromPrevious: indented,
+                insideReplySubContainer: isReplySub,
+                hasReplyToTargetCue: /(回复\s*@|回复\s+[^：:\n]+[:：])/.test(txt),
+                authorMatchesPostAuthor: Boolean(postAuthor && author && author === postAuthor),
+                hasExplicitOpBadge: /(作者|楼主|原PO)/.test(txt.slice(0, 60)),
+              },
+            });
+          }
+
+          const commentControls = [];
+          const ctrlEls = Array.from(document.querySelectorAll("button, a, [role='button'], span[class*='more'], div[class*='more'], [class*='show-more']"));
+          for (let i = 0; i < ctrlEls.length; i += 1) {
+            const el = ctrlEls[i];
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            const label = (el.innerText || el.textContent || "").replace(/[\u200b\s]+/g, " ").trim();
+            if (!label || label.length > 40) continue;
+            const insideComment = !!el.closest("[class*='comment'], [class*='Comment'], #comment, .wbpro-list");
+            const hasExpandRepliesCue = /(展开.*回复|查看.*回复|共\d+条回复|展开更多)/.test(label);
+            const hasLoadMoreCommentsCue = /(查看更多评论|加载更多评论|更多评论|点击加载|^\d+\s*条评论$|^评论\s*\d+$)/.test(label);
+            const hasNextPageCue = /(下一页|next)/i.test(label) && insideComment;
+            const isNumericPageLink = /^\d+$/.test(label) && insideComment;
+            if (!hasExpandRepliesCue && !hasLoadMoreCommentsCue && !hasNextPageCue && !isNumericPageLink) continue;
+            commentControls.push({
+              controlRef: "ctrl-" + i,
+              label,
+              foregroundVisible: true,
+              isEnabled: !el.hasAttribute("disabled"),
+              insideCommentRegion: insideComment,
+              insideSingleCommentThread: !!el.closest("[class*='comment-item'], [class*='CommentItem'], [class*='sub-comment']"),
+              hasExpandRepliesCue,
+              hasLoadMoreCommentsCue,
+              hasNextPageCue,
+              isNumericPageLink,
+            });
+          }
+
           return {
             url: location.href,
-            title,
-            obstacleDetected: /Verify you are human|请先登录|扫码登录/i.test(bodyText.slice(0, 400)),
-            atBottom: (window.scrollY || 0) + vh >= scrollHeight - 60,
+            obstacleDetected: /(扫码登录|请先登录|安全验证|验证码|访问受限)/i.test(bodyText.slice(0, 800)) && mainBodyText.length < 40,
+            scrollY,
             viewportHeight: vh,
             scrollHeight,
-            hasEndOfCommentsCue: /(没有更多评论|已显示全部|暂无评论|没有更多了)/i.test(bodyText),
-            hasLoadingSpinner: false,
-            mainContent: { title, author: postAuthor, bodyText: bodyText.slice(0, 2000), images: Array.from(new Set(imgs)).slice(0, 8), videos: [] },
-            contentBlockCandidates: [],
-            commentCandidates: [],
-            commentControls: [],
+            hasEndOfCommentsCue: /(没有更多评论|已显示全部|暂无评论|没有更多了|end of comments|no more comments)/i.test(bodyText),
+            hasLoadingSpinner: !!document.querySelector("[class*='loading'], [class*='spinner']"),
+            mainContent: { title, author: postAuthor, bodyText: mainBodyText, images: Array.from(new Set(images)).slice(0, 12), videos: Array.from(new Set(videos)).slice(0, 6) },
+            contentBlockCandidates,
+            commentCandidates,
+            commentControls,
           };
         });
       },
