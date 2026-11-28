@@ -4,6 +4,8 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildCredentialBook, openAppInferClient, registerAppCleanup } from "../application/sdk/app-runtime.mjs";
+import { runAuthorWatchlistLoop } from "../application/browser-collector/author-monitor.mjs";
+import { openNativeCollectorModelBundle } from "../application/browser-collector/native-model-bundle.mjs";
 import {
   createControlReadyWatcher,
   createEventDrivenApp,
@@ -430,5 +432,91 @@ test("event-runtime drives async operators via comparison watchers and guarantee
     assert.equal(JSON.stringify(stdBook).includes("book-secret-value"), false);
   } finally {
     await client.close();
+  }
+});
+
+test("author-monitor enters author homepage, pulls timeline, fetches new posts, and deduplicates across cycles", async () => {
+  const outDir = await mkdtemp(join(tmpdir(), "nn-author-monitor-"));
+  const statePath = join(outDir, "watchlist-state.json");
+  const bundle = await openNativeCollectorModelBundle(RELEASE_BIN_DIR);
+  const timelinePosts = [
+    { detailUrl: "https://weibo.com/6012317601/Post1", title: "First post" },
+    { detailUrl: "https://weibo.com/6012317601/Post2", title: "Second post" },
+  ];
+  let detailVisits = 0;
+
+  try {
+    const mockDriver = {
+      goto: async (url) => {
+        if (url.includes("/Post")) detailVisits += 1;
+        return { ok: true, url };
+      },
+      openAuthorFromPost: async ({ postUrl }) => ({
+        ok: true,
+        authorName: "AuthorA",
+        authorUrl: `https://weibo.com/u/6012317601?from=${encodeURIComponent(postUrl)}`,
+      }),
+      observeAuthorTimeline: async (limit) => ({
+        authorName: "AuthorA",
+        authorUrl: "https://weibo.com/u/6012317601",
+        links: timelinePosts.slice(0, limit),
+      }),
+      scrollBy: async () => {},
+      observeDetailPage: async () => ({
+        url: "https://weibo.com/6012317601/Post1",
+        title: "Post Title",
+        obstacleDetected: false,
+        atBottom: true,
+        viewportHeight: 800,
+        scrollHeight: 800,
+        hasEndOfCommentsCue: true,
+        hasLoadingSpinner: false,
+        mainContent: { title: "Post Title", author: "AuthorA", bodyText: "Body content here", images: [], videos: [] },
+        contentBlockCandidates: [],
+        commentCandidates: [
+          {
+            blockRef: "c-1",
+            author: "Commenter1",
+            text: "Nice post!",
+            foregroundVisible: true,
+            nearBottomOfPost: true,
+            insideCommentSection: true,
+            hasAvatarOrHandle: true,
+            hasTimestampOrLocationCue: true,
+            hasReplyOrLikeCue: true,
+            isNestedReply: false,
+          },
+        ],
+        commentControls: [],
+      }),
+      clickDetailControl: async () => false,
+    };
+
+    const run1 = await runAuthorWatchlistLoop(
+      {
+        authors: [{ postUrl: "https://weibo.com/6012317601/Seed", authorName: "AuthorA" }],
+      },
+      mockDriver,
+      bundle,
+      {
+        outputRoot: outDir,
+        stateFilePath: statePath,
+        maxCycles: 2,
+        intervalMs: 0,
+        maxLinksPerAuthor: 5,
+        targetCommentCount: 5,
+        fetchImages: false,
+      },
+    );
+
+    assert.equal(run1.totalCycles, 2);
+    assert.equal(run1.cycles[0].authors[0].newPostsCount, 2);
+    assert.equal(run1.cycles[0].authors[0].posts.length, 2);
+    assert.equal(run1.cycles[1].authors[0].newPostsCount, 0);
+    assert.equal(run1.cycles[1].authors[0].posts.length, 0);
+    assert.equal(detailVisits, 2);
+  } finally {
+    bundle.close();
+    await rm(outDir, { recursive: true, force: true });
   }
 });

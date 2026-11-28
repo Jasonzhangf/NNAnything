@@ -49,3 +49,4 @@
 1. **控件可用性与状态跃迁对比（`browser / E`）**：对比动作前后或轮询前后的控件特征，判断目标控件是否从加载/禁用转为可点击可用（`ready_enabled` vs `disabled_loading` vs `stale_unchanged`）。
 2. **多步表单与筛选组合策略（`browser / A`）**：将 `l2-auth-action` 扩展到通用表单、下拉选择、标签切换与等待触发器的多步动作选择。
 3. **动作后验效果核验（`browser / E`）**：对比执行前后的 DOM/文本快照，判定操作是否真正生效（`effect_confirmed` vs `no_effect_retry` vs `error_banner`）。
+4. **社交媒体作者主页与监控订阅（`application/browser-collector/author-monitor.mjs`）**：识别帖子作者并支持从帖子点击进入或直达作者主页，拉取时间线链接列表后经 `runDetailStageNode` 采集正文与评论，并通过 `runAuthorWatchlistLoop` 维护已见链接状态、定时轮询并只拉取新增帖子。
