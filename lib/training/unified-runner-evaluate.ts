@@ -22,7 +22,11 @@ import {
 } from "./relation-oracle-evaluator.js";
 import type { RelationStepEpisode } from "./unified-step-context-builder.js";
 import { loadStepwiseEpisodeFamily } from "./unified-student-converter.js";
-import { loadGoldFamily, type GoldRecord } from "./unified-supervision-converter.js";
+import {
+  loadGoldFamily,
+  loadStepwiseGoldFamily,
+  type GoldRecord,
+} from "./unified-supervision-converter.js";
 import { loadUnifiedModelPackageFromFile, UnifiedModelPackageError } from "./unified-model-package.js";
 import { monotonicSeconds } from "./unified-timing.js";
 import {
@@ -350,12 +354,18 @@ export async function assertStudentInputIsolated(familyDir: string): Promise<voi
   rows.forEach((row, index) => scanStudentLeakage(row, `student[${index}]`));
 }
 
-function goldSourceOf(oracleKind: string): RelationOracleGoldSource {
-  const lower = oracleKind.toLowerCase();
+function goldSourceOf(gold: GoldRecord): RelationOracleGoldSource {
+  const lower = gold.oracleKind.toLowerCase();
   if (lower.includes("typescript-language-service")) return "typescript-language-service";
   if (lower.includes("manual-structural-proof")) return "manual-structural-proof";
   if (lower.includes("tsc")) return "tsc";
-  throw new UnifiedRunnerEvaluateError("GOLD_INVALID", `unsupported oracle kind: ${oracleKind}`);
+  if (
+    gold.oracleKind === "accepted_candidate_enumeration_without_observe"
+    && gold.labelAuthority === "researcher_pre_step_control_proof"
+  ) {
+    return "manual-structural-proof";
+  }
+  throw new UnifiedRunnerEvaluateError("GOLD_INVALID", `unsupported oracle kind: ${gold.oracleKind}`);
 }
 
 function oracleJudgementOf(gold: GoldRecord): OracleJudgement {
@@ -477,7 +487,7 @@ function mapGoldSamples(
       sampleId: gold.sampleId,
       targetRef,
       gold: oracleJudgementOf(gold),
-      goldSource: goldSourceOf(gold.oracleKind),
+      goldSource: goldSourceOf(gold),
       goldEvidence: oracleRefs.map(ref => ({ evidenceRef: ref, typeStep: "receipt" as const })),
       labelMissing: false,
     };
@@ -511,7 +521,7 @@ function mapGoldSamplesForAccounting(
       sampleId: gold.sampleId,
       targetRef,
       gold: oracleJudgementOf(gold),
-      goldSource: goldSourceOf(gold.oracleKind),
+      goldSource: goldSourceOf(gold),
       goldEvidence: oracleRefs.map(ref => ({ evidenceRef: ref, typeStep: "receipt" as const })),
       labelMissing: false,
     });
@@ -557,6 +567,15 @@ function assertGoldStudentMembership(
     if (!episodeSamples.has(gold.sampleId)) {
       throw new UnifiedRunnerEvaluateError("GOLD_MISSING", `gold sample ${gold.sampleId} has no student episode`);
     }
+    if (
+      gold.requestRef !== undefined
+      && episodes.some(episode => episode.sampleId === gold.sampleId && episode.requestId !== gold.requestRef)
+    ) {
+      throw new UnifiedRunnerEvaluateError(
+        "GOLD_INVALID",
+        `gold sample ${gold.sampleId} requestRef ${gold.requestRef} does not match its student request`,
+      );
+    }
   }
   for (const episodeSample of episodeSamples) {
     if (!goldSamples.has(episodeSample)) {
@@ -597,6 +616,21 @@ function failedStepFailureOf(sampleId: string, result: Awaited<ReturnType<typeof
       executionReceiptRef: `receipt:${failedStep.executionReceipt.receiptId}`,
       observedPostStateRef: failedStep.observedPostState.postStateRef,
     },
+  };
+}
+
+function recursiveGoalFailureDetail(
+  result: Awaited<ReturnType<typeof runTsJsUnifiedMultiStepDecision>>,
+): Readonly<Record<string, unknown>> {
+  if (result.recursiveGoal.kind !== "run_result") return {};
+  const report = result.recursiveGoal.report;
+  const primaryError = report.errors.find(error => error.errorId === report.primaryErrorId)
+    ?? report.errors[0]
+    ?? null;
+  return {
+    recursiveGoalControl: report.control,
+    recursiveGoalPrimaryErrorId: report.primaryErrorId,
+    recursiveGoalPrimaryError: primaryError,
   };
 }
 
@@ -667,7 +701,11 @@ function studentRunOfMultiStep(
     throw new UnifiedRunnerEvaluateError("EXECUTION_RECEIPT_MISSING", `sample ${sampleId} did not produce a completed recursive-goal run`);
   }
   if (result.steps.length === 0) {
-    throw new UnifiedRunnerEvaluateError("EXECUTION_RECEIPT_MISSING", `sample ${sampleId} produced no executed steps`);
+    throw new UnifiedRunnerEvaluateError(
+      "EXECUTION_RECEIPT_MISSING",
+      `sample ${sampleId} produced no executed steps`,
+      recursiveGoalFailureDetail(result),
+    );
   }
 
   const root = result.rootEvaluation;
@@ -1119,17 +1157,17 @@ async function runUnifiedEvaluation(
     let oracle: RelationOracleReport = EMPTY_ORACLE;
     let sampleDetails: readonly UnifiedEvaluateSampleDetail[] = [];
     let missingRun: readonly string[] = [];
-    const accountingSamples = samples.length > 0
-      ? samples
-      : mapGoldSamplesForAccounting(goldRowsForAccounting, episodes, oracleRefsForAccounting);
-    if (accountingSamples.length > 0) {
-      try {
+    try {
+      const accountingSamples = samples.length > 0
+        ? samples
+        : mapGoldSamplesForAccounting(goldRowsForAccounting, episodes, oracleRefsForAccounting);
+      if (accountingSamples.length > 0) {
         oracle = evaluateRelationOracle(accountingSamples, runs);
         sampleDetails = buildSampleDetails(accountingSamples, episodes, runs, oracle);
         missingRun = missingRunOf(accountingSamples, runs);
-      } catch {
-        // Keep the original execution error; partial accounting is best effort.
       }
+    } catch {
+      // Keep the original execution error; partial accounting is best effort.
     }
     return { oracle, sampleDetails, missingRun };
   };
@@ -1169,13 +1207,20 @@ async function runUnifiedEvaluation(
     // Load and validate independent supervision first. If the student file is
     // absent or malformed, partial accounting keeps the admitted gold
     // denominator and sample identities instead of reporting an empty set.
-    const goldRows = await loadGoldFamily(familyDir);
+    const goldPath = join(familyDir, "labels", "gold.jsonl");
+    const hasGoldFile = existsSync(goldPath);
+    const goldRows = hasGoldFile
+      ? await loadGoldFamily(familyDir)
+      : await loadStepwiseGoldFamily(familyDir);
     assertGoldRowsValid(admission, goldRows);
     goldRowsForAccounting = goldRows;
     const manifestOracleRefs = manifest.oracleRefs;
-    const oracleRefs = Array.isArray(manifestOracleRefs)
+    const declaredOracleRefs = Array.isArray(manifestOracleRefs)
       ? manifestOracleRefs.filter((ref): ref is string => typeof ref === "string")
       : [];
+    const oracleRefs = declaredOracleRefs.length > 0 || admission.evidence === null || hasGoldFile
+      ? declaredOracleRefs
+      : [admission.evidence];
     oracleRefsForAccounting = oracleRefs;
     await assertStudentInputIsolated(familyDir);
     episodes = await loadStepwiseEpisodeFamily(familyDir);
