@@ -124,7 +124,7 @@ test("generates the three old DEV rows from AST-derived direct and computed bind
   }]);
   assert.equal(
     dynamicRow.steps[1].previousExecution.value.targetRef,
-    "mod:sources/src/factory.ts",
+    "module:sources/src/factory.ts",
   );
 
   const episodes = await loadStepwiseEpisodeFamily(familyRoot);

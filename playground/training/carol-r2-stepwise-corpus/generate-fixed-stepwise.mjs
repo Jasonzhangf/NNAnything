@@ -2241,7 +2241,7 @@ function localTableDynamicSteps(sample, root) {
     sampleId,
     "step1-entry-fold",
     "step-0",
-    edge.sourceModule.value,
+    edge.sourceModule.value.replace(/^mod:/, "module:"),
     [`fact:${sampleId}:entry-fold`],
     pendingRelationRef,
   );
