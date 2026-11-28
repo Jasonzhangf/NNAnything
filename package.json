@@ -107,7 +107,9 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "node scripts/check-layout.mjs && tsc -p tsconfig.json && node scripts/build-kotlin-symbol-jvm.mjs && node scripts/build-java-symbol-jvm.mjs",
+    "build": "node scripts/check-layout.mjs && tsc -p tsconfig.json && node scripts/build-kotlin-symbol-jvm.mjs && node scripts/build-java-symbol-jvm.mjs && node scripts/build-native-infer.mjs",
+    "build:native": "node scripts/build-native-infer.mjs",
+    "compile:model-bin": "node scripts/compile-model-bin.mjs",
     "build:kotlin-symbol-jvm": "node scripts/build-kotlin-symbol-jvm.mjs",
     "build:java-symbol-jvm": "node scripts/build-java-symbol-jvm.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",

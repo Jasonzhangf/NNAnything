@@ -29,6 +29,7 @@
 | `training/results/`、`training/weights/` | 比较报告与候选权重；本地忽略；当前离线候选不自动采用，后续统一升级条件沿docs/model-evolution.md |
 | `extension/` | Chrome扩展入口和权限声明 |
 | `playground/`、`tests/` | 公开consumer、合成fixture、合同及黑盒回归 |
+| `application/` | 独立应用层编排、驱动接入、媒体下载与落盘；不内置模型权重或训练逻辑，通过独立原生推理引擎加载二进制模型 |
 | `scripts/`、`artifacts/`、`dist/` | 构建工具、浏览器构建产物、库编译产物；不作为业务源码目录 |
 | `docs/`、`research/` | 架构合同与调研；真实页面资料按现有忽略规则留本地 |
 | `.agents/skills/nnanything-training/` | 本项目训练方法、特征升级与增量策略的操作Skill |
@@ -52,6 +53,7 @@ lib
 workflows
 extension
 playground
+application
 scripts
 tests
 docs
@@ -65,8 +67,11 @@ node_modules
 .mcp.json
 .agent-collab
 .appsdk-control
+memory
 ```
 <!-- root-layout:end -->
+
+`memory` 是 `project-memory` CLI 维护的本地项目记忆目录（含 `index.md`、`L1/`、`L2/`、`L3/`、分类 JSONL 与可重建 SQLite 索引），承载本体锚点、已验收事实与按 AppSDK ontology 治理的规则条目；不作为业务源码、训练权重或交付产物。
 
 `.claude`、`.codex`、`.mcp.json` 与 `.agent-collab` 是 collab 多 agent 协作在本机与本项目的接入与运行时状态：`.claude` 与 `.codex` 承载宿主侧 collab MCP 接入与权限声明，`.mcp.json` 声明 collab MCP server，`.agent-collab` 是 collab 的本地 journal/mailbox 状态目录（由用户管理的全局 collab daemon 维护）。它们不是业务源码、训练资产或交付产物，不在 Git 跟踪范围；agent 不手工编辑其中的状态，也不因协作需要而新建其他根级目录。collab 的使用边界见 `docs/collab.md`。
 
