@@ -251,9 +251,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
             async observeDashboard() {
               return page.evaluate(() => {
                 const txt = (document.body?.innerText || "").slice(0, 4000);
-                const hasChallengeOrLogin = /\/login|请登录|Sign in|Verify you are human|CAPTCHA/i.test(location.href + " " + txt.slice(0, 400));
+                const cfFrame = document.querySelector("iframe[src*='challenges.cloudflare.com'], [class*='cf-turnstile']");
+                const hasChallengeOrLogin = /Verify you are human|请完成安全验证|Just a moment\.\.\./i.test(txt.slice(0, 800))
+                  || Boolean(cfFrame && cfFrame.getBoundingClientRect().height > 0);
                 const claimedToday = /Claimed today|今日已签到/i.test(txt);
-                const onAuthenticatedDashboard = /\/console|Console|控制台|Check in|签到/i.test(location.href + " " + txt.slice(0, 800)) && !/\/login|\/register/i.test(location.href);
+                const onAuthenticatedDashboard = !hasChallengeOrLogin
+                  && /\/console|Console|控制台|Check in|签到/i.test(location.href + " " + txt.slice(0, 800))
+                  && !/\/login|\/register/i.test(location.href);
                 const els = Array.from(document.querySelectorAll("input, button, a, [role='button']"));
                 const controls = [];
                 let checkinControlRef = null;

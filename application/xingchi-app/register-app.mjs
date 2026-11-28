@@ -186,9 +186,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
           async observeRegisterPage() {
             return page.evaluate(() => {
               const txt = (document.body?.innerText || "").slice(0, 3000);
-              const hasActiveChallenge = /Verify you are human|CAPTCHA|请完成安全验证/i.test(txt)
-                || Boolean(document.querySelector("iframe[src*='challenges.cloudflare.com']"));
-              const onDashboard = /\/console|Console|控制台|Check in|签到/i.test(location.href + " " + txt.slice(0, 800)) && !/\/register/i.test(location.href);
+              const cfFrame = document.querySelector("iframe[src*='challenges.cloudflare.com'], [class*='cf-turnstile']");
+              const hasActiveChallenge = /Verify you are human|请完成安全验证|Just a moment\.\.\./i.test(txt.slice(0, 800))
+                || Boolean(cfFrame && cfFrame.getBoundingClientRect().height > 0);
+              const onDashboard = !hasActiveChallenge
+                && /\/console|Console|控制台|Check in|签到/i.test(location.href + " " + txt.slice(0, 800))
+                && !/\/register/i.test(location.href);
               const els = Array.from(document.querySelectorAll("input, button, a, [role='button']"));
               const controls = els.map((el, i) => {
                 const tag = el.tagName.toLowerCase();
