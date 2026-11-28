@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { openNativeCollectorModelBundle } from "./native-model-bundle.mjs";
 import { runCollectorPipeline } from "./nodes.mjs";
+import { runWithEgoBrowser } from "../sdk/app-runtime.mjs";
 
 function parseArgs(argv) {
   const out = {
@@ -64,17 +66,12 @@ const config = args.configPath
       },
     };
 
-if (!config.pageUrl || !config.keyword || !config.modelBinDir) {
+if (!config.pageUrl || !config.keyword || (!config.modelBinDir && !config.inferUrl)) {
   console.error("Usage: node application/browser-collector/collect.mjs --url <pageUrl> --keyword <kw> --count <n> --model-dir <nnbin-dir> [--out <root>] [--fetch-images true|false] [--fetch-videos true|false]");
   process.exit(1);
 }
 
-const { taskSpace } = globalThis;
-if (typeof taskSpace !== "function") {
-  console.error("Run via `ego-browser nodejs` or provide a browser driver to runCollectorPipeline().");
-  process.exit(2);
-}
-
+await runWithEgoBrowser(fileURLToPath(import.meta.url), process.argv.slice(2), async ({ taskSpace }) => {
 const bundle = await openNativeCollectorModelBundle(config.inferUrl || config.modelBinDir);
 const task = await taskSpace(`app-collector-${Date.now()}`, { profileId: config.profileId ?? "Default" });
 const page = task.page("p1");
@@ -446,3 +443,4 @@ try {
   bundle.close();
   await task.finish({ keep: "all" });
 }
+});
