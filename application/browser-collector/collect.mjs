@@ -287,8 +287,8 @@ const driver = {
       const scrollHeight = document.documentElement.scrollHeight || document.body.scrollHeight || vh;
       const bodyText = (document.body?.innerText || "").slice(0, 6000);
       const title = (document.querySelector("h1, h2, .QuestionHeader-title, .title")?.innerText || document.title || "").trim();
-      const postAuthor = (document.querySelector(".AuthorInfo-name, .name, [class*='author'] a, [class*='username']")?.innerText || "").trim();
-      const mainBodyEl = document.querySelector("article, .RichContent-inner, .wbpro-feed-content, [class*='note-content'], #detail-desc, main");
+      const postAuthor = (document.querySelector(".AuthorInfo-name, main header a[href*='/u/'], main header [class*='_name_'], [class*='_name_'], .name, [class*='author'] a, [class*='username']")?.innerText || "").trim();
+      const mainBodyEl = document.querySelector("[class*='detail_wbtext'], [class*='_wbtext_'], .wbpro-feed-content, .RichContent-inner, [class*='note-content'], #detail-desc, article, main");
       const mainBodyText = (mainBodyEl?.innerText || bodyText).trim().slice(0, 1500);
       const images = Array.from(document.querySelectorAll(".wbpro-feed-content img, .RichContent-inner img, [class*='note-slider'] img, [class*='woo-picture'] img, article img"))
         .filter((img) => {

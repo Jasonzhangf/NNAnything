@@ -112,3 +112,10 @@ CLI/浏览器新四头实验沿[统一实验合同](../../../docs/l2-four-head-e
    - **状态对比完备**：`A` 头与 `E` 头训练必须同时覆盖首屏（`arrivedNewPage=false`）与翻页后（`arrivedNewPage=true`）、有下一页按钮与纯无限滚动（`hasNextPage=false` 且 `heightGrew=true`）、折叠评论展开前与展开后。
    - **执行节奏与真实后验**：交互层通过 `L2HumanPacingConfig` 注入随机翻页/操作间隔与滚动/指针微抖动，点击前视口居中定位，动作后必须重新观测真实 DOM/URL 后验再交 `E`/`A` 决策。
    - **跨平台实测与产物隔离**：在可见非无头浏览器（使用用户已登录的 `Default` profile）跨分页型与无限滚动/折叠评论型多平台实测，保存完整 JSON 轨迹与逐例结果；候选包保持 `calibrated=false`、`candidateAdoption="not_applied"` 直至独立评价与采用门禁通过。
+
+4. **交付后强制手工复盘流程（上线前必检）**
+   - 每次端到端采集或训练交付后，必须**先手工抽检/全量扫描实际落盘产物**（`stage1-search.json`、`stage2-summary.json`、`posts/` 目录名、`content.json` 与媒体目录），确认无误后再汇报完成：
+     1. **链接纯净度核对**：扫描 `stage1-search.json` 与 `stage2-summary.json` 的 `detailUrl`，确认无首页、搜索/话题页、作者主页或推广短链混入。
+     2. **作者、标题与正文核对**：扫描所有帖子目录名与 `content.json` 中的 `mainContent.author` / `title` / `bodyText`，确认无空作者、无 `"返回/关注/访问量/搜索结果"` 等页面导航噪声。
+     3. **评论与媒体核对**：核对有评论帖子的展开次数与评论总数是否与原帖相符，主图是否排除头像与推荐流缩略图。
+     4. **双层归因修复**：发现异常先区分归因——属于模型打分漂移（如 ranking loss 负例越过阈值）则重训并中心化边界，属于特征提取/DOM 观测漏项则修提取层，完成后必须重新实测并再次复盘。
