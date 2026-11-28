@@ -193,6 +193,54 @@ test("l2-auth-control + l2-auth-action via nn-infer REST drive runXingchiSigninB
     assert.equal(summary.results[0].inferredAction, "click_checkin");
     assert.equal(summary.results[1].inferredAction, "stop_already_done");
     assert.equal(summary.results[2].inferredAction, "pause_needs_human");
+
+    // Drive runXingchiRegister with inferClient (modal dismiss -> fill form -> registered, no password leak)
+    const acctInput = { controlRef: "el-acct", foregroundVisible: true, isInputElement: true, isPasswordType: false, isButtonOrSubmit: false, insideDialogOrModal: false, hasAccountOrEmailOrPhoneCue: true, hasPasswordCue: false, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: false, hasCheckinCue: false, hasDismissCue: false };
+    const passInput = { controlRef: "el-pass", foregroundVisible: true, isInputElement: true, isPasswordType: true, isButtonOrSubmit: false, insideDialogOrModal: false, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: true, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: false, hasCheckinCue: false, hasDismissCue: false };
+    const codeInput = { controlRef: "el-code", foregroundVisible: true, isInputElement: true, isPasswordType: false, isButtonOrSubmit: false, insideDialogOrModal: false, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: false, hasVerifyCodeCue: true, hasSendCodeCue: false, hasLoginOrRegisterCue: false, hasCheckinCue: false, hasDismissCue: false };
+    const submitBtn = { controlRef: "el-submit", foregroundVisible: true, isInputElement: false, isPasswordType: false, isButtonOrSubmit: true, insideDialogOrModal: false, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: false, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: true, hasCheckinCue: false, hasDismissCue: false };
+    let regStep = 0;
+    let submittedRefs = null;
+    const regInferOk = await runXingchiRegister(
+      { email: "new2@agent-pi.com", profileId: "p-new2", password: "another-secret-value", inviteCode: "INV-1" },
+      {
+        goto: async () => {},
+        observeRegisterPage: async () => {
+          if (regStep === 0) return { hasActiveChallenge: false, onDashboard: false, controls: [modalBtn, acctInput, passInput, codeInput, submitBtn] };
+          if (regStep === 1) return { hasActiveChallenge: false, onDashboard: false, controls: [acctInput, passInput, codeInput, submitBtn] };
+          return { hasActiveChallenge: false, onDashboard: true, controls: [] };
+        },
+        clickControl: async (ref) => {
+          if (ref === "el-modal") regStep = 1;
+        },
+        submitRegistrationForm: async (payload) => {
+          submittedRefs = payload.controlRefs;
+          regStep = 2;
+        },
+        closeAndRelease: async () => true,
+      },
+      { inferClient: client },
+    );
+    assert.equal(regInferOk.status, "registered");
+    assert.equal(regInferOk.inferredAction, "fill_credentials_and_submit");
+    assert.equal(submittedRefs.accountRef, "el-acct");
+    assert.deepEqual(submittedRefs.passwordRefs, ["el-pass"]);
+    assert.equal(submittedRefs.codeRef, "el-code");
+    assert.equal(submittedRefs.submitRef, "el-submit");
+    assert.equal(JSON.stringify(regInferOk).includes("another-secret-value"), false);
+
+    const regInferBlocked = await runXingchiRegister(
+      { email: "new3@agent-pi.com", profileId: "p-new3", password: "another-secret-value" },
+      {
+        goto: async () => {},
+        observeRegisterPage: async () => ({ hasActiveChallenge: true, onDashboard: false, controls: [acctInput, passInput, submitBtn] }),
+        submitRegistrationForm: async () => { throw new Error("must not submit on challenge"); },
+        closeAndRelease: async () => false,
+      },
+      { inferClient: client },
+    );
+    assert.equal(regInferBlocked.status, "needs_human");
+    assert.equal(regInferBlocked.inferredAction, "pause_needs_human");
   } finally {
     await client.close();
   }
