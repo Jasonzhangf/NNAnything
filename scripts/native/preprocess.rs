@@ -480,6 +480,82 @@ fn encode_detail_content_block(c: &JsonVal, opt_idx: usize) -> [f64; 64] {
     x
 }
 
+fn encode_auth_control(c: &JsonVal, opt_idx: usize) -> [f64; 64] {
+    let mut x = [0.0f64; 64];
+    x[opt_idx] = 1.0;
+    let fv = c.field_bool("foregroundVisible");
+    let ii = c.field_bool("isInputElement");
+    let ip = c.field_bool("isPasswordType");
+    let ib = c.field_bool("isButtonOrSubmit");
+    let id = c.field_bool("insideDialogOrModal");
+    let ha = c.field_bool("hasAccountOrEmailOrPhoneCue");
+    let hp = c.field_bool("hasPasswordCue");
+    let hv = c.field_bool("hasVerifyCodeCue");
+    let hs = c.field_bool("hasSendCodeCue");
+    let hl = c.field_bool("hasLoginOrRegisterCue");
+    let hc = c.field_bool("hasCheckinCue");
+    let hd = c.field_bool("hasDismissCue");
+
+    x[8] = bool_val(fv);
+    x[9] = bool_val(ii);
+    x[10] = bool_val(ip);
+    x[11] = bool_val(ib);
+    x[12] = bool_val(id);
+    x[13] = bool_val(ha);
+    x[14] = bool_val(hp);
+    x[15] = bool_val(hv);
+    x[16] = bool_val(hs);
+    x[17] = bool_val(hl);
+    x[18] = bool_val(hc);
+    x[19] = bool_val(hd);
+
+    x[24] = is_unmeasured(&fv);
+    x[25] = is_unmeasured(&ii);
+    x[26] = is_unmeasured(&ip);
+    x[27] = is_unmeasured(&ib);
+    x[28] = is_unmeasured(&id);
+    x[29] = is_unmeasured(&ha);
+    x[30] = is_unmeasured(&hp);
+    x[31] = is_unmeasured(&hv);
+    x[32] = is_unmeasured(&hs);
+    x[33] = is_unmeasured(&hl);
+    x[34] = is_unmeasured(&hc);
+    x[35] = is_unmeasured(&hd);
+
+    x[56] = 1.0;
+    x[57] = 1.0;
+    x
+}
+
+fn encode_auth_action(c: &JsonVal, opt_idx: usize) -> [f64; 64] {
+    let mut x = [0.0f64; 64];
+    x[opt_idx] = 1.0;
+    let hc = c.field_bool("hasActiveChallengeOrQr");
+    let hm = c.field_bool("hasAnnouncementModal");
+    let od = c.field_bool("onAuthenticatedDashboard");
+    let ct = c.field_bool("claimedToday");
+    let hcc = c.field_bool("hasCheckinControl");
+    let haf = c.field_bool("hasAuthFormControls");
+
+    x[6] = bool_val(hc);
+    x[7] = bool_val(hm);
+    x[8] = bool_val(od);
+    x[9] = bool_val(ct);
+    x[10] = bool_val(hcc);
+    x[11] = bool_val(haf);
+
+    x[18] = is_unmeasured(&hc);
+    x[19] = is_unmeasured(&hm);
+    x[20] = is_unmeasured(&od);
+    x[21] = is_unmeasured(&ct);
+    x[22] = is_unmeasured(&hcc);
+    x[23] = is_unmeasured(&haf);
+
+    x[56] = 1.0;
+    x[57] = 1.0;
+    x
+}
+
 // ---------------------------------------------------------------------------
 // Adaptive Dispatch by Model Encoder Version
 // ---------------------------------------------------------------------------
@@ -643,6 +719,45 @@ pub fn adaptive_decide<F: Fn(&[f64; 64]) -> f64>(
                 ));
             }
             Ok(format!("{{\"blocks\":[{}]}}", items.join(",")))
+        }
+        "nnanything.browser.l2-auth-control.encoder.v1" => {
+            let controls = body.field("controls").and_then(|v| v.as_arr()).ok_or("missing_controls")?;
+            let opts = [
+                "account_input",
+                "password_input",
+                "code_input",
+                "send_code_button",
+                "submit_auth_button",
+                "checkin_button",
+                "dismiss_modal_button",
+                "non_auth_control",
+            ];
+            let mut items = Vec::new();
+            for ctrl in controls {
+                let vecs: Vec<[f64; 64]> = (0..opts.len()).map(|i| encode_auth_control(ctrl, i)).collect();
+                let ranked = softmax_top(&opts, &vecs, forward);
+                let cref = ctrl.field_str("controlRef").unwrap_or("");
+                items.push(format!(
+                    "{{\"controlRef\":{},\"kind\":{},\"probability\":{:.17}}}",
+                    escape_json_str(cref),
+                    escape_json_str(ranked[0].0),
+                    ranked[0].1
+                ));
+            }
+            Ok(format!("{{\"controls\":[{}]}}", items.join(",")))
+        }
+        "nnanything.browser.l2-auth-action.encoder.v1" => {
+            let st = body.field("state").unwrap_or(body);
+            let opts = [
+                "dismiss_modal",
+                "fill_credentials_and_submit",
+                "click_checkin",
+                "stop_already_done",
+                "pause_needs_human",
+            ];
+            let vecs: Vec<[f64; 64]> = (0..opts.len()).map(|i| encode_auth_action(st, i)).collect();
+            let ranked = softmax_top(&opts, &vecs, forward);
+            Ok(format!("{{\"action\":{},\"probability\":{:.17}}}", escape_json_str(ranked[0].0), ranked[0].1))
         }
         _ => Err("unsupported_encoder_version"),
     }

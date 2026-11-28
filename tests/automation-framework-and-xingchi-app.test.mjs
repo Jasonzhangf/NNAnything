@@ -113,3 +113,87 @@ test("xingchi-app handles multi-profile signin, challenge pause, and secret-free
     await rm(outDir, { recursive: true, force: true });
   }
 });
+
+test("l2-auth-control + l2-auth-action via nn-infer REST drive runXingchiSigninBatch", async () => {
+  const client = await openAppInferClient(RELEASE_BIN_DIR);
+  try {
+    const ctrlRes = await client.decide("l2-auth-control", {
+      controls: [
+        { controlRef: "acct", foregroundVisible: true, isInputElement: true, isPasswordType: false, isButtonOrSubmit: false, insideDialogOrModal: false, hasAccountOrEmailOrPhoneCue: true, hasPasswordCue: false, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: false, hasCheckinCue: false, hasDismissCue: false },
+        { controlRef: "pass", foregroundVisible: true, isInputElement: true, isPasswordType: true, isButtonOrSubmit: false, insideDialogOrModal: false, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: true, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: false, hasCheckinCue: false, hasDismissCue: false },
+        { controlRef: "code", foregroundVisible: true, isInputElement: true, isPasswordType: false, isButtonOrSubmit: false, insideDialogOrModal: true, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: false, hasVerifyCodeCue: true, hasSendCodeCue: false, hasLoginOrRegisterCue: false, hasCheckinCue: false, hasDismissCue: false },
+        { controlRef: "send", foregroundVisible: true, isInputElement: false, isPasswordType: false, isButtonOrSubmit: true, insideDialogOrModal: true, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: false, hasVerifyCodeCue: false, hasSendCodeCue: true, hasLoginOrRegisterCue: false, hasCheckinCue: false, hasDismissCue: false },
+        { controlRef: "submit", foregroundVisible: true, isInputElement: false, isPasswordType: false, isButtonOrSubmit: true, insideDialogOrModal: true, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: false, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: true, hasCheckinCue: false, hasDismissCue: false },
+        { controlRef: "checkin", foregroundVisible: true, isInputElement: false, isPasswordType: false, isButtonOrSubmit: true, insideDialogOrModal: false, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: false, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: false, hasCheckinCue: true, hasDismissCue: false },
+        { controlRef: "dismiss", foregroundVisible: true, isInputElement: false, isPasswordType: false, isButtonOrSubmit: true, insideDialogOrModal: true, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: false, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: false, hasCheckinCue: false, hasDismissCue: true },
+        { controlRef: "nav", foregroundVisible: true, isInputElement: false, isPasswordType: false, isButtonOrSubmit: true, insideDialogOrModal: false, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: false, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: false, hasCheckinCue: false, hasDismissCue: false },
+      ],
+    });
+    const byRef = Object.fromEntries(ctrlRes.controls.map((c) => [c.controlRef, c.kind]));
+    assert.equal(byRef.acct, "account_input");
+    assert.equal(byRef.pass, "password_input");
+    assert.equal(byRef.code, "code_input");
+    assert.equal(byRef.send, "send_code_button");
+    assert.equal(byRef.submit, "submit_auth_button");
+    assert.equal(byRef.checkin, "checkin_button");
+    assert.equal(byRef.dismiss, "dismiss_modal_button");
+    assert.equal(byRef.nav, "non_auth_control");
+
+    const qrAct = await client.decide("l2-auth-action", {
+      state: { hasActiveChallengeOrQr: true, hasAnnouncementModal: false, onAuthenticatedDashboard: false, claimedToday: false, hasCheckinControl: false, hasAuthFormControls: true },
+    });
+    assert.equal(qrAct.action, "pause_needs_human");
+
+    const fillAct = await client.decide("l2-auth-action", {
+      state: { hasActiveChallengeOrQr: false, hasAnnouncementModal: false, onAuthenticatedDashboard: false, claimedToday: false, hasCheckinControl: false, hasAuthFormControls: true },
+    });
+    assert.equal(fillAct.action, "fill_credentials_and_submit");
+
+    // Drive runXingchiSigninBatch with inferClient
+    const modalBtn = { controlRef: "el-modal", foregroundVisible: true, isInputElement: false, isPasswordType: false, isButtonOrSubmit: true, insideDialogOrModal: true, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: false, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: false, hasCheckinCue: false, hasDismissCue: true };
+    const checkinBtn = { controlRef: "el-checkin", foregroundVisible: true, isInputElement: false, isPasswordType: false, isButtonOrSubmit: true, insideDialogOrModal: false, hasAccountOrEmailOrPhoneCue: false, hasPasswordCue: false, hasVerifyCodeCue: false, hasSendCodeCue: false, hasLoginOrRegisterCue: false, hasCheckinCue: true, hasDismissCue: false };
+    const states = new Map([
+      ["p1", { step: 0 }],
+      ["p2", { step: 0 }],
+      ["p3", { step: 0 }],
+    ]);
+    const summary = await runXingchiSigninBatch(
+      [
+        { email: "a1@example.com", profileId: "p1" },
+        { email: "a2@example.com", profileId: "p2" },
+        { email: "a3@example.com", profileId: "p3" },
+      ],
+      async ({ profileId }) => {
+        const st = states.get(profileId);
+        return {
+          goto: async () => {},
+          observeDashboard: async () => {
+            if (profileId === "p1") {
+              if (st.step === 0) return { hasChallengeOrLogin: false, onAuthenticatedDashboard: true, claimedToday: false, controls: [modalBtn, checkinBtn], evidenceText: "modal" };
+              if (st.step === 1) return { hasChallengeOrLogin: false, onAuthenticatedDashboard: true, claimedToday: false, controls: [checkinBtn], evidenceText: "ready" };
+              return { hasChallengeOrLogin: false, onAuthenticatedDashboard: true, claimedToday: true, controls: [], evidenceText: "Claimed today" };
+            }
+            if (profileId === "p2") {
+              return { hasChallengeOrLogin: false, onAuthenticatedDashboard: true, claimedToday: true, controls: [], evidenceText: "Claimed today" };
+            }
+            return { hasChallengeOrLogin: true, onAuthenticatedDashboard: false, claimedToday: false, controls: [], evidenceText: "QR" };
+          },
+          clickControl: async (ref) => {
+            if (ref === "el-modal" && st.step === 0) st.step = 1;
+            else if (ref === "el-checkin" && st.step === 1) st.step = 2;
+          },
+          closeAndRelease: async () => true,
+        };
+      },
+      { inferClient: client, date: "2026-11-28" },
+    );
+    assert.equal(summary.claimed, 1);
+    assert.equal(summary.alreadyClaimed, 1);
+    assert.equal(summary.needsHuman, 1);
+    assert.equal(summary.results[0].inferredAction, "click_checkin");
+    assert.equal(summary.results[1].inferredAction, "stop_already_done");
+    assert.equal(summary.results[2].inferredAction, "pause_needs_human");
+  } finally {
+    await client.close();
+  }
+});

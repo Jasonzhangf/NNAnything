@@ -2,9 +2,45 @@
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { runWithEgoBrowser, writeStageJson } from "../sdk/app-runtime.mjs";
+import { openAppInferClient, runWithEgoBrowser, writeStageJson } from "../sdk/app-runtime.mjs";
 
 const DASHBOARD_URL = "https://xingchiapi.com/console";
+const DEFAULT_MODEL_DIR = "/Volumes/extension/playground/nnanything-runs/browser-training-20261127/release-models-bin";
+
+async function decideWithInfer(inferClient, snap) {
+  const controls = Array.isArray(snap.controls) ? snap.controls : [];
+  let dismissRef = snap.closeModalRef || null;
+  let checkinRef = snap.checkinControlRef || null;
+  let hasAuthFormControls = false;
+
+  if (controls.length > 0) {
+    const ctrlRes = await inferClient.decide("l2-auth-control", { controls });
+    const classified = Array.isArray(ctrlRes?.controls) ? ctrlRes.controls : [];
+    dismissRef = classified.find((c) => c.kind === "dismiss_modal_button")?.controlRef || null;
+    checkinRef = classified.find((c) => c.kind === "checkin_button")?.controlRef || null;
+    hasAuthFormControls = classified.some(
+      (c) => c.kind === "account_input" || c.kind === "password_input" || c.kind === "submit_auth_button",
+    );
+  }
+
+  const state = {
+    hasActiveChallengeOrQr: Boolean(snap.hasChallengeOrLogin),
+    hasAnnouncementModal: Boolean(dismissRef || snap.hasAnnouncementModal),
+    onAuthenticatedDashboard: snap.onAuthenticatedDashboard !== undefined
+      ? Boolean(snap.onAuthenticatedDashboard)
+      : !snap.hasChallengeOrLogin && !hasAuthFormControls,
+    claimedToday: Boolean(snap.claimedToday),
+    hasCheckinControl: Boolean(checkinRef),
+    hasAuthFormControls,
+  };
+  const actRes = await inferClient.decide("l2-auth-action", { state });
+  return {
+    action: actRes?.action || "pause_needs_human",
+    actionProbability: actRes?.probability ?? null,
+    dismissRef,
+    checkinRef,
+  };
+}
 
 /**
  * Pure multi-profile check-in batch runner.
@@ -23,6 +59,65 @@ export async function runXingchiSigninBatch(accounts, driverFactory, options = {
       driver = await driverFactory({ email, profileId, spaceId });
       await driver.goto(DASHBOARD_URL);
       let snap = await driver.observeDashboard();
+
+      if (options.inferClient && Array.isArray(snap.controls)) {
+        let decision = await decideWithInfer(options.inferClient, snap);
+        if (decision.action === "dismiss_modal" && decision.dismissRef) {
+          await driver.clickControl(decision.dismissRef);
+          snap = await driver.observeDashboard();
+          decision = await decideWithInfer(options.inferClient, snap);
+        }
+
+        if (decision.action === "pause_needs_human" || decision.action === "fill_credentials_and_submit") {
+          results.push({
+            email,
+            profileId,
+            status: "needs_human",
+            evidence: snap.reason || (decision.action === "fill_credentials_and_submit" ? "login_or_auth_form_required" : "challenge_or_unknown_state"),
+            inferredAction: decision.action,
+            closedSpace: false,
+          });
+          continue;
+        }
+
+        if (decision.action === "stop_already_done") {
+          const closedSpace = await driver.closeAndRelease();
+          results.push({
+            email,
+            profileId,
+            status: "already_claimed",
+            evidence: snap.evidenceText,
+            inferredAction: decision.action,
+            closedSpace,
+          });
+          continue;
+        }
+
+        if (decision.action === "click_checkin" && decision.checkinRef) {
+          await driver.clickControl(decision.checkinRef);
+          const post = await driver.observeDashboard();
+          const closedSpace = await driver.closeAndRelease();
+          results.push({
+            email,
+            profileId,
+            status: post.claimedToday ? "claimed" : "unverified",
+            evidence: post.evidenceText,
+            inferredAction: decision.action,
+            closedSpace,
+          });
+          continue;
+        }
+
+        results.push({
+          email,
+          profileId,
+          status: "needs_human",
+          evidence: "checkin_control_not_found",
+          inferredAction: decision.action,
+          closedSpace: false,
+        });
+        continue;
+      }
 
       if (snap.hasChallengeOrLogin) {
         results.push({
@@ -111,6 +206,8 @@ function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--accounts" && argv[i + 1]) out.accountsPath = resolve(argv[++i]);
     else if (argv[i] === "--out" && argv[i + 1]) out.outputDir = resolve(argv[++i]);
+    else if (argv[i] === "--model-dir" && argv[i + 1]) out.modelDir = resolve(argv[++i]);
+    else if (argv[i] === "--infer-url" && argv[i + 1]) out.inferUrl = argv[++i];
   }
   return out;
 }
@@ -118,72 +215,127 @@ function parseCliArgs(argv) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = parseCliArgs(process.argv.slice(2));
   if (!args.accountsPath) {
-    console.error("Usage: node application/xingchi-app/signin-app.mjs --accounts <accounts.json> [--out <dir>]");
+    console.error("Usage: node application/xingchi-app/signin-app.mjs --accounts <accounts.json> [--out <dir>] [--model-dir <dir> | --infer-url <url>]");
     process.exit(1);
   }
   const raw = JSON.parse(await readFile(args.accountsPath, "utf8"));
   const accounts = Array.isArray(raw) ? raw : (raw.accounts || []);
+  const inferTarget = args.inferUrl || args.modelDir || process.env.NN_MODEL_DIR || DEFAULT_MODEL_DIR;
+  const inferClient = await openAppInferClient(inferTarget);
 
-  await runWithEgoBrowser(fileURLToPath(import.meta.url), process.argv.slice(2), async ({ taskSpace, claimTaskSpace }) => {
-    const summary = await runXingchiSigninBatch(
-      accounts,
-      async ({ email, profileId, spaceId }) => {
-        const task = spaceId ? await claimTaskSpace(spaceId) : await taskSpace(email, { profileId });
-        const page = task.page("signin");
-        return {
-          async goto(url) {
-            await page.goto(url, { waitUntil: "domcontentloaded" });
-            await new Promise((r) => setTimeout(r, 1800));
-          },
-          async observeDashboard() {
-            return page.evaluate(() => {
-              const txt = (document.body?.innerText || "").slice(0, 4000);
-              const hasChallengeOrLogin = /\/login|请登录|Sign in|Verify you are human|CAPTCHA/i.test(location.href + " " + txt.slice(0, 400));
-              const claimedToday = /Claimed today|今日已签到/i.test(txt);
-              const btns = Array.from(document.querySelectorAll("button, a, [role='button']"));
-              let checkinControlRef = null;
-              let closeModalRef = null;
-              for (let i = 0; i < btns.length; i += 1) {
-                const label = (btns[i].innerText || "").trim();
-                if (!checkinControlRef && /Check in for 300|立即签到/i.test(label)) checkinControlRef = `btn-${i}`;
-                if (!closeModalRef && /关闭|我知道了|Close|×/i.test(label) && btns[i].closest("[role='dialog'], .modal, [class*='modal']")) closeModalRef = `btn-${i}`;
-              }
-              return {
-                hasChallengeOrLogin,
-                hasAnnouncementModal: Boolean(closeModalRef),
-                closeModalRef,
-                claimedToday,
-                checkinControlRef,
-                evidenceText: txt.replace(/\s+/g, " ").slice(0, 200),
-              };
-            });
-          },
-          async clickControl(ref) {
-            const idx = Number(ref.replace("btn-", ""));
-            const rect = await page.evaluate((i) => {
-              const el = document.querySelectorAll("button, a, [role='button']")[i];
-              if (!el) return null;
-              const r = el.getBoundingClientRect();
-              return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-            }, idx);
-            if (rect) {
-              await page.mouse.click(rect.x, rect.y);
-              await new Promise((r) => setTimeout(r, 1500));
-            }
-          },
-          async closeAndRelease() {
-            for (const tab of await task.tabs()) {
-              if ((tab.url || "").includes("xingchiapi.com")) {
-                await (await task.adopt(tab.page)).close();
+  try {
+    await runWithEgoBrowser(fileURLToPath(import.meta.url), process.argv.slice(2), async ({ taskSpace, claimTaskSpace }) => {
+      const summary = await runXingchiSigninBatch(
+        accounts,
+        async ({ email, profileId, spaceId }) => {
+          let task;
+          if (spaceId) {
+            task = await claimTaskSpace(spaceId);
+          } else {
+            try {
+              task = await taskSpace(email, { profileId });
+            } catch (err) {
+              if (String(err?.message || err).includes("already exists")) {
+                task = await taskSpace(email);
+              } else {
+                throw err;
               }
             }
-            const fin = await task.finish({ keep: [] });
-            return Boolean(fin?.closedSpace);
-          },
-        };
-      },
-      { outputDir: args.outputDir },
-    );
-    console.log(JSON.stringify(summary, null, 2));
-  });
+          }
+          const page = await task.newPage();
+          return {
+            async goto(url) {
+              await page.goto(url, { waitUntil: "domcontentloaded" });
+              await new Promise((r) => setTimeout(r, 1800));
+            },
+            async observeDashboard() {
+              return page.evaluate(() => {
+                const txt = (document.body?.innerText || "").slice(0, 4000);
+                const hasChallengeOrLogin = /\/login|请登录|Sign in|Verify you are human|CAPTCHA/i.test(location.href + " " + txt.slice(0, 400));
+                const claimedToday = /Claimed today|今日已签到/i.test(txt);
+                const onAuthenticatedDashboard = /\/console|Console|控制台|Check in|签到/i.test(location.href + " " + txt.slice(0, 800)) && !/\/login|\/register/i.test(location.href);
+                const els = Array.from(document.querySelectorAll("input, button, a, [role='button']"));
+                const controls = [];
+                let checkinControlRef = null;
+                let closeModalRef = null;
+                for (let i = 0; i < els.length; i += 1) {
+                  const el = els[i];
+                  const tag = el.tagName.toLowerCase();
+                  const type = (el.getAttribute("type") || "").toLowerCase();
+                  const r = el.getBoundingClientRect();
+                  const style = window.getComputedStyle(el);
+                  const foregroundVisible = r.width > 0 && r.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+                  const label = [
+                    el.innerText || "",
+                    el.getAttribute("placeholder") || "",
+                    el.getAttribute("aria-label") || "",
+                    el.getAttribute("name") || "",
+                  ].join(" ").replace(/\s+/g, " ").trim();
+                  const insideDialogOrModal = Boolean(el.closest("[role='dialog'], .modal, [class*='modal']"));
+                  const isInputElement = tag === "input" && type !== "submit" && type !== "button" && type !== "hidden";
+                  const isPasswordType = isInputElement && type === "password";
+                  const isButtonOrSubmit = tag === "button" || el.getAttribute("role") === "button" || (tag === "input" && (type === "submit" || type === "button"));
+                  const hasCheckinCue = /Check in|立即签到|每日签到/i.test(label);
+                  const hasDismissCue = /关闭|我知道了|Close|×/i.test(label);
+                  controls.push({
+                    controlRef: `el-${i}`,
+                    foregroundVisible,
+                    isInputElement,
+                    isPasswordType,
+                    isButtonOrSubmit,
+                    insideDialogOrModal,
+                    hasAccountOrEmailOrPhoneCue: /email|phone|mobile|account|username|邮箱|手机|账号|用户名/i.test(label),
+                    hasPasswordCue: isPasswordType || /password|密码/i.test(label),
+                    hasVerifyCodeCue: /code|otp|captcha|验证码/i.test(label),
+                    hasSendCodeCue: /send|get code|获取验证码|发送验证码/i.test(label),
+                    hasLoginOrRegisterCue: /sign in|log in|login|sign up|register|submit|登录|注册|提交/i.test(label),
+                    hasCheckinCue,
+                    hasDismissCue,
+                  });
+                  if (!checkinControlRef && hasCheckinCue && foregroundVisible) checkinControlRef = `el-${i}`;
+                  if (!closeModalRef && hasDismissCue && insideDialogOrModal && foregroundVisible) closeModalRef = `el-${i}`;
+                }
+                return {
+                  hasChallengeOrLogin,
+                  onAuthenticatedDashboard,
+                  hasAnnouncementModal: Boolean(closeModalRef),
+                  closeModalRef,
+                  claimedToday,
+                  checkinControlRef,
+                  controls,
+                  evidenceText: txt.replace(/\s+/g, " ").slice(0, 200),
+                };
+              });
+            },
+            async clickControl(ref) {
+              const idx = Number(ref.replace(/^(btn|el)-/, ""));
+              const rect = await page.evaluate((i) => {
+                const el = document.querySelectorAll("input, button, a, [role='button']")[i];
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+              }, idx);
+              if (rect) {
+                await page.mouse.click(rect.x, rect.y);
+                await new Promise((r) => setTimeout(r, 1500));
+              }
+            },
+            async closeAndRelease() {
+              for (const tab of await task.tabs()) {
+                if ((tab.url || "").includes("xingchiapi.com")) {
+                  await (await task.adopt(tab.page)).close();
+                }
+              }
+              const fin = await task.finish({ keep: [] });
+              return Boolean(fin?.closedSpace);
+            },
+          };
+        },
+        { outputDir: args.outputDir, inferClient },
+      );
+      console.log(JSON.stringify(summary, null, 2));
+    });
+  } finally {
+    await inferClient.close();
+  }
 }
