@@ -491,6 +491,7 @@ function measureProjection(
   let live: {
     readonly observed: readonly { readonly nodeRef: string; readonly element: Element }[];
     readonly observedHosts: readonly { readonly nodeRef: string; readonly element: Element }[];
+    readonly excludedRefs: readonly string[];
     readonly propertiesOf: (nodeRef: string) => Record<string, unknown> | null;
     readonly boundedMeasurementsOf: ((nodeRef: string) => SearchInputHostBoundedMeasurements | null) | undefined;
   };
@@ -506,16 +507,25 @@ function measureProjection(
         ? {}
         : { rootElement: resolved.scopeRoot, ancestrySeed: resolved.ancestrySeed }),
     });
+    const excludedRefs: string[] = [];
     const observed = snapshot.observation.nodes.flatMap(node => {
       const element = snapshot.resolveElement(node.nodeRef);
-      return element === null || !isWithinScope(element, scopeRoot)
-        ? []
-        : [{ nodeRef: node.nodeRef, element }];
+      if (element === null || !isWithinScope(element, scopeRoot)) return [];
+      // Filter out foreground-occluded elements (including elements covered by iframes/modals)
+      // so downstream scoring and actions never target obscured lower layers.
+      if (node.foreground === "occluded") {
+        if (searchInputHostHostOf(element) !== null) {
+          excludedRefs.push(node.nodeRef);
+        }
+        return [];
+      }
+      return [{ nodeRef: node.nodeRef, element }];
     });
     const observedHosts = observed.filter(node => searchInputHostHostOf(node.element) !== null);
     live = {
       observed,
       observedHosts,
+      excludedRefs,
       propertiesOf: (nodeRef: string) => {
         const properties = snapshot.properties.get(nodeRef);
         return properties === undefined ? null : properties as unknown as Record<string, unknown>;
@@ -550,7 +560,7 @@ function measureProjection(
         unassessedIframeCount: scopeRoot.querySelectorAll("iframe").length,
         unassessedObjectCount: scopeRoot.querySelectorAll("object, embed").length,
         unassessedOpenShadowRootCount: openShadowRootCount(scopeRoot),
-        excluded: [],
+        excluded: live.excludedRefs,
       },
       access: request.access,
     });
@@ -575,7 +585,7 @@ function measureProjection(
       unassessedIframeCount: scopeRoot.querySelectorAll("iframe").length,
       unassessedObjectCount: scopeRoot.querySelectorAll("object, embed").length,
       unassessedOpenShadowRootCount: openShadowRootCount(scopeRoot),
-      excluded: [],
+      excluded: live.excludedRefs,
     });
   } catch (error) {
     throw Object.assign(

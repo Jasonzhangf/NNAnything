@@ -8,6 +8,19 @@ import { UNIFIED_INPUT_SCHEMA, UNIFIED_ENCODER_VERSION } from "./unified-encoder
 import { BA1_ENCODER_VERSION } from "./b-a1-route-encoder.js";
 import { CLI_ENCODER_VERSION } from "./cli-route-encoder.js";
 
+export const BR_ENCODER_VERSION = "nnanything.browser.b-r-basic-kind.encoder.v1";
+export const L2_SEARCH_LINKS_ENCODER_VERSION = "nnanything.browser.l2-search-result-links.encoder.v1";
+export const L2_PAGINATION_ENCODER_VERSION = "nnanything.browser.l2-pagination-control.encoder.v1";
+export const L2_PAGE_ACTION_ENCODER_VERSION = "nnanything.browser.l2-page-action.encoder.v1";
+export const L2_PAGE_BOTTOM_ENCODER_VERSION = "nnanything.browser.l2-page-bottom.encoder.v1";
+export const L2_DEDUP_ENCODER_VERSION = "nnanything.browser.l2-dedup-relation.encoder.v1";
+export const L2_COUNT_SATISFACTION_ENCODER_VERSION = "nnanything.browser.l2-count-satisfaction.encoder.v1";
+export const L2_COMMENT_BLOCK_ENCODER_VERSION = "nnanything.browser.l2-comment-block.encoder.v1";
+export const L2_COMMENT_ROLE_ENCODER_VERSION = "nnanything.browser.l2-comment-role.encoder.v1";
+export const L2_COMMENT_CONTROL_ENCODER_VERSION = "nnanything.browser.l2-comment-control.encoder.v1";
+export const L2_COMMENT_BOTTOM_ENCODER_VERSION = "nnanything.browser.l2-comment-bottom.encoder.v1";
+export const L2_COMMENT_ACTION_ENCODER_VERSION = "nnanything.browser.l2-comment-action.encoder.v1";
+
 export const UNIFIED_MODEL_PACKAGE_SCHEMA = "nnanything.unified.model-package.v1";
 export const MODEL_NOT_FOUND = "MODEL_NOT_FOUND" as const;
 export const MODEL_INCOMPATIBLE = "MODEL_INCOMPATIBLE" as const;
@@ -173,7 +186,11 @@ function validateRoute(raw: unknown): ModelRoute {
 function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): void {
   if (encoderVersion === UNIFIED_ENCODER_VERSION) return;
   if (
-    encoderVersion === BA1_ENCODER_VERSION
+    (encoderVersion === BA1_ENCODER_VERSION
+      || encoderVersion === BR_ENCODER_VERSION
+      || encoderVersion === L2_SEARCH_LINKS_ENCODER_VERSION
+      || encoderVersion === L2_PAGINATION_ENCODER_VERSION
+      || encoderVersion === L2_DEDUP_ENCODER_VERSION)
     && route.domain === "browser"
     && route.decisionKind === "R"
   ) {
@@ -182,6 +199,44 @@ function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): vo
   if (
     encoderVersion === CLI_ENCODER_VERSION
     && route.domain === "cli"
+    && route.decisionKind === "A"
+  ) {
+    return;
+  }
+  if (
+    (encoderVersion === L2_PAGE_BOTTOM_ENCODER_VERSION
+      || encoderVersion === L2_COUNT_SATISFACTION_ENCODER_VERSION)
+    && route.domain === "browser"
+    && route.decisionKind === "E"
+  ) {
+    return;
+  }
+  if (
+    encoderVersion === L2_PAGE_ACTION_ENCODER_VERSION
+    && route.domain === "browser"
+    && route.decisionKind === "A"
+  ) {
+    return;
+  }
+  if (
+    (encoderVersion === L2_COMMENT_BLOCK_ENCODER_VERSION
+      || encoderVersion === L2_COMMENT_ROLE_ENCODER_VERSION
+      || encoderVersion === L2_COMMENT_CONTROL_ENCODER_VERSION)
+    && route.domain === "browser"
+    && route.decisionKind === "R"
+  ) {
+    return;
+  }
+  if (
+    encoderVersion === L2_COMMENT_BOTTOM_ENCODER_VERSION
+    && route.domain === "browser"
+    && route.decisionKind === "E"
+  ) {
+    return;
+  }
+  if (
+    encoderVersion === L2_COMMENT_ACTION_ENCODER_VERSION
+    && route.domain === "browser"
     && route.decisionKind === "A"
   ) {
     return;
