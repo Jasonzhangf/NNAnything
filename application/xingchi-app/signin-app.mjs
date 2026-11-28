@@ -208,6 +208,7 @@ function parseCliArgs(argv) {
     else if (argv[i] === "--out" && argv[i + 1]) out.outputDir = resolve(argv[++i]);
     else if (argv[i] === "--model-dir" && argv[i + 1]) out.modelDir = resolve(argv[++i]);
     else if (argv[i] === "--infer-url" && argv[i + 1]) out.inferUrl = argv[++i];
+    else if (argv[i] === "--take-over") out.takeOver = true;
   }
   return out;
 }
@@ -215,7 +216,7 @@ function parseCliArgs(argv) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = parseCliArgs(process.argv.slice(2));
   if (!args.accountsPath) {
-    console.error("Usage: node application/xingchi-app/signin-app.mjs --accounts <accounts.json> [--out <dir>] [--model-dir <dir> | --infer-url <url>]");
+    console.error("Usage: node application/xingchi-app/signin-app.mjs --accounts <accounts.json> [--out <dir>] [--model-dir <dir> | --infer-url <url>] [--take-over]");
     process.exit(1);
   }
   const raw = JSON.parse(await readFile(args.accountsPath, "utf8"));
@@ -224,14 +225,30 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const inferClient = await openAppInferClient(inferTarget);
 
   try {
-    await runWithEgoBrowser(fileURLToPath(import.meta.url), process.argv.slice(2), async ({ taskSpace, claimTaskSpace }) => {
+    await runWithEgoBrowser(fileURLToPath(import.meta.url), process.argv.slice(2), async ({ taskSpace, claimTaskSpace, takeOverTaskSpace, listTaskSpaces }) => {
+      const existingSpaces = typeof listTaskSpaces === "function"
+        ? await listTaskSpaces().catch(() => [])
+        : [];
       const summary = await runXingchiSigninBatch(
         accounts,
         async ({ email, profileId, spaceId }) => {
-          let task;
-          if (spaceId) {
-            task = await claimTaskSpace(spaceId);
-          } else {
+          let task = null;
+          const matched = existingSpaces.find((s) => s.id === spaceId || s.name === email || s.name === profileId);
+          const targetId = spaceId || matched?.id;
+          if (targetId !== undefined && targetId !== null) {
+            try {
+              task = await claimTaskSpace(targetId);
+            } catch {
+              if (args.takeOver && typeof takeOverTaskSpace === "function") {
+                try {
+                  task = await takeOverTaskSpace(targetId);
+                } catch {
+                  task = null;
+                }
+              }
+            }
+          }
+          if (!task) {
             try {
               task = await taskSpace(email, { profileId });
             } catch (err) {

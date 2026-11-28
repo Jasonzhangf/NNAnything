@@ -46,6 +46,7 @@ export async function runWithEgoBrowser(scriptUrlOrPath, argv, mainFn) {
     return mainFn({
       taskSpace: globalThis.taskSpace,
       claimTaskSpace: globalThis.claimTaskSpace,
+      takeOverTaskSpace: globalThis.takeOverTaskSpace,
       profiles: globalThis.profiles,
       listTaskSpaces: globalThis.listTaskSpaces,
     });
