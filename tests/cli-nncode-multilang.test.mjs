@@ -111,6 +111,8 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     assert.ok(pyRes.stdout.symbols.some((s) => s.name === "helper" && s.kind === "function"));
     assert.equal(pyRes.stdout.importCount, 2);
     assert.equal(pyRes.stdout.unifiedFacts.languageAgnostic, true);
+    assert.deepEqual(pyRes.stdout.unifiedFacts.callSites, []);
+    assert.ok(pyRes.stdout.unifiedFacts.missing.some((m) => m.fieldRef === "callSites" && m.reason === "unsupported_pattern"));
 
     // 2. C++
     const cppRes = await runCli(["symbols", "--repo", repo, "--language", "cpp", "--scope", "src", "--log-dir", logDir, "--compact"]);

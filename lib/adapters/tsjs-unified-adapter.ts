@@ -11,11 +11,11 @@ import type {
 } from "../filters/tsjs-symbol-table-policy.js";
 import {
   freeUnifiedRelationFacts,
-  type UnifiedCallSiteFact,
   type UnifiedImportFact,
   type UnifiedObserved,
   type UnifiedRelationFacts,
   type UnifiedSymbolFact,
+  type UnifiedUnsupportedPattern,
 } from "./unified-relation-facts.js";
 
 export const TSJS_UNIFIED_ADAPTER_SCHEMA = "nnanything.unified.relation-facts.v1";
@@ -93,27 +93,6 @@ function importFact(
   };
 }
 
-function callSiteFact(
-  file: string,
-  symbol: TsJsSymbolTableResult["symbols"][number],
-): UnifiedCallSiteFact | null {
-  if (symbol.kind !== "function" && symbol.kind !== "method") return null;
-  const evidence = [symbolEvidenceRef(file, symbol.symbolId)];
-  return {
-    factKind: "call_site",
-    callSiteRef: `tsjs:call-site:${file}:${symbol.symbolId}`,
-    calleeName: known(symbol.name, evidence),
-    lexicalScope: known(
-      symbol.lexicalScope[symbol.lexicalScope.length - 1] ?? "",
-      evidence,
-    ),
-    observationStrength: known(
-      symbol.parseStatus === "complete" ? "complete" : "partial",
-      evidence,
-    ),
-  };
-}
-
 export function mapTsJsSymbolTableToUnifiedFacts(
   episodeRef: string,
   table: TsJsSymbolTableResult,
@@ -164,6 +143,23 @@ export function mapTsJsSymbolTableToUnifiedFacts(
     ? table.coverage.partialReasons.map(reason => `partial:${reason}`)
     : [];
 
+  missingFacts.push({
+    targetRef: `tsjs:callSites:${episodeRef}`,
+    fieldRef: "callSites",
+    reason: "unsupported_pattern" as const,
+  });
+
+  const unsupported: UnifiedUnsupportedPattern[] = table.dynamicMemberBoundaries
+    .filter(boundary => boundary.boundaryKind !== "commonjs_computed_export")
+    .map(boundary => ({
+      patternRef: `tsjs:boundary:${boundary.file}:${boundary.declSpan.startLine}:${boundary.declSpan.startCol}`,
+      reason: "unsupported_pattern" as const,
+    }));
+  unsupported.push({
+    patternRef: `tsjs:call-sites:${episodeRef}`,
+    reason: "unsupported_pattern" as const,
+  });
+
   return freeUnifiedRelationFacts({
     schema: TSJS_UNIFIED_ADAPTER_SCHEMA,
     episodeRef,
@@ -172,16 +168,9 @@ export function mapTsJsSymbolTableToUnifiedFacts(
     imports: table.dynamicMemberBoundaries
       .map(boundary => importFact(boundary.file, boundary))
       .filter((fact): fact is UnifiedImportFact => fact !== null),
-    callSites: table.symbols
-      .map(symbol => callSiteFact(symbol.file, symbol))
-      .filter((fact): fact is UnifiedCallSiteFact => fact !== null),
+    callSites: [],
     missing: missingFacts,
-    unsupported: table.dynamicMemberBoundaries
-      .filter(boundary => boundary.boundaryKind !== "commonjs_computed_export")
-      .map(boundary => ({
-        patternRef: `tsjs:boundary:${boundary.file}:${boundary.declSpan.startLine}:${boundary.declSpan.startCol}`,
-        reason: "unsupported_pattern" as const,
-      })),
+    unsupported,
     conflicts,
   }) as UnifiedRelationFacts;
 }

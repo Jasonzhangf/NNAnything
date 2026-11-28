@@ -10,11 +10,11 @@ import type {
 } from "../filters/rust-symbol-table-policy.js";
 import {
   freeUnifiedRelationFacts,
-  type UnifiedCallSiteFact,
   type UnifiedImportFact,
   type UnifiedObserved,
   type UnifiedRelationFacts,
   type UnifiedSymbolFact,
+  type UnifiedUnsupportedPattern,
 } from "./unified-relation-facts.js";
 
 export const RUST_UNIFIED_ADAPTER_SCHEMA = "nnanything.unified.relation-facts.v1";
@@ -59,27 +59,6 @@ function symbolFact(
   };
 }
 
-function callSiteFact(
-  file: string,
-  symbol: RustSymbolTableResult["symbols"][number],
-): UnifiedCallSiteFact | null {
-  if (symbol.kind !== "function" && symbol.kind !== "method") return null;
-  const evidence = [symbolEvidenceRef(file, symbol.symbolId)];
-  return {
-    factKind: "call_site",
-    callSiteRef: `rust:call-site:${file}:${symbol.symbolId}`,
-    calleeName: known(symbol.name, evidence),
-    lexicalScope: known(
-      symbol.lexicalScope[symbol.lexicalScope.length - 1] ?? "",
-      evidence,
-    ),
-    observationStrength: known(
-      symbol.parseStatus === "complete" ? "complete" : "partial",
-      evidence,
-    ),
-  };
-}
-
 export function mapRustSymbolTableToUnifiedFacts(
   episodeRef: string,
   table: RustSymbolTableResult,
@@ -121,13 +100,22 @@ export function mapRustSymbolTableToUnifiedFacts(
     fieldRef: "importResolution",
     reason: "unsupported_pattern" as const,
   });
+  missing.push({
+    targetRef: `rust:callSites:${episodeRef}`,
+    fieldRef: "callSites",
+    reason: "unsupported_pattern" as const,
+  });
 
-  const unsupported = table.macroBoundaries.map(boundary => ({
+  const unsupported: UnifiedUnsupportedPattern[] = table.macroBoundaries.map(boundary => ({
     patternRef: `rust:macro-boundary:${boundary.file}:${boundary.declSpan.startLine}:${boundary.declSpan.startCol}`,
     reason: "unsupported_pattern" as const,
   }));
   unsupported.push({
     patternRef: `rust:import-resolution:${episodeRef}`,
+    reason: "unsupported_pattern" as const,
+  });
+  unsupported.push({
+    patternRef: `rust:call-sites:${episodeRef}`,
     reason: "unsupported_pattern" as const,
   });
 
@@ -143,9 +131,7 @@ export function mapRustSymbolTableToUnifiedFacts(
     languageAgnostic: true,
     symbols: table.symbols.map(symbol => symbolFact(symbol.file, symbol)),
     imports,
-    callSites: table.symbols
-      .map(symbol => callSiteFact(symbol.file, symbol))
-      .filter((fact): fact is UnifiedCallSiteFact => fact !== null),
+    callSites: [],
     missing,
     unsupported,
     conflicts,

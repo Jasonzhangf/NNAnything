@@ -128,8 +128,10 @@ test("equivalent TS/JS and Rust relations map to one language-agnostic abstracti
   assert.equal(relationFactsSemanticallyEqual(tsjs, rust), true);
   assert.equal(tsjs.symbols[0].kind.value, "function");
   assert.equal(rust.symbols[0].kind.value, "function");
-  assert.equal(tsjs.callSites[0].calleeName.value, "helper");
-  assert.equal(rust.callSites[0].calleeName.value, "helper");
+  assert.deepEqual(tsjs.callSites, []);
+  assert.deepEqual(rust.callSites, []);
+  assert.ok(tsjs.missing.some(fact => fact.fieldRef === "callSites" && fact.reason === "unsupported_pattern"));
+  assert.ok(rust.missing.some(fact => fact.fieldRef === "callSites" && fact.reason === "unsupported_pattern"));
 });
 
 test("language names never appear in semantic fact values", () => {

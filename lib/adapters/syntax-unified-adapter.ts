@@ -44,7 +44,12 @@ export function mapSyntaxSymbolTableToUnifiedFacts(
   missing.push({
     targetRef: `${lang}:imports:${episodeRef}`,
     fieldRef: "semanticBinding",
-    reason: "not_observed" as const,
+    reason: "unsupported_pattern" as const,
+  });
+  missing.push({
+    targetRef: `${lang}:callSites:${episodeRef}`,
+    fieldRef: "callSites",
+    reason: "unsupported_pattern" as const,
   });
 
   const symbols: UnifiedSymbolFact[] = table.symbols.map((sym) => {
@@ -62,17 +67,6 @@ export function mapSyntaxSymbolTableToUnifiedFacts(
   });
 
   const callSites: UnifiedCallSiteFact[] = [];
-  for (const sym of table.symbols) {
-    if (sym.kind !== "function" && sym.kind !== "method") continue;
-    const ev = [`${lang}:symbol:${sym.file}:${sym.symbolId}`];
-    callSites.push({
-      factKind: "call_site",
-      callSiteRef: `${lang}:call-site:${sym.file}:${sym.symbolId}`,
-      calleeName: known(sym.name, ev),
-      lexicalScope: known(sym.lexicalScope[sym.lexicalScope.length - 1] ?? "", ev),
-      observationStrength: known(sym.parseStatus === "complete" ? "complete" : "partial", ev),
-    });
-  }
 
   const imports: UnifiedImportFact[] = table.imports.map((imp, idx) => {
     const ev = [`${lang}:import:${imp.file}:${imp.line}:${idx}`];
@@ -103,7 +97,12 @@ export function mapSyntaxSymbolTableToUnifiedFacts(
     imports,
     callSites,
     missing,
-    unsupported: [],
+    unsupported: [
+      {
+        patternRef: `${lang}:call-sites:${episodeRef}`,
+        reason: "unsupported_pattern" as const,
+      },
+    ],
     conflicts,
   }) as UnifiedRelationFacts;
 }
