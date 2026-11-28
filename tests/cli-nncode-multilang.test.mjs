@@ -123,11 +123,15 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     assert.ok(cppRes.stdout.symbols.some((s) => s.name === "step" && s.kind === "method"));
     assert.ok(cppRes.stdout.symbols.some((s) => s.name === "top_helper" && s.kind === "function"));
     assert.equal(cppRes.stdout.importCount, 1);
+    assert.deepEqual(cppRes.stdout.unifiedFacts.callSites, []);
 
     // 3. Rust
     const rsRes = await runCli(["symbols", "--repo", repo, "--language", "rust", "--scope", "src", "--log-dir", logDir, "--compact"]);
     assert.equal(rsRes.stdout.status, "ok");
     assert.equal(rsRes.stdout.language, "rust");
+    assert.equal(rsRes.stdout.importsObserved, false);
+    assert.equal(rsRes.stdout.importCount, null);
+    assert.deepEqual(rsRes.stdout.unifiedFacts.callSites, []);
     assert.ok(rsRes.stdout.symbols.some((s) => s.name === "Planner" && s.kind === "struct"));
     assert.ok(rsRes.stdout.symbols.some((s) => s.name === "plan_step" && s.kind === "function"));
 
