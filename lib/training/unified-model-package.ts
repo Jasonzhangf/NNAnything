@@ -6,6 +6,7 @@ import {
 } from "./unified-forward.js";
 import { UNIFIED_INPUT_SCHEMA, UNIFIED_ENCODER_VERSION } from "./unified-encoder.js";
 import { BA1_ENCODER_VERSION } from "./b-a1-route-encoder.js";
+import { CLI_ENCODER_VERSION } from "./cli-route-encoder.js";
 
 export const UNIFIED_MODEL_PACKAGE_SCHEMA = "nnanything.unified.model-package.v1";
 export const MODEL_NOT_FOUND = "MODEL_NOT_FOUND" as const;
@@ -46,6 +47,8 @@ export interface UnifiedModelPackage {
   };
   readonly resources: UnifiedModelPackageResources;
   readonly fixedStages: readonly string[];
+  readonly calibration?: "uncalibrated";
+  readonly adoption?: "not_applied";
 }
 
 export interface ResolvedPackageResources {
@@ -176,6 +179,13 @@ function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): vo
   ) {
     return;
   }
+  if (
+    encoderVersion === CLI_ENCODER_VERSION
+    && route.domain === "cli"
+    && route.decisionKind === "A"
+  ) {
+    return;
+  }
   throw incompatible("model package route/encoder pair is not supported", {
     route,
     encoderVersion,
@@ -239,6 +249,12 @@ export function validateUnifiedModelPackage(raw: unknown): UnifiedModelPackage {
   const route = validateRoute(pkg.route);
   const encoderVersion = assertString(pkg.encoderVersion, "encoderVersion");
   validateRouteEncoderPair(route, encoderVersion);
+  if (pkg.calibration !== undefined && pkg.calibration !== "uncalibrated") {
+    throw incompatible("calibration must be uncalibrated", { actual: pkg.calibration });
+  }
+  if (pkg.adoption !== undefined && pkg.adoption !== "not_applied") {
+    throw incompatible("adoption must be not_applied", { actual: pkg.adoption });
+  }
   return {
     schema: UNIFIED_MODEL_PACKAGE_SCHEMA,
     modelId: assertString(pkg.modelId, "modelId"),
@@ -251,6 +267,8 @@ export function validateUnifiedModelPackage(raw: unknown): UnifiedModelPackage {
     outputContract: validateOutputContract(pkg.outputContract),
     resources: validateResources(pkg.resources),
     fixedStages: validateFixedStages(pkg.fixedStages),
+    ...(pkg.calibration === undefined ? {} : { calibration: "uncalibrated" as const }),
+    ...(pkg.adoption === undefined ? {} : { adoption: "not_applied" as const }),
   };
 }
 
@@ -262,6 +280,8 @@ export function createUnifiedModelPackage(input: {
   readonly tensors: UnifiedTensors;
   readonly resources: UnifiedModelPackageResources;
   readonly fixedStages?: readonly string[];
+  readonly calibration?: "uncalibrated";
+  readonly adoption?: "not_applied";
 }): UnifiedModelPackage {
   const encoderVersion = input.encoderVersion ?? UNIFIED_ENCODER_VERSION;
   return validateUnifiedModelPackage({
@@ -276,6 +296,8 @@ export function createUnifiedModelPackage(input: {
     outputContract: { kind: "scalar-score", groupNormalization: "outside-model" },
     resources: input.resources,
     fixedStages: input.fixedStages ?? [],
+    ...(input.calibration === undefined ? {} : { calibration: input.calibration }),
+    ...(input.adoption === undefined ? {} : { adoption: input.adoption }),
   });
 }
 
