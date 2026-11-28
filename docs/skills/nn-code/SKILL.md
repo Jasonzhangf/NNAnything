@@ -7,7 +7,14 @@ description: 使用全局安装的 nn-code CLI（Rust 二进制包装 + 共享 n
 
 `nn-code` 是多语言只读符号表与引用查询 CLI（编译为原生 Rust 二进制 `nn-code`，与共享 `nn-infer` HTTP 推理服务解耦）。默认开启 debug 模式，所有请求均在 `~/.nn-node` 下自动落盘复盘日志与 64 维候选样本。
 
-## 支持语言
+## 支持语言与子命令
+
+### 子命令
+- `nn-code symbols`: 多语言符号表与导入关系查询
+- `nn-code calls` / `nn-code call-depth`: 调用深度 / 被调图查询（默认写入 `~/.nn-node/logs`）
+- `nn-code value-flow`: 文件内/跨文件值流追踪（默认写入 `~/.nn-node/logs`）
+
+### `symbols` 支持语言
 
 - Python: `python`, `py`（`python3 ast.parse`）
 - C++: `cpp`, `c++`, `cc`, `cxx`, `hpp`, `hh`, `h`（`clang++ -ast-dump=json`）

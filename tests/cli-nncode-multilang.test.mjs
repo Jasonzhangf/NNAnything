@@ -183,6 +183,12 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     }
     await access(join(nnNodeDir, "debug.jsonl"));
     await access(join(nnNodeDir, "samples", "candidates.jsonl"));
+
+    // 6. Subcommands calls & value-flow are reachable via Rust bin
+    const { stdout: callsHelp } = await execFileAsync(rustBin, ["calls", "--help"], { env: binEnv });
+    assert.match(callsHelp, /nn-code calls/);
+    const { stdout: vfHelp } = await execFileAsync(rustBin, ["value-flow", "--help"], { env: binEnv });
+    assert.match(vfHelp, /cli-value-flow/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

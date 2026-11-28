@@ -1,9 +1,10 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFile, lstat, mkdir, readdir, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { runCppSymbolTable } from "../../dist/adapters/cli/cpp-symbol-table-adapter.js";
 import { runPythonSymbolTable } from "../../dist/adapters/cli/python-symbol-table-adapter.js";
@@ -13,6 +14,7 @@ import { mapRustSymbolTableToUnifiedFacts } from "../../dist/adapters/rust-unifi
 import { mapSyntaxSymbolTableToUnifiedFacts } from "../../dist/adapters/syntax-unified-adapter.js";
 import { mapTsJsSymbolTableToUnifiedFacts } from "../../dist/adapters/tsjs-unified-adapter.js";
 import { runCliSymbols } from "../../dist/cli-symbols.js";
+import { runCliValueFlowCli } from "../../dist/cli-value-flow.js";
 import {
   encodeUnifiedCandidateGroup,
   UNIFIED_INPUT_SCHEMA,
@@ -23,10 +25,12 @@ import {
 } from "./symbol-query.mjs";
 
 const HELP_TEXT = [
-  "nn-code - Unified multi-language symbol-table & reference CLI (read-only)",
+  "nn-code - Unified multi-language symbol-table, call-depth & value-flow CLI (read-only)",
   "",
   "Usage:",
   "  nn-code symbols --repo <path> --language <ts|js|rust|python|cpp|kotlin|java|swift> --scope <prefix> [options]",
+  "  nn-code calls [options]        (call-depth / callee call-graph query)",
+  "  nn-code value-flow [options]   (intra/inter-file value-flow query)",
   "",
   "Options:",
   "  --symbol <name>         Exact symbol name filter",
@@ -47,6 +51,9 @@ function parseArgs(argv) {
     return { kind: "help" };
   }
   const subcommand = argv[0];
+  if (subcommand === "calls" || subcommand === "call-depth" || subcommand === "value-flow") {
+    return { kind: "delegate", subcommand, args: argv.slice(1) };
+  }
   if (subcommand !== "symbols") {
     return { kind: "error", reasonCode: "UNSUPPORTED_SUBCOMMAND", message: `unsupported subcommand: ${subcommand}` };
   }
@@ -263,6 +270,19 @@ export async function runNnCodeCli(argv) {
   if (parsed.kind === "help") {
     process.stdout.write(`${HELP_TEXT}\n`);
     return 0;
+  }
+  if (parsed.kind === "delegate") {
+    const nnNodeHome = process.env.NN_CODE_HOME || join(homedir(), ".nn-node");
+    const defaultLogDir = process.env.NN_CODE_LOG_DIR || join(nnNodeHome, "logs");
+    const hasLogFlag = parsed.args.includes("--no-log") || parsed.args.includes("--log-dir");
+    const hasHelpFlag = parsed.args.includes("--help") || parsed.args.includes("-h");
+    const forwardArgs = !hasLogFlag && !hasHelpFlag ? [...parsed.args, "--log-dir", defaultLogDir] : parsed.args;
+    if (parsed.subcommand === "value-flow") {
+      return await runCliValueFlowCli(forwardArgs);
+    }
+    const callDepthBin = resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/cli-call-depth-bin.js");
+    const child = spawnSync(process.execPath, [callDepthBin, ...forwardArgs], { stdio: "inherit" });
+    return child.status ?? 1;
   }
   if (parsed.kind === "error") {
     process.stdout.write(`${JSON.stringify({ status: "rejected", reasonCode: parsed.reasonCode, message: parsed.message })}\n`);
