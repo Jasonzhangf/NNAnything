@@ -3,6 +3,13 @@ import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openAppInferClient, runWithEgoBrowser, writeStageJson } from "../sdk/app-runtime.mjs";
+import {
+  createControlReadyWatcher,
+  createEventDrivenApp,
+  createSnapshotDiffWatcher,
+  createTextMatchWatcher,
+  evaluateWatchers,
+} from "../sdk/event-runtime.mjs";
 
 const DASHBOARD_URL = "https://xingchiapi.com/dashboard";
 const DEFAULT_MODEL_DIR = "/Volumes/extension/playground/nnanything-runs/browser-training-20261127/release-models-bin";
@@ -42,8 +49,189 @@ async function decideWithInfer(inferClient, snap) {
   };
 }
 
+async function runAccountEventFlow({ email, profileId, driver, inferClient, onStatus }) {
+  let finalResult = null;
+  let closedSpace = false;
+  let modalDismissed = false;
+
+  async function evaluateSnap(snap) {
+    if (inferClient && Array.isArray(snap.controls)) {
+      return decideWithInfer(inferClient, snap);
+    }
+    if (snap.hasChallengeOrLogin) {
+      return { action: "pause_needs_human", dismissRef: null, checkinRef: null };
+    }
+    if (snap.hasAnnouncementModal && snap.closeModalRef) {
+      return { action: "dismiss_modal", dismissRef: snap.closeModalRef, checkinRef: snap.checkinControlRef || null };
+    }
+    if (snap.claimedToday) {
+      return { action: "stop_already_done", dismissRef: null, checkinRef: null };
+    }
+    if (snap.checkinControlRef) {
+      return { action: "click_checkin", dismissRef: null, checkinRef: snap.checkinControlRef };
+    }
+    return { action: "pause_needs_human", dismissRef: null, checkinRef: null, fallbackEvidence: "checkin_control_not_found" };
+  }
+
+  const app = createEventDrivenApp({
+    inferClient,
+    onStatus,
+    cleanup: async () => {
+      if (typeof driver.closeAndRelease === "function") {
+        closedSpace = await driver.closeAndRelease().catch(() => false);
+      }
+      if (finalResult) {
+        finalResult.closedSpace = closedSpace;
+      }
+    },
+    operators: [
+      {
+        id: "check-auth-anchor",
+        on: ["session.started", "anchor.recheck"],
+        async run(event) {
+          if (event.type === "session.started") {
+            await driver.goto(DASHBOARD_URL);
+          }
+          const snap = event.payload?.snap || (await driver.observeDashboard());
+          const decision = await evaluateSnap(snap);
+
+          if (decision.action === "dismiss_modal" && decision.dismissRef && !modalDismissed) {
+            return {
+              status: "completed",
+              nextEvents: [{ type: "modal.dismiss_needed", payload: { snap, dismissRef: decision.dismissRef } }],
+            };
+          }
+          if (decision.action === "stop_already_done") {
+            return {
+              status: "completed",
+              nextEvents: [{ type: "checkin.already_done", payload: { snap, inferredAction: inferClient ? decision.action : undefined } }],
+            };
+          }
+          if (decision.action === "click_checkin" && decision.checkinRef) {
+            return {
+              status: "completed",
+              nextEvents: [{ type: "checkin.ready", payload: { snap, checkinRef: decision.checkinRef, inferredAction: inferClient ? decision.action : undefined } }],
+            };
+          }
+          if (decision.action === "fill_credentials_and_submit") {
+            return {
+              status: "completed",
+              nextEvents: [{ type: "auth.controls_needed", payload: { snap, inferredAction: decision.action } }],
+            };
+          }
+          return {
+            status: "completed",
+            nextEvents: [{
+              type: "flow.needs_human",
+              payload: {
+                snap,
+                evidence: snap.reason || decision.fallbackEvidence || (inferClient ? "challenge_or_unknown_state" : "login_or_challenge_required"),
+                inferredAction: inferClient ? decision.action : undefined,
+              },
+            }],
+          };
+        },
+      },
+      {
+        id: "dismiss-modal",
+        on: "modal.dismiss_needed",
+        async run(event) {
+          modalDismissed = true;
+          const prevSnap = event.payload.snap;
+          await driver.clickControl(event.payload.dismissRef);
+          const nextSnap = await driver.observeDashboard();
+          await evaluateWatchers(
+            [createSnapshotDiffWatcher({ id: "modal-diff", field: "evidenceText", eventType: "modal.closed" })],
+            prevSnap,
+            nextSnap,
+          );
+          return {
+            status: "completed",
+            nextEvents: [{ type: "anchor.recheck", payload: { snap: nextSnap } }],
+          };
+        },
+      },
+      {
+        id: "watch-auth-controls",
+        on: "auth.controls_needed",
+        async run(event, ctx) {
+          const snap = event.payload.snap;
+          const watchers = [
+            createControlReadyWatcher({ id: "acct-ready", controlKind: "account_input", eventType: "auth.account_ready" }),
+            createControlReadyWatcher({ id: "submit-ready", controlKind: "submit_auth_button", eventType: "auth.submit_ready" }),
+          ];
+          await evaluateWatchers(watchers, null, snap, { inferClient: ctx.inferClient });
+          return {
+            status: "completed",
+            nextEvents: [{
+              type: "flow.needs_human",
+              payload: {
+                snap,
+                evidence: snap.reason || "login_or_auth_form_required",
+                inferredAction: event.payload.inferredAction,
+              },
+            }],
+          };
+        },
+      },
+      {
+        id: "execute-checkin",
+        on: "checkin.ready",
+        async run(event) {
+          const prevSnap = event.payload.snap;
+          await driver.clickControl(event.payload.checkinRef);
+          const post = await driver.observeDashboard();
+          const postEvents = await evaluateWatchers(
+            [
+              createSnapshotDiffWatcher({ id: "post-diff", field: "evidenceText", eventType: "checkin.page_changed" }),
+              createTextMatchWatcher({ id: "post-claimed", pattern: /Claimed today|今日已签到/i, eventType: "checkin.claimed_text" }),
+            ],
+            prevSnap,
+            post,
+          );
+          const confirmed = Boolean(post.claimedToday) || postEvents.some((e) => e.type === "checkin.claimed_text");
+          finalResult = {
+            email,
+            profileId,
+            status: confirmed ? "claimed" : "unverified",
+            evidence: post.evidenceText,
+            ...(event.payload.inferredAction ? { inferredAction: event.payload.inferredAction } : {}),
+            closedSpace: false,
+          };
+          return { status: "stopped", detail: finalResult.status };
+        },
+      },
+      {
+        id: "finalize-account",
+        on: ["checkin.already_done", "flow.needs_human"],
+        async run(event) {
+          const isDone = event.type === "checkin.already_done";
+          finalResult = {
+            email,
+            profileId,
+            status: isDone ? "already_claimed" : "needs_human",
+            evidence: isDone ? event.payload.snap?.evidenceText : event.payload.evidence,
+            ...(event.payload.inferredAction ? { inferredAction: event.payload.inferredAction } : {}),
+            closedSpace: false,
+          };
+          return { status: "stopped", detail: finalResult.status };
+        },
+      },
+    ],
+  });
+
+  await app.run([{ type: "session.started", source: "batch" }]);
+  return finalResult || {
+    email,
+    profileId,
+    status: "needs_human",
+    evidence: "event_flow_incomplete",
+    closedSpace,
+  };
+}
+
 /**
- * Pure multi-profile check-in batch runner.
+ * Pure multi-profile check-in batch runner driven by event-driven operators & watchers.
  * Never bypasses challenges/CAPTCHAs and never stores or logs passwords/keys.
  */
 export async function runXingchiSigninBatch(accounts, driverFactory, options = {}) {
@@ -57,118 +245,14 @@ export async function runXingchiSigninBatch(accounts, driverFactory, options = {
     let driver = null;
     try {
       driver = await driverFactory({ email, profileId, spaceId });
-      await driver.goto(DASHBOARD_URL);
-      let snap = await driver.observeDashboard();
-
-      if (options.inferClient && Array.isArray(snap.controls)) {
-        let decision = await decideWithInfer(options.inferClient, snap);
-        if (decision.action === "dismiss_modal" && decision.dismissRef) {
-          await driver.clickControl(decision.dismissRef);
-          snap = await driver.observeDashboard();
-          decision = await decideWithInfer(options.inferClient, snap);
-        }
-
-        if (decision.action === "pause_needs_human" || decision.action === "fill_credentials_and_submit") {
-          const closedSpace = await driver.closeAndRelease();
-          results.push({
-            email,
-            profileId,
-            status: "needs_human",
-            evidence: snap.reason || (decision.action === "fill_credentials_and_submit" ? "login_or_auth_form_required" : "challenge_or_unknown_state"),
-            inferredAction: decision.action,
-            closedSpace,
-          });
-          continue;
-        }
-
-        if (decision.action === "stop_already_done") {
-          const closedSpace = await driver.closeAndRelease();
-          results.push({
-            email,
-            profileId,
-            status: "already_claimed",
-            evidence: snap.evidenceText,
-            inferredAction: decision.action,
-            closedSpace,
-          });
-          continue;
-        }
-
-        if (decision.action === "click_checkin" && decision.checkinRef) {
-          await driver.clickControl(decision.checkinRef);
-          const post = await driver.observeDashboard();
-          const closedSpace = await driver.closeAndRelease();
-          results.push({
-            email,
-            profileId,
-            status: post.claimedToday ? "claimed" : "unverified",
-            evidence: post.evidenceText,
-            inferredAction: decision.action,
-            closedSpace,
-          });
-          continue;
-        }
-
-        results.push({
-          email,
-          profileId,
-          status: "needs_human",
-          evidence: "checkin_control_not_found",
-          inferredAction: decision.action,
-          closedSpace: await driver.closeAndRelease(),
-        });
-        continue;
-      }
-
-      if (snap.hasChallengeOrLogin) {
-        results.push({
-          email,
-          profileId,
-          status: "needs_human",
-          evidence: snap.reason || "login_or_challenge_required",
-          closedSpace: await driver.closeAndRelease(),
-        });
-        continue;
-      }
-
-      if (snap.hasAnnouncementModal && snap.closeModalRef) {
-        await driver.clickControl(snap.closeModalRef);
-        snap = await driver.observeDashboard();
-      }
-
-      if (snap.claimedToday) {
-        const closedSpace = await driver.closeAndRelease();
-        results.push({
-          email,
-          profileId,
-          status: "already_claimed",
-          evidence: snap.evidenceText,
-          closedSpace,
-        });
-        continue;
-      }
-
-      if (!snap.checkinControlRef) {
-        results.push({
-          email,
-          profileId,
-          status: "needs_human",
-          evidence: "checkin_control_not_found",
-          closedSpace: false,
-        });
-        continue;
-      }
-
-      await driver.clickControl(snap.checkinControlRef);
-      const post = await driver.observeDashboard();
-      const closedSpace = await driver.closeAndRelease();
-      results.push({
+      const accountResult = await runAccountEventFlow({
         email,
         profileId,
-        status: post.claimedToday ? "claimed" : "unverified",
-        evidence: post.evidenceText,
-        closedSpace,
+        driver,
+        inferClient: options.inferClient || null,
+        onStatus: options.onStatus,
       });
+      results.push(accountResult);
     } catch (err) {
       results.push({
         email,
