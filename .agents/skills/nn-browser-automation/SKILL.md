@@ -14,21 +14,55 @@ description: 基于 NNAnything 标准化框架（application/sdk + Rust nn-infer
 - `nodes.mjs`（可选）：按阶段划分节点，每阶段输出独立 JSON（`writeStageJson`）。
 - `README.md`：说明输入参数、输出 JSON 路径、所需 `.nnbin` 模型与安全边界。
 
-## 2. 编写步骤（大模型按此顺序生成 App）
+## 2. 目标-动作-评估（R/D/E/A）推理体系设计
+
+构建新浏览器自动化能力时，按“大模型做高层目标与状态观测，`nn-infer` 做结构化推理决策”划分职责：
+
+1. **四元素闭合（`Goal / satisfactionThreshold / State / Action`）**
+   - `Goal` 与 `satisfactionThreshold`：由 App/大模型明确目标（如“登录并签到”、“采集前 N 条详情与评论”），不写入 64 维学生特征。
+   - `State`：从浏览器 DOM / 视口采集结构化事实（前景可见性、控件类型/线索、弹窗状态、已采集计数、可见验证门禁标志），缺测保持 `null`/`unknown`。
+   - `Action`：由 `nn-infer` REST `/v1/models/<name>/decide` 给出离散决策，App 执行后再重新观测 `New State`。
+2. **四类决策单元分工**
+   - `R`（对象/元素关系识别）：从可见 DOM 候选中识别语义角色（如 `l2-auth-control` 识别 `account_input`、`password_input`、`code_input`、`send_code_button`、`submit_auth_button`、`checkin_button`、`dismiss_modal_button`；或列表/详情/评论块识别）。
+   - `D`（目标条件分解/下一步子目标）：判断当前缺口与前置条件（如先关弹窗再填表）。
+   - `E`（状态与满足度评估）：判断是否已达成目标或需要继续翻页/加载（如底部/条数满足度）。
+   - `A`（页面动作策略）：结合 `State` 与 `R` 的结果选择具体动作（如 `l2-auth-action` 选择 `dismiss_modal`、`fill_credentials_and_submit`、`click_checkin`、`stop_already_done` 或 `pause_needs_human`）。
+3. **Challenge 与登录态区分原则**
+   - 普通 `/login`、`Sign in` 文案属于登录表单状态（应判为 `fill_credentials_and_submit`），不得误判为 challenge。
+   - 仅当页面存在真实可见的验证门禁（如高度 > 0 的 `challenges.cloudflare.com` / `cf-turnstile` iframe 或明确阻塞验证提示）时，模型输出 `pause_needs_human` / `blocked_obstacle`，App 立即停下交还用户，绝不绕过。
+
+## 3. 基于已有元素识别构建二层语义（L2）训练
+
+已有第一层元素识别（可见性、输入/按钮属性、弹窗上下文、文本线索）时，按以下固定链路扩展二层语义：
+
+1. **定义 TS 编码器与样本组（`lib/training/`）**
+   - 复用基础元素特征构造 64 维输入向量（统一 `[64, 64]` ReLU、标量输出；严禁把 CSS 选择器、URL、站点家族名放入学生特征）。
+   - 使用 `build...Group` 生成 `EncodedGroup`（每个候选带 `optionSemantics: "judge=<label>"`）。
+   - 在 [unified-model-package.ts](../../../lib/training/unified-model-package.ts) 注册 `encoderVersion` 与 `route`（`domain: "browser"`, `decisionKind: "R" | "D" | "E" | "A"`），并在 [training.ts](../../../lib/training.ts) 导出。
+2. **同步原生 Rust 推理端（`scripts/native/preprocess.rs`）**
+   - 在 [preprocess.rs](../../../scripts/native/preprocess.rs) 新增同名 `encode_*` 函数与 `/v1/models/<name>/decide` 分发分支，确保与 TS 编码逐维一致。
+   - 运行 `npm run build` 编译生成 `dist/bin/nn-infer`。
+3. **训练、编译 `.nnbin` 与一致性验收**
+   - 准备多站点/多场景正反例与缺测样本（`trainGroups`），调用 `trainL2DetailCommentUnit` 输出 `*.package.json`（保持 `calibrated: false`、`candidateAdoption: "not_applied"`）。
+   - 调用 `compileUnifiedModelFileToBinary` 编译为 `*.nnbin` 并放入 release 模型目录（如 `release-models-bin/`）。
+   - 在 `tests/` 验证 `openAppInferClient` 连接 Rust `nn-infer` REST 的 `/decide` 输出与业务状态机流转一致。
+
+## 4. 框架使用与编写步骤（大模型按此顺序生成 App）
 
 1. **定义输入、Stage JSON 与本地路径合同**
    - 明确 CLI 参数 / JSON 配置（如 `url`、`keyword` / `accountsFile`、`outputRoot`、`modelDir`、`inferUrl`）。
    - 明确每个节点的输出 JSON 与目录结构（例如 `<outputRoot>/<keyword>/<platform>/<YYYY-MM-DD>/` 或按业务日期组织的结果 JSON）。
 2. **接入 `application/sdk/app-runtime.mjs`**
-   - 用 `runWithEgoBrowser(fileURLToPath(import.meta.url), process.argv.slice(2), async ({ taskSpace, claimTaskSpace, profiles }) => { ... })` 包装主流程。
-   - 用 `openAppInferClient(inferUrl || modelDir)` 连接 Rust `nn-infer` REST 服务，通过 `decide(modelName, payload)` 获取语义决策；不要在 App 内写 64 维编码或加载权重矩阵。
-3. **Profile 隔离与可见窗口规则**
-   - 社交/单主号场景使用用户已登录的 `Default` profile（非 headless）。
-   - 多账号场景（如 `xingchi-app`）为每个账号绑定独立 `profileId` / `spaceId`（通过 `claimTaskSpace` 或 `taskSpace(id, { profileId })`），逐账号串行执行。
-   - 每个账号读完页面证据后，先关闭本任务打开的目标标签，再调用 `await task.finish({ keep: [] })` 释放空间。
+   - 用 `runWithEgoBrowser(fileURLToPath(import.meta.url), process.argv.slice(2), async ({ taskSpace, claimTaskSpace, takeOverTaskSpace, listTaskSpaces }) => { ... })` 包装主流程。
+   - 用 `openAppInferClient(inferUrl || modelDir)` 连接 Rust `nn-infer` REST 服务，通过 `decide(modelName, payload)` 获取语义决策；不要在 App 内手写 64 维编码或加载权重矩阵。
+   - 进程退出前在 `finally` 调用 `await inferClient.close()` 释放本地推理服务。
+3. **Profile 隔离、空间恢复与幂等收尾**
+   - 社交/单主号场景使用用户已登录的 `Default` profile；多账号场景为每个账号绑定独立 `profileId` / `spaceId` 串行执行。
+   - 复用已有空间前先查 `listTaskSpaces()`，按 `ownership` 分流：`agent` 用 `taskSpace`、`user`（已结束）用 `claimTaskSpace`、`agentDelegatedToUser` 仅在用户明确允许接管时用 `takeOverTaskSpace`。
+   - 新建或恢复空间后使用 `await task.newPage()`（或 `adopt` 未托管页）；关闭标签页时对 `adopt(tab.page)` 做 `try/catch` 跳过已托管页，并用幂等标志保证每个空间只调用一次 `task.finish({ keep: [] })`，避免 `closeAndRelease` 与 `finally` 重复结束空间。
 4. **障碍与凭据安全边界**
    - 遇到登录墙、CAPTCHA 或人工验证（`D`），立即停下并记录 `blocked_obstacle` / `needs_human`，交还用户，绝不绕过验证。
-   - 密码与 API Key 只能从用户授权输入或 `0600` 私密文件流式读写，严禁写入普通日志、账号本或输出到终端。
+   - 密码与 API Key 只能从环境变量、`0600` 私密文件或用户授权输入读取，严禁写入日志、账号本、CLI 参数或输出 JSON。
 5. **测试与交付后手工复盘**
-   - 在 `tests/` 为新 App 编写离线 mock-driver 单元测试（验证节点流程、障碍分支、凭据不泄露与 JSON 交付）。
-   - 实测运行后执行手工复盘：核对输出 JSON 字段、目录命名、提取完整度与标签页清理情况，确认无误后再汇报完成。
+   - 在 `tests/` 为新 App 编写离线 mock-driver 与 `nn-infer` REST 单元测试（验证节点流程、障碍分支、凭据不泄露与 JSON 交付）。
+   - 实测运行后执行手工复盘：核对输出 JSON 字段、目录命名、提取完整度、错误计数与标签页清理情况，确认无误后再汇报完成。
