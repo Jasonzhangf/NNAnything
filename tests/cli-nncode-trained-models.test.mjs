@@ -19,6 +19,12 @@ test("trained cli/A (13/13) and tsjs/R models compile to .nnbin and score live n
     assert.ok(summary.cliA.finalLoss < summary.cliA.initialLoss);
     assert.equal(summary.cliA.devCorrect, 13);
     assert.equal(summary.cliA.devTotal, 13);
+    assert.ok(summary.callsR.finalLoss < summary.callsR.initialLoss);
+    assert.equal(summary.callsR.devCorrect, 4);
+    assert.equal(summary.callsR.devTotal, 4);
+    assert.ok(summary.valueFlowR.finalLoss < summary.valueFlowR.initialLoss);
+    assert.equal(summary.valueFlowR.devCorrect, 4);
+    assert.equal(summary.valueFlowR.devTotal, 4);
     assert.ok(Math.abs(summary.tsjsR.tsScore - summary.tsjsR.serverScore) < 1e-12);
 
     const repo = join(root, "repo");
@@ -26,7 +32,10 @@ test("trained cli/A (13/13) and tsjs/R models compile to .nnbin and score live n
     await mkdir(join(repo, "src"), { recursive: true });
     await mkdir(fakeHome, { recursive: true });
     await writeFile(join(repo, "src/sample.py"), "def greet():\n    return 1\n");
-    await writeFile(join(repo, "src/sample.ts"), "export function greet(): number { return 1; }\n");
+    await writeFile(
+      join(repo, "src/sample.ts"),
+      "export function leaf(x: number): number { return x + 1; }\nexport function greet(y: number): number { return leaf(y); }\n",
+    );
 
     const rustBin = join(process.cwd(), process.platform === "win32" ? "dist/bin/nn-code.exe" : "dist/bin/nn-code");
     const env = { ...process.env, HOME: fakeHome };
@@ -34,6 +43,7 @@ test("trained cli/A (13/13) and tsjs/R models compile to .nnbin and score live n
     delete env.NN_CODE_LOG_DIR;
     delete env.NN_CODE_SAMPLE_DIR;
 
+    // 1. symbols (tsjs-symbols.nnbin)
     for (const [lang, scope] of [["python", "src/sample.py"], ["ts", "src/sample.ts"]]) {
       const { stdout } = await execFileAsync(
         rustBin,
@@ -51,6 +61,36 @@ test("trained cli/A (13/13) and tsjs/R models compile to .nnbin and score live n
       assert.equal(candLines.length, 3);
       assert.ok(candLines.every((c) => typeof c.modelScore === "number" && c.trainingEligible === false));
     }
+
+    // 2. search (cli-raw.nnbin)
+    const { stdout: searchOutRaw } = await execFileAsync(
+      rustBin,
+      ["search", "--property-group", "directoryEntries", "--predicate", "observe", "--tool", "rg", "--models-dir", modelsDir, "--model", "cli-raw", "--compact"],
+      { env, maxBuffer: 10 * 1024 * 1024 },
+    );
+    const searchOut = JSON.parse(searchOutRaw.trim());
+    assert.equal(searchOut.status, "ok");
+    assert.equal(searchOut.modelDecision.chosen.head, "rg");
+
+    // 3. calls (cli-calls.nnbin)
+    const { stdout: callsOutRaw } = await execFileAsync(
+      rustBin,
+      ["calls", "--repo", repo, "--entry-file", "src/sample.ts", "--entry-symbol", "greet", "--max-depth", "1", "--scope", "src", "--models-dir", modelsDir, "--model", "cli-calls"],
+      { env, maxBuffer: 10 * 1024 * 1024 },
+    );
+    const callsOut = JSON.parse(callsOutRaw.trim());
+    assert.ok(callsOut.modelDecision !== null);
+    assert.equal(callsOut.modelDecision.candidates.length, 4);
+
+    // 4. value-flow (cli-value-flow.nnbin)
+    const { stdout: vfOutRaw } = await execFileAsync(
+      rustBin,
+      ["value-flow", "--repo", repo, "--anchor-file", "src/sample.ts", "--anchor-symbol", "y", "--anchor-lexical-path", "greet", "--scope", "src", "--direction", "origin", "--models-dir", modelsDir, "--model", "cli-value-flow"],
+      { env, maxBuffer: 10 * 1024 * 1024 },
+    );
+    const vfOut = JSON.parse(vfOutRaw.trim());
+    assert.ok(vfOut.modelDecision !== null);
+    assert.equal(vfOut.modelDecision.candidates.length, 4);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

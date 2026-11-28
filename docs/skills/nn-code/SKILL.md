@@ -10,9 +10,10 @@ description: 使用全局安装的 nn-code CLI（Rust 二进制包装 + 共享 n
 ## 支持语言与子命令
 
 ### 子命令
-- `nn-code symbols`: 多语言符号表与导入关系查询
-- `nn-code calls` / `nn-code call-depth`: 调用深度 / 被调图查询（默认写入 `~/.nn-node/logs`）
-- `nn-code value-flow`: 文件内/跨文件值流追踪（默认写入 `~/.nn-node/logs`）
+- `nn-code symbols`: 多语言符号表与导入关系查询（模型 `tsjs-symbols`）
+- `nn-code calls` / `nn-code call-depth`: 调用深度 / 被调图查询（模型 `cli-calls`）
+- `nn-code value-flow`: 文件内/跨文件值流追踪（模型 `cli-value-flow`）
+- `nn-code search`: 原生搜索与 Shell 原语策略选择（模型 `cli-raw`）
 
 ### `symbols` 支持语言
 

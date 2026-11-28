@@ -18,7 +18,13 @@ import {
 } from "../dist/training.js";
 import { epochLoss, fullBatchEpochStep } from "../dist/training/group-loss.js";
 import { runStandardRunnerCli } from "../dist/training/l2-standard-runner.js";
-import { forwardUnifiedScore } from "../dist/training/unified-forward.js";
+import {
+  createXavierTensors,
+  forwardUnifiedScore,
+} from "../dist/training/unified-forward.js";
+import {
+  UNIFIED_ENCODER_VERSION,
+} from "../dist/training/unified-encoder.js";
 import {
   createUnifiedModelPackage,
   loadUnifiedModelPackageFromFile,
@@ -420,10 +426,147 @@ async function trainTsJsDirection(weightsOutDir) {
   }
 }
 
+const CALLS_CANDIDATES = ["c:call:direct", "c:call:indirect", "c:call:depth_limit", "c:call:unresolved"];
+const VALUE_FLOW_CANDIDATES = ["c:flow:origin", "c:flow:sink", "c:flow:closure_unknown", "c:flow:out_of_scope"];
+
+export function encodeCallsCandidateVector(obs, candidateRef) {
+  const v = new Array(64).fill(0);
+  v[0] = obs.hasDirectEdge ? 1 : 0;
+  v[1] = obs.hasIndirectEdge ? 1 : 0;
+  v[2] = obs.depthTruncated ? 1 : 0;
+  v[3] = obs.hasUnresolved ? 1 : 0;
+  v[4] = Math.min(1, (obs.edgeCount ?? 0) / 10);
+  const idx = CALLS_CANDIDATES.indexOf(candidateRef);
+  if (idx >= 0) v[40 + idx] = 1;
+  return v;
+}
+
+export function encodeValueFlowCandidateVector(obs, candidateRef) {
+  const v = new Array(64).fill(0);
+  v[0] = obs.direction === "origin" ? 1 : 0;
+  v[1] = obs.direction === "sink" ? 1 : 0;
+  v[2] = obs.hasClosureUnknown ? 1 : 0;
+  v[3] = obs.outOfScope ? 1 : 0;
+  v[4] = Math.min(1, (obs.nodeCount ?? 0) / 10);
+  const idx = VALUE_FLOW_CANDIDATES.indexOf(candidateRef);
+  if (idx >= 0) v[40 + idx] = 1;
+  return v;
+}
+
+async function trainUnifiedHeadModel({
+  weightsOutDir,
+  filePrefix,
+  modelId,
+  route,
+  cases,
+  candidateRefs,
+  encodeFn,
+  seed,
+}) {
+  const resDir = join(weightsOutDir, `${filePrefix}-resources`);
+  await mkdir(resDir, { recursive: true });
+  const thresholdsRef = join(resDir, "thresholds.json");
+  const missingModeTableRef = join(resDir, "missing.json");
+  await writeJson(thresholdsRef, {
+    schema: "nnanything.feature-thresholds.v1",
+    route: `${route.domain}/${route.decisionKind}`,
+    encoderVersion: UNIFIED_ENCODER_VERSION,
+  });
+  await writeJson(missingModeTableRef, {
+    schema: "nnanything.unified.missing-mode.v1",
+    entries: [],
+  });
+
+  const encodedGroups = cases.map(([groupRef, obs, expectedRef]) => ({
+    groupRef,
+    candidates: candidateRefs.map((candidateRef) => ({
+      candidateRef,
+      input: encodeFn(obs, candidateRef),
+      optionSemantics: candidateRef,
+      candidateKind: "action",
+    })),
+    allowedCandidateRefs: [expectedRef],
+  }));
+
+  const xavier = createXavierTensors(seed);
+  const tensors = {
+    W1: [...xavier.W1],
+    b1: [...xavier.b1],
+    W2: [...xavier.W2],
+    b2: [...xavier.b2],
+    W3: [...xavier.W3],
+    b3: xavier.b3,
+  };
+
+  const initialLoss = epochLoss(encodedGroups, tensors).loss;
+  let finalLoss = initialLoss;
+  for (let epoch = 0; epoch < 600; epoch += 1) {
+    finalLoss = fullBatchEpochStep(tensors, encodedGroups, 0.1).loss;
+    if (finalLoss < 0.01) break;
+  }
+
+  const packagePath = join(weightsOutDir, `${filePrefix}.package.json`);
+  const binPath = join(weightsOutDir, `${filePrefix}.nnbin`);
+  const pkg = createUnifiedModelPackage({
+    modelId,
+    version: "0.1.0-trained",
+    route,
+    encoderVersion: UNIFIED_ENCODER_VERSION,
+    tensors,
+    resources: {
+      thresholdsRef,
+      thresholdsSchema: "nnanything.feature-thresholds.v1",
+      missingModeTableRef,
+      missingModeSchema: "nnanything.unified.missing-mode.v1",
+    },
+    fixedStages: [UNIFIED_ENCODER_VERSION],
+    calibration: "uncalibrated",
+    adoption: "not_applied",
+  });
+  await saveUnifiedModelPackageAtomic(packagePath, pkg);
+  await compileUnifiedModelFileToBinary(packagePath, binPath);
+
+  return { initialLoss, finalLoss, packagePath, binPath };
+}
+
 export async function runTrainAndVerify(outDir = join(REPO_ROOT, "training/weights/nn-code-models")) {
   await mkdir(outDir, { recursive: true });
   const cliResult = await trainCliDirection(outDir);
   const tsjsResult = await trainTsJsDirection(outDir);
+
+  const callsCases = [
+    ["calls-direct", { hasDirectEdge: true, hasIndirectEdge: false, depthTruncated: false, hasUnresolved: false, edgeCount: 2 }, "c:call:direct"],
+    ["calls-indirect", { hasDirectEdge: false, hasIndirectEdge: true, depthTruncated: false, hasUnresolved: false, edgeCount: 3 }, "c:call:indirect"],
+    ["calls-depth-limit", { hasDirectEdge: true, hasIndirectEdge: false, depthTruncated: true, hasUnresolved: false, edgeCount: 5 }, "c:call:depth_limit"],
+    ["calls-unresolved", { hasDirectEdge: false, hasIndirectEdge: false, depthTruncated: false, hasUnresolved: true, edgeCount: 0 }, "c:call:unresolved"],
+  ];
+  const callsResult = await trainUnifiedHeadModel({
+    weightsOutDir: outDir,
+    filePrefix: "cli-calls",
+    modelId: "nn-code.calls.r",
+    route: { domain: "tsjs", decisionKind: "R" },
+    cases: callsCases,
+    candidateRefs: CALLS_CANDIDATES,
+    encodeFn: encodeCallsCandidateVector,
+    seed: 20261105,
+  });
+
+  const valueFlowCases = [
+    ["vf-origin", { direction: "origin", hasClosureUnknown: false, outOfScope: false, nodeCount: 2 }, "c:flow:origin"],
+    ["vf-sink", { direction: "sink", hasClosureUnknown: false, outOfScope: false, nodeCount: 3 }, "c:flow:sink"],
+    ["vf-closure-unk", { direction: "origin", hasClosureUnknown: true, outOfScope: false, nodeCount: 1 }, "c:flow:closure_unknown"],
+    ["vf-out-scope", { direction: "origin", hasClosureUnknown: false, outOfScope: true, nodeCount: 0 }, "c:flow:out_of_scope"],
+  ];
+  const valueFlowResult = await trainUnifiedHeadModel({
+    weightsOutDir: outDir,
+    filePrefix: "cli-value-flow",
+    modelId: "nn-code.value-flow.r",
+    route: { domain: "tsjs", decisionKind: "R" },
+    cases: valueFlowCases,
+    candidateRefs: VALUE_FLOW_CANDIDATES,
+    encodeFn: encodeValueFlowCandidateVector,
+    seed: 20261106,
+  });
 
   let server = null;
   try {
@@ -440,6 +583,26 @@ export async function runTrainAndVerify(outDir = join(REPO_ROOT, "training/weigh
       if (decision.chosen.head === expected) devCorrect += 1;
     }
 
+    let callsCorrect = 0;
+    for (const [, obs, expectedRef] of callsCases) {
+      const res = await querySymbolCandidatesViaServer(
+        server.baseUrl,
+        "cli-calls",
+        CALLS_CANDIDATES.map((candidateRef) => ({ candidateRef, vector: encodeCallsCandidateVector(obs, candidateRef) })),
+      );
+      if (res.chosen?.candidateRef === expectedRef) callsCorrect += 1;
+    }
+
+    let valueFlowCorrect = 0;
+    for (const [, obs, expectedRef] of valueFlowCases) {
+      const res = await querySymbolCandidatesViaServer(
+        server.baseUrl,
+        "cli-value-flow",
+        VALUE_FLOW_CANDIDATES.map((candidateRef) => ({ candidateRef, vector: encodeValueFlowCandidateVector(obs, candidateRef) })),
+      );
+      if (res.chosen?.candidateRef === expectedRef) valueFlowCorrect += 1;
+    }
+
     const loadedTsjs = await loadUnifiedModelPackageFromFile(tsjsResult.packagePath);
     const sampleVec = new Array(64).fill(0);
     sampleVec[0] = 1;
@@ -450,7 +613,7 @@ export async function runTrainAndVerify(outDir = join(REPO_ROOT, "training/weigh
     ]);
 
     const summary = {
-      schema: "nnanything.nn-code.training-delivery.v1",
+      schema: "nnanything.nn-code.training-delivery.v2",
       outDir,
       cliA: { ...cliResult, devCorrect, devTotal: RAW_CLI_CASES.length },
       tsjsR: {
@@ -459,6 +622,8 @@ export async function runTrainAndVerify(outDir = join(REPO_ROOT, "training/weigh
         serverChosen: serverTs.chosen?.candidateRef ?? null,
         serverScore: serverTs.candidates?.[0]?.score ?? null,
       },
+      callsR: { ...callsResult, devCorrect: callsCorrect, devTotal: callsCases.length },
+      valueFlowR: { ...valueFlowResult, devCorrect: valueFlowCorrect, devTotal: valueFlowCases.length },
     };
     const reportPath = join(REPO_ROOT, "training/results/nn-code-models-report.json");
     await mkdir(dirname(reportPath), { recursive: true });

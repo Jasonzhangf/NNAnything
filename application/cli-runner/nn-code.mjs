@@ -20,17 +20,51 @@ import {
   UNIFIED_INPUT_SCHEMA,
 } from "../../dist/training/unified-encoder.js";
 import {
+  CLI_INPUT_SCHEMA,
+  CLI_STAGE0_HEADS,
+  encodeCliRawRouteGroup,
+} from "../../dist/training.js";
+import {
+  createCliNativeInferClient,
   querySymbolCandidatesViaServer,
   startNativeInferHttpServer,
 } from "./symbol-query.mjs";
 
+const CALLS_CANDIDATES = ["c:call:direct", "c:call:indirect", "c:call:depth_limit", "c:call:unresolved"];
+const VALUE_FLOW_CANDIDATES = ["c:flow:origin", "c:flow:sink", "c:flow:closure_unknown", "c:flow:out_of_scope"];
+
+function encodeCallsCandidateVector(obs, candidateRef) {
+  const v = new Array(64).fill(0);
+  v[0] = obs.hasDirectEdge ? 1 : 0;
+  v[1] = obs.hasIndirectEdge ? 1 : 0;
+  v[2] = obs.depthTruncated ? 1 : 0;
+  v[3] = obs.hasUnresolved ? 1 : 0;
+  v[4] = Math.min(1, (obs.edgeCount ?? 0) / 10);
+  const idx = CALLS_CANDIDATES.indexOf(candidateRef);
+  if (idx >= 0) v[40 + idx] = 1;
+  return v;
+}
+
+function encodeValueFlowCandidateVector(obs, candidateRef) {
+  const v = new Array(64).fill(0);
+  v[0] = obs.direction === "origin" ? 1 : 0;
+  v[1] = obs.direction === "sink" ? 1 : 0;
+  v[2] = obs.hasClosureUnknown ? 1 : 0;
+  v[3] = obs.outOfScope ? 1 : 0;
+  v[4] = Math.min(1, (obs.nodeCount ?? 0) / 10);
+  const idx = VALUE_FLOW_CANDIDATES.indexOf(candidateRef);
+  if (idx >= 0) v[40 + idx] = 1;
+  return v;
+}
+
 const HELP_TEXT = [
-  "nn-code - Unified multi-language symbol-table, call-depth & value-flow CLI (read-only)",
+  "nn-code - Unified multi-language symbol-table, call-depth, value-flow & search CLI (read-only)",
   "",
   "Usage:",
   "  nn-code symbols --repo <path> --language <ts|js|rust|python|cpp|kotlin|java|swift> --scope <prefix> [options]",
-  "  nn-code calls [options]        (call-depth / callee call-graph query)",
-  "  nn-code value-flow [options]   (intra/inter-file value-flow query)",
+  "  nn-code calls [options]        (call-depth / callee call-graph query + cli-calls model)",
+  "  nn-code value-flow [options]   (intra/inter-file value-flow query + cli-value-flow model)",
+  "  nn-code search --property-group <group> [--predicate <observe|equals>] [--tool <find|rg|grep|none>] [options]",
   "",
   "Options:",
   "  --symbol <name>         Exact symbol name filter",
@@ -53,6 +87,9 @@ function parseArgs(argv) {
   const subcommand = argv[0];
   if (subcommand === "calls" || subcommand === "call-depth" || subcommand === "value-flow") {
     return { kind: "delegate", subcommand, args: argv.slice(1) };
+  }
+  if (subcommand === "search") {
+    return { kind: "search", args: argv.slice(1) };
   }
   if (subcommand !== "symbols") {
     return { kind: "error", reasonCode: "UNSUPPORTED_SUBCOMMAND", message: `unsupported subcommand: ${subcommand}` };
@@ -277,18 +314,243 @@ export async function runNnCodeCli(argv) {
     process.stdout.write(`${HELP_TEXT}\n`);
     return 0;
   }
+  if (parsed.kind === "search") {
+    const nnNodeHome = process.env.NN_CODE_HOME || join(homedir(), ".nn-node");
+    const sOpts = {
+      propertyGroup: "directoryEntries",
+      predicateKind: "observe",
+      nativeSearchTool: "rg",
+      hasFreshEvidence: false,
+      requiredConditionHolds: false,
+      hasUnresolvedBinding: false,
+      hasDestinationRef: false,
+      followUpRead: false,
+      modelServer: null,
+      modelsDir: null,
+      model: "cli-raw",
+      logDir: process.env.NN_CODE_LOG_DIR || join(nnNodeHome, "logs"),
+      noLog: false,
+      debug: process.env.NN_CODE_DEBUG !== "0",
+      compact: false,
+    };
+    for (let i = 0; i < parsed.args.length; i += 1) {
+      const a = parsed.args[i];
+      if (a === "--no-log") sOpts.noLog = true;
+      else if (a === "--no-debug") sOpts.debug = false;
+      else if (a === "--debug") sOpts.debug = true;
+      else if (a === "--compact") sOpts.compact = true;
+      else if (a === "--unresolved") sOpts.hasUnresolvedBinding = true;
+      else if (a === "--follow-up-read") sOpts.followUpRead = true;
+      else if (parsed.args[i + 1] !== undefined) {
+        const next = parsed.args[i + 1];
+        if (a === "--property-group") sOpts.propertyGroup = next;
+        else if (a === "--predicate") sOpts.predicateKind = next;
+        else if (a === "--tool") sOpts.nativeSearchTool = next;
+        else if (a === "--model-server") sOpts.modelServer = next;
+        else if (a === "--models-dir") sOpts.modelsDir = next;
+        else if (a === "--model") sOpts.model = next;
+        else if (a === "--log-dir") sOpts.logDir = next;
+        else continue;
+        i += 1;
+      }
+    }
+    const runId = `nn-code-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const allHeads = [...CLI_STAGE0_HEADS, "find", "rg", "grep"];
+    const group = {
+      groupRef: runId,
+      gate: {
+        requestSchema: CLI_INPUT_SCHEMA,
+        allowedSandboxScopeRef: "sandbox:cli-search",
+        candidateGroupEnumerationComplete: true,
+        unassessedScopeCount: 0,
+      },
+      goalState: {
+        propertyGroup: sOpts.propertyGroup,
+        predicateKind: sOpts.predicateKind,
+        hasFreshEvidence: sOpts.hasFreshEvidence,
+        requiredConditionHolds: sOpts.requiredConditionHolds,
+        hasUnresolvedBinding: sOpts.hasUnresolvedBinding,
+        hasDestinationRef: sOpts.hasDestinationRef,
+        nativeSearchTool: sOpts.nativeSearchTool,
+        followUpRead: sOpts.followUpRead,
+        goalStateObservationComplete: true,
+      },
+      candidates: allHeads.map((head) => ({
+        candidateRef: `c:${head}`,
+        candidateKind: "action",
+        optionSemantics: "select",
+        scopeRef: "sandbox:cli-search",
+        head,
+        parameterSlotsComplete: true,
+        priorAttempted: false,
+        priorFailure: false,
+      })),
+      allowedCandidateRefs: ["c:rg"],
+    };
+    const encoded = encodeCliRawRouteGroup(group);
+    let server = null;
+    let modelDecision = null;
+    try {
+      let baseUrl = sOpts.modelServer;
+      if (!baseUrl && sOpts.modelsDir) {
+        server = await startNativeInferHttpServer(resolve(process.cwd(), sOpts.modelsDir));
+        baseUrl = server.baseUrl;
+      }
+      if (baseUrl) {
+        const client = createCliNativeInferClient(baseUrl, sOpts.model);
+        modelDecision = await client.decideCommand({
+          gate: group.gate,
+          goalState: group.goalState,
+          candidates: group.candidates,
+        });
+      }
+    } finally {
+      if (server) server.close();
+    }
+    const logBundleDir = sOpts.noLog ? null : join(resolve(sOpts.logDir), runId);
+    const logRootDir = sOpts.noLog ? null : dirname(resolve(sOpts.logDir));
+    const sampleDir = sOpts.noLog ? null : (process.env.NN_CODE_SAMPLE_DIR || join(logRootDir, "samples"));
+    const samplePoolPath = sampleDir ? join(sampleDir, "candidates.jsonl") : null;
+    const response = {
+      schema: "nnanything.nn-code.search.v1",
+      runId,
+      status: "ok",
+      debug: sOpts.debug,
+      goalState: group.goalState,
+      modelDecision,
+      replayLogDir: logBundleDir,
+      samplePoolPath: sOpts.debug ? samplePoolPath : null,
+      durationMs: Date.now() - startedMs,
+    };
+    if (logBundleDir) {
+      await mkdir(logBundleDir, { recursive: true });
+      await writeFile(join(logBundleDir, "request.json"), `${JSON.stringify({ runId, timestamp: new Date().toISOString(), argv, opts: sOpts }, null, 2)}\n`);
+      await writeFile(join(logBundleDir, "facts.json"), `${JSON.stringify({ group }, null, 2)}\n`);
+      const candLines = encoded.candidates.map((c, idx) =>
+        JSON.stringify({
+          schema: "nnanything.nn-code.replay-candidate.v1",
+          runId,
+          language: "cli",
+          candidateRef: c.candidateRef,
+          x: c.input,
+          modelScore: modelDecision?.candidates?.[idx]?.score ?? null,
+          chosen: modelDecision?.chosen?.candidateRef === c.candidateRef,
+          trainingEligible: false,
+          goldLabel: null,
+        }),
+      );
+      await writeFile(join(logBundleDir, "candidates.jsonl"), `${candLines.join("\n")}\n`);
+      await writeFile(join(logBundleDir, "response.json"), `${JSON.stringify(response, null, 2)}\n`);
+      if (sOpts.debug && sampleDir && logRootDir) {
+        const debugRecord = { schema: "nnanything.nn-code.debug.v1", runId, timestamp: new Date().toISOString(), subcommand: "search", candidateCount: candLines.length, hasModelDecision: modelDecision !== null, replayLogDir: logBundleDir, samplePoolPath, durationMs: response.durationMs };
+        await writeFile(join(logBundleDir, "debug.json"), `${JSON.stringify(debugRecord, null, 2)}\n`);
+        await mkdir(sampleDir, { recursive: true });
+        await appendFile(samplePoolPath, `${candLines.join("\n")}\n`);
+        await appendFile(join(logRootDir, "debug.jsonl"), `${JSON.stringify(debugRecord)}\n`);
+      }
+    }
+    process.stdout.write(`${JSON.stringify(response, null, sOpts.compact ? 0 : 2)}\n`);
+    return 0;
+  }
   if (parsed.kind === "delegate") {
     const nnNodeHome = process.env.NN_CODE_HOME || join(homedir(), ".nn-node");
     const defaultLogDir = process.env.NN_CODE_LOG_DIR || join(nnNodeHome, "logs");
     const hasLogFlag = parsed.args.includes("--no-log") || parsed.args.includes("--log-dir");
     const hasHelpFlag = parsed.args.includes("--help") || parsed.args.includes("-h");
-    const forwardArgs = !hasLogFlag && !hasHelpFlag ? [...parsed.args, "--log-dir", defaultLogDir] : parsed.args;
-    if (parsed.subcommand === "value-flow") {
-      return await runCliValueFlowCli(forwardArgs);
+    let modelsDir = null;
+    let modelServer = null;
+    let modelName = parsed.subcommand === "value-flow" ? "cli-value-flow" : "cli-calls";
+    let noLog = parsed.args.includes("--no-log");
+    let debug = process.env.NN_CODE_DEBUG !== "0" && !parsed.args.includes("--no-debug");
+    const cleanArgs = [];
+    for (let i = 0; i < parsed.args.length; i += 1) {
+      const a = parsed.args[i];
+      if (a === "--models-dir" && parsed.args[i + 1]) { modelsDir = parsed.args[i + 1]; i += 1; }
+      else if (a === "--model-server" && parsed.args[i + 1]) { modelServer = parsed.args[i + 1]; i += 1; }
+      else if (a === "--model" && parsed.args[i + 1]) { modelName = parsed.args[i + 1]; i += 1; }
+      else if (a === "--no-debug" || a === "--debug") { /* handled above */ }
+      else cleanArgs.push(a);
     }
-    const callDepthBin = resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/cli-call-depth-bin.js");
-    const child = spawnSync(process.execPath, [callDepthBin, ...forwardArgs], { stdio: "inherit" });
-    return child.status ?? 1;
+    const forwardArgs = !hasLogFlag && !hasHelpFlag ? [...cleanArgs, "--log-dir", defaultLogDir] : cleanArgs;
+    if (hasHelpFlag || (!modelsDir && !modelServer)) {
+      if (parsed.subcommand === "value-flow") {
+        return await runCliValueFlowCli(forwardArgs);
+      }
+      const callDepthBin = resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/cli-call-depth-bin.js");
+      const child = spawnSync(process.execPath, [callDepthBin, ...forwardArgs], { stdio: "inherit" });
+      return child.status ?? 1;
+    }
+
+    const runnerPath = parsed.subcommand === "value-flow"
+      ? resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/cli-value-flow.js")
+      : resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/cli-call-depth-bin.js");
+    const child = spawnSync(process.execPath, [runnerPath, ...forwardArgs], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
+    let innerOut = null;
+    try { innerOut = JSON.parse(child.stdout || "{}"); } catch { innerOut = { rawStdout: child.stdout || "" }; }
+    const runId = `nn-code-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const candidates = parsed.subcommand === "value-flow"
+      ? VALUE_FLOW_CANDIDATES.map((candidateRef) => ({
+          candidateRef,
+          vector: encodeValueFlowCandidateVector({
+            direction: parsed.args.includes("sink") ? "sink" : "origin",
+            hasClosureUnknown: Boolean(innerOut?.unknownReasons?.length),
+            outOfScope: innerOut?.status === "rejected",
+            nodeCount: Array.isArray(innerOut?.nodes) ? innerOut.nodes.length : 1,
+          }, candidateRef),
+        }))
+      : CALLS_CANDIDATES.map((candidateRef) => ({
+          candidateRef,
+          vector: encodeCallsCandidateVector({
+            hasDirectEdge: Array.isArray(innerOut?.edges) ? innerOut.edges.length > 0 : innerOut?.status === "achieved",
+            hasIndirectEdge: false,
+            depthTruncated: Boolean(innerOut?.truncated),
+            hasUnresolved: innerOut?.status !== "achieved",
+            edgeCount: Array.isArray(innerOut?.edges) ? innerOut.edges.length : 1,
+          }, candidateRef),
+        }));
+    let server = null;
+    let modelDecision = null;
+    try {
+      let baseUrl = modelServer;
+      if (!baseUrl && modelsDir) {
+        server = await startNativeInferHttpServer(resolve(process.cwd(), modelsDir));
+        baseUrl = server.baseUrl;
+      }
+      if (baseUrl) {
+        modelDecision = await querySymbolCandidatesViaServer(baseUrl, modelName, candidates);
+      }
+    } finally {
+      if (server) server.close();
+    }
+    const logBundleDir = noLog ? null : join(resolve(defaultLogDir), runId);
+    if (logBundleDir) {
+      const logRootDir = dirname(resolve(defaultLogDir));
+      const sampleDir = process.env.NN_CODE_SAMPLE_DIR || join(logRootDir, "samples");
+      const samplePoolPath = join(sampleDir, "candidates.jsonl");
+      await mkdir(logBundleDir, { recursive: true });
+      await writeFile(join(logBundleDir, "request.json"), `${JSON.stringify({ runId, timestamp: new Date().toISOString(), argv }, null, 2)}\n`);
+      await writeFile(join(logBundleDir, "facts.json"), `${JSON.stringify(innerOut, null, 2)}\n`);
+      const candLines = candidates.map((c, idx) =>
+        JSON.stringify({
+          schema: "nnanything.nn-code.replay-candidate.v1",
+          runId,
+          language: parsed.subcommand,
+          candidateRef: c.candidateRef,
+          x: c.vector,
+          modelScore: modelDecision?.candidates?.[idx]?.score ?? null,
+          chosen: modelDecision?.chosen?.candidateRef === c.candidateRef,
+          trainingEligible: false,
+          goldLabel: null,
+        }),
+      );
+      await writeFile(join(logBundleDir, "candidates.jsonl"), `${candLines.join("\n")}\n`);
+      if (debug) {
+        await mkdir(sampleDir, { recursive: true });
+        await appendFile(samplePoolPath, `${candLines.join("\n")}\n`);
+      }
+    }
+    process.stdout.write(`${JSON.stringify({ ...innerOut, runId, debug, modelDecision, replayLogDir: logBundleDir })}\n`);
+    return child.status ?? 0;
   }
   if (parsed.kind === "error") {
     process.stdout.write(`${JSON.stringify({ status: "rejected", reasonCode: parsed.reasonCode, message: parsed.message })}\n`);
