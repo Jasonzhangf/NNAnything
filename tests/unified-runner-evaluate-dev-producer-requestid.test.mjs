@@ -155,14 +155,33 @@ async function loadRecord(record) {
   }
 }
 
-async function makeRunnerFixture({ mutateRecord = null } = {}) {
+function stepwiseSupervisionFor(record, actions = ["c:judge:unknown"]) {
+  return {
+    schemaVersion: "emma-tsjs-independent-action-supervision-v1",
+    sampleId: record.sampleId,
+    family: record.family,
+    requestRef: record.request.requestRef,
+    steps: [{
+      stepId: record.steps.at(-1).stepId,
+      S_g: ["c:judge:true", "c:judge:false", "c:judge:unknown", "c:return"],
+      A_g: actions,
+      agSubsetOfSg: true,
+      labelAuthority: "researcher_pre_step_control_proof",
+      oracleKind: "accepted_candidate_enumeration_without_observe",
+      unknownReason: "no_matching_observe_obligation",
+    }],
+    trainingEligible: false,
+    notReadyReason: null,
+  };
+}
+
+async function makeRunnerFixture({ mutateRecord = null, supervisionMode = "gold", supervisionMutator = null } = {}) {
   const repo = await makeEngineeringRepo();
   const root = await mkdtemp(join(tmpdir(), "tsjs-evaluate-dev-producer-runner-"));
   try {
     const { record, observation } = await buildProducerRecord(repo);
     const finalRecord = mutateRecord === null ? record : mutateRecord(record);
     const familyDir = join(root, "dev-family");
-    await mkdir(join(familyDir, "labels"), { recursive: true });
     await mkdir(join(familyDir, "src"), { recursive: true });
     for (const [file, source] of Object.entries(ENGINEERING_FILES)) {
       await writeFile(join(familyDir, file), source);
@@ -179,19 +198,32 @@ async function makeRunnerFixture({ mutateRecord = null } = {}) {
       join(familyDir, "student-observations.jsonl"),
       `${JSON.stringify(finalRecord)}\n`,
     );
-    await writeJsonl(join(familyDir, "labels", "gold.jsonl"), [{
-      sampleId: SAMPLE_ID,
-      stepId: "step:0",
-      sourceGroup: SOURCE_GROUP,
-      partition: "DEV",
-      labelMissing: true,
-      unknownReason: "runtime_dynamic_selector",
-      goldAction: "c:judge:unknown",
-      labelAuthority: "researcher_structural_proof+typescript_compiler_api",
-      oracleKind: "independent_tsc+typescript_compiler_api",
-    }]);
+    if (supervisionMode === "gold") {
+      await mkdir(join(familyDir, "labels"), { recursive: true });
+      await writeJsonl(join(familyDir, "labels", "gold.jsonl"), [{
+        sampleId: SAMPLE_ID,
+        stepId: "step:0",
+        sourceGroup: SOURCE_GROUP,
+        partition: "DEV",
+        labelMissing: true,
+        unknownReason: "runtime_dynamic_selector",
+        goldAction: "c:judge:unknown",
+        labelAuthority: "researcher_structural_proof+typescript_compiler_api",
+        oracleKind: "independent_tsc+typescript_compiler_api",
+      }]);
+    } else if (supervisionMode === "stepwise") {
+      const supervision = stepwiseSupervisionFor(finalRecord);
+      await writeJsonl(
+        join(familyDir, "independent-supervision.jsonl"),
+        [supervisionMutator === null ? supervision : supervisionMutator(supervision)],
+      );
+    } else {
+      throw new Error(`unsupported supervision mode: ${supervisionMode}`);
+    }
 
     const admissionsPath = join(root, "familyAdmissions.json");
+    const admissionEvidence = join(root, "accepted-control-proof.md");
+    await writeFile(admissionEvidence, "accepted control proof\n", "utf8");
     await writeJson(admissionsPath, {
       schema: "nnanything.tsjs.request-aware-admission.family-admissions.v1",
       familyAdmissions: [{
@@ -199,6 +231,7 @@ async function makeRunnerFixture({ mutateRecord = null } = {}) {
         partition: "DEV",
         usableForTrainingSupervision: false,
         usableForIndependentVerification: false,
+        evidence: admissionEvidence,
       }],
     });
 
@@ -270,6 +303,162 @@ test("evaluate-dev admits a producer-backed DEV family through its own requestId
     assert.equal(report.admission.sourceGroup, SOURCE_GROUP);
     assert.equal(JSON.stringify(report).includes("producer source episode request mismatch"), false);
     assert.deepEqual(report.error.detail.initialEvidenceInvalidReasons, []);
+  } finally {
+    await rm(fixture.repo, { recursive: true, force: true });
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("evaluate-dev evaluates a no-gold family from explicit stepwise terminal supervision", async () => {
+  const fixture = await makeRunnerFixture({ supervisionMode: "stepwise" });
+  try {
+    const exitCode = await runStandardRunnerCli([
+      "evaluate-dev",
+      "--config",
+      join(fixture.root, "runner-config.json"),
+    ]);
+    assert.equal(exitCode, 1);
+    const report = await readJson(join(fixture.outputDir, "run-report.json"));
+    assert.equal(report.status, "failed");
+    assert.equal(report.admission.sourceGroup, SOURCE_GROUP);
+    assert.equal(JSON.stringify(report).includes("labels/gold.jsonl"), false);
+    assert.equal(report.gold.total, 1);
+    assert.equal(report.gold.unknown, 1);
+    assert.ok(report.executionEntries.length > 0);
+    assert.notEqual(report.error.code, "EVALUATION_INVALID");
+  } finally {
+    await rm(fixture.repo, { recursive: true, force: true });
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("empty-step adapter failure preserves the recursive-goal cause", async () => {
+  const fixture = await makeRunnerFixture({
+    mutateRecord: record => {
+      const mutated = structuredClone(record);
+      const step = mutated.steps[0];
+      step.remainingObligations = [{
+        kind: "observe",
+        ref: "observe:legacy-source-module",
+        pendingRelationRef: PENDING_RELATION_REF,
+        skillRef: "skill:relation.observe",
+        arguments: [{
+          name: "target",
+          type: "source_module",
+          valueRef: mutated.request.relationObligation.callSiteRef,
+        }],
+        informationGain: 1,
+      }];
+      step.legalCandidates = [
+        "c:judge:true",
+        "c:judge:false",
+        "c:judge:unknown",
+        "c:observe:legacy-source-module",
+        "c:defer",
+      ];
+      return mutated;
+    },
+  });
+  try {
+    const exitCode = await runStandardRunnerCli([
+      "evaluate-dev",
+      "--config",
+      join(fixture.root, "runner-config.json"),
+    ]);
+    assert.equal(exitCode, 1);
+    const report = await readJson(join(fixture.outputDir, "run-report.json"));
+    assert.equal(report.error.code, "EXECUTION_RECEIPT_MISSING");
+    const failure = report.error.detail.sampleFailures.find(
+      entry => entry.sampleId === SAMPLE_ID,
+    );
+    assert.ok(failure);
+    assert.equal(failure.detail.recursiveGoalPrimaryError.code, "adapter_contract_invalid");
+    assert.equal(failure.detail.recursiveGoalPrimaryError.stage, "selection");
+    assert.equal(
+      failure.detail.recursiveGoalPrimaryError.cause.message,
+      "candidate group must be complete before encoding",
+    );
+  } finally {
+    await rm(fixture.repo, { recursive: true, force: true });
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("stepwise evaluation requires exactly one terminal judge action", async () => {
+  const invalidCases = [
+    { actions: ["c:return"], expected: /has no evaluable judge actions/ },
+    { actions: ["c:judge:true", "c:judge:false"], expected: /provides multiple terminal judge actions/ },
+  ];
+  for (const invalidCase of invalidCases) {
+    const fixture = await makeRunnerFixture({
+      supervisionMode: "stepwise",
+      supervisionMutator: supervision => ({
+        ...supervision,
+        steps: supervision.steps.map(step => ({ ...step, A_g: invalidCase.actions })),
+      }),
+    });
+    try {
+      const exitCode = await runStandardRunnerCli([
+        "evaluate-dev",
+        "--config",
+        join(fixture.root, "runner-config.json"),
+      ]);
+      assert.equal(exitCode, 1);
+      const report = await readJson(join(fixture.outputDir, "run-report.json"));
+      assert.equal(report.status, "failed");
+      assert.equal(report.error.code, "EVALUATION_INVALID");
+      assert.match(report.error.message, invalidCase.expected);
+    } finally {
+      await rm(fixture.repo, { recursive: true, force: true });
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("stepwise supervision request identity must match the student request", async () => {
+  const fixture = await makeRunnerFixture({
+    supervisionMode: "stepwise",
+    supervisionMutator: supervision => ({ ...supervision, requestRef: "request:other" }),
+  });
+  try {
+    const exitCode = await runStandardRunnerCli([
+      "evaluate-dev",
+      "--config",
+      join(fixture.root, "runner-config.json"),
+    ]);
+    assert.equal(exitCode, 1);
+    const report = await readJson(join(fixture.outputDir, "run-report.json"));
+    assert.equal(report.status, "failed");
+    assert.equal(report.error.code, "GOLD_INVALID");
+    assert.match(report.error.message, /requestRef request:other does not match/);
+  } finally {
+    await rm(fixture.repo, { recursive: true, force: true });
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("accepted no-observe oracle requires its pre-step control authority", async () => {
+  const fixture = await makeRunnerFixture({
+    supervisionMode: "stepwise",
+    supervisionMutator: supervision => ({
+      ...supervision,
+      steps: supervision.steps.map(step => ({
+        ...step,
+        labelAuthority: "researcher_structural_proof+typescript_compiler_api",
+      })),
+    }),
+  });
+  try {
+    const exitCode = await runStandardRunnerCli([
+      "evaluate-dev",
+      "--config",
+      join(fixture.root, "runner-config.json"),
+    ]);
+    assert.equal(exitCode, 1);
+    const report = await readJson(join(fixture.outputDir, "run-report.json"));
+    assert.equal(report.status, "failed");
+    assert.equal(report.error.code, "GOLD_INVALID");
+    assert.match(report.error.message, /unsupported oracle kind: accepted_candidate_enumeration_without_observe/);
   } finally {
     await rm(fixture.repo, { recursive: true, force: true });
     await rm(fixture.root, { recursive: true, force: true });

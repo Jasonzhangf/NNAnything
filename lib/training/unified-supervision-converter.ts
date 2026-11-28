@@ -1,9 +1,10 @@
 // Supervision-side converter: independent gold -> A_g rows.
 //
-// Path B of the launch contract (§4.4.2). It reads `labels/gold.jsonl` only and
-// emits `group_id -> goldAllowedCandidateRefs`, `labelMissing`, `unknownReason`,
-// `labelAuthority`, `oracleKind`, and a teacher-only reference. It never emits
-// `x[64]` and never writes into `student-rows/`.
+// Path B of the launch contract (§4.4.2). It reads the existing gold or
+// stepwise supervision files and emits `group_id -> goldAllowedCandidateRefs`,
+// `labelMissing`, `unknownReason`, `labelAuthority`, `oracleKind`, and a
+// teacher-only reference. It never emits `x[64]` and never writes into
+// `student-rows/`.
 
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -71,6 +72,7 @@ export interface StepwiseSupervisionRow extends SupervisionRow {
 export interface GoldRecord {
   readonly sampleId: string;
   readonly stepId?: string;
+  readonly requestRef?: string;
   readonly sourceGroup: string;
   readonly partition: string;
   readonly labelMissing: boolean;
@@ -124,6 +126,54 @@ export async function loadGoldFamily(familyDir: string): Promise<readonly GoldRe
     if (line.trim().length === 0) continue;
     const raw = JSON.parse(line) as GoldRecord;
     records.push(raw);
+  }
+  return records;
+}
+
+/**
+ * Load the explicit stepwise DEV supervision used by accepted no-observe
+ * controls. This is an adapter-only projection: it carries the researcher
+ * supplied terminal judge and proof metadata into the evaluator's GoldRecord
+ * shape without creating labels or inferring an action from student input.
+ */
+export async function loadStepwiseGoldFamily(familyDir: string): Promise<readonly GoldRecord[]> {
+  const rows = await loadStepwiseSupervisionFamily(familyDir);
+  const bySample = new Map<string, GoldRecord[]>();
+  for (const row of rows) {
+    if (!row.trainingEligible && row.notReadyReason !== null) continue;
+    const matches = row.goldAllowedCandidateRefs.filter(candidate => candidate.startsWith("c:judge:"));
+    if (matches.length > 1) {
+      throw new SupervisionConverterError(
+        `sample ${row.sampleId} ${row.stepId} provides multiple terminal judge actions`,
+      );
+    }
+    if (matches.length === 0) continue;
+    const existing = bySample.get(row.sampleId) ?? [];
+    existing.push({
+      sampleId: row.sampleId,
+      stepId: row.stepId,
+      requestRef: row.requestRef,
+      sourceGroup: row.sourceGroup,
+      partition: row.partition,
+      labelMissing: false,
+      unknownReason: row.unknownReason,
+      goldAction: matches[0]!,
+      labelAuthority: row.labelAuthority,
+      oracleKind: row.oracleKind,
+    });
+    bySample.set(row.sampleId, existing);
+  }
+  const records: GoldRecord[] = [];
+  for (const [sampleId, sampleRows] of bySample) {
+    if (sampleRows.length !== 1) {
+      throw new SupervisionConverterError(
+        `sample ${sampleId} must provide exactly one terminal judge action for evaluation`,
+      );
+    }
+    records.push(sampleRows[0]!);
+  }
+  if (records.length === 0) {
+    throw new SupervisionConverterError(`stepwise supervision ${join(familyDir, STEPWISE_SUPERVISION_FILE)} has no evaluable judge actions`);
   }
   return records;
 }
