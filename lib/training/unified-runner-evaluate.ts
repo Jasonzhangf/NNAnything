@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import {
   createTsJsFileBackedStepExecutor,
   runTsJsUnifiedMultiStepDecision,
+  type TsJsComputedObserveReadSet,
 } from "../adapters/tsjs-unified-recursive.js";
 import {
   evaluateRelationOracle,
@@ -56,6 +57,10 @@ export interface UnifiedRunnerEvaluateDevConfig {
   readonly admissionsPath: string;
   readonly consumerEntry: string;
   readonly runId: string;
+  readonly observe?: Readonly<{
+    readonly kind: "constant_computed_property_v1";
+    readonly readSet: TsJsComputedObserveReadSet;
+  }>;
 }
 
 type UnifiedEvaluationMode = "independent-verification" | "development";
@@ -70,6 +75,7 @@ interface NormalizedEvaluateConfig {
   readonly admissionsPath: string;
   readonly consumerEntry: string;
   readonly runId: string;
+  readonly observe?: UnifiedRunnerEvaluateDevConfig["observe"];
 }
 
 export type UnifiedRunnerEvaluateErrorCode =
@@ -322,6 +328,7 @@ function requireEvaluateDevConfig(
     admissionsPath: config.admissionsPath,
     consumerEntry: config.consumerEntry,
     runId: config.runId,
+    ...(config.observe === undefined ? {} : { observe: config.observe }),
   };
 }
 
@@ -1244,6 +1251,7 @@ async function runUnifiedEvaluation(
           packagePath,
           episodes: sampleEpisodes,
           grantedEffects: ["read_only"],
+          ...(evaluate.observe === undefined ? {} : { observe: evaluate.observe }),
           executor,
         });
         if (
