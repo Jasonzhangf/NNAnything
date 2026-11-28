@@ -17,6 +17,7 @@ import {
   L2_COMMENT_BOTTOM_ENCODER_VERSION,
   L2_COMMENT_CONTROL_ENCODER_VERSION,
   L2_COMMENT_ROLE_ENCODER_VERSION,
+  L2_DETAIL_CONTENT_BLOCK_ENCODER_VERSION,
   createUnifiedModelPackage,
   loadUnifiedModelPackageFromFile,
   saveUnifiedModelPackageAtomic,
@@ -37,6 +38,7 @@ export {
   L2_COMMENT_BOTTOM_ENCODER_VERSION,
   L2_COMMENT_CONTROL_ENCODER_VERSION,
   L2_COMMENT_ROLE_ENCODER_VERSION,
+  L2_DETAIL_CONTENT_BLOCK_ENCODER_VERSION,
 };
 
 function boolVal(v: boolean | null): number {
@@ -844,5 +846,84 @@ export async function runL2DetailCommentsToJson(
       atCommentBottom,
     },
     obstacle: obstacleReason ? { detected: true, reason: obstacleReason } : { detected: false },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 6) Detail Main Content Block Classifier (`browser / R`)
+// ---------------------------------------------------------------------------
+
+export const L2_DETAIL_CONTENT_BLOCK_ROLES = Object.freeze([
+  "post_title",
+  "post_author",
+  "post_body",
+  "non_post_chrome",
+] as const);
+
+export type L2DetailContentBlockRole = (typeof L2_DETAIL_CONTENT_BLOCK_ROLES)[number];
+
+export interface L2DetailContentBlockInput {
+  readonly foregroundVisible: boolean | null;
+  readonly inMainContentRegion: boolean | null;
+  readonly inNavOrHeaderOrChrome: boolean | null;
+  readonly inCommentOrRecommend: boolean | null;
+  readonly isHeadingOrTitleTag: boolean | null;
+  readonly isAuthorLinkOrNameNode: boolean | null;
+  readonly isParagraphOrArticleText: boolean | null;
+  readonly beforeCommentRegion: boolean | null;
+  readonly textLenBand: 0 | 1 | 2 | null;
+  readonly hasChromeControlWords: boolean | null;
+}
+
+export function encodeL2DetailContentBlockVector(
+  input: L2DetailContentBlockInput,
+  option: L2DetailContentBlockRole,
+): readonly number[] {
+  const x = new Array<number>(64).fill(0);
+  x[L2_DETAIL_CONTENT_BLOCK_ROLES.indexOf(option)] = 1;
+
+  x[4] = boolVal(input.foregroundVisible);
+  x[5] = boolVal(input.inMainContentRegion);
+  x[6] = boolVal(input.inNavOrHeaderOrChrome);
+  x[7] = boolVal(input.inCommentOrRecommend);
+  x[8] = boolVal(input.isHeadingOrTitleTag);
+  x[9] = boolVal(input.isAuthorLinkOrNameNode);
+  x[10] = boolVal(input.isParagraphOrArticleText);
+  x[11] = boolVal(input.beforeCommentRegion);
+  x[12] = input.textLenBand === 0 ? 1 : 0;
+  x[13] = input.textLenBand === 1 ? 1 : 0;
+  x[14] = input.textLenBand === 2 ? 1 : 0;
+  x[15] = boolVal(input.hasChromeControlWords);
+
+  x[18] = isUnmeasured(input.foregroundVisible);
+  x[19] = isUnmeasured(input.inMainContentRegion);
+  x[20] = isUnmeasured(input.inNavOrHeaderOrChrome);
+  x[21] = isUnmeasured(input.inCommentOrRecommend);
+  x[22] = isUnmeasured(input.isHeadingOrTitleTag);
+  x[23] = isUnmeasured(input.isAuthorLinkOrNameNode);
+  x[24] = isUnmeasured(input.isParagraphOrArticleText);
+  x[25] = isUnmeasured(input.beforeCommentRegion);
+  x[26] = isUnmeasured(input.textLenBand);
+  x[27] = isUnmeasured(input.hasChromeControlWords);
+
+  x[56] = 1;
+  x[57] = 1;
+  return x;
+}
+
+export function buildL2DetailContentBlockGroup(
+  groupRef: string,
+  input: L2DetailContentBlockInput,
+  expectedRole: L2DetailContentBlockRole,
+): EncodedGroup {
+  return {
+    groupRef,
+    candidates: L2_DETAIL_CONTENT_BLOCK_ROLES.map((opt) => ({
+      candidateRef: `${groupRef}::${opt}`,
+      input: encodeL2DetailContentBlockVector(input, opt),
+      optionSemantics: `judge=${opt}`,
+      candidateKind: "relation",
+    })),
+    allowedCandidateRefs: [`${groupRef}::${expectedRole}`],
   };
 }

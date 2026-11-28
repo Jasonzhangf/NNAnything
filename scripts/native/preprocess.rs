@@ -437,6 +437,49 @@ fn encode_comment_action(c: &JsonVal, opt_idx: usize) -> [f64; 64] {
     x
 }
 
+fn encode_detail_content_block(c: &JsonVal, opt_idx: usize) -> [f64; 64] {
+    let mut x = [0.0f64; 64];
+    x[opt_idx] = 1.0;
+    let fv = c.field_bool("foregroundVisible");
+    let im = c.field_bool("inMainContentRegion");
+    let inh = c.field_bool("inNavOrHeaderOrChrome");
+    let icr = c.field_bool("inCommentOrRecommend");
+    let iht = c.field_bool("isHeadingOrTitleTag");
+    let ial = c.field_bool("isAuthorLinkOrNameNode");
+    let ipa = c.field_bool("isParagraphOrArticleText");
+    let bcr = c.field_bool("beforeCommentRegion");
+    let tl = c.field_i64("textLenBand");
+    let hcc = c.field_bool("hasChromeControlWords");
+
+    x[4] = bool_val(fv);
+    x[5] = bool_val(im);
+    x[6] = bool_val(inh);
+    x[7] = bool_val(icr);
+    x[8] = bool_val(iht);
+    x[9] = bool_val(ial);
+    x[10] = bool_val(ipa);
+    x[11] = bool_val(bcr);
+    x[12] = if tl == Some(0) { 1.0 } else { 0.0 };
+    x[13] = if tl == Some(1) { 1.0 } else { 0.0 };
+    x[14] = if tl == Some(2) { 1.0 } else { 0.0 };
+    x[15] = bool_val(hcc);
+
+    x[18] = is_unmeasured(&fv);
+    x[19] = is_unmeasured(&im);
+    x[20] = is_unmeasured(&inh);
+    x[21] = is_unmeasured(&icr);
+    x[22] = is_unmeasured(&iht);
+    x[23] = is_unmeasured(&ial);
+    x[24] = is_unmeasured(&ipa);
+    x[25] = is_unmeasured(&bcr);
+    x[26] = is_unmeasured(&tl);
+    x[27] = is_unmeasured(&hcc);
+
+    x[56] = 1.0;
+    x[57] = 1.0;
+    x
+}
+
 // ---------------------------------------------------------------------------
 // Adaptive Dispatch by Model Encoder Version
 // ---------------------------------------------------------------------------
@@ -583,6 +626,23 @@ pub fn adaptive_decide<F: Fn(&[f64; 64]) -> f64>(
             let vecs: Vec<[f64; 64]> = (0..opts.len()).map(|i| encode_comment_action(st, i)).collect();
             let ranked = softmax_top(&opts, &vecs, forward);
             Ok(format!("{{\"action\":{},\"probability\":{:.17}}}", escape_json_str(ranked[0].0), ranked[0].1))
+        }
+        "nnanything.browser.l2-detail-content-block.encoder.v1" => {
+            let blocks = body.field("blocks").and_then(|v| v.as_arr()).ok_or("missing_blocks")?;
+            let opts = ["post_title", "post_author", "post_body", "non_post_chrome"];
+            let mut items = Vec::new();
+            for b in blocks {
+                let vecs: Vec<[f64; 64]> = (0..opts.len()).map(|i| encode_detail_content_block(b, i)).collect();
+                let ranked = softmax_top(&opts, &vecs, forward);
+                let bref = b.field_str("blockRef").unwrap_or("");
+                items.push(format!(
+                    "{{\"blockRef\":{},\"role\":{},\"probability\":{:.17}}}",
+                    escape_json_str(bref),
+                    escape_json_str(ranked[0].0),
+                    ranked[0].1
+                ));
+            }
+            Ok(format!("{{\"blocks\":[{}]}}", items.join(",")))
         }
         _ => Err("unsupported_encoder_version"),
     }

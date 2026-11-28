@@ -301,6 +301,35 @@ const driver = {
 
       const commentScope = document.querySelector("[class*='comment'], [class*='Comment'], #comment, .Comments-container, .wbpro-list");
       const commentScopeTop = commentScope ? commentScope.getBoundingClientRect().top + scrollY : vh * 0.4;
+      const contentBlockCandidates = [];
+      const blockEls = Array.from(document.querySelectorAll("h1, h2, [class*='detail_wbtext'], .wbpro-feed-content, .RichContent-inner, [class*='note-content'], #detail-desc, .name, [class*='author'] a, [class*='username'], article p"));
+      for (let i = 0; i < blockEls.length && contentBlockCandidates.length < 30; i += 1) {
+        const el = blockEls[i];
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const txt = (el.innerText || "").replace(/\s+/g, " ").trim();
+        if (!txt || txt.length > 1500) continue;
+        const inNav = !!el.closest("nav, header, footer, aside, [class*='nav'], [class*='header'], [class*='Bar'], [class*='bar']");
+        const inComm = !!el.closest("[class*='comment'], [class*='Comment'], #comment, .wbpro-list, [class*='recommend'], [class*='Recommend']");
+        const isHeading = /^H[1-3]$/.test(el.tagName) || /title/i.test(el.className || "");
+        const isAuthorNode = !!el.closest("[class*='author'], .name, [class*='username']");
+        const isBodyNode = /detail_wbtext|wbpro-feed-content|RichContent-inner|note-content|detail-desc/i.test(el.className || el.id || "") || el.tagName === "P";
+        const hasChrome = /^(返回|关注|公开|搜索结果|内容声明|转发|评论|赞)/.test(txt) || /访问量/.test(txt.slice(0, 30));
+        contentBlockCandidates.push({
+          blockRef: "cb-" + i,
+          text: txt,
+          foregroundVisible: true,
+          inMainContentRegion: !inNav && !inComm,
+          inNavOrHeaderOrChrome: inNav || hasChrome,
+          inCommentOrRecommend: inComm,
+          isHeadingOrTitleTag: isHeading,
+          isAuthorLinkOrNameNode: isAuthorNode && !inComm,
+          isParagraphOrArticleText: isBodyNode && !inComm,
+          beforeCommentRegion: (r.top + scrollY) < commentScopeTop,
+          textLenBand: txt.length < 15 ? 0 : txt.length < 60 ? 1 : 2,
+          hasChromeControlWords: hasChrome,
+        });
+      }
       const rawItems = Array.from(document.querySelectorAll("[class*='comment-item'], [class*='CommentItem'], [class*='comment_item'], [class*='list-item'], [class*='reply-item'], .CommentItemV2, .wbpro-list .item1, [class*='Comments'] [role='listitem'], [class*='Comment'] [data-id], [class*='comment'] [data-id]"));
       const commentCandidates = [];
       let prevLeft = null;
@@ -377,6 +406,7 @@ const driver = {
         hasEndOfCommentsCue: /(没有更多评论|已显示全部|暂无评论|没有更多了|end of comments|no more comments)/i.test(bodyText),
         hasLoadingSpinner: !!document.querySelector("[class*='loading'], [class*='spinner']"),
         mainContent: { title, author: postAuthor, bodyText: mainBodyText, images: Array.from(new Set(images)).slice(0, 12), videos: Array.from(new Set(videos)).slice(0, 6) },
+        contentBlockCandidates,
         commentCandidates,
         commentControls,
       };

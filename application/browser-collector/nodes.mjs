@@ -246,7 +246,7 @@ export async function runSearchStageNode(input, driver, bundle, runPaths) {
 }
 
 function derivePostSlug(mainContent, link, rank) {
-  const genericTitles = new Set(["微博", "weibo", "知乎", "zhihu", "小红书", "xiaohongshu", "首页", "搜索"]);
+  const genericTitles = new Set(["微博", "weibo", "知乎", "zhihu", "小红书", "xiaohongshu", "首页", "搜索", "微博正文"]);
   const rawTitle = (mainContent?.title || "").replace(/\s+/g, " ").trim();
   const author = (mainContent?.author || "").replace(/\s+/g, " ").trim();
   const titleUsable = rawTitle.length > 0
@@ -254,15 +254,14 @@ function derivePostSlug(mainContent, link, rank) {
     && rawTitle !== author
     && !/^https?:\/\//i.test(rawTitle);
 
-  if (titleUsable) {
-    return sanitizeSegment(rawTitle.slice(0, 24), `post_${rank}`);
-  }
-  const bodyPrefix = (mainContent?.bodyText || "").replace(/\s+/g, " ").trim().slice(0, 20);
-  if (bodyPrefix.length > 0) {
-    return sanitizeSegment(bodyPrefix, `post_${rank}`);
-  }
-  const linkPrefix = (link?.text || "").replace(/\s+/g, " ").trim().slice(0, 20);
-  return sanitizeSegment(linkPrefix, `post_${rank}`);
+  const coreText = titleUsable
+    ? rawTitle.slice(0, 24)
+    : ((mainContent?.bodyText || "").replace(/\s+/g, " ").trim().slice(0, 20)
+      || (link?.text || "").replace(/\s+/g, " ").trim().slice(0, 20));
+  const combined = author && coreText
+    ? `${author}_${coreText}`
+    : (coreText || author || `post_${rank}`);
+  return sanitizeSegment(combined, `post_${rank}`);
 }
 
 /**
@@ -298,7 +297,33 @@ export async function runDetailStageNode(stage1Output, options, driver, bundle, 
         stepsVisited += 1;
         const snap = await driver.observeDetailPage();
         finalUrl = snap.url;
-        if (snap.mainContent.bodyText.length >= mainContent.bodyText.length) {
+        if (snap.contentBlockCandidates && snap.contentBlockCandidates.length > 0 && typeof bundle.classifyDetailContentBlocks === "function") {
+          const classified = await bundle.classifyDetailContentBlocks(snap.contentBlockCandidates);
+          const byRef = new Map(snap.contentBlockCandidates.map((b) => [b.blockRef, b]));
+          const titles = [];
+          const authors = [];
+          const bodies = [];
+          for (const cls of classified) {
+            const raw = byRef.get(cls.blockRef);
+            if (!raw || !raw.text) continue;
+            if (cls.role === "post_title") titles.push({ text: raw.text, prob: cls.probability });
+            else if (cls.role === "post_author") authors.push({ text: raw.text, prob: cls.probability });
+            else if (cls.role === "post_body") bodies.push({ text: raw.text, prob: cls.probability });
+          }
+          titles.sort((a, b) => b.prob - a.prob);
+          authors.sort((a, b) => b.prob - a.prob);
+          bodies.sort((a, b) => b.text.length - a.text.length);
+          const resolvedMain = {
+            title: titles[0]?.text || snap.mainContent.title,
+            author: authors[0]?.text || snap.mainContent.author,
+            bodyText: bodies[0]?.text || snap.mainContent.bodyText,
+            images: snap.mainContent.images,
+            videos: snap.mainContent.videos,
+          };
+          if (resolvedMain.bodyText.length >= mainContent.bodyText.length) {
+            mainContent = resolvedMain;
+          }
+        } else if (snap.mainContent.bodyText.length >= mainContent.bodyText.length) {
           mainContent = snap.mainContent;
         }
         if (snap.obstacleDetected) {

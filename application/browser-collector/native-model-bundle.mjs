@@ -102,6 +102,12 @@ export async function openNativeCollectorModelBundle(modelDirOrUrl, options = {}
       return server.decide("l2-comment-action", { state });
     },
 
+    async classifyDetailContentBlocks(blocks) {
+      if (!blocks || blocks.length === 0) return [];
+      const res = await server.decide("l2-detail-content-block", { blocks });
+      return res.blocks;
+    },
+
     close() {
       if (!isHttp && typeof server.close === "function") {
         server.close();
