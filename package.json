@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "bin": {
-    "nn-code": "./application/cli-runner/nn-code.mjs"
+    "nn-code": "./dist/bin/nn-code"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

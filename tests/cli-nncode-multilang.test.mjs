@@ -157,6 +157,32 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
       assert.equal(row.trainingEligible, false);
       assert.equal(row.goldLabel, null);
     }
+
+    // 5. Compiled Rust CLI bin (dist/bin/nn-code) defaults to debug=true and ~/.nn-node logging/sample collection
+    const rustBin = join(process.cwd(), process.platform === "win32" ? "dist/bin/nn-code.exe" : "dist/bin/nn-code");
+    const fakeHome = join(root, "fake-home");
+    await mkdir(fakeHome, { recursive: true });
+    const binEnv = { ...process.env, HOME: fakeHome };
+    delete binEnv.NN_CODE_HOME;
+    delete binEnv.NN_CODE_LOG_DIR;
+    delete binEnv.NN_CODE_SAMPLE_DIR;
+    delete binEnv.NN_CODE_DEBUG;
+    const { stdout: binStdoutRaw } = await execFileAsync(
+      rustBin,
+      ["symbols", "--repo", repo, "--language", "python", "--scope", "src", "--compact"],
+      { env: binEnv },
+    );
+    const binOut = JSON.parse(binStdoutRaw.trim());
+    assert.equal(binOut.status, "ok");
+    assert.equal(binOut.debug, true);
+    const nnNodeDir = join(fakeHome, ".nn-node");
+    assert.ok(binOut.replayLogDir.startsWith(join(nnNodeDir, "logs")));
+    assert.equal(binOut.samplePoolPath, join(nnNodeDir, "samples", "candidates.jsonl"));
+    for (const f of ["request.json", "facts.json", "candidates.jsonl", "response.json", "debug.json"]) {
+      await access(join(binOut.replayLogDir, f));
+    }
+    await access(join(nnNodeDir, "debug.jsonl"));
+    await access(join(nnNodeDir, "samples", "candidates.jsonl"));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

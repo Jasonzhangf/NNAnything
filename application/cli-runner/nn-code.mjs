@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, realpath, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { appendFile, lstat, mkdir, readdir, realpath, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { runCppSymbolTable } from "../../dist/adapters/cli/cpp-symbol-table-adapter.js";
@@ -34,8 +34,10 @@ const HELP_TEXT = [
   "  --model-server <url>    Running nn-infer --http server URL",
   "  --models-dir <dir>      Directory of .nnbin models to start ephemeral nn-infer --http",
   "  --model <name>          Model name in nn-infer (default: tsjs-symbols)",
-  "  --log-dir <dir>         Directory for per-request replay & retraining logs (env: NN_CODE_LOG_DIR)",
-  "  --no-log                Disable per-request logging",
+  "  --log-dir <dir>         Directory for per-request replay & retraining logs (default: ~/.nn-node/logs)",
+  "  --no-log                Disable per-request logging & sample collection",
+  "  --debug                 Enable debug diagnostics and sample collection (default: on)",
+  "  --no-debug              Disable debug diagnostics and sample pool append",
   "  --compact               Emit single-line JSON",
   "  --help, -h              Show help",
 ].join("\n");
@@ -48,6 +50,7 @@ function parseArgs(argv) {
   if (subcommand !== "symbols") {
     return { kind: "error", reasonCode: "UNSUPPORTED_SUBCOMMAND", message: `unsupported subcommand: ${subcommand}` };
   }
+  const nnNodeHome = process.env.NN_CODE_HOME || join(homedir(), ".nn-node");
   const opts = {
     repo: null,
     language: null,
@@ -57,8 +60,9 @@ function parseArgs(argv) {
     modelServer: null,
     modelsDir: null,
     model: "tsjs-symbols",
-    logDir: process.env.NN_CODE_LOG_DIR || join(tmpdir(), "nn-code-logs"),
+    logDir: process.env.NN_CODE_LOG_DIR || join(nnNodeHome, "logs"),
     noLog: false,
+    debug: process.env.NN_CODE_DEBUG !== "0",
     compact: false,
     passthrough: argv.slice(1),
   };
@@ -67,6 +71,14 @@ function parseArgs(argv) {
     if (arg === "--help" || arg === "-h") return { kind: "help" };
     if (arg === "--no-log") {
       opts.noLog = true;
+      continue;
+    }
+    if (arg === "--debug") {
+      opts.debug = true;
+      continue;
+    }
+    if (arg === "--no-debug") {
+      opts.debug = false;
       continue;
     }
     if (arg === "--compact") {
@@ -348,10 +360,14 @@ export async function runNnCodeCli(argv) {
       );
     }
 
+    const logRootDir = opts.noLog ? null : dirname(resolve(opts.logDir));
+    const sampleDir = opts.noLog ? null : (process.env.NN_CODE_SAMPLE_DIR || join(logRootDir, "samples"));
+    const samplePoolPath = sampleDir ? join(sampleDir, "candidates.jsonl") : null;
     const response = {
       schema: "nnanything.nn-code.result.v1",
       runId,
       status: "ok",
+      debug: opts.debug,
       language: tableResult.language,
       repo: repoAbs,
       scope: opts.scope,
@@ -364,6 +380,7 @@ export async function runNnCodeCli(argv) {
       unifiedFacts,
       modelDecision,
       replayLogDir: logBundleDir,
+      samplePoolPath: opts.debug ? samplePoolPath : null,
       durationMs: Date.now() - startedMs,
     };
 
@@ -387,6 +404,33 @@ export async function runNnCodeCli(argv) {
       );
       await writeFile(join(logBundleDir, "candidates.jsonl"), `${candLines.join("\n")}\n`);
       await writeFile(join(logBundleDir, "response.json"), `${JSON.stringify(response, null, 2)}\n`);
+
+      if (opts.debug && sampleDir && logRootDir) {
+        const debugRecord = {
+          schema: "nnanything.nn-code.debug.v1",
+          runId,
+          timestamp: new Date().toISOString(),
+          pid: process.pid,
+          nodeVersion: process.version,
+          platform: process.platform,
+          language: tableResult.language,
+          repo: repoAbs,
+          scope: opts.scope,
+          symbolCount: tableResult.symbols.length,
+          importCount: (tableResult.imports ?? []).length,
+          candidateCount: encodedCandidates.length,
+          hasModelDecision: modelDecision !== null,
+          replayLogDir: logBundleDir,
+          samplePoolPath,
+          durationMs: response.durationMs,
+        };
+        await writeFile(join(logBundleDir, "debug.json"), `${JSON.stringify(debugRecord, null, 2)}\n`);
+        await mkdir(sampleDir, { recursive: true });
+        if (candLines.length > 0) {
+          await appendFile(samplePoolPath, `${candLines.join("\n")}\n`);
+        }
+        await appendFile(join(logRootDir, "debug.jsonl"), `${JSON.stringify(debugRecord)}\n`);
+      }
     }
 
     process.stdout.write(`${JSON.stringify(response, null, opts.compact ? 0 : 2)}\n`);
