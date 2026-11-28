@@ -15,58 +15,90 @@ export function inspectBinaryModel(modelBinPath, binPath = DEFAULT_BIN_PATH) {
 }
 
 /**
- * Persistent application-side client wrapping one independent `nn-infer --serve <model.nnbin>` process.
- * Keeps application orchestration strictly separated from binary model weights and native inference.
+ * Connect to a running `nn-infer --http` REST API server via HTTP fetch.
  */
-export function openNativeInferSession(modelBinPath, binPath = DEFAULT_BIN_PATH) {
-  const child = spawn(binPath, ["--serve", resolve(modelBinPath)], {
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  const rl = createInterface({ input: child.stdout });
-  const pending = [];
-  let stderr = "";
+export function connectNativeInferHttpClient(baseUrl) {
+  const base = baseUrl.replace(/\/+$/, "");
 
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk.toString("utf8");
-  });
-
-  rl.on("line", (line) => {
-    const waiter = pending.shift();
-    if (!waiter) return;
-    try {
-      const parsed = JSON.parse(line);
-      if (parsed.error) waiter.reject(new Error(parsed.error));
-      else waiter.resolve(parsed);
-    } catch (err) {
-      waiter.reject(err);
-    }
-  });
-
-  child.on("exit", (code) => {
-    while (pending.length > 0) {
-      pending.shift().reject(new Error(`nn-infer exited with code ${code}: ${stderr}`));
-    }
-  });
-
-  function send(payload) {
-    return new Promise((resolvePromise, rejectPromise) => {
-      pending.push({ resolve: resolvePromise, reject: rejectPromise });
-      child.stdin.write(`${JSON.stringify(payload)}\n`);
+  async function requestJson(method, path, body) {
+    const resp = await fetch(`${base}${path}`, {
+      method,
+      headers: body !== undefined ? { "content-type": "application/json" } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
     });
+    const text = await resp.text();
+    const parsed = JSON.parse(text);
+    if (!resp.ok) {
+      throw new Error(parsed.error || `HTTP ${resp.status} on ${path}`);
+    }
+    return parsed;
   }
 
   return {
-    async scoreOne(vector64) {
-      const res = await send({ input: vector64 });
+    baseUrl: base,
+    health() {
+      return requestJson("GET", "/health");
+    },
+    listModels() {
+      return requestJson("GET", "/v1/models");
+    },
+    async scoreOne(modelName, vector64) {
+      const res = await requestJson("POST", `/v1/models/${encodeURIComponent(modelName)}/infer`, {
+        input: vector64,
+      });
       return res.score;
     },
-    async scoreBatch(vectors64) {
-      const res = await send({ inputs: vectors64 });
+    async scoreBatch(modelName, vectors64) {
+      const res = await requestJson("POST", `/v1/models/${encodeURIComponent(modelName)}/infer`, {
+        inputs: vectors64,
+      });
       return res.scores;
     },
+  };
+}
+
+/**
+ * Start a standalone Rust `nn-infer --http <host>:<port> <modelsDirOrFile>` REST API server.
+ */
+export async function startNativeInferHttpServer(modelsDirOrFile, options = {}) {
+  const host = options.host ?? "127.0.0.1";
+  const port = options.port ?? 0;
+  const binPath = options.binPath ?? DEFAULT_BIN_PATH;
+  const target = resolve(modelsDirOrFile);
+
+  const child = spawn(binPath, ["--http", `${host}:${port}`, target], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const rl = createInterface({ input: child.stdout });
+  let stderr = "";
+  child.stderr.on("data", (c) => {
+    stderr += c.toString("utf8");
+  });
+
+  const baseUrl = await new Promise((resolveUrl, rejectUrl) => {
+    const onLine = (line) => {
+      if (line.startsWith("LISTENING ")) {
+        cleanup();
+        resolveUrl(line.slice("LISTENING ".length).trim());
+      }
+    };
+    const onExit = (code) => {
+      cleanup();
+      rejectUrl(new Error(`nn-infer --http exited early (${code}): ${stderr}`));
+    };
+    const cleanup = () => {
+      rl.off("line", onLine);
+      child.off("exit", onExit);
+    };
+    rl.on("line", onLine);
+    child.on("exit", onExit);
+  });
+
+  const client = connectNativeInferHttpClient(baseUrl);
+  return {
+    ...client,
     close() {
       rl.close();
-      child.stdin.end();
       child.kill();
     },
   };

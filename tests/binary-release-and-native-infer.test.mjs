@@ -13,7 +13,7 @@ import {
 import { forwardUnified } from "../dist/training/unified-forward.js";
 import {
   inspectBinaryModel,
-  openNativeInferSession,
+  startNativeInferHttpServer,
 } from "../application/native-infer-client.mjs";
 
 test("binary release model (.nnbin) + standalone native engine (nn-infer) match TS forwardUnified", async () => {
@@ -65,15 +65,21 @@ test("binary release model (.nnbin) + standalone native engine (nn-infer) match 
     const ts1 = forwardUnified(vec1, trained.package.tensors).score;
     const ts2 = forwardUnified(vec2, trained.package.tensors).score;
 
-    const session = openNativeInferSession(binPath);
+    const server = await startNativeInferHttpServer(dir);
     try {
-      const n1 = await session.scoreOne(vec1);
-      const batch = await session.scoreBatch([vec1, vec2]);
+      const health = await server.health();
+      assert.equal(health.status, "ok");
+      assert.ok(health.models.includes("count-sat"));
+      const modelsList = await server.listModels();
+      assert.equal(modelsList.models[0].name, "count-sat");
+
+      const n1 = await server.scoreOne("count-sat", vec1);
+      const batch = await server.scoreBatch("count-sat", [vec1, vec2]);
       assert.ok(Math.abs(n1 - ts1) < 1e-12, `native=${n1} vs ts=${ts1}`);
       assert.ok(Math.abs(batch[0] - ts1) < 1e-12);
       assert.ok(Math.abs(batch[1] - ts2) < 1e-12);
     } finally {
-      session.close();
+      server.close();
     }
   } finally {
     await rm(dir, { recursive: true, force: true });

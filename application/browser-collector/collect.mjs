@@ -75,7 +75,7 @@ if (typeof taskSpace !== "function") {
   process.exit(2);
 }
 
-const bundle = openNativeCollectorModelBundle(config.modelBinDir);
+const bundle = await openNativeCollectorModelBundle(config.inferUrl || config.modelBinDir);
 const task = await taskSpace(`app-collector-${Date.now()}`, { profileId: config.profileId ?? "Default" });
 const page = task.page("p1");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

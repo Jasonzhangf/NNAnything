@@ -10,7 +10,7 @@ const RELEASE_BIN_DIR = "/Volumes/extension/playground/nnanything-runs/browser-t
 
 test("application collector pipeline runs Stage 1 & Stage 2 via Rust nn-infer and writes structured dirs/JSON", async () => {
   const outRoot = await mkdtemp(join(tmpdir(), "app-collector-test-"));
-  const bundle = openNativeCollectorModelBundle(RELEASE_BIN_DIR);
+  const bundle = await openNativeCollectorModelBundle(RELEASE_BIN_DIR);
   try {
     let currentUrl = "https://s.weibo.com/";
     let detailObs = 0;
