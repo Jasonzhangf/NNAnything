@@ -245,6 +245,26 @@ export async function runSearchStageNode(input, driver, bundle, runPaths) {
   );
 }
 
+function derivePostSlug(mainContent, link, rank) {
+  const genericTitles = new Set(["微博", "weibo", "知乎", "zhihu", "小红书", "xiaohongshu", "首页", "搜索"]);
+  const rawTitle = (mainContent?.title || "").replace(/\s+/g, " ").trim();
+  const author = (mainContent?.author || "").replace(/\s+/g, " ").trim();
+  const titleUsable = rawTitle.length > 0
+    && !genericTitles.has(rawTitle.toLowerCase())
+    && rawTitle !== author
+    && !/^https?:\/\//i.test(rawTitle);
+
+  if (titleUsable) {
+    return sanitizeSegment(rawTitle.slice(0, 24), `post_${rank}`);
+  }
+  const bodyPrefix = (mainContent?.bodyText || "").replace(/\s+/g, " ").trim().slice(0, 20);
+  if (bodyPrefix.length > 0) {
+    return sanitizeSegment(bodyPrefix, `post_${rank}`);
+  }
+  const linkPrefix = (link?.text || "").replace(/\s+/g, " ").trim().slice(0, 20);
+  return sanitizeSegment(linkPrefix, `post_${rank}`);
+}
+
 /**
  * Node 2: Detail Content, Structured Comments & Media Download Stage -> writes per-post `content.json` & `stage2-summary.json`.
  */
@@ -258,19 +278,10 @@ export async function runDetailStageNode(stage1Output, options, driver, bundle, 
 
   const postDeliveries = [];
   for (const link of stage1Output.links) {
-    const slug = sanitizeSegment(link.text || `post_${link.rank}`, `post_${link.rank}`);
-    const postDir = join(runPaths.postsDir, `${String(link.rank).padStart(3, "0")}_${slug}`);
-    const imagesDir = join(postDir, "images");
-    const videosDir = join(postDir, "videos");
-    const contentJsonPath = join(postDir, "content.json");
-    await mkdir(postDir, { recursive: true });
-    if (fetchImages) await mkdir(imagesDir, { recursive: true });
-    if (fetchVideos) await mkdir(videosDir, { recursive: true });
-
     const nav = await driver.goto(link.href);
     let finalStatus = "reached_end";
     let finalUrl = nav.url || link.href;
-    let mainContent = { title: link.text || "", author: "", bodyText: "", images: [], videos: [] };
+    let mainContent = { title: "", author: "", bodyText: "", images: [], videos: [] };
     const collected = new Map();
     const clickedControls = new Set();
     let stepsVisited = 0;
@@ -388,6 +399,15 @@ export async function runDetailStageNode(stage1Output, options, driver, bundle, 
         break;
       }
     }
+
+    const slug = derivePostSlug(mainContent, link, link.rank);
+    const postDir = join(runPaths.postsDir, `${String(link.rank).padStart(3, "0")}_${slug}`);
+    const imagesDir = join(postDir, "images");
+    const videosDir = join(postDir, "videos");
+    const contentJsonPath = join(postDir, "content.json");
+    await mkdir(postDir, { recursive: true });
+    if (fetchImages) await mkdir(imagesDir, { recursive: true });
+    if (fetchVideos) await mkdir(videosDir, { recursive: true });
 
     const requestHeaders = driver.getMediaHeaders ? await driver.getMediaHeaders(finalUrl) : { Referer: finalUrl };
     const downloadedImages = fetchImages

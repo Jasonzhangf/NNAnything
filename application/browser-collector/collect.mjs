@@ -129,10 +129,24 @@ const driver = {
         if (r.width <= 0 || r.height <= 0) continue;
         const text = (a.innerText || a.textContent || "").trim();
         const href = a.href || "";
-        if (!href || href.startsWith("javascript:")) continue;
-        const inLandmarkChrome = !!a.closest("nav, header, footer, aside, [role='navigation'], [role='complementary'], [role='contentinfo'], [role='tab'], [role='tablist'], [class*='header'], [class*='nav'], [class*='footer'], [class*='Footer'], [class*='side'], [class*='Side'], [class*='page'], [class*='Tabs']");
+        if (!/^https?:\/\//i.test(href)) continue;
+        const inLandmarkChrome = !!a.closest("nav, header, footer, aside, [role='navigation'], [role='complementary'], [role='contentinfo'], [role='tab'], [role='tablist'], [class*='header'], [class*='nav'], [class*='footer'], [class*='Footer'], [class*='side'], [class*='Side'], [class*='page'], [class*='Tabs'], [class*='avatar'], [class*='author'], .name, .info");
         const cardWrap = a.closest("section, article, .card-wrap, [class*='card'], [class*='Card'], [class*='note'], [class*='item'], [class*='Item'], .ContentItem");
         const cardText = cardWrap ? (cardWrap.innerText || "").trim() : "";
+        let isNonPostLink = false;
+        try {
+          const u = new URL(href);
+          const p = u.pathname;
+          isNonPostLink = p === "/"
+            || u.hostname.startsWith("app.")
+            || (p === "/weibo" && u.searchParams.has("q"))
+            || /^\/u\/\d+\/?$/.test(p)
+            || /^\/\d{5,}\/?$/.test(p)
+            || /^\/people\/[^/]+\/?$/.test(p)
+            || /^#.*#$/.test(text);
+        } catch {
+          isNonPostLink = true;
+        }
         links.push({
           linkRef: "link-" + i,
           href,
@@ -140,14 +154,14 @@ const driver = {
           cardId: cardWrap ? (cardWrap.getAttribute("data-id") || cardWrap.getAttribute("mid") || ("card-" + i)) : null,
           foregroundVisible: true,
           intersectsViewport: r.bottom > 0 && r.top < vh,
-          inMainOrContentRegion: !inLandmarkChrome && r.left < vw * 0.85 && r.top >= 0,
-          inNavOrHeaderOrFooter: inLandmarkChrome || r.top < 72,
-          inRepeatedListItem: !!cardWrap && !inLandmarkChrome,
+          inMainOrContentRegion: !inLandmarkChrome && !isNonPostLink && r.left < vw * 0.85 && r.top >= 0,
+          inNavOrHeaderOrFooter: inLandmarkChrome || isNonPostLink || r.top < 72,
+          inRepeatedListItem: !!cardWrap && !inLandmarkChrome && !isNonPostLink,
           hasQueryTokenMatch: qLower.length > 0 && (text.toLowerCase().includes(qLower) || cardText.toLowerCase().includes(qLower)),
           textLenBand: text.length === 0 ? 0 : text.length < 15 ? 1 : 2,
           hasAdjacentSnippetText: cardText.length > 24,
           isPaginationOrControlLink: !!a.closest("[class*='page'], .Pagination"),
-          isExternalOrAdLike: /(\.pdf($|\?)|beian|icp|jubao|shjbzx|login|signin|register|share|report|comment|like|repost|fav|ad|promo)/i.test(href) || /(分享|收藏|赞|评论|转发|举报|登录|备案|许可证|资格证书)/.test(text),
+          isExternalOrAdLike: isNonPostLink || /(\.pdf($|\?)|beian|icp|jubao|shjbzx|login|signin|register|share|report|comment|like|repost|fav|ad|promo)/i.test(href) || /(分享|收藏|赞|评论|转发|举报|登录|备案|许可证|资格证书)/.test(text),
           depthBand: cardWrap ? "middle" : "shallow",
           multiAnchorPageChanged: true,
           noNewObstacleOverlay: !obstacleDetected,
@@ -273,9 +287,14 @@ const driver = {
       const postAuthor = (document.querySelector(".AuthorInfo-name, .name, [class*='author'] a, [class*='username']")?.innerText || "").trim();
       const mainBodyEl = document.querySelector("article, .RichContent-inner, .wbpro-feed-content, [class*='note-content'], #detail-desc, main");
       const mainBodyText = (mainBodyEl?.innerText || bodyText).trim().slice(0, 1500);
-      const images = Array.from(document.querySelectorAll("article img, .RichContent-inner img, [class*='swiper'] img, [class*='feed'] img, main img"))
+      const images = Array.from(document.querySelectorAll(".wbpro-feed-content img, .RichContent-inner img, [class*='note-slider'] img, [class*='woo-picture'] img, article img"))
+        .filter((img) => {
+          if (img.closest("nav, header, footer, aside, [class*='recommend'], [class*='Recommend'], [class*='comment'], [class*='Comment'], [class*='avatar']")) return false;
+          const r = img.getBoundingClientRect();
+          return (img.naturalWidth >= 120 || r.width >= 80) && (img.naturalHeight >= 120 || r.height >= 80);
+        })
         .map((img) => img.currentSrc || img.src || "")
-        .filter((src) => src.startsWith("http") && !/(avatar|icon|logo|emoji)/i.test(src));
+        .filter((src) => src.startsWith("http") && !/(avatar|icon|logo|emoji|face|qrcode|banner)/i.test(src));
       const videos = Array.from(document.querySelectorAll("video, video source"))
         .map((v) => v.currentSrc || v.src || "")
         .filter((src) => src.startsWith("http"));
