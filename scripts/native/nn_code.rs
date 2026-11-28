@@ -20,7 +20,8 @@ fn resolve_runner_path() -> Result<PathBuf, String> {
         return Err(format!("NN_CODE_RUNNER not found: {}", path.display()));
     }
 
-    let exe = env::current_exe().map_err(|e| format!("failed to resolve current_exe: {e}"))?;
+    let raw_exe = env::current_exe().map_err(|e| format!("failed to resolve current_exe: {e}"))?;
+    let exe = fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
     let exe_dir = exe.parent().ok_or_else(|| "executable has no parent directory".to_string())?;
     let candidates = [
         exe_dir.join("../../application/cli-runner/nn-code.mjs"),

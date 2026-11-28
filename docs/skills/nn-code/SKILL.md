@@ -1,17 +1,78 @@
 ---
 name: nn-code
-description: 旧确定性 nn-code 产品已停用；不得用于项目查询或推荐调用。当前研究训练授权见 autonomous-capability-roadmap。
+description: 使用全局安装的 nn-code CLI（Rust 二进制包装 + 共享 nn-infer 推理服务）进行多语言（TS/JS、Python、C++、Rust、Kotlin、Java、Swift）只读符号表与引用查询，并自动在 ~/.nn-node 记录完整复盘日志与 64 维再训练样本。
 ---
 
-# nn-code 旧产品已停用
+# nn-code CLI 使用指南
 
-旧 `nn-code` 产品保持停用，不作为神经网络能力交付，不用于日常项目查询，也不恢复产品推广。用户已恢复的是整体重设计与研究训练授权，不是恢复旧产品。
+`nn-code` 是多语言只读符号表与引用查询 CLI（编译为原生 Rust 二进制 `nn-code`，与共享 `nn-infer` HTTP 推理服务解耦）。默认开启 debug 模式，所有请求均在 `~/.nn-node` 下自动落盘复盘日志与 64 维候选样本。
 
-- 当前研究训练路线定位在 `docs/autonomous-capability-roadmap.md` 的“2026-11-05 用户已恢复整体重设计、训练与并行推进”一节：Alice route r1 已接受，保留 64 维输入、两层隐藏层、统一格式和固定推理引擎；首个实验方向是 TS/JS import/reexport/alias 与终端声明判断。
-- 训练启动条件在该文件的 launch 条件中：等待 Alice 通过设计后的具体 launch 合同，不重复等待用户逐项批准。旧确定性 `nn-code` 实现仍仅作为 teacher、oracle、样本与对照。
-- 旧实现和结果不自动成为 gold，不因训练授权恢复而自动启用、推广或接入产品。
-- 日常源码查询使用 `rg` 和源码读取，不调用当前 `nn-code`。
-- 训练候选只能进入独立候选路径，并要求保存、新进程回载、独立留出评价与旧能力回归齐全后，才可进入 model-evolution 采用流程。
-- 本文件不改写 `AGENTS.md` 的“授权冲突待用户直接裁定”段落；该段落属项目 owner/用户边界，仍需项目 owner 核对。
+## 支持语言
 
-本文件仅阻止继续使用，不提供执行入口。源码、权重、原始日志及失败证据保留供只读审计。
+- Python: `python`, `py`（`python3 ast.parse`）
+- C++: `cpp`, `c++`, `cc`, `cxx`, `hpp`, `hh`, `h`（`clang++ -ast-dump=json`）
+- Rust: `rust`, `rs`
+- TypeScript / JavaScript: `typescript`, `ts`, `javascript`, `js`
+- JVM / Swift: `kotlin` (`kt`), `java`, `swift`
+
+## 常用命令
+
+```bash
+# 1. 查询指定目录下的符号表（默认开启 debug 并写入 ~/.nn-node）
+nn-code symbols \
+  --repo /path/to/repo \
+  --language python \
+  --scope src \
+  --compact
+
+# 2. 按符号名或文件过滤
+nn-code symbols \
+  --repo /path/to/repo \
+  --language cpp \
+  --scope include,src \
+  --symbol step \
+  --file src/engine.cpp \
+  --compact
+
+# 3. 接入共享 nn-infer --http 模型打分（或指定 --models-dir 自动拉起）
+nn-code symbols \
+  --repo /path/to/repo \
+  --language ts \
+  --scope src \
+  --models-dir /path/to/models \
+  --model tsjs-symbols \
+  --compact
+```
+
+## 关键参数
+
+- `--repo <path>`: 目标仓库根目录（必填）
+- `--language <lang>`: 目标语言或别名（必填）
+- `--scope <prefix>`: 仓库内相对目录或文件前缀，可重复或逗号分隔（必填）
+- `--symbol <name>`: 精确符号名过滤
+- `--file <path>`: 精确仓库相对路径过滤
+- `--model-server <url>`: 复用已运行的 `nn-infer --http` 服务地址
+- `--models-dir <dir>`: 指定 `.nnbin` 模型目录并拉起临时 `nn-infer --http`
+- `--model <name>`: 模型名（默认 `tsjs-symbols`）
+- `--log-dir <dir>`: 覆盖日志目录（默认 `~/.nn-node/logs`，环境变量 `NN_CODE_LOG_DIR`）
+- `--no-log`: 关闭单次请求落盘与样本采集
+- `--debug` / `--no-debug`: 开启或关闭 debug 诊断（默认开启，`NN_CODE_DEBUG=1`）
+- `--compact`: 输出单行紧凑 JSON
+
+## 日志与样本采集（默认 `~/.nn-node`）
+
+每次请求默认生成以下文件，供复盘与后续独立监督再训练使用（样本默认标记 `trainingEligible: false`、`goldLabel: null`，不直接自动采用）：
+
+- `~/.nn-node/logs/<runId>/request.json`: 原始请求参数与时间戳
+- `~/.nn-node/logs/<runId>/facts.json`: 原始解析符号表与去语言化 `UnifiedRelationFacts`
+- `~/.nn-node/logs/<runId>/candidates.jsonl`: 64 维候选向量 `x`、`missingMode`、模型打分与选择结果
+- `~/.nn-node/logs/<runId>/response.json`: 完整 CLI 输出
+- `~/.nn-node/logs/<runId>/debug.json`: 进程、耗时与候选统计信息
+- `~/.nn-node/samples/candidates.jsonl`: 跨请求汇总的 64 维候选样本池
+- `~/.nn-node/debug.jsonl`: 每次运行的摘要日志
+
+## 安装或更新全局二进制与 Skill
+
+```bash
+node application/cli-runner/install-global.mjs
+```
