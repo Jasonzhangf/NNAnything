@@ -70,6 +70,7 @@ export async function runXingchiRegister(accountSpec, driver, options = {}) {
     }
     inferredAction = decision.action;
     if (decision.action !== "fill_credentials_and_submit") {
+      const closedSpace = await driver.closeAndRelease();
       return {
         schema: "nnanything.app.xingchi-register.v1",
         email,
@@ -77,18 +78,19 @@ export async function runXingchiRegister(accountSpec, driver, options = {}) {
         status: "needs_human",
         reason: decision.action === "pause_needs_human" ? "active_challenge_or_captcha" : decision.action,
         inferredAction,
-        closedSpace: false,
+        closedSpace,
       };
     }
     controlRefs = decision.controlRefs;
   } else if (preSnap.hasActiveChallenge) {
+    const closedSpace = await driver.closeAndRelease();
     return {
       schema: "nnanything.app.xingchi-register.v1",
       email,
       profileId,
       status: "needs_human",
       reason: "active_challenge_or_captcha",
-      closedSpace: false,
+      closedSpace,
     };
   }
 

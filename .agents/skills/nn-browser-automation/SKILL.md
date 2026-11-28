@@ -59,7 +59,7 @@ description: 基于 NNAnything 标准化框架（application/sdk + Rust nn-infer
 3. **Profile 隔离、空间恢复与幂等收尾**
    - 社交/单主号场景使用用户已登录的 `Default` profile；多账号场景为每个账号绑定独立 `profileId` / `spaceId` 串行执行。
    - 复用已有空间前先查 `listTaskSpaces()`，按 `ownership` 分流：`agent` 用 `taskSpace`、`user`（已结束）用 `claimTaskSpace`、`agentDelegatedToUser` 仅在用户明确允许接管时用 `takeOverTaskSpace`。
-   - 新建或恢复空间后使用 `await task.newPage()`（或 `adopt` 未托管页）；关闭标签页时对 `adopt(tab.page)` 做 `try/catch` 跳过已托管页，并用幂等标志保证每个空间只调用一次 `task.finish({ keep: [] })`，避免 `closeAndRelease` 与 `finally` 重复结束空间。
+   - 新建或恢复空间后使用 `await task.newPage()`（或 `adopt` 未托管页）；无论任务成功（`claimed`/`registered`/`already_claimed`）还是遇到门禁/未登录停止（`needs_human`），都必须先关闭本任务打开的目标标签（对 `adopt(tab.page)` 做 `try/catch` 跳过已托管页），再用幂等标志保证每个空间只调用一次 `await task.finish({ keep: [] })` 关闭后台空间并核对 `closedSpace: true`，避免后台空间常驻浪费运行资源。
 4. **障碍与凭据安全边界**
    - 遇到登录墙、CAPTCHA 或人工验证（`D`），立即停下并记录 `blocked_obstacle` / `needs_human`，交还用户，绝不绕过验证。
    - 密码与 API Key 只能从环境变量、`0600` 私密文件或用户授权输入读取，严禁写入日志、账号本、CLI 参数或输出 JSON。

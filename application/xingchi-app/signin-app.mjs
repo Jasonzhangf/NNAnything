@@ -69,13 +69,14 @@ export async function runXingchiSigninBatch(accounts, driverFactory, options = {
         }
 
         if (decision.action === "pause_needs_human" || decision.action === "fill_credentials_and_submit") {
+          const closedSpace = await driver.closeAndRelease();
           results.push({
             email,
             profileId,
             status: "needs_human",
             evidence: snap.reason || (decision.action === "fill_credentials_and_submit" ? "login_or_auth_form_required" : "challenge_or_unknown_state"),
             inferredAction: decision.action,
-            closedSpace: false,
+            closedSpace,
           });
           continue;
         }
@@ -114,7 +115,7 @@ export async function runXingchiSigninBatch(accounts, driverFactory, options = {
           status: "needs_human",
           evidence: "checkin_control_not_found",
           inferredAction: decision.action,
-          closedSpace: false,
+          closedSpace: await driver.closeAndRelease(),
         });
         continue;
       }
@@ -125,7 +126,7 @@ export async function runXingchiSigninBatch(accounts, driverFactory, options = {
           profileId,
           status: "needs_human",
           evidence: snap.reason || "login_or_challenge_required",
-          closedSpace: false,
+          closedSpace: await driver.closeAndRelease(),
         });
         continue;
       }
@@ -361,9 +362,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
               return Boolean(fin?.closedSpace);
             },
             async cleanupOnError() {
-              if (finished) return;
-              finished = true;
-              await task.finish({ keep: [] }).catch(() => {});
+              await this.closeAndRelease().catch(() => {});
             },
           };
         },
