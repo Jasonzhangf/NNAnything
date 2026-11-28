@@ -11,6 +11,7 @@ import type {
 } from "../filters/tsjs-symbol-table-policy.js";
 import {
   freeUnifiedRelationFacts,
+  type UnifiedCallSiteFact,
   type UnifiedImportFact,
   type UnifiedObserved,
   type UnifiedRelationFacts,
@@ -93,6 +94,24 @@ function importFact(
   };
 }
 
+function lexicalCallSiteFact(
+  binding: TsJsSymbolTableResult["lexicalCallSiteBindings"][number],
+): UnifiedCallSiteFact {
+  const evidence = binding.evidenceRefs.length > 0
+    ? binding.evidenceRefs
+    : [`tsjs:call-site:${binding.callerFile}:${binding.callSiteRef}`];
+  return {
+    factKind: "call_site",
+    callSiteRef: binding.callSiteRef,
+    calleeName: known(binding.calleeName, evidence),
+    lexicalScope: known(binding.callerModuleRef, evidence),
+    observationStrength: known(
+      binding.bindingKind === "unresolved" ? "partial" : "complete",
+      evidence,
+    ),
+  };
+}
+
 export function mapTsJsSymbolTableToUnifiedFacts(
   episodeRef: string,
   table: TsJsSymbolTableResult,
@@ -143,11 +162,10 @@ export function mapTsJsSymbolTableToUnifiedFacts(
     ? table.coverage.partialReasons.map(reason => `partial:${reason}`)
     : [];
 
-  missingFacts.push({
-    targetRef: `tsjs:callSites:${episodeRef}`,
-    fieldRef: "callSites",
-    reason: "unsupported_pattern" as const,
-  });
+  const hasCallSiteBindings = Array.isArray(table.lexicalCallSiteBindings);
+  const callSites: UnifiedCallSiteFact[] = hasCallSiteBindings
+    ? table.lexicalCallSiteBindings.map(lexicalCallSiteFact)
+    : [];
 
   const unsupported: UnifiedUnsupportedPattern[] = table.dynamicMemberBoundaries
     .filter(boundary => boundary.boundaryKind !== "commonjs_computed_export")
@@ -155,10 +173,18 @@ export function mapTsJsSymbolTableToUnifiedFacts(
       patternRef: `tsjs:boundary:${boundary.file}:${boundary.declSpan.startLine}:${boundary.declSpan.startCol}`,
       reason: "unsupported_pattern" as const,
     }));
-  unsupported.push({
-    patternRef: `tsjs:call-sites:${episodeRef}`,
-    reason: "unsupported_pattern" as const,
-  });
+
+  if (!hasCallSiteBindings) {
+    missingFacts.push({
+      targetRef: `tsjs:callSites:${episodeRef}`,
+      fieldRef: "callSites",
+      reason: "unsupported_pattern" as const,
+    });
+    unsupported.push({
+      patternRef: `tsjs:call-sites:${episodeRef}`,
+      reason: "unsupported_pattern" as const,
+    });
+  }
 
   return freeUnifiedRelationFacts({
     schema: TSJS_UNIFIED_ADAPTER_SCHEMA,
@@ -168,7 +194,7 @@ export function mapTsJsSymbolTableToUnifiedFacts(
     imports: table.dynamicMemberBoundaries
       .map(boundary => importFact(boundary.file, boundary))
       .filter((fact): fact is UnifiedImportFact => fact !== null),
-    callSites: [],
+    callSites,
     missing: missingFacts,
     unsupported,
     conflicts,

@@ -383,6 +383,7 @@ export async function runNnCodeCli(argv) {
     const logRootDir = opts.noLog ? null : dirname(resolve(opts.logDir));
     const sampleDir = opts.noLog ? null : (process.env.NN_CODE_SAMPLE_DIR || join(logRootDir, "samples"));
     const samplePoolPath = sampleDir ? join(sampleDir, "candidates.jsonl") : null;
+    const importsObserved = Array.isArray(tableResult.imports);
     const response = {
       schema: "nnanything.nn-code.result.v1",
       runId,
@@ -394,9 +395,10 @@ export async function runNnCodeCli(argv) {
       symbol: opts.symbol,
       file: opts.file,
       symbolCount: tableResult.symbols.length,
-      importCount: (tableResult.imports ?? []).length,
+      importsObserved,
+      importCount: importsObserved ? tableResult.imports.length : null,
       symbols: tableResult.symbols,
-      imports: tableResult.imports ?? [],
+      imports: importsObserved ? tableResult.imports : null,
       unifiedFacts,
       modelDecision,
       replayLogDir: logBundleDir,

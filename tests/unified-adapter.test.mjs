@@ -130,8 +130,44 @@ test("equivalent TS/JS and Rust relations map to one language-agnostic abstracti
   assert.equal(rust.symbols[0].kind.value, "function");
   assert.deepEqual(tsjs.callSites, []);
   assert.deepEqual(rust.callSites, []);
-  assert.ok(tsjs.missing.some(fact => fact.fieldRef === "callSites" && fact.reason === "unsupported_pattern"));
   assert.ok(rust.missing.some(fact => fact.fieldRef === "callSites" && fact.reason === "unsupported_pattern"));
+});
+
+test("tsjs lexicalCallSiteBindings map to real callSites without fabricating declaration sites", () => {
+  const withRealCall = mapTsJsSymbolTableToUnifiedFacts(
+    "episode:real-call",
+    tsjsTable({
+      lexicalCallSiteBindings: [
+        {
+          requestRef: null,
+          callerFile: "src/a.ts",
+          callerModuleRef: "src/a.ts",
+          calleeName: "helper",
+          calleeSpan: { startLine: 4, startCol: 10, endLine: 4, endCol: 16 },
+          outerSpan: null,
+          callSiteRef: "call:src/a.ts:4:10",
+          outerCallSiteRef: null,
+          bindingKind: "local",
+          sourceName: "helper",
+          targetName: "helper",
+          moduleSpecifierRaw: null,
+          sourceModuleFile: "src/a.ts",
+          sourceModuleRef: "src/a.ts",
+          targetModuleRef: null,
+          importDeclarationRef: null,
+          declarationRefs: ["src/a.ts#helper@1:1-1:20"],
+          evidenceRefs: ["call:src/a.ts:4:10"],
+          unresolvedReason: null,
+          callerReadReceipt: { file: "src/a.ts", status: "read" },
+          sourceModuleReadReceipt: null,
+        },
+      ],
+    }),
+  );
+  assert.equal(withRealCall.callSites.length, 1);
+  assert.equal(withRealCall.callSites[0].callSiteRef, "call:src/a.ts:4:10");
+  assert.equal(withRealCall.callSites[0].calleeName.value, "helper");
+  assert.equal(withRealCall.callSites[0].observationStrength.value, "complete");
 });
 
 test("language names never appear in semantic fact values", () => {

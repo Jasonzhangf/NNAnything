@@ -139,9 +139,38 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     ]);
     assert.equal(tsRes.stdout.status, "ok");
     assert.equal(tsRes.stdout.language, "typescript");
+    assert.equal(tsRes.stdout.importsObserved, false);
+    assert.equal(tsRes.stdout.importCount, null);
+    assert.equal(tsRes.stdout.imports, null);
     assert.ok(tsRes.stdout.symbols.some((s) => s.name === "createStepper"));
+    assert.ok(tsRes.stdout.unifiedFacts.callSites.some((c) => c.callSiteRef.startsWith("call:") && c.calleeName.value === "createStepper"));
     assert.ok(tsRes.stdout.modelDecision !== null);
     assert.equal(tsRes.stdout.modelDecision.candidates.length, 3);
+
+    // 4b. TS declaration-only file emits empty callSites (never fabricates declaration callSites)
+    await writeFile(
+      join(repo, "src/declOnly.ts"),
+      "export function declOnlyFn(n: number): number { return n + 1; }\n",
+    );
+    const tsDeclRes = await runCli([
+      "symbols", "--repo", repo, "--language", "ts", "--scope", "src/declOnly.ts",
+      "--log-dir", logDir, "--compact",
+    ]);
+    assert.equal(tsDeclRes.stdout.status, "ok");
+    assert.deepEqual(tsDeclRes.stdout.unifiedFacts.callSites, []);
+
+    // 4c. TS real call expression emits callee callSites (not caller declaration)
+    await writeFile(
+      join(repo, "src/caller.ts"),
+      "export function calleeFn(n: number): number { return n + 1; }\nexport function callerFn(): number { return calleeFn(41); }\n",
+    );
+    const tsCallRes = await runCli([
+      "symbols", "--repo", repo, "--language", "ts", "--scope", "src/caller.ts",
+      "--log-dir", logDir, "--compact",
+    ]);
+    assert.equal(tsCallRes.stdout.status, "ok");
+    assert.ok(tsCallRes.stdout.unifiedFacts.callSites.some((c) => c.calleeName.value === "calleeFn"));
+    assert.equal(tsCallRes.stdout.unifiedFacts.callSites.some((c) => c.calleeName.value === "callerFn"), false);
 
     const logDirPath = tsRes.stdout.replayLogDir;
     for (const f of ["request.json", "facts.json", "candidates.jsonl", "response.json"]) {
