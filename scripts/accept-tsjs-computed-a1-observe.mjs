@@ -10,7 +10,7 @@ import { forwardUnifiedScore } from "../dist/training/unified-forward.js";
 import { loadUnifiedModelPackageFromFile } from "../dist/training/unified-model-package.js";
 
 const ALLOWED_ARGS = new Set(["--case", "--package", "--out"]);
-const A1_WORKTREE = "/Volumes/Intel/playground/nnanything/tsjs-computed-observe-a1-20261115";
+const RUNTIME_URL = new URL("../dist/adapters/tsjs-unified-recursive.js", import.meta.url);
 const CASE_SCHEMA = "nnanything.tsjs.computed-a1-acceptance-case.v1";
 const ACCEPTED_PARTITIONS = new Set(["DEV", "VERIFICATION"]);
 const ACCEPTED_EXPECTATIONS = new Set(["positive_observe", "no_observe_control"]);
@@ -589,7 +589,7 @@ async function run() {
     await assertReadableFile(args.casePath, "case");
     await assertReadableFile(args.packagePath, "package");
     caseValue = validateCase(JSON.parse(await readFile(args.casePath, "utf8")), args.packagePath);
-    entry = await import("../dist/adapters/tsjs-unified-recursive.js");
+    entry = await import(RUNTIME_URL.href);
   } catch (error) {
     const receipt = {
       schema: "nnanything.tsjs.computed-a1-acceptance-result.v1",
@@ -612,8 +612,8 @@ async function run() {
       dependency: "A1_RUNTIME_NOT_INTEGRATED",
       missingField: "request.observe",
       missingKind: "constant_computed_property_v1",
-      dependencySource: A1_WORKTREE,
-      dependencyStatus: "read_only_accepted_evidence_not_integrated",
+      dependencySource: fileURLToPath(RUNTIME_URL),
+      dependencyStatus: "current_worktree_public_surface_missing",
       caseId: caseValue.caseId,
       requestId: caseValue.requestId,
       sampleId: caseValue.episodes[0].sampleId,

@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+
+import { zeroTensors } from "../dist/training/unified-forward.js";
+import {
+  createUnifiedModelPackage,
+  saveUnifiedModelPackageAtomic,
+} from "../dist/training/unified-model-package.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HARNESS_PATH = join(HERE, "../scripts/accept-tsjs-computed-a1-observe.mjs");
@@ -283,6 +289,190 @@ function realCaptureFields(capture) {
       Object.hasOwn(candidate, "missingMode")).length,
   };
 }
+
+// Engineering fixture only: selects observe when available, then judge=unknown.
+// It does not change or measure any trained candidate.
+async function writeSyntheticPackage(root) {
+  const tensors = zeroTensors();
+  tensors.W1[24] = 2;
+  tensors.W1[38] = 1;
+  tensors.W2[0] = 1;
+  tensors.W3[0] = 1;
+  const thresholds = {
+    schema: "nnanything.feature-thresholds.v1",
+    route: "r",
+    encoderVersion: "nnanything.unified-step.encoder.v2",
+    buckets: {
+      constraints: [0, 1, 2, 4], knownFacts: [1, 2, 4, 8],
+      missingFacts: [0, 1, 2, 4], objectRefs: [1, 2, 4, 8],
+      requiredArgsRatio: [0, 0.25, 0.5, 1], requiredMissing: [0, 1, 2, 4],
+    },
+  };
+  const missingMode = { schema: "nnanything.unified.missing-mode.v1", entries: [] };
+  await writeFile(join(root, "thresholds.json"), JSON.stringify(thresholds));
+  await writeFile(join(root, "missing-mode.json"), JSON.stringify(missingMode));
+  return saveUnifiedModelPackageAtomic(join(root, "synthetic-package.json"),
+    createUnifiedModelPackage({
+      modelId: "synthetic-wrapper-only", version: "1",
+      route: { domain: "tsjs", decisionKind: "R" }, tensors,
+      fixedStages: ["nnanything.unified-step.encoder.v2"],
+      resources: {
+        thresholdsRef: "thresholds.json", thresholdsSchema: thresholds.schema,
+        missingModeTableRef: "missing-mode.json", missingModeSchema: missingMode.schema,
+      },
+    }));
+}
+
+for (const partition of ["DEV", "VERIFICATION"]) {
+  test(`synthetic ${partition} individual cases use the CLI package from another cwd`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "tsjs-a1-wrapper-synthetic-"));
+    try {
+      const packagePath = await writeSyntheticPackage(root);
+      const { caseValue } = await writeKnown01Fixture(root);
+      delete caseValue.packagePath;
+      caseValue.episodes = caseValue.episodes.map((episode, index) => ({
+        ...episode, partition,
+        ...(index === 1 ? {
+          observedBindings: [], observedDeclarations: [],
+          continuation: {
+            fromStepId: "step-observe", optionSemantics: "observe",
+            pendingRelationRef: "pending:computed-observe-a1",
+            callSiteRef: "call:entry.ts@6:23-6:48",
+          },
+        } : {}),
+      }));
+      for (const expectation of ["positive_observe", "no_observe_control"]) {
+        const value = structuredClone(caseValue);
+        value.expectation = expectation;
+        if (expectation === "no_observe_control") {
+          delete value.observe;
+          value.episodes = [value.episodes[0]];
+          value.episodes[0].remainingObligations = [];
+        }
+        const casePath = await writeCase(root, value);
+        const out = join(root, expectation);
+        const run = spawnSync(process.execPath, [HARNESS_ENTRY,
+          "--case", casePath, "--package", packagePath, "--out", out,
+        ], { encoding: "utf8", cwd: root });
+        assert.equal(run.status, 0, run.stderr);
+        const receipt = JSON.parse(await readFile(join(out, "result.json"), "utf8"));
+        assert.equal(receipt.status, "CAPTURED");
+        assert.equal(receipt.partition, partition);
+        assert.equal(receipt.caseAcceptance, "PASS");
+        assert.equal(receipt.acceptanceKind, expectation);
+        assert.equal(receipt.modelBinding.packagePath, packagePath);
+        assert.equal(receipt.dispatchCounts.readDispatches, 0);
+        assert.equal(receipt.rootCompletion.positiveRootSatisfied, false);
+        assert.equal(receipt.rootCompletion.queryCompletion, "incomplete");
+        assert.equal(receipt.executionError, null);
+        if (expectation === "positive_observe") {
+          assert.equal(receipt.dispatchCounts.observeDispatches, 1);
+          assert.equal(receipt.selectedObserveAcceptance, "PASS");
+          assert.equal(receipt.noObserveControlAcceptance, "NOT_APPLICABLE");
+          assert.equal(receipt.nextJudge[0].capture.stepId, "step-judge");
+          assert.equal(receipt.observe.admittedObservationRecords.length, 4);
+        } else {
+          assert.equal(receipt.dispatchCounts.observeDispatches, 0);
+          assert.equal(receipt.selectedObserveAcceptance, "NOT_APPLICABLE");
+          assert.equal(receipt.noObserveControlAcceptance, "PASS");
+          assert.equal(receipt.selectionCaptures[0].chosen.candidateRef, "c:judge:unknown");
+          assert.equal(receipt.observe, undefined);
+          assert.deepEqual(receipt.nextJudge, []);
+        }
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("synthetic VERIFICATION rejects a missing continuation and unexpected observe control", async () => {
+  const root = await mkdtemp(join(tmpdir(), "tsjs-a1-wrapper-rejections-"));
+  try {
+    const packagePath = await writeSyntheticPackage(root);
+    const { caseValue } = await writeKnown01Fixture(root);
+    delete caseValue.packagePath;
+    for (const episode of caseValue.episodes) episode.partition = "VERIFICATION";
+    for (const expectation of ["positive_observe", "no_observe_control"]) {
+      const out = join(root, expectation);
+      const casePath = await writeCase(root, { ...caseValue, expectation });
+      const run = spawnSync(process.execPath, [HARNESS_ENTRY,
+        "--case", casePath, "--package", packagePath, "--out", out,
+      ], { encoding: "utf8", cwd: root });
+      assert.equal(run.status, 1, run.stderr);
+      const receipt = JSON.parse(await readFile(join(out, "result.json"), "utf8"));
+      assert.equal(receipt.status, "CAPTURED");
+      assert.equal(receipt.caseAcceptance, "FAIL");
+      assert.equal(receipt.partition, "VERIFICATION");
+      assert.equal(receipt.dispatchCounts.observeDispatches, 1);
+      assert.equal(receipt.rootCompletion.queryCompletion, "incomplete");
+      if (expectation === "positive_observe") {
+        assert.equal(receipt.selectedObserveAcceptance, "FAIL");
+        assert.ok(receipt.runtimeErrors.some(error =>
+          error.source?.nativeCode === "NEXT_EPISODE_MISSING"));
+        assert.deepEqual(receipt.nextJudge, []);
+      } else {
+        assert.equal(receipt.noObserveControlAcceptance, "FAIL");
+        assert.ok(receipt.noObserveControlFailure.candidateRefs.some(ref =>
+          ref.startsWith("c:observe:")));
+      }
+    }
+    for (const [name, value, expectedError] of [
+      ["collection", { cases: [caseValue] }, /case schema/],
+      ["mixed-partition", {
+        ...caseValue,
+        episodes: [caseValue.episodes[0], { ...caseValue.episodes[1], partition: "DEV" }],
+      }, /preserve one partition/],
+      ["package-mismatch", { ...caseValue, packagePath: join(root, "other.json") }, /does not match/],
+    ]) {
+      const casePath = await writeCase(root, value);
+      const out = join(root, name);
+      const run = spawnSync(process.execPath, [HARNESS_ENTRY,
+        "--case", casePath, "--package", packagePath, "--out", out,
+      ], { encoding: "utf8", cwd: root });
+      assert.equal(run.status, 2, run.stderr);
+      const receipt = JSON.parse(await readFile(join(out, "result.json"), "utf8"));
+      assert.equal(receipt.status, "INVALID");
+      assert.match(receipt.error.message, expectedError);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("unavailable A1 diagnostics identify this wrapper's dist, not a historical worktree", async () => {
+  const root = await mkdtemp(join(tmpdir(), "tsjs-a1-wrapper-unavailable-"));
+  try {
+    const packagePath = await writeSyntheticPackage(root);
+    const { caseValue } = await writeKnown01Fixture(root);
+    delete caseValue.packagePath;
+    for (const episode of caseValue.episodes) episode.partition = "VERIFICATION";
+    const casePath = await writeCase(root, caseValue);
+    await mkdir(join(root, "scripts"));
+    await mkdir(join(root, "dist", "adapters"), { recursive: true });
+    await copyFile(HARNESS_ENTRY, join(root, "scripts", "accept.mjs"));
+    await symlink(join(HERE, "../node_modules"), join(root, "node_modules"));
+    await symlink(join(HERE, "../dist/training"), join(root, "dist", "training"));
+    await symlink(join(HERE, "../dist/adapters/tsjs-unified-recursive.js"),
+      join(root, "dist", "adapters", "tsjs-unified-recursive.js"));
+    await writeFile(join(root, "dist", "adapters", "tsjs-unified-recursive.d.ts"), "export {};\n");
+    const out = join(root, "out");
+    const scriptPath = await realpath(join(root, "scripts", "accept.mjs"));
+    const run = spawnSync(process.execPath, [scriptPath,
+      "--case", casePath, "--package", packagePath, "--out", out,
+    ], { encoding: "utf8", cwd: root });
+    assert.equal(run.status, 2, run.stderr);
+    const receipt = JSON.parse(await readFile(join(out, "result.json"), "utf8"));
+    assert.equal(receipt.status, "UNAVAILABLE");
+    assert.equal(receipt.partition, "VERIFICATION");
+    assert.equal(receipt.dependencySource,
+      join(await realpath(root), "dist", "adapters", "tsjs-unified-recursive.js"));
+    assert.equal(receipt.dependencyStatus, "current_worktree_public_surface_missing");
+    assert.equal(receipt.receipt[0].status, "not_executed");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("harness rejects unknown or duplicate CLI arguments before reading files", async () => {
   const cases = [
