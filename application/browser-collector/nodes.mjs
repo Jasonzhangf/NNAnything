@@ -4,6 +4,7 @@ import {
   DEFAULT_L2_HUMAN_PACING_CONFIG,
   sampleHumanPacingStep,
 } from "../../dist/training.js";
+import { createEventDrivenApp } from "../sdk/event-runtime.mjs";
 import {
   downloadMediaList,
   prepareRunDirectory,
@@ -519,63 +520,111 @@ export async function runDetailStageNode(stage1Output, options, driver, bundle, 
 }
 
 /**
- * Full Node Pipeline: Stage 1 (Search JSON) -> Stage 2 (Per-Post Content/Comments/Media JSONs) -> `pipeline-delivery.json`.
+ * Full Node Pipeline driven by `createEventDrivenApp`:
+ * `collector.start` -> `stage1.search_requested` -> `stage1.search_completed` -> `pipeline.finalize` -> `pipeline-delivery.json`.
  */
-export async function runCollectorPipeline(config, driver, bundle) {
-  const runPaths = await prepareRunDirectory(
-    config.outputRoot,
-    config.keyword,
-    config.pageUrl,
-    config.date ? new Date(config.date) : new Date(),
-  );
+export async function runCollectorPipeline(config, driver, bundle, options = {}) {
+  let runPaths = null;
+  let stage1Output = null;
+  let stage2Summary = null;
+  let delivery = null;
 
-  const stage1Output = await runSearchStageNode(
-    {
-      pageUrl: config.pageUrl,
-      keyword: config.keyword,
-      targetLinkCount: config.targetLinkCount,
-      maxSteps: config.maxSearchSteps,
-      pacingConfig: config.pacingConfig,
-    },
-    driver,
-    bundle,
-    runPaths,
-  );
-
-  const detailEnabled = config.detail?.enabled !== false;
-  const stage2Summary = detailEnabled && stage1Output.links.length > 0
-    ? await runDetailStageNode(
-      stage1Output,
+  const app = createEventDrivenApp({
+    onStatus: options.onStatus,
+    cleanup: options.cleanup,
+    operators: [
       {
-        fetchImages: config.detail?.fetchImages !== false,
-        fetchVideos: config.detail?.fetchVideos === true,
-        targetCommentCount: config.detail?.targetCommentCount ?? 20,
-        maxCommentSteps: config.detail?.maxCommentSteps ?? 8,
-        maxReplyExpands: config.detail?.maxReplyExpands ?? 6,
-        pacingConfig: config.pacingConfig,
+        id: "prepare-run-dir",
+        on: "collector.start",
+        async run() {
+          runPaths = await prepareRunDirectory(
+            config.outputRoot,
+            config.keyword,
+            config.pageUrl,
+            config.date ? new Date(config.date) : new Date(),
+          );
+          return {
+            status: "completed",
+            nextEvents: [{ type: "stage1.search_requested" }],
+          };
+        },
       },
-      driver,
-      bundle,
-      runPaths,
-    )
-    : null;
+      {
+        id: "stage1-search",
+        on: "stage1.search_requested",
+        async run() {
+          stage1Output = await runSearchStageNode(
+            {
+              pageUrl: config.pageUrl,
+              keyword: config.keyword,
+              targetLinkCount: config.targetLinkCount,
+              maxSteps: config.maxSearchSteps,
+              pacingConfig: config.pacingConfig,
+            },
+            driver,
+            bundle,
+            runPaths,
+          );
+          return {
+            status: "completed",
+            nextEvents: [{ type: "stage1.search_completed" }],
+          };
+        },
+      },
+      {
+        id: "stage2-detail",
+        on: "stage1.search_completed",
+        async run() {
+          const detailEnabled = config.detail?.enabled !== false;
+          stage2Summary = detailEnabled && stage1Output.links.length > 0
+            ? await runDetailStageNode(
+              stage1Output,
+              {
+                fetchImages: config.detail?.fetchImages !== false,
+                fetchVideos: config.detail?.fetchVideos === true,
+                targetCommentCount: config.detail?.targetCommentCount ?? 20,
+                maxCommentSteps: config.detail?.maxCommentSteps ?? 8,
+                maxReplyExpands: config.detail?.maxReplyExpands ?? 6,
+                pacingConfig: config.pacingConfig,
+              },
+              driver,
+              bundle,
+              runPaths,
+            )
+            : null;
+          return {
+            status: "completed",
+            nextEvents: [{ type: "pipeline.finalize" }],
+          };
+        },
+      },
+      {
+        id: "deliver-pipeline",
+        on: "pipeline.finalize",
+        async run() {
+          const pipelineJsonPath = join(runPaths.runDir, "pipeline-delivery.json");
+          delivery = {
+            schema: "nnanything.app.pipeline-delivery.v1",
+            keyword: config.keyword,
+            platform: runPaths.platform,
+            date: runPaths.date,
+            runDir: runPaths.runDir,
+            stageJsonPaths: {
+              stage1SearchJson: stage1Output.stage1JsonPath,
+              stage2SummaryJson: stage2Summary ? stage2Summary.stage2SummaryPath : null,
+              pipelineDeliveryJson: pipelineJsonPath,
+            },
+            stage1Status: stage1Output.status,
+            collectedLinks: stage1Output.collectedCount,
+            posts: stage2Summary ? stage2Summary.posts : [],
+          };
+          await writeJsonFile(pipelineJsonPath, delivery);
+          return { status: "stopped", output: delivery, detail: stage1Output.status };
+        },
+      },
+    ],
+  });
 
-  const pipelineJsonPath = join(runPaths.runDir, "pipeline-delivery.json");
-  const delivery = {
-    schema: "nnanything.app.pipeline-delivery.v1",
-    keyword: config.keyword,
-    platform: runPaths.platform,
-    date: runPaths.date,
-    runDir: runPaths.runDir,
-    stageJsonPaths: {
-      stage1SearchJson: stage1Output.stage1JsonPath,
-      stage2SummaryJson: stage2Summary ? stage2Summary.stage2SummaryPath : null,
-      pipelineDeliveryJson: pipelineJsonPath,
-    },
-    stage1Status: stage1Output.status,
-    collectedLinks: stage1Output.collectedCount,
-    posts: stage2Summary ? stage2Summary.posts : [],
-  };
-  await writeJsonFile(pipelineJsonPath, delivery);
+  await app.run([{ type: "collector.start", source: "collector" }]);
   return delivery;
 }

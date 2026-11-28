@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openNativeCollectorModelBundle } from "./native-model-bundle.mjs";
 import { runCollectorPipeline } from "./nodes.mjs";
-import { runWithEgoBrowser } from "../sdk/app-runtime.mjs";
+import { runWithEgoBrowser, registerAppCleanup } from "../sdk/app-runtime.mjs";
 
 function parseArgs(argv) {
   const out = {
@@ -73,6 +73,7 @@ if (!config.pageUrl || !config.keyword || (!config.modelBinDir && !config.inferU
 
 await runWithEgoBrowser(fileURLToPath(import.meta.url), process.argv.slice(2), async ({ taskSpace }) => {
 const bundle = await openNativeCollectorModelBundle(config.inferUrl || config.modelBinDir);
+const unregisterBundle = registerAppCleanup(() => bundle.close());
 const task = await taskSpace(`app-collector-${Date.now()}`, { profileId: config.profileId ?? "Default" });
 const page = task.page("p1");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -440,7 +441,8 @@ try {
   const delivery = await runCollectorPipeline(config, driver, bundle);
   console.log(JSON.stringify(delivery, null, 2));
 } finally {
+  unregisterBundle();
   bundle.close();
-  await task.finish({ keep: "all" });
+  await task.finish({ keep: [] }).catch(() => {});
 }
 });
