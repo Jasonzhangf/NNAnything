@@ -139,7 +139,10 @@ const driver = {
           const p = u.pathname;
           isNonPostLink = p === "/"
             || u.hostname.startsWith("app.")
-            || (p === "/weibo" && u.searchParams.has("q"))
+            || u.hostname === "t.cn"
+            || p === "/weibo"
+            || p.startsWith("/weibo/")
+            || p === "/related"
             || /^\/u\/\d+\/?$/.test(p)
             || /^\/\d{5,}\/?$/.test(p)
             || /^\/people\/[^/]+\/?$/.test(p)
@@ -302,25 +305,26 @@ const driver = {
       const commentScope = document.querySelector("[class*='comment'], [class*='Comment'], #comment, .Comments-container, .wbpro-list");
       const commentScopeTop = commentScope ? commentScope.getBoundingClientRect().top + scrollY : vh * 0.4;
       const contentBlockCandidates = [];
-      const blockEls = Array.from(document.querySelectorAll("h1, h2, [class*='detail_wbtext'], .wbpro-feed-content, .RichContent-inner, [class*='note-content'], #detail-desc, .name, [class*='author'] a, [class*='username'], article p"));
+      const blockEls = Array.from(document.querySelectorAll("h1, h2, [class*='detail_wbtext'], [class*='_wbtext_'], .wbpro-feed-content, .RichContent-inner, [class*='note-content'], #detail-desc, main header a[href*='/u/'], main header [class*='name'], [class*='_name_'], [class*='author'] a, [class*='username'], article p"));
       for (let i = 0; i < blockEls.length && contentBlockCandidates.length < 30; i += 1) {
         const el = blockEls[i];
         const r = el.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;
         const txt = (el.innerText || "").replace(/\s+/g, " ").trim();
         if (!txt || txt.length > 1500) continue;
-        const inNav = !!el.closest("nav, header, footer, aside, [class*='nav'], [class*='header'], [class*='Bar'], [class*='bar']");
+        const inPageChrome = !!el.closest("nav, footer, aside, [role='navigation'], [role='banner'], [class*='nav'], [class*='Bar'], [class*='bar']")
+          || (!!el.closest("header") && !el.closest("main, article"));
         const inComm = !!el.closest("[class*='comment'], [class*='Comment'], #comment, .wbpro-list, [class*='recommend'], [class*='Recommend']");
         const isHeading = /^H[1-3]$/.test(el.tagName) || /title/i.test(el.className || "");
-        const isAuthorNode = !!el.closest("[class*='author'], .name, [class*='username']");
+        const isAuthorNode = !!el.closest("[class*='author'], .name, [class*='username'], [class*='_nick_']") || /_name_|author|username/i.test(el.className || "") || (!!el.closest("main header, article header") && el.tagName === "A" && /\/u\/\d+/.test(el.getAttribute("href") || ""));
         const isBodyNode = /detail_wbtext|wbpro-feed-content|RichContent-inner|note-content|detail-desc/i.test(el.className || el.id || "") || el.tagName === "P";
-        const hasChrome = /^(返回|关注|公开|搜索结果|内容声明|转发|评论|赞)/.test(txt) || /访问量/.test(txt.slice(0, 30));
+        const hasChrome = /^(返回|关注|公开|搜索结果|内容声明|转发|评论|赞)$/.test(txt) || /访问量/.test(txt.slice(0, 30));
         contentBlockCandidates.push({
           blockRef: "cb-" + i,
           text: txt,
           foregroundVisible: true,
-          inMainContentRegion: !inNav && !inComm,
-          inNavOrHeaderOrChrome: inNav || hasChrome,
+          inMainContentRegion: !inPageChrome && !inComm,
+          inNavOrHeaderOrChrome: inPageChrome || hasChrome,
           inCommentOrRecommend: inComm,
           isHeadingOrTitleTag: isHeading,
           isAuthorLinkOrNameNode: isAuthorNode && !inComm,
