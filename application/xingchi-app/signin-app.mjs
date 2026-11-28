@@ -255,6 +255,24 @@ async function runAccountEventFlow({ email, profileId, password, driver, inferCl
   };
 }
 
+export function buildCredentialMapFromPool(rawPoolOrList) {
+  if (!rawPoolOrList) return new Map();
+  const defaultPassword = typeof rawPoolOrList.defaultPassword === "string" ? rawPoolOrList.defaultPassword : "";
+  const list = Array.isArray(rawPoolOrList)
+    ? rawPoolOrList
+    : (rawPoolOrList.accounts || rawPoolOrList.pool || rawPoolOrList.entries || []);
+  const map = new Map();
+  for (const item of list) {
+    if (!item) continue;
+    const key = item.email || item.username;
+    const pw = item.password || item.pass || defaultPassword;
+    if (key && pw) {
+      map.set(key, pw);
+    }
+  }
+  return map;
+}
+
 /**
  * Pure multi-profile check-in batch runner driven by event-driven operators & watchers.
  * Never bypasses challenges/CAPTCHAs and never stores or logs passwords/keys.
@@ -262,17 +280,12 @@ async function runAccountEventFlow({ email, profileId, password, driver, inferCl
 export async function runXingchiSigninBatch(accounts, driverFactory, options = {}) {
   const dateStr = options.date ?? new Date().toISOString().slice(0, 10);
   const results = [];
-  const credList = Array.isArray(options.credentials) ? options.credentials : [];
-  const credMap = new Map(
-    credList
-      .filter((c) => c && (c.email || c.username) && c.password)
-      .map((c) => [c.email || c.username, c.password]),
-  );
+  const credMap = buildCredentialMapFromPool(options.namePool ?? options.credentials);
 
   for (const acc of accounts) {
     const email = acc.email;
     const profileId = acc.profileId || acc.profile?.id || email;
-    const spaceId = acc.spaceId || acc.workspace?.id || null;
+    const spaceId = acc.spaceId || acc.workspaceId || acc.workspace?.id || null;
     const password = credMap.get(email) || acc.password || "";
     let driver = null;
     try {
@@ -323,6 +336,7 @@ function parseCliArgs(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--accounts" && argv[i + 1]) out.accountsPath = resolve(argv[++i]);
+    else if (argv[i] === "--name-pool" && argv[i + 1]) out.namePoolPath = resolve(argv[++i]);
     else if (argv[i] === "--credentials" && argv[i + 1]) out.credentialsPath = resolve(argv[++i]);
     else if (argv[i] === "--out" && argv[i + 1]) out.outputDir = resolve(argv[++i]);
     else if (argv[i] === "--model-dir" && argv[i + 1]) out.modelDir = resolve(argv[++i]);
@@ -335,16 +349,19 @@ function parseCliArgs(argv) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = parseCliArgs(process.argv.slice(2));
-  if (!args.accountsPath) {
-    console.error("Usage: node application/xingchi-app/signin-app.mjs --accounts <accounts.json> [--credentials <0600-creds.json>] [--out <dir>] [--model-dir <dir> | --infer-url <url>] [--take-over]");
+  if (!args.accountsPath && !args.namePoolPath) {
+    console.error("Usage: node application/xingchi-app/signin-app.mjs [--accounts <accounts.json>] [--name-pool <name-pool.json>] [--credentials <0600-creds.json>] [--out <dir>] [--model-dir <dir> | --infer-url <url>] [--take-over]");
     process.exit(1);
   }
-  const raw = JSON.parse(await readFile(args.accountsPath, "utf8"));
-  const accounts = Array.isArray(raw) ? raw : (raw.accounts || []);
-  let credentials = [];
+  const namePoolRaw = args.namePoolPath ? JSON.parse(await readFile(args.namePoolPath, "utf8")) : null;
+  const accountsSourcePath = args.accountsPath || args.namePoolPath;
+  const raw = accountsSourcePath === args.namePoolPath && namePoolRaw
+    ? namePoolRaw
+    : JSON.parse(await readFile(accountsSourcePath, "utf8"));
+  const accounts = Array.isArray(raw) ? raw : (raw.accounts || raw.pool || raw.entries || []);
+  let credentials = namePoolRaw;
   if (args.credentialsPath) {
-    const rawCreds = JSON.parse(await readFile(args.credentialsPath, "utf8"));
-    credentials = Array.isArray(rawCreds) ? rawCreds : (rawCreds.accounts || []);
+    credentials = JSON.parse(await readFile(args.credentialsPath, "utf8"));
   }
   const inferTarget = args.inferUrl || args.modelDir || process.env.NN_MODEL_DIR || DEFAULT_MODEL_DIR;
   const inferClient = await openAppInferClient(inferTarget);

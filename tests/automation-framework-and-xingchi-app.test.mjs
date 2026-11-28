@@ -390,6 +390,34 @@ test("event-runtime drives async operators via comparison watchers and guarantee
     assert.equal(filledLogin.passwordRef, "el-login-pass");
     assert.equal(filledLogin.submitRef, "el-login-submit");
     assert.equal(JSON.stringify(loginSummary).includes("local-only-secret"), false);
+
+    // Also verify name-pool object ({ defaultPassword, accounts: [{ email, workspaceId, profileId }] })
+    loginStage = 0;
+    const poolSummary = await runXingchiSigninBatch(
+      [{ email: "pool1@example.com", profileId: "pool1@example.com", workspaceId: 181 }],
+      async () => ({
+        goto: async () => {},
+        observeDashboard: async () => {
+          if (loginStage === 0) return { hasChallengeOrLogin: false, onAuthenticatedDashboard: false, claimedToday: false, controls: [loginAcct, loginPass, loginSubmit], evidenceText: "Login" };
+          if (loginStage === 1) return { hasChallengeOrLogin: false, onAuthenticatedDashboard: true, claimedToday: false, controls: [checkinBtn], evidenceText: "Dashboard" };
+          return { hasChallengeOrLogin: false, onAuthenticatedDashboard: true, claimedToday: true, controls: [], evidenceText: "Claimed today" };
+        },
+        fillAndSubmitLogin: async () => { loginStage = 1; },
+        clickControl: async () => { loginStage = 2; },
+        closeAndRelease: async () => true,
+      }),
+      {
+        inferClient: client,
+        namePool: {
+          defaultPassword: "pool-shared-secret",
+          accounts: [{ email: "pool1@example.com", profileId: "pool1@example.com", workspaceId: 181 }],
+        },
+        date: "2026-11-28",
+      },
+    );
+    assert.equal(poolSummary.claimed, 1);
+    assert.equal(poolSummary.results[0].closedSpace, true);
+    assert.equal(JSON.stringify(poolSummary).includes("pool-shared-secret"), false);
   } finally {
     await client.close();
   }
