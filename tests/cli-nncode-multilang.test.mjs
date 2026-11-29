@@ -428,11 +428,25 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     await access(join(nnNodeDir, "debug.jsonl"));
     await access(join(nnNodeDir, "samples", "candidates.jsonl"));
 
-    // 6. Subcommands calls & value-flow are reachable via Rust bin
+    // 6. Subcommands calls & value-flow are reachable via Rust bin, and error stderr/exitCode are preserved in facts.json
     const { stdout: callsHelp } = await execFileAsync(rustBin, ["calls", "--help"], { env: binEnv });
     assert.match(callsHelp, /nn-code calls/);
     const { stdout: vfHelp } = await execFileAsync(rustBin, ["value-flow", "--help"], { env: binEnv });
     assert.match(vfHelp, /cli-value-flow/);
+
+    let callsErrOut = null;
+    try {
+      await execFileAsync(rustBin, ["calls", "--repo", repo, "--scope", "src", "--compact"], { env: binEnv });
+      assert.fail("expected nn-code calls without --entry-file to fail");
+    } catch (err) {
+      callsErrOut = JSON.parse(String(err.stdout).trim());
+    }
+    assert.equal(callsErrOut.status, "rejected");
+    assert.ok(callsErrOut.exitCode !== 0);
+    assert.ok(typeof callsErrOut.stderr === "string" && callsErrOut.stderr.length > 0);
+    const errFacts = JSON.parse(await readFile(join(callsErrOut.replayLogDir, "facts.json"), "utf8"));
+    assert.equal(errFacts.status, "rejected");
+    assert.ok(errFacts.stderr.length > 0);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

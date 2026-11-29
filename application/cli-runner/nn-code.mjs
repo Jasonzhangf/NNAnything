@@ -476,10 +476,12 @@ export async function runNnCodeCli(argv) {
     let modelName = parsed.subcommand === "value-flow" ? "cli-value-flow" : "cli-calls";
     let noLog = parsed.args.includes("--no-log");
     let debug = process.env.NN_CODE_DEBUG !== "0" && !parsed.args.includes("--no-debug");
+    let compact = false;
     const cleanArgs = [];
     for (let i = 0; i < parsed.args.length; i += 1) {
       const a = parsed.args[i];
       if (a === "--no-model") { modelsDir = null; modelServer = null; }
+      else if (a === "--compact") { compact = true; }
       else if (a === "--models-dir" && parsed.args[i + 1]) { modelsDir = parsed.args[i + 1]; i += 1; }
       else if (a === "--model-server" && parsed.args[i + 1]) { modelServer = parsed.args[i + 1]; i += 1; }
       else if (a === "--model" && parsed.args[i + 1]) { modelName = parsed.args[i + 1]; i += 1; }
@@ -501,7 +503,19 @@ export async function runNnCodeCli(argv) {
       : resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/cli-call-depth-bin.js");
     const child = spawnSync(process.execPath, [runnerPath, ...forwardArgs], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
     let innerOut = null;
-    try { innerOut = JSON.parse(child.stdout || "{}"); } catch { innerOut = { rawStdout: child.stdout || "" }; }
+    try {
+      innerOut = child.stdout && child.stdout.trim() ? JSON.parse(child.stdout) : null;
+    } catch {
+      innerOut = null;
+    }
+    const childExitCode = child.status ?? 1;
+    const childStderr = (child.stderr || "").trim();
+    const factsRecord = innerOut ?? {
+      status: childExitCode === 0 ? "ok" : "rejected",
+      exitCode: childExitCode,
+      rawStdout: (child.stdout || "").trim(),
+      stderr: childStderr,
+    };
     const runId = `nn-code-${Date.now()}-${randomUUID().slice(0, 8)}`;
     const candidates = parsed.subcommand === "value-flow"
       ? VALUE_FLOW_CANDIDATES.map((candidateRef) => ({
@@ -509,7 +523,7 @@ export async function runNnCodeCli(argv) {
           vector: encodeValueFlowCandidateVector({
             direction: parsed.args.includes("sink") ? "sink" : "origin",
             hasClosureUnknown: Boolean(innerOut?.unknownReasons?.length),
-            outOfScope: innerOut?.status === "rejected",
+            outOfScope: childExitCode !== 0 || innerOut?.status === "rejected",
             nodeCount: Array.isArray(innerOut?.nodes) ? innerOut.nodes.length : 1,
           }, candidateRef),
         }))
@@ -519,7 +533,7 @@ export async function runNnCodeCli(argv) {
             hasDirectEdge: Array.isArray(innerOut?.edges) ? innerOut.edges.length > 0 : innerOut?.status === "achieved",
             hasIndirectEdge: Array.isArray(innerOut?.edges) && innerOut.edges.some((e) => (e?.depth ?? 1) > 1),
             depthTruncated: Boolean(innerOut?.truncated) || (parsed.args.includes("--max-depth") && parsed.args[parsed.args.indexOf("--max-depth") + 1] === "0"),
-            hasUnresolved: innerOut?.status !== "achieved",
+            hasUnresolved: childExitCode !== 0 || innerOut?.status !== "achieved",
             edgeCount: Array.isArray(innerOut?.edges) ? innerOut.edges.length : 1,
           }, candidateRef),
         }));
@@ -538,13 +552,21 @@ export async function runNnCodeCli(argv) {
       if (server) server.close();
     }
     const logBundleDir = noLog ? null : join(resolve(defaultLogDir), runId);
+    const finalPayload = {
+      ...factsRecord,
+      runId,
+      debug,
+      modelDecision,
+      replayLogDir: logBundleDir,
+    };
     if (logBundleDir) {
       const logRootDir = dirname(resolve(defaultLogDir));
       const sampleDir = process.env.NN_CODE_SAMPLE_DIR || join(logRootDir, "samples");
       const samplePoolPath = join(sampleDir, "candidates.jsonl");
       await mkdir(logBundleDir, { recursive: true });
       await writeFile(join(logBundleDir, "request.json"), `${JSON.stringify({ runId, timestamp: new Date().toISOString(), argv }, null, 2)}\n`);
-      await writeFile(join(logBundleDir, "facts.json"), `${JSON.stringify(innerOut, null, 2)}\n`);
+      await writeFile(join(logBundleDir, "facts.json"), `${JSON.stringify(factsRecord, null, 2)}\n`);
+      await writeFile(join(logBundleDir, "response.json"), `${JSON.stringify(finalPayload, null, 2)}\n`);
       const candLines = candidates.map((c, idx) =>
         JSON.stringify({
           schema: "nnanything.nn-code.replay-candidate.v1",
@@ -560,12 +582,16 @@ export async function runNnCodeCli(argv) {
       );
       await writeFile(join(logBundleDir, "candidates.jsonl"), `${candLines.join("\n")}\n`);
       if (debug) {
+        const debugRecord = { schema: "nnanything.nn-code.debug.v1", runId, timestamp: new Date().toISOString(), subcommand: parsed.subcommand, exitCode: childExitCode, candidateCount: candLines.length, hasModelDecision: modelDecision !== null, replayLogDir: logBundleDir, samplePoolPath };
+        await writeFile(join(logBundleDir, "debug.json"), `${JSON.stringify(debugRecord, null, 2)}\n`);
         await mkdir(sampleDir, { recursive: true });
         await appendFile(samplePoolPath, `${candLines.join("\n")}\n`);
+        await appendFile(join(logRootDir, "debug.jsonl"), `${JSON.stringify(debugRecord)}\n`);
       }
     }
-    process.stdout.write(`${JSON.stringify({ ...innerOut, runId, debug, modelDecision, replayLogDir: logBundleDir })}\n`);
-    return child.status ?? 0;
+    if (childStderr) process.stderr.write(`${childStderr}\n`);
+    process.stdout.write(`${JSON.stringify(finalPayload, null, compact ? 0 : 2)}\n`);
+    return childExitCode;
   }
   if (parsed.kind === "error") {
     process.stdout.write(`${JSON.stringify({ status: "rejected", reasonCode: parsed.reasonCode, message: parsed.message })}\n`);

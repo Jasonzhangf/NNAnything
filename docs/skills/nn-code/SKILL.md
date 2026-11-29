@@ -52,6 +52,23 @@ nn-code symbols \
   --model-server http://127.0.0.1:8787 \
   --model tsjs-symbols \
   --compact
+
+# 4. 调用深度与被调图（必须提供 --entry-file、--entry-symbol、--max-depth、--scope）
+nn-code calls \
+  --repo /path/to/repo \
+  --entry-file src/index.ts \
+  --entry-symbol runMain \
+  --max-depth 2 \
+  --scope src \
+  --compact
+
+# 5. 值流追踪（必须提供 --anchor-file、--anchor-symbol、--scope）
+nn-code value-flow \
+  --repo /path/to/repo \
+  --anchor-file src/index.ts \
+  --anchor-symbol input \
+  --scope src \
+  --direction origin
 ```
 
 ## 关键参数
