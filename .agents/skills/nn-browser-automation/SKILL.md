@@ -74,3 +74,21 @@ description: 基于 NNAnything 标准化框架（application/sdk + Rust nn-infer
 6. **测试与交付后手工复盘**
    - 在 `tests/` 为新 App 编写离线 mock-driver 与 `nn-infer` REST 单元测试（验证节点流程、障碍分支、凭据不泄露与 JSON 交付）。
    - 实测运行后执行手工复盘：核对输出 JSON 字段、目录命名、提取完整度、错误计数与标签页清理情况，确认无误后再汇报完成。
+
+## 5. 页面状态触发监控与防风控标准模块
+
+针对“表单查询 -> 不可用态持续刷新监控 -> 目标控件由灰变蓝/可用后自动触发 -> 确认页预填并安全停在提交前”的监控类 App，直接复用以下已验证模块与工程规范（参考实现：[ticket-monitor.mjs](../../../application/ticket-app/ticket-monitor.mjs)）：
+
+1. **事件与抖动调度原语（[event-runtime.mjs](../../../application/sdk/event-runtime.mjs)）**
+   - **同状态并行填表栅栏**：使用 `createStateBarrierWatcher` 确认同一状态内的无序输入项（如出发地、目的地、日期、筛选项）全部就绪后，再触发查询提交事件。
+   - **防风控抖动间隔**：使用 `computeJitteredIntervalMs({ baseMs, minMs, jitterRatio })` 计算每次刷新等待时间，配合 `--duration-ms`、`--refresh-ms`、`--min-refresh-ms`、`--jitter-ratio` 避免固定周期轮询触发站点限流或风控。
+   - **防重复触发守卫**：对不可逆动作（如 `click_book`、`prefill_passenger_and_seat`）维护布尔守卫（`bookAttempted`、`prefilled`），避免页面尚未跳转或缺少次级按钮时陷入死循环。
+
+2. **非硬编码观测、弹窗处理与真实点击守则**
+   - **可用态识别边界**：`isEnabled` 仅依据元素自身禁用属性/类名与交互状态判定，禁止把外层通用布局单元格（如 `<td>` 的通用类名）误判为内部 `<a>`/`<button>` 的禁用态。
+   - **确认页与弹窗隔离**：目标确认页判定需匹配确认页 URL 或核心表单控件组合，防止被查询页同名碎片元素误触发；`insideDialogOrModal` 需覆盖常见模态/提示容器（`[role='dialog']`、`.modal`、`.dhtmlx_window_active`、`.up-box`、`[id*='Alert']`、`[id*='Dialog']`），确保二次提示弹窗按钮可被识别为 `dismiss_modal_button`。
+   - **真实鼠标点击与跳转等待**：对校验 `isTrusted` 或会触发拦截弹窗的操作按钮，优先使用 `page.click`（标记临时属性后点击并立即清理，失败时回退 `el.click()`）；点击后若未立即到达确认页，先重查是否出现 `dismissRef` 并点掉提示弹窗，再短轮询等待目标页核心控件渲染完成。
+
+3. **默认 JSONL 轨迹日志与安全停机（Dry-Run）**
+   - 监控类 App 应默认开启 `.trace.jsonl` 轨迹日志（未显式传 `--log` 时由 `--out` 自动派生 `<out>.trace.jsonl` 或生成时间戳文件），持续落盘 `operator_status`、`refresh_sleep`（实际 `waitMs`）、`refresh_check`（`action`、`hasPaymentOrHumanGate`、`rowSummary`）、`post_book_check` 与 `final_receipt`，便于逐轮回溯状态跃迁与风控排查。
+   - 需登录态的站点在配置中显式绑定已登录的 `profileId`（先通过 `ego-browser` `profiles()` / `listTaskSpaces()` 核实）；遇到未登录弹窗、验证码或支付门禁时立即停在 `needs_human` / `dryrun_stop_before_pay`，严禁自动下单支付或绕过风控。
