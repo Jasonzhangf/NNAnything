@@ -267,6 +267,17 @@ export async function runTrainAndVerify(
     seed: 20261106,
     targetLoss,
   });
+  const edgeResult = await trainUnifiedFromCorpus({
+    weightsOutDir: outDir,
+    directionName: "edgeR",
+    trainFile: "edge-r-train.jsonl",
+    devFile: "edge-r-dev.jsonl",
+    filePrefix: "code-r-binding",
+    modelId: "nn-code.edge-binding.r",
+    route: { domain: "tsjs", decisionKind: "R" },
+    seed: 20261107,
+    targetLoss,
+  });
 
   let server = null;
   try {
@@ -305,6 +316,7 @@ export async function runTrainAndVerify(
     const tsjsEval = await evalUnifiedOnServer("tsjs-symbols", tsjsResult.devGroups, tsjsResult.packagePath);
     const callsEval = await evalUnifiedOnServer("cli-calls", callsResult.devGroups);
     const vfEval = await evalUnifiedOnServer("cli-value-flow", valueFlowResult.devGroups);
+    const edgeEval = await evalUnifiedOnServer("code-r-binding", edgeResult.devGroups);
 
     const summary = {
       schema: "nnanything.nn-code.training-delivery.v4",
@@ -349,6 +361,16 @@ export async function runTrainAndVerify(
         binPath: valueFlowResult.binPath,
         devCorrect: vfEval.devCorrect,
         devTotal: vfEval.devTotal,
+      },
+      edgeR: {
+        trainGroupCount: edgeResult.trainGroupCount,
+        initialLoss: edgeResult.initialLoss,
+        finalLoss: edgeResult.finalLoss,
+        lossPassed: edgeResult.lossPassed,
+        packagePath: edgeResult.packagePath,
+        binPath: edgeResult.binPath,
+        devCorrect: edgeEval.devCorrect,
+        devTotal: edgeEval.devTotal,
       },
     };
     const reportPath = join(REPO_ROOT, "training/results/nn-code-models-report.json");

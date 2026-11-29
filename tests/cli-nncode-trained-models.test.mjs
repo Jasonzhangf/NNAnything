@@ -27,13 +27,14 @@ test("trained cli/A, tsjs/R, calls/R, and value-flow/R models train from committ
   assert.ok(manifest.directions.tsjsR.train >= 100);
   assert.ok(manifest.directions.callsR.train >= 100);
   assert.ok(manifest.directions.valueFlowR.train >= 100);
+  assert.ok(manifest.directions.edgeR.train >= 100);
 
   const root = await mkdtemp(join(tmpdir(), "nn-code-trained-"));
   try {
     const modelsDir = join(root, "models");
     const summary = await runTrainAndVerify(modelsDir);
 
-    for (const key of ["cliA", "tsjsR", "callsR", "valueFlowR"]) {
+    for (const key of ["cliA", "tsjsR", "callsR", "valueFlowR", "edgeR"]) {
       assert.ok(summary[key].trainGroupCount >= 100);
       assert.equal(summary[key].lossPassed, true);
       assert.ok(summary[key].finalLoss <= STANDARD_TARGET_LOSS);

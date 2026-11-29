@@ -39,6 +39,27 @@ const RAW_CLI_TEMPLATES = [
 
 const CALLS_CANDIDATES = ["c:call:direct", "c:call:indirect", "c:call:depth_limit", "c:call:unresolved"];
 const VALUE_FLOW_CANDIDATES = ["c:flow:origin", "c:flow:sink", "c:flow:closure_unknown", "c:flow:out_of_scope"];
+const EDGE_JUDGE_CANDIDATES = ["c:judge:true", "c:judge:false", "c:judge:unknown"];
+
+export function encodeEdgeRelationVector(obs, candidateRef) {
+  const v = new Array(64).fill(0);
+  v[0] = obs.exactNameMatch ? 1 : 0;
+  v[1] = obs.sameFile ? 1 : 0;
+  v[2] = obs.importPathMatch ? 1 : 0;
+  v[3] = obs.importAliasMatch ? 1 : 0;
+  v[4] = obs.ownerTypeMatch ? 1 : 0;
+  v[5] = obs.targetPublic ? 1 : 0;
+  v[6] = 1 / Math.max(1, obs.candidateCount ?? 1);
+  v[7] = obs.isAmbiguous ? 1 : 0;
+  v[8] = obs.isDynamicAccess ? 1 : 0;
+  v[9] = obs.hasUnknownQualifier ? 1 : 0;
+  v[10] = obs.isWriteOrDecl ? 1 : 0;
+  v[11] = obs.isReadOrCall ? 1 : 0;
+  v[12] = obs.sameScope ? 1 : 0;
+  const idx = EDGE_JUDGE_CANDIDATES.indexOf(candidateRef);
+  if (idx >= 0) v[40 + idx] = 1;
+  return v;
+}
 
 export function encodeCallsCandidateVector(obs, candidateRef) {
   const v = new Array(64).fill(0);
@@ -392,6 +413,42 @@ function buildValueFlowCorpus() {
   return { train, dev };
 }
 
+function buildEdgeRelationCorpus() {
+  const train = [];
+  const dev = [];
+  // Leak-free structural observation scenarios -> true / false / unknown
+  const specs = [
+    // True positives: same-file unique, same-file owner match, cross-file direct/aliased import + exported
+    ["same_file_unique", (i) => ({ exactNameMatch: true, sameFile: true, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: i % 2 === 0, targetPublic: i % 3 !== 0, candidateCount: 1, isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: i % 4 === 0, isReadOrCall: i % 4 !== 0, sameScope: true }), "c:judge:true"],
+    ["same_file_owner", (i) => ({ exactNameMatch: true, sameFile: true, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: true, targetPublic: true, candidateCount: 2 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: true }), "c:judge:true"],
+    ["cross_import_direct", (i) => ({ exactNameMatch: true, sameFile: false, importPathMatch: true, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 3), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false }), "c:judge:true"],
+    ["cross_import_alias", (i) => ({ exactNameMatch: true, sameFile: false, importPathMatch: true, importAliasMatch: true, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false }), "c:judge:true"],
+    // True negatives: name mismatch, cross-file without import & not unique, cross-file private unexported
+    ["cross_unrelated_no_import", (i) => ({ exactNameMatch: true, sameFile: false, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 2 + (i % 3), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false }), "c:judge:false"],
+    ["cross_private_unexported", (i) => ({ exactNameMatch: true, sameFile: false, importPathMatch: i % 2 === 0, importAliasMatch: false, ownerTypeMatch: false, targetPublic: false, candidateCount: 1 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false }), "c:judge:false"],
+    ["name_mismatch", (i) => ({ exactNameMatch: false, sameFile: i % 2 === 0, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 3), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: i % 2 === 0 }), "c:judge:false"],
+    // Unknowns: dynamic bracket access, unknown receiver qualifier, unresolved multi-module ambiguity
+    ["dynamic_bracket", (i) => ({ exactNameMatch: true, sameFile: i % 2 === 0, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 3), isAmbiguous: false, isDynamicAccess: true, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: i % 2 === 0 }), "c:judge:unknown"],
+    ["unknown_qualifier", (i) => ({ exactNameMatch: true, sameFile: i % 2 === 0, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: true, isWriteOrDecl: false, isReadOrCall: true, sameScope: i % 2 === 0 }), "c:judge:unknown"],
+    ["ambiguous_multi_def", (i) => ({ exactNameMatch: true, sameFile: i % 3 === 0, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 2 + (i % 3), isAmbiguous: true, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false }), "c:judge:unknown"],
+  ];
+  const encode = (groupRef, obs, expectedRef) => ({
+    groupRef,
+    candidates: EDGE_JUDGE_CANDIDATES.map((candidateRef) => ({
+      candidateRef,
+      input: encodeEdgeRelationVector(obs, candidateRef),
+      optionSemantics: candidateRef,
+      candidateKind: "action",
+    })),
+    allowedCandidateRefs: [expectedRef],
+  });
+  for (const [label, mkObs, expected] of specs) {
+    for (let i = 0; i < 14; i += 1) train.push(encode(`edge-tr-${label}-${i}`, mkObs(i), expected));
+    for (let i = 0; i < 3; i += 1) dev.push(encode(`edge-dv-${label}-${i}`, mkObs(i + 100), expected));
+  }
+  return { train, dev };
+}
+
 async function writeJsonl(path, rows) {
   await writeFile(path, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
 }
@@ -404,6 +461,7 @@ async function main() {
   const tsjs = await buildTsJsCorpusFromSandbox();
   const calls = buildCallsCorpus();
   const vf = buildValueFlowCorpus();
+  const edge = buildEdgeRelationCorpus();
 
   await writeJsonl(join(CORPUS_ROOT, "cli-a-train.jsonl"), cli.train);
   await writeJsonl(join(CORPUS_ROOT, "cli-a-dev.jsonl"), cli.dev);
@@ -413,6 +471,8 @@ async function main() {
   await writeJsonl(join(CORPUS_ROOT, "calls-r-dev.jsonl"), calls.dev);
   await writeJsonl(join(CORPUS_ROOT, "value-flow-r-train.jsonl"), vf.train);
   await writeJsonl(join(CORPUS_ROOT, "value-flow-r-dev.jsonl"), vf.dev);
+  await writeJsonl(join(CORPUS_ROOT, "edge-r-train.jsonl"), edge.train);
+  await writeJsonl(join(CORPUS_ROOT, "edge-r-dev.jsonl"), edge.dev);
 
   const manifest = {
     schema: "nnanything.nn-code.sandbox-corpus-manifest.v1",
@@ -424,6 +484,7 @@ async function main() {
       tsjsR: { train: tsjs.train.length, dev: tsjs.dev.length },
       callsR: { train: calls.train.length, dev: calls.dev.length },
       valueFlowR: { train: vf.train.length, dev: vf.dev.length },
+      edgeR: { train: edge.train.length, dev: edge.dev.length },
     },
   };
   await writeFile(join(CORPUS_ROOT, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");

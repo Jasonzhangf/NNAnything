@@ -462,6 +462,27 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     const rsVfOut = JSON.parse(rsVfStdout.trim());
     assert.equal(rsVfOut.status, "achieved");
 
+    // 8. Single-shot multi-lang nn-code query with in-loop code-r-binding.nnbin judgment
+    const { stdout: qStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src", "--symbol", "createStepper,plan_step", "--max-depth", "2", "--compact"],
+      { env: binEnv },
+    );
+    const qOut = JSON.parse(qStdout.trim());
+    assert.equal(qOut.schema, "nnanything.nn-code.query.v1");
+    assert.equal(qOut.status, "achieved");
+    assert.equal(qOut.results.length, 2);
+    assert.ok(qOut.results[0].declarations.length >= 1);
+    assert.ok(qOut.results[0].references.some((r) => r.judgment === "known"));
+
+    const { stdout: qNoModelStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src", "--symbol", "createStepper", "--no-model", "--compact"],
+      { env: binEnv },
+    );
+    const qNoModelOut = JSON.parse(qNoModelStdout.trim());
+    assert.equal(qNoModelOut.status, "bounded_unknown");
+
     let callsErrOut = null;
     let callsErrCode = 0;
     try {

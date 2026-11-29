@@ -10,9 +10,10 @@ description: 使用全局安装的纯 Rust nn-code CLI（原生 .nnbin 推理 / 
 ## 支持语言与子命令
 
 ### 子命令
+- `nn-code query`: 单次多语言复合定位（一次返回声明、跨文件引用/别名追踪、前向调用链与值读写变化，并由 `code-r-binding` 在环裁决 `known`/`unknown`）
 - `nn-code symbols`: 多语言符号表与导入关系查询（模型 `tsjs-symbols`）
 - `nn-code calls` / `nn-code call-depth`: 调用深度 / 被调图查询（模型 `cli-calls`）
-- `nn-code value-flow`: 文件内/跨文件值流追踪（模型 `cli-value-flow`）
+- `nn-code value-flow`: 精确词边界与读写角色值流追踪（模型 `cli-value-flow`）
 - `nn-code search`: 原生搜索与 Shell 原语策略选择（模型 `cli-raw`）
 
 ### `symbols` 支持语言

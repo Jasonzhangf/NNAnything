@@ -1,4 +1,7 @@
 mod json;
+mod lexer;
+
+use lexer::{tokenize, ImportBinding, RefRec, TokKind, Token};
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::env;
@@ -249,6 +252,64 @@ fn matches_lang_ext(lang: &str, name: &str) -> bool {
     }
 }
 
+fn detect_lang_from_ext(name: &str) -> Option<&'static str> {
+    for l in ["rust", "typescript", "javascript", "python", "cpp", "kotlin", "java", "swift"] {
+        if matches_lang_ext(l, name) {
+            return Some(l);
+        }
+    }
+    None
+}
+
+fn discover_files_multi(repo: &Path, scopes: &[String], lang_filter: Option<&str>) -> Result<Vec<(String, &'static str)>, String> {
+    let repo_real = fs::canonicalize(repo).map_err(|e| format!("invalid --repo {}: {e}", repo.display()))?;
+    let mut found = BTreeSet::new();
+
+    fn walk(dir: &Path, repo_real: &Path, lang_filter: Option<&str>, found: &mut BTreeSet<(String, &'static str)>) {
+        let Ok(entries) = fs::read_dir(dir) else { return; };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue; };
+            if meta.file_type().is_symlink() { continue; }
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if meta.is_dir() {
+                if matches!(name_s.as_ref(), "node_modules" | ".git" | "dist" | "target" | "__pycache__") {
+                    continue;
+                }
+                walk(&path, repo_real, lang_filter, found);
+            } else if meta.is_file() {
+                if let Some(dl) = detect_lang_from_ext(&name_s) {
+                    if lang_filter.map_or(true, |lf| lf == dl) {
+                        if let Ok(rel) = path.strip_prefix(repo_real) {
+                            found.insert((rel.to_string_lossy().replace('\\', "/"), dl));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for scope in scopes {
+        let target = repo_real.join(scope);
+        let meta = fs::symlink_metadata(&target).map_err(|e| format!("scope not found {}: {e}", scope))?;
+        if meta.file_type().is_symlink() { continue; }
+        if meta.is_dir() {
+            walk(&target, &repo_real, lang_filter, &mut found);
+        } else if meta.is_file() {
+            let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if let Some(dl) = detect_lang_from_ext(&name) {
+                if lang_filter.map_or(true, |lf| lf == dl) {
+                    if let Ok(rel) = target.strip_prefix(&repo_real) {
+                        found.insert((rel.to_string_lossy().replace('\\', "/"), dl));
+                    }
+                }
+            }
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
 fn discover_files(repo: &Path, scopes: &[String], lang: &str) -> Result<Vec<String>, String> {
     let repo_real = fs::canonicalize(repo).map_err(|e| format!("invalid --repo {}: {e}", repo.display()))?;
     let mut found = BTreeSet::new();
@@ -398,57 +459,56 @@ fn is_keyword_call(name: &str) -> bool {
         name,
         "if" | "for" | "while" | "match" | "switch" | "catch" | "return" | "sizeof"
             | "typeof" | "await" | "yield" | "fn" | "def" | "class" | "struct"
-            | "enum" | "function" | "import" | "export" | "else" | "elif"
+            | "enum" | "function" | "import" | "export" | "else" | "elif" | "impl" | "pub"
     )
 }
 
-fn extract_calls_in_lines(
-    lines: &[&str],
-    file: &str,
-    start_line: usize,
-    end_line: usize,
-    caller_name: &str,
-    out: &mut Vec<CallSiteRec>,
-) {
-    let s_idx = start_line.saturating_sub(1);
-    let e_idx = end_line.min(lines.len());
-    for (offset, line) in lines[s_idx..e_idx].iter().enumerate() {
-        let line_no = s_idx + offset + 1;
-        let trimmed = line.trim();
-        if trimmed.starts_with("//") || trimmed.starts_with('#') {
-            continue;
-        }
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
+fn is_ident(tok: &Token) -> Option<&str> {
+    match &tok.kind {
+        TokKind::Ident(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn find_matching_paren(tokens: &[Token], open_idx: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (idx, t) in tokens[open_idx..].iter().enumerate() {
+        match t.kind {
+            TokKind::Punct('(') => depth += 1,
+            TokKind::Punct(')') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open_idx + idx);
                 }
-                let ident = &line[start..i];
-                let mut j = i;
-                while j < bytes.len() && bytes[j] == b' ' {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'(' && !is_keyword_call(ident) {
-                    // Skip the declaration signature itself on start_line
-                    if !(line_no == start_line && ident == caller_name) {
-                        out.push(CallSiteRec {
-                            call_site_ref: format!("call:{file}@{line_no}:{}", start + 1),
-                            callee_name: ident.to_string(),
-                            caller_name: caller_name.to_string(),
-                            file: file.to_string(),
-                            line: line_no,
-                            col: start + 1,
-                        });
-                    }
-                }
-            } else {
-                i += 1;
             }
+            _ => {}
         }
     }
+    None
+}
+
+fn find_brace_end_line(tokens: &[Token], start_tok: usize, fallback_line: usize) -> (usize, usize) {
+    let mut depth = 0i32;
+    let mut seen_open = false;
+    for t in &tokens[start_tok..] {
+        match t.kind {
+            TokKind::Punct('{') => {
+                depth += 1;
+                seen_open = true;
+            }
+            TokKind::Punct('}') => {
+                depth -= 1;
+                if seen_open && depth <= 0 {
+                    return (t.line, t.col + 1);
+                }
+            }
+            TokKind::Punct(';') if !seen_open => {
+                return (t.line, t.col + 1);
+            }
+            _ => {}
+        }
+    }
+    (fallback_line, 1)
 }
 
 fn parse_file_symbols(
@@ -457,232 +517,544 @@ fn parse_file_symbols(
     src: &str,
     symbols: &mut Vec<SymbolRec>,
     imports: &mut Vec<ImportRec>,
+    import_bindings: &mut Vec<ImportBinding>,
     call_sites: &mut Vec<CallSiteRec>,
+    refs: &mut Vec<RefRec>,
 ) {
     let lines: Vec<&str> = src.lines().collect();
-    let mut py_owner: Option<(usize, String)> = None;
+    let total_lines = lines.len().max(1);
+    let tokens = tokenize(lang, src);
+    let n = tokens.len();
 
-    for (idx, line) in lines.iter().enumerate() {
-        let line_no = idx + 1;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    // Scope stack: (kind, name, brace_depth_or_indent, start_line, end_line)
+    let mut scope_stack: Vec<(String, String, usize, usize, usize)> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    let mut decl_token_indices: HashSet<usize> = HashSet::new();
+
+    while i < n {
+        let tok = &tokens[i];
 
         if lang == "python" {
-            if trimmed.starts_with('#') { continue; }
-            let indent = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-            if let Some((owner_indent, _)) = &py_owner {
-                if indent <= *owner_indent {
-                    py_owner = None;
-                }
-            }
-            if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
-                let raw = trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
-                imports.push(ImportRec { file: rel_file.to_string(), raw_specifier: raw, line: line_no });
+            if matches!(tok.kind, TokKind::Newline) {
+                i += 1;
                 continue;
             }
-            if trimmed.starts_with("class ") {
-                if let Some(name) = extract_ident_after(trimmed, "class ") {
-                    let end_line = find_python_block_end(&lines, idx, indent);
-                    let vis = if name.starts_with('_') { "private" } else { "public" };
-                    symbols.push(SymbolRec {
-                        symbol_id: format!("{rel_file}#{name}@{line_no}:{}", indent + 1),
-                        name: name.clone(),
-                        kind: "class".to_string(),
-                        file: rel_file.to_string(),
-                        start_line: line_no,
-                        start_col: indent + 1,
-                        end_line,
-                        end_col: 1,
-                        lexical_scope: vec![],
-                        owner_type: None,
-                        visibility: vis.to_string(),
-                    });
-                    py_owner = Some((indent, name));
-                }
-            } else if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
-                let kw = if trimmed.starts_with("async def ") { "async def " } else { "def " };
-                if let Some(name) = extract_ident_after(trimmed, kw) {
-                    let end_line = find_python_block_end(&lines, idx, indent);
-                    let owner = py_owner.as_ref().map(|(_, o)| o.clone());
-                    let kind = if owner.is_some() { "method" } else { "function" };
-                    let vis = if name.starts_with('_') { "private" } else { "public" };
-                    let scope = owner.iter().cloned().collect();
-                    symbols.push(SymbolRec {
-                        symbol_id: format!("{rel_file}#{name}@{line_no}:{}", indent + 1),
-                        name: name.clone(),
-                        kind: kind.to_string(),
-                        file: rel_file.to_string(),
-                        start_line: line_no,
-                        start_col: indent + 1,
-                        end_line,
-                        end_col: 1,
-                        lexical_scope: scope,
-                        owner_type: owner,
-                        visibility: vis.to_string(),
-                    });
-                    extract_calls_in_lines(&lines, rel_file, line_no, end_line, &name, call_sites);
+            while let Some((_, _, owner_indent, _, _)) = scope_stack.last() {
+                if tok.indent <= *owner_indent {
+                    scope_stack.pop();
+                } else {
+                    break;
                 }
             }
-            continue;
-        }
-
-        if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
-            continue;
-        }
-
-        if lang == "cpp" && trimmed.starts_with("#include") {
-            let rest = trimmed.trim_start_matches("#include").trim();
-            let raw = rest.trim_matches(|c| c == '"' || c == '<' || c == '>').to_string();
-            imports.push(ImportRec { file: rel_file.to_string(), raw_specifier: raw, line: line_no });
-            continue;
-        }
-
-        if lang == "rust" {
-            if trimmed.starts_with("use ") {
-                let raw = trimmed.trim_start_matches("use ").trim_end_matches(';').to_string();
-                imports.push(ImportRec { file: rel_file.to_string(), raw_specifier: raw, line: line_no });
-                continue;
-            }
-            let vis = if trimmed.starts_with("pub ") || trimmed.starts_with("pub(") { "public" } else { "private" };
-            let (kind, kw) = if trimmed.contains("fn ") && !trimmed.starts_with("//") {
-                ("function", "fn ")
-            } else if trimmed.contains("struct ") {
-                ("struct", "struct ")
-            } else if trimmed.contains("enum ") {
-                ("enum", "enum ")
-            } else if trimmed.contains("trait ") {
-                ("trait", "trait ")
-            } else if trimmed.contains("mod ") {
-                ("module", "mod ")
-            } else {
-                ("", "")
-            };
-            if !kind.is_empty() {
-                if let Some(name) = extract_ident_after(trimmed, kw) {
-                    let (end_line, end_col) = find_brace_end(&lines, idx);
-                    symbols.push(SymbolRec {
-                        symbol_id: format!("{rel_file}#{name}@{line_no}:1"),
-                        name: name.clone(),
-                        kind: kind.to_string(),
-                        file: rel_file.to_string(),
-                        start_line: line_no,
-                        start_col: 1,
-                        end_line,
-                        end_col,
-                        lexical_scope: vec!["crate".to_string()],
-                        owner_type: None,
-                        visibility: vis.to_string(),
-                    });
-                    if kind == "function" {
-                        extract_calls_in_lines(&lines, rel_file, line_no, end_line, &name, call_sites);
+            if let Some(kw) = is_ident(tok) {
+                if kw == "import" || kw == "from" {
+                    let line_no = tok.line;
+                    let mut j = i + 1;
+                    let mut spec = String::new();
+                    while j < n && !matches!(tokens[j].kind, TokKind::Newline) {
+                        if let Some(s) = is_ident(&tokens[j]) {
+                            if s == "import" { break; }
+                            if !spec.is_empty() { spec.push('.'); }
+                            spec.push_str(s);
+                        }
+                        j += 1;
+                    }
+                    if !spec.is_empty() {
+                        imports.push(ImportRec { file: rel_file.to_string(), raw_specifier: spec.clone(), line: line_no });
+                    }
+                    if kw == "from" && j < n && is_ident(&tokens[j]) == Some("import") {
+                        j += 1;
+                        while j < n && !matches!(tokens[j].kind, TokKind::Newline) {
+                            if let Some(orig) = is_ident(&tokens[j]) {
+                                let mut local = orig.to_string();
+                                if j + 2 < n && is_ident(&tokens[j + 1]) == Some("as") {
+                                    if let Some(al) = is_ident(&tokens[j + 2]) {
+                                        local = al.to_string();
+                                        j += 2;
+                                    }
+                                }
+                                import_bindings.push(ImportBinding {
+                                    file: rel_file.to_string(),
+                                    local_name: local,
+                                    imported_name: orig.to_string(),
+                                    raw_specifier: spec.clone(),
+                                    line: line_no,
+                                });
+                            }
+                            j += 1;
+                        }
+                    }
+                    i = j;
+                    continue;
+                } else if kw == "class" || kw == "def" || (kw == "async" && i + 1 < n && is_ident(&tokens[i + 1]) == Some("def")) {
+                    let is_class = kw == "class";
+                    let name_idx = if kw == "async" { i + 2 } else { i + 1 };
+                    if name_idx < n {
+                        if let Some(name) = is_ident(&tokens[name_idx]) {
+                            decl_token_indices.insert(name_idx);
+                            let line_no = tok.line;
+                            let end_line = find_python_block_end(&lines, line_no.saturating_sub(1), tok.indent);
+                            let owner = scope_stack.iter().rev().find(|(k, _, _, _, _)| k == "class").map(|(_, nm, _, _, _)| nm.clone());
+                            let kind = if is_class { "class" } else if owner.is_some() { "method" } else { "function" };
+                            let vis = if name.starts_with('_') { "private" } else { "public" };
+                            let lex: Vec<String> = scope_stack.iter().map(|(_, nm, _, _, _)| nm.clone()).collect();
+                            symbols.push(SymbolRec {
+                                symbol_id: format!("{rel_file}#{name}@{line_no}:{}", tok.col),
+                                name: name.to_string(),
+                                kind: kind.to_string(),
+                                file: rel_file.to_string(),
+                                start_line: line_no,
+                                start_col: tok.col,
+                                end_line,
+                                end_col: 1,
+                                lexical_scope: lex,
+                                owner_type: owner,
+                                visibility: vis.to_string(),
+                            });
+                            scope_stack.push((kind.to_string(), name.to_string(), tok.indent, line_no, end_line));
+                            i = name_idx + 1;
+                            continue;
+                        }
                     }
                 }
             }
+            i += 1;
             continue;
         }
 
-        if lang == "cpp" {
-            let (kind, kw) = if trimmed.starts_with("namespace ") {
-                ("namespace", "namespace ")
-            } else if trimmed.starts_with("class ") {
-                ("class", "class ")
-            } else if trimmed.starts_with("struct ") {
-                ("struct", "struct ")
-            } else if trimmed.contains('(') && !trimmed.ends_with(';') && !trimmed.starts_with("if") && !trimmed.starts_with("for") && !trimmed.starts_with("while") && !trimmed.starts_with("switch") {
-                let before_paren = trimmed.split('(').next().unwrap_or("");
-                let name = before_paren.split_whitespace().last().unwrap_or("").trim_start_matches('*').trim_start_matches('&');
-                if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') {
-                    let clean_name = name.rsplit("::").next().unwrap_or(name).to_string();
-                    let (end_line, end_col) = find_brace_end(&lines, idx);
-                    symbols.push(SymbolRec {
-                        symbol_id: format!("{rel_file}#{clean_name}@{line_no}:1"),
-                        name: clean_name.clone(),
-                        kind: if name.contains("::") { "method" } else { "function" }.to_string(),
-                        file: rel_file.to_string(),
-                        start_line: line_no,
-                        start_col: 1,
-                        end_line,
-                        end_col,
-                        lexical_scope: vec![],
-                        owner_type: None,
-                        visibility: "public".to_string(),
-                    });
-                    extract_calls_in_lines(&lines, rel_file, line_no, end_line, &clean_name, call_sites);
+        // Brace-based languages
+        match tok.kind {
+            TokKind::Punct('{') => {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            TokKind::Punct('}') => {
+                brace_depth = brace_depth.saturating_sub(1);
+                while let Some((_, _, d, _, _)) = scope_stack.last() {
+                    if brace_depth < *d {
+                        scope_stack.pop();
+                    } else {
+                        break;
+                    }
                 }
-                ("", "")
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        // C++ #include
+        if lang == "cpp" && matches!(tok.kind, TokKind::Punct('#')) && i + 1 < n && is_ident(&tokens[i + 1]) == Some("include") {
+            let line_txt = lines.get(tok.line.saturating_sub(1)).copied().unwrap_or("");
+            let raw = line_txt.trim().trim_start_matches("#include").trim().trim_matches(|c| c == '"' || c == '<' || c == '>').to_string();
+            imports.push(ImportRec { file: rel_file.to_string(), raw_specifier: raw, line: tok.line });
+            i += 2;
+            continue;
+        }
+
+        if let Some(kw) = is_ident(tok) {
+            // Multi-line TS/JS import / re-export
+            if (lang == "typescript" || lang == "javascript") && (kw == "import" || (kw == "export" && i + 1 < n && matches!(tokens[i + 1].kind, TokKind::Punct('{') | TokKind::Punct('*')))) {
+                let start_line = tok.line;
+                let mut j = i + 1;
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                while j < n && !matches!(tokens[j].kind, TokKind::Punct(';')) {
+                    if is_ident(&tokens[j]) == Some("from") {
+                        break;
+                    }
+                    if let Some(orig) = is_ident(&tokens[j]) {
+                        if orig != "type" && orig != "as" {
+                            let mut local = orig.to_string();
+                            if j + 2 < n && is_ident(&tokens[j + 1]) == Some("as") {
+                                if let Some(al) = is_ident(&tokens[j + 2]) {
+                                    local = al.to_string();
+                                    j += 2;
+                                }
+                            }
+                            pairs.push((local, orig.to_string()));
+                        }
+                    }
+                    j += 1;
+                }
+                if j < n && is_ident(&tokens[j]) == Some("from") {
+                    let from_line = tokens[j].line;
+                    let line_txt = lines.get(from_line.saturating_sub(1)).copied().unwrap_or("");
+                    let spec = line_txt.split("from").nth(1).unwrap_or("").trim().trim_end_matches(';').trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+                    if !spec.is_empty() {
+                        imports.push(ImportRec { file: rel_file.to_string(), raw_specifier: spec.clone(), line: start_line });
+                        for (local, orig) in pairs {
+                            import_bindings.push(ImportBinding {
+                                file: rel_file.to_string(),
+                                local_name: local,
+                                imported_name: orig,
+                                raw_specifier: spec.clone(),
+                                line: start_line,
+                            });
+                        }
+                    }
+                    while j < n && tokens[j].line == from_line && !matches!(tokens[j].kind, TokKind::Punct(';')) {
+                        j += 1;
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+
+            // Rust use statement
+            if lang == "rust" && kw == "use" {
+                let start_line = tok.line;
+                let mut j = i + 1;
+                let mut path_parts = Vec::new();
+                while j < n && !matches!(tokens[j].kind, TokKind::Punct(';')) {
+                    if let Some(id) = is_ident(&tokens[j]) {
+                        if id != "as" {
+                            path_parts.push((id.to_string(), j));
+                        }
+                    }
+                    j += 1;
+                }
+                let raw = path_parts.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join("::");
+                if !raw.is_empty() {
+                    imports.push(ImportRec { file: rel_file.to_string(), raw_specifier: raw.clone(), line: start_line });
+                    if let Some((last_id, _)) = path_parts.last() {
+                        import_bindings.push(ImportBinding {
+                            file: rel_file.to_string(),
+                            local_name: last_id.clone(),
+                            imported_name: last_id.clone(),
+                            raw_specifier: raw,
+                            line: start_line,
+                        });
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+
+            // Declaration detection
+            let line_txt = lines.get(tok.line.saturating_sub(1)).copied().unwrap_or("").trim();
+            let vis = if line_txt.starts_with("export ") || line_txt.starts_with("pub ") || line_txt.starts_with("pub(") || line_txt.starts_with("public ") {
+                if lang == "typescript" || lang == "javascript" { "exported" } else { "public" }
             } else {
-                ("", "")
+                "private"
             };
-            if !kind.is_empty() {
-                if let Some(name) = extract_ident_after(trimmed, kw) {
-                    let (end_line, end_col) = find_brace_end(&lines, idx);
-                    symbols.push(SymbolRec {
-                        symbol_id: format!("{rel_file}#{name}@{line_no}:1"),
-                        name,
-                        kind: kind.to_string(),
-                        file: rel_file.to_string(),
-                        start_line: line_no,
-                        start_col: 1,
-                        end_line,
-                        end_col,
-                        lexical_scope: vec![],
-                        owner_type: None,
-                        visibility: "public".to_string(),
-                    });
+
+            if lang == "rust" {
+                if kw == "impl" {
+                    let mut j = i + 1;
+                    if j < n && matches!(tokens[j].kind, TokKind::Punct('<')) {
+                        while j < n && !matches!(tokens[j].kind, TokKind::Punct('>')) { j += 1; }
+                        j += 1;
+                    }
+                    // Find type name before '{' or "for"
+                    let mut impl_name = None;
+                    while j < n && !matches!(tokens[j].kind, TokKind::Punct('{')) {
+                        if is_ident(&tokens[j]) == Some("for") {
+                            if j + 1 < n { impl_name = is_ident(&tokens[j + 1]).map(|s| s.to_string()); }
+                            break;
+                        }
+                        if let Some(id) = is_ident(&tokens[j]) {
+                            impl_name = Some(id.to_string());
+                        }
+                        j += 1;
+                    }
+                    if let Some(nm) = impl_name {
+                        let (end_line, _) = find_brace_end_line(&tokens, i, total_lines);
+                        scope_stack.push(("impl".to_string(), nm, brace_depth + 1, tok.line, end_line));
+                    }
+                    i += 1;
+                    continue;
+                }
+                let kind = match kw {
+                    "fn" => "function",
+                    "struct" => "struct",
+                    "enum" => "enum",
+                    "trait" => "trait",
+                    "mod" => "module",
+                    _ => "",
+                };
+                if !kind.is_empty() && i + 1 < n {
+                    if let Some(name) = is_ident(&tokens[i + 1]) {
+                        decl_token_indices.insert(i + 1);
+                        let (end_line, end_col) = find_brace_end_line(&tokens, i, total_lines);
+                        let owner = scope_stack.iter().rev().find(|(k, _, _, _, _)| k == "impl" || k == "trait").map(|(_, nm, _, _, _)| nm.clone());
+                        let eff_kind = if kind == "function" && owner.is_some() { "method" } else { kind };
+                        let mut lex = vec!["crate".to_string()];
+                        for (_, nm, _, _, _) in &scope_stack { lex.push(nm.clone()); }
+                        symbols.push(SymbolRec {
+                            symbol_id: format!("{rel_file}#{name}@{}:{}", tok.line, tok.col),
+                            name: name.to_string(),
+                            kind: eff_kind.to_string(),
+                            file: rel_file.to_string(),
+                            start_line: tok.line,
+                            start_col: tok.col,
+                            end_line,
+                            end_col,
+                            lexical_scope: lex,
+                            owner_type: owner,
+                            visibility: vis.to_string(),
+                        });
+                        if matches!(eff_kind, "function" | "method" | "module") {
+                            scope_stack.push((eff_kind.to_string(), name.to_string(), brace_depth + 1, tok.line, end_line));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+            } else if lang == "cpp" {
+                let kind = match kw {
+                    "namespace" => "namespace",
+                    "class" => "class",
+                    "struct" => "struct",
+                    _ => "",
+                };
+                if !kind.is_empty() && i + 1 < n {
+                    if let Some(name) = is_ident(&tokens[i + 1]) {
+                        decl_token_indices.insert(i + 1);
+                        let (end_line, end_col) = find_brace_end_line(&tokens, i, total_lines);
+                        let lex: Vec<String> = scope_stack.iter().map(|(_, nm, _, _, _)| nm.clone()).collect();
+                        symbols.push(SymbolRec {
+                            symbol_id: format!("{rel_file}#{name}@{}:{}", tok.line, tok.col),
+                            name: name.to_string(),
+                            kind: kind.to_string(),
+                            file: rel_file.to_string(),
+                            start_line: tok.line,
+                            start_col: tok.col,
+                            end_line,
+                            end_col,
+                            lexical_scope: lex,
+                            owner_type: None,
+                            visibility: "public".to_string(),
+                        });
+                        scope_stack.push((kind.to_string(), name.to_string(), brace_depth + 1, tok.line, end_line));
+                        i += 2;
+                        continue;
+                    }
+                }
+                // C++ function/method definition: Ident (...) {
+                if !is_keyword_call(kw) && i + 1 < n && matches!(tokens[i + 1].kind, TokKind::Punct('(')) {
+                    if let Some(close_p) = find_matching_paren(&tokens, i + 1) {
+                        let mut k = close_p + 1;
+                        while k < n && matches!(is_ident(&tokens[k]), Some("const") | Some("override") | Some("noexcept")) {
+                            k += 1;
+                        }
+                        if k < n && matches!(tokens[k].kind, TokKind::Punct('{')) {
+                            let is_method_sig = i >= 2 && matches!(tokens[i - 1].kind, TokKind::DoubleColon);
+                            let in_class = scope_stack.iter().any(|(sk, _, _, _, _)| sk == "class" || sk == "struct");
+                            if brace_depth == 0 || in_class || scope_stack.last().map_or(false, |(sk, _, _, _, _)| sk == "namespace") {
+                                decl_token_indices.insert(i);
+                                let owner = if is_method_sig {
+                                    is_ident(&tokens[i - 2]).map(|s| s.to_string())
+                                } else {
+                                    scope_stack.iter().rev().find(|(sk, _, _, _, _)| sk == "class" || sk == "struct").map(|(_, nm, _, _, _)| nm.clone())
+                                };
+                                let eff_kind = if owner.is_some() { "method" } else { "function" };
+                                let (end_line, end_col) = find_brace_end_line(&tokens, i, total_lines);
+                                let lex: Vec<String> = scope_stack.iter().map(|(_, nm, _, _, _)| nm.clone()).collect();
+                                symbols.push(SymbolRec {
+                                    symbol_id: format!("{rel_file}#{kw}@{}:{}", tok.line, tok.col),
+                                    name: kw.to_string(),
+                                    kind: eff_kind.to_string(),
+                                    file: rel_file.to_string(),
+                                    start_line: tok.line,
+                                    start_col: tok.col,
+                                    end_line,
+                                    end_col,
+                                    lexical_scope: lex,
+                                    owner_type: owner,
+                                    visibility: "public".to_string(),
+                                });
+                                scope_stack.push((eff_kind.to_string(), kw.to_string(), brace_depth + 1, tok.line, end_line));
+                                i += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // TS / JS / Kotlin / Java / Swift
+                let kind = match kw {
+                    "function" | "fun" | "func" => "function",
+                    "class" => "class",
+                    "interface" => "interface",
+                    "type" if brace_depth == 0 => "type",
+                    "enum" => "enum",
+                    _ => "",
+                };
+                if !kind.is_empty() && i + 1 < n {
+                    if let Some(name) = is_ident(&tokens[i + 1]) {
+                        decl_token_indices.insert(i + 1);
+                        let (end_line, end_col) = find_brace_end_line(&tokens, i, total_lines);
+                        let lex: Vec<String> = scope_stack.iter().map(|(_, nm, _, _, _)| nm.clone()).collect();
+                        symbols.push(SymbolRec {
+                            symbol_id: format!("{rel_file}#{name}@{}:{}", tok.line, tok.col),
+                            name: name.to_string(),
+                            kind: kind.to_string(),
+                            file: rel_file.to_string(),
+                            start_line: tok.line,
+                            start_col: tok.col,
+                            end_line,
+                            end_col,
+                            lexical_scope: lex,
+                            owner_type: None,
+                            visibility: vis.to_string(),
+                        });
+                        if matches!(kind, "function" | "class" | "interface") {
+                            scope_stack.push((kind.to_string(), name.to_string(), brace_depth + 1, tok.line, end_line));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                // Top-level const / let (only at brace_depth == 0 so local vars don't pollute!)
+                if brace_depth == 0 && (kw == "const" || kw == "let") && i + 1 < n {
+                    if let Some(name) = is_ident(&tokens[i + 1]) {
+                        decl_token_indices.insert(i + 1);
+                        let (end_line, end_col) = find_brace_end_line(&tokens, i, total_lines);
+                        // Detect arrow function: const foo = (...) => {
+                        let mut is_arrow = false;
+                        for k in (i + 2)..n.min(i + 30) {
+                            if matches!(tokens[k].kind, TokKind::Arrow) {
+                                is_arrow = true;
+                                break;
+                            }
+                            if matches!(tokens[k].kind, TokKind::Punct(';')) {
+                                break;
+                            }
+                        }
+                        let eff_kind = if is_arrow { "function" } else { "variable" };
+                        symbols.push(SymbolRec {
+                            symbol_id: format!("{rel_file}#{name}@{}:{}", tok.line, tok.col),
+                            name: name.to_string(),
+                            kind: eff_kind.to_string(),
+                            file: rel_file.to_string(),
+                            start_line: tok.line,
+                            start_col: tok.col,
+                            end_line,
+                            end_col,
+                            lexical_scope: vec![],
+                            owner_type: None,
+                            visibility: vis.to_string(),
+                        });
+                        if is_arrow {
+                            scope_stack.push(("function".to_string(), name.to_string(), brace_depth + 1, tok.line, end_line));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                // Class / interface method in TS/JS/Java
+                let in_class = scope_stack.last().map_or(false, |(sk, _, _, _, _)| sk == "class" || sk == "interface");
+                if in_class && !is_keyword_call(kw) && !matches!(kw, "private" | "public" | "protected" | "static" | "async" | "readonly" | "override" | "constructor" | "get" | "set") && i + 1 < n && matches!(tokens[i + 1].kind, TokKind::Punct('(')) {
+                    if let Some(close_p) = find_matching_paren(&tokens, i + 1) {
+                        let mut k = close_p + 1;
+                        let mut has_body = false;
+                        while k < n.min(close_p + 12) {
+                            if matches!(tokens[k].kind, TokKind::Punct('{')) {
+                                has_body = true;
+                                break;
+                            }
+                            if matches!(tokens[k].kind, TokKind::Punct(';')) {
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if has_body {
+                            decl_token_indices.insert(i);
+                            let owner = scope_stack.iter().rev().find(|(sk, _, _, _, _)| sk == "class" || sk == "interface").map(|(_, nm, _, _, _)| nm.clone());
+                            let (end_line, end_col) = find_brace_end_line(&tokens, i, total_lines);
+                            let lex: Vec<String> = scope_stack.iter().map(|(_, nm, _, _, _)| nm.clone()).collect();
+                            symbols.push(SymbolRec {
+                                symbol_id: format!("{rel_file}#{kw}@{}:{}", tok.line, tok.col),
+                                name: kw.to_string(),
+                                kind: "method".to_string(),
+                                file: rel_file.to_string(),
+                                start_line: tok.line,
+                                start_col: tok.col,
+                                end_line,
+                                end_col,
+                                lexical_scope: lex,
+                                owner_type: owner,
+                                visibility: if line_txt.starts_with("private ") { "private" } else { "public" }.to_string(),
+                            });
+                            scope_stack.push(("method".to_string(), kw.to_string(), brace_depth + 1, tok.line, end_line));
+                            i += 1;
+                            continue;
+                        }
+                    }
                 }
             }
+        }
+        i += 1;
+    }
+
+    // Second pass over lossless tokens: extract call_sites and identifier-level RefRecs
+    // (guaranteed zero matches inside comments or string literals!)
+    let mut fn_spans: Vec<(String, usize, usize)> = symbols
+        .iter()
+        .filter(|s| s.file == rel_file && (s.kind == "function" || s.kind == "method"))
+        .map(|s| (s.name.clone(), s.start_line, s.end_line))
+        .collect();
+    fn_spans.sort_by_key(|(_, sl, el)| (*sl, usize::MAX - *el));
+
+    let find_enclosing = |ln: usize| -> Option<String> {
+        fn_spans.iter().rev().find(|(_, sl, el)| ln >= *sl && ln <= *el).map(|(nm, _, _)| nm.clone())
+    };
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        let Some(name) = is_ident(tok) else { continue; };
+        if is_keyword_call(name) || matches!(name, "let" | "const" | "var" | "pub" | "use" | "from" | "as" | "true" | "false" | "null" | "None" | "Some" | "Ok" | "Err") {
             continue;
+        }
+        let enc = find_enclosing(tok.line);
+        let qualifier = if idx >= 2 && matches!(tokens[idx - 1].kind, TokKind::Punct('.') | TokKind::DoubleColon) {
+            is_ident(&tokens[idx - 2]).map(|s| s.to_string())
+        } else {
+            None
+        };
+        let is_dynamic = idx + 1 < n && matches!(tokens[idx + 1].kind, TokKind::Punct('['));
+        let is_call = !decl_token_indices.contains(&idx)
+            && idx + 1 < n
+            && matches!(tokens[idx + 1].kind, TokKind::Punct('('));
+
+        if is_call {
+            if let Some(caller) = &enc {
+                call_sites.push(CallSiteRec {
+                    call_site_ref: format!("call:{rel_file}@{}:{}", tok.line, tok.col),
+                    callee_name: name.to_string(),
+                    caller_name: caller.clone(),
+                    file: rel_file.to_string(),
+                    line: tok.line,
+                    col: tok.col,
+                });
+            }
         }
 
-        // TypeScript / JavaScript / Kotlin / Java / Swift
-        let vis = if trimmed.starts_with("export ") || trimmed.starts_with("public ") { "exported" } else { "private" };
-        if trimmed.starts_with("import ") {
-            if let Some(pos) = trimmed.find("from ") {
-                let raw = trimmed[pos + 5..].trim().trim_end_matches(';').trim_matches(|c| c == '"' || c == '\'').to_string();
-                imports.push(ImportRec { file: rel_file.to_string(), raw_specifier: raw, line: line_no });
-            }
-            continue;
-        }
-        let (kind, kw) = if trimmed.contains("function ") {
-            ("function", "function ")
-        } else if trimmed.starts_with("export class ") || trimmed.starts_with("class ") {
-            ("class", "class ")
-        } else if trimmed.contains("interface ") {
-            ("interface", "interface ")
-        } else if trimmed.starts_with("export type ") || trimmed.starts_with("type ") {
-            ("type", "type ")
-        } else if trimmed.starts_with("export const ") || trimmed.starts_with("const ") {
-            ("variable", "const ")
-        } else if trimmed.contains("fun ") {
-            ("function", "fun ")
-        } else if trimmed.contains("func ") {
-            ("function", "func ")
+        let role = if decl_token_indices.contains(&idx) {
+            "decl"
+        } else if is_call {
+            "call"
+        } else if idx + 1 < n && (matches!(tokens[idx + 1].kind, TokKind::Punct('=') | TokKind::AugAssign)) {
+            "write"
+        } else if idx >= 1 && matches!(is_ident(&tokens[idx - 1]), Some("let") | Some("const") | Some("var") | Some("mut")) {
+            "write"
+        } else if idx >= 1 && is_ident(&tokens[idx - 1]) == Some("return") {
+            "return"
         } else {
-            ("", "")
+            "read"
         };
-        if !kind.is_empty() {
-            if let Some(name) = extract_ident_after(trimmed, kw) {
-                let (end_line, end_col) = find_brace_end(&lines, idx);
-                symbols.push(SymbolRec {
-                    symbol_id: format!("{rel_file}#{name}@{line_no}:1"),
-                    name: name.clone(),
-                    kind: kind.to_string(),
-                    file: rel_file.to_string(),
-                    start_line: line_no,
-                    start_col: 1,
-                    end_line,
-                    end_col,
-                    lexical_scope: vec![],
-                    owner_type: None,
-                    visibility: vis.to_string(),
-                });
-                if kind == "function" {
-                    extract_calls_in_lines(&lines, rel_file, line_no, end_line, &name, call_sites);
-                }
-            }
-        }
+
+        refs.push(RefRec {
+            name: name.to_string(),
+            file: rel_file.to_string(),
+            line: tok.line,
+            col: tok.col,
+            enclosing_symbol: enc,
+            role: role.to_string(),
+            qualifier,
+            is_dynamic,
+        });
     }
 }
 
@@ -708,12 +1080,14 @@ fn encode_symbol_candidates(has_sym: bool, has_import: bool, has_call: bool) -> 
 
     let mut v_true = base.clone();
     v_true[36] = if has_sym { 1.0 } else { 0.0 };
-    v_true[44] = 1.0;
-    v_true[45] = 1.0;
-    v_true[46] = 1.0;
-    v_true[60] = 1.0;
-    v_true[61] = 1.0;
-    v_true[62] = 1.0;
+    if has_sym {
+        v_true[44] = 1.0;
+        v_true[45] = 1.0;
+        v_true[46] = 1.0;
+        v_true[60] = 1.0;
+        v_true[61] = 1.0;
+        v_true[62] = 1.0;
+    }
 
     let mut v_false = base.clone();
     v_false[37] = 1.0;
@@ -726,12 +1100,21 @@ fn encode_symbol_candidates(has_sym: bool, has_import: bool, has_call: bool) -> 
 
     let mut v_unk = base;
     v_unk[38] = 1.0;
-    v_unk[45] = -1.0;
-    v_unk[46] = -1.0;
-    v_unk[47] = 0.5;
-    v_unk[61] = -1.0;
-    v_unk[62] = -1.0;
-    v_unk[63] = 0.5;
+    if has_sym {
+        v_unk[45] = -1.0;
+        v_unk[46] = -1.0;
+        v_unk[47] = 0.5;
+        v_unk[61] = -1.0;
+        v_unk[62] = -1.0;
+        v_unk[63] = 0.5;
+    } else {
+        v_unk[44] = 1.0;
+        v_unk[45] = 1.0;
+        v_unk[46] = 1.0;
+        v_unk[60] = 1.0;
+        v_unk[61] = 1.0;
+        v_unk[62] = 1.0;
+    }
 
     vec![
         ("c:judge:true", v_true),
@@ -770,12 +1153,10 @@ fn encode_vf_candidates(dir: &str, has_closure_unk: bool, out_of_scope: bool, no
 
 fn encode_search_candidates(pg: &str, pred: &str, tool: &str, unresolved: bool, follow_up: bool) -> Vec<(&'static str, Vec<f64>)> {
     let stage0_heads = [
-        "pwd", "cd", "ls", "path.resolve", "path.relative", "path.parts",
-        "entry.inspect", "unsupported", "DEFER", "NOOP",
+        "unsupported", "DEFER", "NOOP", "pwd", "cd", "ls", "path.resolve", "path.relative", "path.parts", "entry.inspect",
     ];
     let all_heads = [
-        "pwd", "cd", "ls", "path.resolve", "path.relative", "path.parts",
-        "entry.inspect", "unsupported", "DEFER", "NOOP", "find", "rg", "grep",
+        "unsupported", "DEFER", "NOOP", "pwd", "cd", "ls", "path.resolve", "path.relative", "path.parts", "entry.inspect", "find", "rg", "grep",
     ];
     all_heads.iter().map(|&h| {
         let mut v = vec![0.0f64; 64];
@@ -833,6 +1214,63 @@ fn encode_search_candidates(pg: &str, pred: &str, tool: &str, unresolved: bool, 
         v[59] = 1.0;
         (h, v)
     }).collect()
+}
+
+fn encode_edge_relation_candidates(
+    exact_name: bool,
+    same_file: bool,
+    import_path_match: bool,
+    import_alias_match: bool,
+    owner_type_match: bool,
+    target_public: bool,
+    candidate_count: usize,
+    is_ambiguous: bool,
+    is_dynamic: bool,
+    has_unknown_qualifier: bool,
+    is_write_or_decl: bool,
+    is_read_or_call: bool,
+    same_scope: bool,
+) -> Vec<(&'static str, Vec<f64>)> {
+    let refs = ["c:judge:true", "c:judge:false", "c:judge:unknown"];
+    refs.iter().enumerate().map(|(idx, &r)| {
+        let mut v = vec![0.0f64; 64];
+        v[0] = if exact_name { 1.0 } else { 0.0 };
+        v[1] = if same_file { 1.0 } else { 0.0 };
+        v[2] = if import_path_match { 1.0 } else { 0.0 };
+        v[3] = if import_alias_match { 1.0 } else { 0.0 };
+        v[4] = if owner_type_match { 1.0 } else { 0.0 };
+        v[5] = if target_public { 1.0 } else { 0.0 };
+        v[6] = 1.0 / (candidate_count.max(1) as f64);
+        v[7] = if is_ambiguous { 1.0 } else { 0.0 };
+        v[8] = if is_dynamic { 1.0 } else { 0.0 };
+        v[9] = if has_unknown_qualifier { 1.0 } else { 0.0 };
+        v[10] = if is_write_or_decl { 1.0 } else { 0.0 };
+        v[11] = if is_read_or_call { 1.0 } else { 0.0 };
+        v[12] = if same_scope { 1.0 } else { 0.0 };
+        v[40 + idx] = 1.0;
+        (r, v)
+    }).collect()
+}
+
+fn judge_edge_with_model(
+    edge_model: Option<&Model>,
+    cands: &[(&'static str, Vec<f64>)],
+) -> (&'static str, f64) {
+    if let Some(m) = edge_model {
+        let mut best_idx = 0usize;
+        let mut best_score = forward_mlp(m, &cands[0].1);
+        for (i, (_, v)) in cands.iter().enumerate().skip(1) {
+            let sc = forward_mlp(m, v);
+            if sc > best_score {
+                best_score = sc;
+                best_idx = i;
+            }
+        }
+        (cands[best_idx].0, best_score)
+    } else {
+        // Without model, cannot claim trained judgment; return unknown
+        ("c:judge:unknown", 0.0)
+    }
 }
 
 fn format_vec(v: &[f64]) -> String {
@@ -948,6 +1386,7 @@ fn print_help() {
     println!(
         "nn-code (pure Rust) - Unified multi-language symbol-table, calls, value-flow & search CLI\n\n\
          Usage:\n\
+           nn-code query --repo <path> --symbol <s1[,s2]> [--scope <prefix>] [--max-depth <N>] [options]\n\
            nn-code symbols --repo <path> --language <rust|python|cpp|ts|js|kotlin|java|swift> --scope <prefix> [options]\n\
            nn-code calls --repo <path> --language <lang> --scope <prefix> --entry-symbol <name> [--entry-file <path>] [--max-depth <N>]\n\
            nn-code value-flow --repo <path> --language <lang> --scope <prefix> --anchor-symbol <name> [--anchor-file <path>] [--direction <origin|sink>]\n\
@@ -976,7 +1415,7 @@ fn main() -> ExitCode {
     }
 
     let sub = argv[0].as_str();
-    if !matches!(sub, "symbols" | "calls" | "call-depth" | "value-flow" | "search") {
+    if !matches!(sub, "query" | "symbols" | "calls" | "call-depth" | "value-flow" | "search") {
         println!("{{\"status\":\"rejected\",\"reasonCode\":\"UNSUPPORTED_SUBCOMMAND\",\"message\":{}}}", json_escape(&format!("unsupported subcommand: {sub}")));
         return ExitCode::from(4);
     }
@@ -1085,6 +1524,186 @@ fn main() -> ExitCode {
         println!("{{\"status\":\"rejected\",\"reasonCode\":\"MISSING_REQUIRED_ARGS\",\"message\":\"--repo is required\"}}");
         return ExitCode::from(4);
     };
+    if scopes.is_empty() {
+        scopes.push(".".to_string());
+    }
+    let repo_str = fs::canonicalize(&repo_path).unwrap_or_else(|_| repo_path.clone()).to_string_lossy().to_string();
+    let edge_model = if no_model {
+        None
+    } else {
+        models_dir.as_ref().and_then(|d| load_nnbin(&d.join("code-r-binding.nnbin")).ok())
+    };
+
+    if sub == "query" {
+        if symbol_filters.is_empty() {
+            println!("{{\"status\":\"rejected\",\"reasonCode\":\"MISSING_REQUIRED_ARGS\",\"message\":\"--symbol is required for query\"}}");
+            return ExitCode::from(4);
+        }
+        let lang_opt = language_raw.as_deref().and_then(normalize_lang);
+        let multi_files = match discover_files_multi(&repo_path, &scopes, lang_opt) {
+            Ok(f) => f,
+            Err(e) => {
+                println!("{{\"status\":\"rejected\",\"reasonCode\":\"INVALID_SCOPE\",\"message\":{}}}", json_escape(&e));
+                return ExitCode::from(4);
+            }
+        };
+
+        let mut symbols = Vec::new();
+        let mut imports = Vec::new();
+        let mut import_bindings = Vec::new();
+        let mut call_sites = Vec::new();
+        let mut refs = Vec::new();
+        let mut file_lines: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for (rel, flang) in &multi_files {
+            let abs = repo_path.join(rel);
+            if let Ok(src) = fs::read_to_string(&abs) {
+                file_lines.insert(rel.clone(), src.lines().map(|l| l.to_string()).collect());
+                parse_file_symbols(flang, rel, &src, &mut symbols, &mut imports, &mut import_bindings, &mut call_sites, &mut refs);
+            }
+        }
+
+        let mut any_unknown = false;
+        let mut any_found = false;
+        let mut results_json = Vec::new();
+        let mut last_cands: Vec<(&'static str, Vec<f64>)> = Vec::new();
+        let mut last_dec: Option<(String, f64, Vec<(String, f64)>)> = None;
+
+        for target_sym in &symbol_filters {
+            let decls: Vec<&SymbolRec> = symbols.iter().filter(|s| &s.name == target_sym).collect();
+            if !decls.is_empty() { any_found = true; }
+            let decl_json: Vec<String> = decls.iter().map(|s| {
+                let owner_j = s.owner_type.as_ref().map(|o| json_escape(o)).unwrap_or_else(|| "null".to_string());
+                let sig = file_lines.get(&s.file).and_then(|ls| ls.get(s.start_line.saturating_sub(1))).map(|x| x.trim().to_string()).unwrap_or_default();
+                format!(
+                    "{{\"file\":{},\"line\":{},\"endLine\":{},\"kind\":{},\"ownerType\":{owner_j},\"visibility\":{},\"signature\":{}}}",
+                    json_escape(&s.file), s.start_line, s.end_line, json_escape(&s.kind), json_escape(&s.visibility), json_escape(&sig)
+                )
+            }).collect();
+
+            // Reverse references + Def-Use valueFlow across all files, judged in-loop by code-r-binding.nnbin
+            let mut ref_json = Vec::new();
+            let mut origin_json = Vec::new();
+            let mut sink_json = Vec::new();
+            for r in &refs {
+                if r.role == "decl" { continue; }
+                // Match direct name or local import alias pointing to target_sym
+                let alias_ib = import_bindings.iter().find(|ib| ib.file == r.file && ib.local_name == r.name && &ib.imported_name == target_sym);
+                if &r.name != target_sym && alias_ib.is_none() { continue; }
+
+                // Judge edge relation (ref -> decls) with code-r-binding.nnbin
+                let same_file_decl = decls.iter().find(|d| d.file == r.file);
+                let cross_imp = alias_ib.or_else(|| import_bindings.iter().find(|ib| ib.file == r.file && ib.local_name == r.name && &ib.imported_name == target_sym));
+                let imp_matched_decl = cross_imp.and_then(|ib| {
+                    let stem = ib.raw_specifier.trim_end_matches(".js").trim_end_matches(".ts").trim_start_matches("./").trim_start_matches("../");
+                    decls.iter().find(|d| d.file.contains(stem) || ib.raw_specifier.contains(&d.name)).copied()
+                });
+                let chosen_decl = same_file_decl.copied().or(imp_matched_decl).or_else(|| if decls.len() == 1 { Some(decls[0]) } else { None });
+
+                let same_file = same_file_decl.is_some();
+                let import_path_match = imp_matched_decl.is_some();
+                let import_alias_match = alias_ib.is_some();
+                let owner_match = r.qualifier.as_deref().map_or(false, |q| matches!(q, "this" | "self" | "Self") || chosen_decl.and_then(|d| d.owner_type.as_deref()) == Some(q));
+                let has_unknown_qual = r.qualifier.as_deref().map_or(false, |q| !matches!(q, "this" | "self" | "Self") && chosen_decl.and_then(|d| d.owner_type.as_deref()) != Some(q));
+                let target_public = chosen_decl.map_or(true, |d| d.visibility != "private");
+                let is_ambig = decls.len() > 1 && !same_file && !import_path_match && !owner_match;
+                let is_w = matches!(r.role.as_str(), "write" | "decl");
+                let cands = encode_edge_relation_candidates(
+                    true, same_file, import_path_match, import_alias_match, owner_match, target_public,
+                    decls.len().max(1), is_ambig, r.is_dynamic, has_unknown_qual, is_w, !is_w, same_file,
+                );
+                let (judge, score) = judge_edge_with_model(edge_model.as_ref(), &cands);
+                last_cands = cands;
+                last_dec = Some((judge.to_string(), score, vec![(judge.to_string(), score)]));
+
+                if judge == "c:judge:false" {
+                    continue; // Filtered out by trained R-model!
+                }
+                if judge == "c:judge:unknown" {
+                    any_unknown = true;
+                }
+                any_found = true;
+                let j_label = if judge == "c:judge:true" { "known" } else { "unknown" };
+                let text = file_lines.get(&r.file).and_then(|ls| ls.get(r.line.saturating_sub(1))).map(|x| x.trim().to_string()).unwrap_or_default();
+                let enc_j = r.enclosing_symbol.as_ref().map(|e| json_escape(e)).unwrap_or_else(|| "null".to_string());
+                let entry_str = format!(
+                    "{{\"file\":{},\"line\":{},\"col\":{},\"role\":{},\"enclosingSymbol\":{enc_j},\"judgment\":{},\"score\":{score},\"text\":{}}}",
+                    json_escape(&r.file), r.line, r.col, json_escape(&r.role), json_escape(j_label), json_escape(&text)
+                );
+                ref_json.push(entry_str.clone());
+                if is_w { origin_json.push(entry_str); } else { sink_json.push(entry_str); }
+            }
+
+            // Forward callees from target_sym up to max_depth
+            let mut callee_json = Vec::new();
+            if let Some(es) = decls.first() {
+                let mut visited = HashSet::new();
+                let mut q = VecDeque::new();
+                visited.insert((es.file.clone(), es.name.clone()));
+                q.push_back((es.name.clone(), es.file.clone(), 0usize));
+                while let Some((cur_sym, cur_file, depth)) = q.pop_front() {
+                    if depth >= max_depth { continue; }
+                    for cs in call_sites.iter().filter(|c| c.caller_name == cur_sym && c.file == cur_file) {
+                        let bound_imp = import_bindings.iter().find(|ib| ib.file == cur_file && ib.local_name == cs.callee_name);
+                        let (target, imp_match, alias_match, ambig) = if let Some(ib) = bound_imp {
+                            let stem = ib.raw_specifier.trim_end_matches(".js").trim_end_matches(".ts").trim_start_matches("./").trim_start_matches("../");
+                            let t = symbols.iter().find(|s| s.name == ib.imported_name && (s.kind == "function" || s.kind == "method") && (s.file.contains(stem) || ib.raw_specifier.contains(&s.name)));
+                            (t, t.is_some(), ib.local_name != ib.imported_name, t.is_none())
+                        } else {
+                            let same_f: Vec<&SymbolRec> = symbols.iter().filter(|s| s.file == cur_file && s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
+                            if same_f.len() == 1 {
+                                (Some(same_f[0]), false, false, false)
+                            } else if same_f.is_empty() {
+                                let glob: Vec<&SymbolRec> = symbols.iter().filter(|s| s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
+                                if glob.len() == 1 { (Some(glob[0]), false, false, false) } else { (None, false, false, glob.len() > 1) }
+                            } else {
+                                (None, false, false, true)
+                            }
+                        };
+                        let same_file = target.map_or(false, |t| t.file == cur_file);
+                        let target_pub = target.map_or(true, |t| t.visibility != "private");
+                        let cands = encode_edge_relation_candidates(
+                            true, same_file, imp_match, alias_match, false, target_pub,
+                            if ambig { 2 } else { 1 }, ambig, false, target.is_none() && !ambig, false, true, same_file,
+                        );
+                        let (judge, score) = judge_edge_with_model(edge_model.as_ref(), &cands);
+                        if judge == "c:judge:false" { continue; }
+                        if judge == "c:judge:unknown" { any_unknown = true; }
+                        let j_label = if judge == "c:judge:true" { "known" } else { "unknown" };
+                        let cf_j = target.map(|t| json_escape(&t.file)).unwrap_or_else(|| "null".to_string());
+                        let rname = target.map(|t| t.name.as_str()).unwrap_or(&cs.callee_name);
+                        callee_json.push(format!(
+                            "{{\"caller\":{},\"callerFile\":{},\"callee\":{},\"calleeFile\":{cf_j},\"line\":{},\"depth\":{},\"judgment\":{},\"score\":{score}}}",
+                            json_escape(&cur_sym), json_escape(&cur_file), json_escape(rname), cs.line, depth + 1, json_escape(j_label)
+                        ));
+                        if let Some(t) = target {
+                            if visited.insert((t.file.clone(), t.name.clone())) {
+                                q.push_back((t.name.clone(), t.file.clone(), depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+
+            results_json.push(format!(
+                "{{\"symbol\":{},\"declarations\":[{}],\"references\":[{}],\"callees\":[{}],\"valueFlow\":{{\"origins\":[{}],\"sinks\":[{}]}}}}",
+                json_escape(target_sym), decl_json.join(","), ref_json.join(","), callee_json.join(","), origin_json.join(","), sink_json.join(",")
+            ));
+        }
+
+        let status = if !any_found { "not_found" } else if any_unknown { "bounded_unknown" } else { "achieved" };
+        let dur = now_ms().saturating_sub(started);
+        let facts = format!("{{\"status\":{},\"fileCount\":{},\"results\":[{}]}}", json_escape(status), multi_files.len(), results_json.join(","));
+        let log_info = if no_log || last_cands.is_empty() { None } else {
+            write_log_bundle(&log_dir, &run_id, "query", "multi", &repo_str, &argv, &facts, &facts, &last_cands, &last_dec, debug, dur)
+        };
+        let replay_str = log_info.as_ref().map(|(d, _)| json_escape(d)).unwrap_or_else(|| "null".to_string());
+        println!(
+            "{{\"schema\":\"nnanything.nn-code.query.v1\",\"runId\":{},\"status\":{},\"fileCount\":{},\"results\":[{}],\"replayLogDir\":{},\"durationMs\":{dur}}}",
+            json_escape(&run_id), json_escape(status), multi_files.len(), results_json.join(","), replay_str
+        );
+        return ExitCode::from(0);
+    }
+
     let lang = match language_raw.as_deref().and_then(normalize_lang) {
         Some(l) => l,
         None if sub == "calls" || sub == "call-depth" || sub == "value-flow" => "typescript",
@@ -1093,9 +1712,6 @@ fn main() -> ExitCode {
             return ExitCode::from(4);
         }
     };
-    if scopes.is_empty() {
-        scopes.push(".".to_string());
-    }
     let files = match discover_files(&repo_path, &scopes, lang) {
         Ok(f) => f,
         Err(e) => {
@@ -1106,11 +1722,15 @@ fn main() -> ExitCode {
 
     let mut symbols = Vec::new();
     let mut imports = Vec::new();
+    let mut import_bindings = Vec::new();
     let mut call_sites = Vec::new();
+    let mut refs = Vec::new();
+    let mut file_lines: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     for rel in &files {
         let abs = repo_path.join(rel);
         if let Ok(src) = fs::read_to_string(&abs) {
-            parse_file_symbols(lang, rel, &src, &mut symbols, &mut imports, &mut call_sites);
+            file_lines.insert(rel.clone(), src.lines().map(|l| l.to_string()).collect());
+            parse_file_symbols(lang, rel, &src, &mut symbols, &mut imports, &mut import_bindings, &mut call_sites, &mut refs);
         }
     }
     let repo_str = fs::canonicalize(&repo_path).unwrap_or_else(|_| repo_path.clone()).to_string_lossy().to_string();
@@ -1124,6 +1744,7 @@ fn main() -> ExitCode {
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
         let mut truncated = false;
+        let mut has_unresolved = false;
         let status = if let Some(es) = entry {
             let mut visited = HashSet::new();
             let mut q = VecDeque::new();
@@ -1138,9 +1759,31 @@ fn main() -> ExitCode {
                     continue;
                 }
                 for cs in call_sites.iter().filter(|c| c.caller_name == cur_sym && c.file == cur_file) {
-                    let target = symbols.iter().find(|s| s.name == cs.callee_name && (s.kind == "function" || s.kind == "method"));
+                    let bound_imp = import_bindings.iter().find(|ib| ib.file == cur_file && ib.local_name == cs.callee_name);
+                    let target = if let Some(ib) = bound_imp {
+                        let spec_stem = ib.raw_specifier.trim_end_matches(".js").trim_end_matches(".ts").trim_start_matches("./").trim_start_matches("../");
+                        symbols.iter().find(|s| {
+                            s.name == ib.imported_name
+                                && (s.kind == "function" || s.kind == "method")
+                                && (s.file.contains(spec_stem) || ib.raw_specifier.contains(&s.name))
+                        })
+                    } else {
+                        let same_file: Vec<&SymbolRec> = symbols.iter().filter(|s| s.file == cur_file && s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
+                        if same_file.len() == 1 {
+                            Some(same_file[0])
+                        } else if same_file.is_empty() {
+                            let global: Vec<&SymbolRec> = symbols.iter().filter(|s| s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
+                            if global.len() == 1 { Some(global[0]) } else { None }
+                        } else {
+                            None
+                        }
+                    };
+                    if target.is_none() {
+                        has_unresolved = true;
+                    }
                     let callee_file = target.map(|t| t.file.clone());
-                    edges.push((cur_sym.clone(), cur_file.clone(), cs.callee_name.clone(), callee_file.clone(), cs.line, depth + 1));
+                    let resolved_name = target.map(|t| t.name.clone()).unwrap_or_else(|| cs.callee_name.clone());
+                    edges.push((cur_sym.clone(), cur_file.clone(), resolved_name, callee_file.clone(), cs.line, depth + 1));
                     if let Some(t) = target {
                         if visited.insert((t.file.clone(), t.name.clone())) {
                             nodes.push((t.name.clone(), t.file.clone(), depth + 1));
@@ -1151,11 +1794,12 @@ fn main() -> ExitCode {
             }
             "achieved"
         } else {
+            has_unresolved = true;
             "rejected"
         };
         let has_direct = !edges.is_empty() || status == "achieved";
         let has_indirect = edges.iter().any(|(_, _, _, _, _, d)| *d > 1);
-        let cands = encode_calls_candidates(has_direct, has_indirect, truncated || max_depth == 0, status != "achieved", edges.len());
+        let cands = encode_calls_candidates(has_direct, has_indirect, truncated || max_depth == 0, has_unresolved || status != "achieved", edges.len());
         let m_name = model_name.unwrap_or_else(|| "cli-calls".to_string());
         let dec = score_candidates(models_dir.as_deref(), model_server.as_deref(), &m_name, &cands);
         let dur = now_ms().saturating_sub(started);
@@ -1184,25 +1828,34 @@ fn main() -> ExitCode {
             println!("{{\"status\":\"rejected\",\"reasonCode\":\"MISSING_REQUIRED_ARGS\",\"message\":\"--anchor-symbol is required\"}}");
             return ExitCode::from(4);
         };
-        let mut matched_lines = Vec::new();
-        for rel in &files {
-            if let Some(af) = &anchor_file { if rel != af { continue; } }
-            if let Ok(src) = fs::read_to_string(repo_path.join(rel)) {
-                for (idx, line) in src.lines().enumerate() {
-                    if line.contains(&asym) {
-                        matched_lines.push(format!("{{\"file\":{},\"line\":{},\"text\":{}}}", json_escape(rel), idx + 1, json_escape(line.trim())));
-                        if matched_lines.len() >= 50 { break; }
-                    }
-                }
-            }
+        let mut matched_nodes = Vec::new();
+        for r in &refs {
+            if r.name != asym { continue; }
+            if let Some(af) = &anchor_file { if &r.file != af { continue; } }
+            let dir_match = match direction.as_str() {
+                "origin" => matches!(r.role.as_str(), "decl" | "write"),
+                "sink" => matches!(r.role.as_str(), "read" | "call" | "return" | "write"),
+                _ => true,
+            };
+            if !dir_match { continue; }
+            let text = file_lines
+                .get(&r.file)
+                .and_then(|ls| ls.get(r.line.saturating_sub(1)))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let enc_json = r.enclosing_symbol.as_ref().map(|e| json_escape(e)).unwrap_or_else(|| "null".to_string());
+            matched_nodes.push(format!(
+                "{{\"file\":{},\"line\":{},\"col\":{},\"role\":{},\"enclosingSymbol\":{enc_json},\"text\":{}}}",
+                json_escape(&r.file), r.line, r.col, json_escape(&r.role), json_escape(&text)
+            ));
         }
-        let status = if matched_lines.is_empty() { "unknown" } else { "achieved" };
-        let cands = encode_vf_candidates(&direction, matched_lines.is_empty(), false, matched_lines.len());
+        let status = if matched_nodes.is_empty() { "unknown" } else { "achieved" };
+        let cands = encode_vf_candidates(&direction, matched_nodes.is_empty(), false, matched_nodes.len());
         let m_name = model_name.unwrap_or_else(|| "cli-value-flow".to_string());
         let dec = score_candidates(models_dir.as_deref(), model_server.as_deref(), &m_name, &cands);
         let dur = now_ms().saturating_sub(started);
         let facts = format!("{{\"status\":{},\"language\":{},\"anchorSymbol\":{},\"direction\":{},\"nodeCount\":{},\"nodes\":[{}]}}",
-            json_escape(status), json_escape(lang), json_escape(&asym), json_escape(&direction), matched_lines.len(), matched_lines.join(","));
+            json_escape(status), json_escape(lang), json_escape(&asym), json_escape(&direction), matched_nodes.len(), matched_nodes.join(","));
         let log_info = if no_log { None } else {
             write_log_bundle(&log_dir, &run_id, "value-flow", "value-flow", &repo_str, &argv, &facts, &facts, &cands, &dec, debug, dur)
         };
@@ -1210,7 +1863,7 @@ fn main() -> ExitCode {
         println!(
             "{{\"schema\":\"nnanything.nn-code.value-flow.v1\",\"runId\":{},\"status\":{},\"language\":{},\"anchorSymbol\":{},\"direction\":{},\"nodeCount\":{},\"nodes\":[{}],\"modelDecision\":{},\"replayLogDir\":{},\"durationMs\":{dur}}}",
             json_escape(&run_id), json_escape(status), json_escape(lang), json_escape(&asym), json_escape(&direction),
-            matched_lines.len(), matched_lines.join(","), format_decision_json(&dec, false), replay_str
+            matched_nodes.len(), matched_nodes.join(","), format_decision_json(&dec, false), replay_str
         );
         return ExitCode::from(0);
     }
@@ -1230,7 +1883,7 @@ fn main() -> ExitCode {
         &filtered_symbols
     };
 
-    let imports_observed = lang == "python" || lang == "cpp";
+    let imports_observed = !imports.is_empty() || matches!(lang, "python" | "cpp" | "rust" | "typescript" | "javascript");
     let filtered_calls: Vec<&CallSiteRec> = call_sites
         .iter()
         .filter(|c| file_filter.as_deref().map_or(true, |f| c.file == f))
