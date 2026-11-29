@@ -44,6 +44,7 @@ export async function runTicketMonitorCycle(querySpec, driver, inferClient, opti
 
   let modalDismissed = false;
   let queryExecuted = false;
+  let bookAttempted = false;
   let prefilled = false;
   let finalReceipt = null;
 
@@ -140,6 +141,20 @@ export async function runTicketMonitorCycle(querySpec, driver, inferClient, opti
             return { status: "completed", nextEvents: [{ type: "ticket.monitor_wait", payload: { snap, refs } }] };
           }
           if (action === "click_book" && refs.bookEnabledRef) {
+            if (bookAttempted) {
+              finalReceipt = {
+                schema: "nnanything.app.ticket-monitor.v1",
+                status: "needs_human",
+                reason: "click_book_did_not_reach_confirm",
+                dryRun,
+                inferredAction: action,
+                querySpec,
+                anchors: stateMachineAnchors,
+                url: snap.url || "",
+              };
+              return { status: "stopped", detail: "click_book_did_not_reach_confirm" };
+            }
+            bookAttempted = true;
             return { status: "completed", nextEvents: [{ type: "ticket.click_book", payload: { snap, refs } }] };
           }
           if (action === "prefill_passenger_and_seat") {
