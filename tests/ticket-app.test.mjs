@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { openAppInferClient } from "../application/sdk/app-runtime.mjs";
-import { createStateBarrierWatcher, evaluateWatchers } from "../application/sdk/event-runtime.mjs";
+import { computeJitteredIntervalMs, createStateBarrierWatcher, evaluateWatchers } from "../application/sdk/event-runtime.mjs";
 import { runTicketMonitorCycle } from "../application/ticket-app/ticket-monitor.mjs";
 
 const RELEASE_BIN_DIR = "/Volumes/extension/playground/nnanything-runs/browser-training-20261127/release-models-bin";
@@ -96,13 +96,21 @@ test("l2-ticket-control + l2-ticket-action drive state-machine query, waitlist r
         },
       },
       client,
-      { dryRun: true, maxRefreshes: 2, refreshIntervalMs: 0 },
+      { dryRun: true, maxRefreshes: 2, refreshIntervalMs: 0, minRefreshMs: 0 },
     );
 
     assert.equal(receipt.status, "dryrun_ready_to_submit");
     assert.equal(receipt.inferredAction, "dryrun_stop_before_pay");
     assert.equal(prefilledCalled, true);
     assert.equal(submittedOrder, false);
+
+    // Verify jittered interval enforces minMs floor and varies across calls
+    const low = computeJitteredIntervalMs({ baseMs: 5000, jitterRatio: 0.4, minMs: 2500, randomFn: () => 0 });
+    const high = computeJitteredIntervalMs({ baseMs: 5000, jitterRatio: 0.4, minMs: 2500, randomFn: () => 1 });
+    const floored = computeJitteredIntervalMs({ baseMs: 1000, jitterRatio: 0.4, minMs: 2500, randomFn: () => 0 });
+    assert.equal(low, 3000);
+    assert.equal(high, 7000);
+    assert.equal(floored, 2500);
   } finally {
     await client.close();
   }

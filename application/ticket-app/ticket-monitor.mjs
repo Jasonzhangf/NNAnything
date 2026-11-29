@@ -9,6 +9,7 @@ import {
   writeStageJson,
 } from "../sdk/app-runtime.mjs";
 import {
+  computeJitteredIntervalMs,
   createEventDrivenApp,
   createSnapshotDiffWatcher,
   createStateBarrierWatcher,
@@ -206,10 +207,16 @@ export async function runTicketMonitorCycle(querySpec, driver, inferClient, opti
         async run(event) {
           const prevSnap = event.payload.snap;
           const maxRefreshes = Number.isInteger(options.maxRefreshes) ? options.maxRefreshes : 0;
+          const baseMs = Number.isFinite(options.refreshIntervalMs) ? options.refreshIntervalMs : (querySpec.refreshIntervalMs ?? 5000);
+          const minMs = Number.isFinite(options.minRefreshMs) ? options.minRefreshMs : (querySpec.minRefreshMs ?? 2500);
+          const jitterRatio = Number.isFinite(options.jitterRatio) ? options.jitterRatio : (querySpec.jitterRatio ?? 0.35);
+          const delaysMs = [];
           let currSnap = prevSnap;
           for (let r = 0; r < maxRefreshes; r += 1) {
-            if (options.refreshIntervalMs > 0) {
-              await new Promise((res) => setTimeout(res, options.refreshIntervalMs));
+            const waitMs = computeJitteredIntervalMs({ baseMs, jitterRatio, minMs });
+            delaysMs.push(waitMs);
+            if (waitMs > 0) {
+              await new Promise((res) => setTimeout(res, waitMs));
             }
             await evaluateWatchers(
               [createTimeReachedWatcher({ id: `refresh-${r}`, targetAtMs: Date.now(), eventType: "ticket.refresh_due" })],
@@ -234,6 +241,7 @@ export async function runTicketMonitorCycle(querySpec, driver, inferClient, opti
             status: "monitoring_waitlist_disabled",
             dryRun,
             inferredAction: "refresh_monitor_wait",
+            refreshStats: { count: delaysMs.length, delaysMs },
             querySpec,
             anchors: stateMachineAnchors,
             url: currSnap.url || "",
@@ -271,7 +279,7 @@ export async function runTicketMonitorCycle(querySpec, driver, inferClient, opti
 }
 
 function parseCliArgs(argv) {
-  const out = { dryRun: true, maxRefreshes: 0, refreshIntervalMs: 3000 };
+  const out = { dryRun: true, maxRefreshes: 0, refreshIntervalMs: 5000, minRefreshMs: 2500, jitterRatio: 0.35 };
   for (let i = 0; i < argv.length; i += 1) {
     const k = argv[i];
     const v = argv[i + 1];
@@ -281,6 +289,8 @@ function parseCliArgs(argv) {
     else if (k === "--infer-url" && v) { out.inferUrl = v; i += 1; }
     else if (k === "--max-refreshes" && v) { out.maxRefreshes = Number(v); i += 1; }
     else if (k === "--refresh-ms" && v) { out.refreshIntervalMs = Number(v); i += 1; }
+    else if (k === "--min-refresh-ms" && v) { out.minRefreshMs = Number(v); i += 1; }
+    else if (k === "--jitter-ratio" && v) { out.jitterRatio = Number(v); i += 1; }
   }
   return out;
 }
@@ -442,6 +452,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
           dryRun: true,
           maxRefreshes: args.maxRefreshes,
           refreshIntervalMs: args.refreshIntervalMs,
+          minRefreshMs: args.minRefreshMs,
+          jitterRatio: args.jitterRatio,
         });
         console.log(JSON.stringify(receipt, null, 2));
       } finally {

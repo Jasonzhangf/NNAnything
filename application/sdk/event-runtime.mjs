@@ -273,3 +273,21 @@ export function createStateBarrierWatcher({
     },
   };
 }
+
+/**
+ * Computes a randomized polling interval with a hard minimum floor
+ * to avoid robotic fixed-interval bursts against servers.
+ */
+export function computeJitteredIntervalMs({
+  baseMs = 5000,
+  jitterRatio = 0.35,
+  minMs = 2500,
+  randomFn = Math.random,
+} = {}) {
+  const safeBase = Number.isFinite(baseMs) && baseMs >= 0 ? baseMs : 5000;
+  const safeMin = Number.isFinite(minMs) && minMs >= 0 ? minMs : 2500;
+  if (safeBase === 0 && safeMin === 0) return 0;
+  const ratio = Math.min(0.8, Math.max(0, Number.isFinite(jitterRatio) ? jitterRatio : 0.35));
+  const offset = (randomFn() * 2 - 1) * ratio;
+  return Math.max(safeMin, Math.round(safeBase * (1 + offset)));
+}
