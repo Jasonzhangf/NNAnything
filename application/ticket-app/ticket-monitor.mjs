@@ -406,7 +406,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
               controls.push({
                 controlRef: `el-${i}`,
                 foregroundVisible: visible,
-                isEnabled: !el.hasAttribute("disabled") && !/dis|disabled|no-br/i.test(el.className || ""),
+                isEnabled: !el.hasAttribute("disabled")
+                  && !/dis|disabled|no-br/i.test(el.className || "")
+                  && !/no-br|disabled/i.test(el.closest("td")?.className || ""),
                 isInputOrSelect: (tag === "input" && type !== "submit" && type !== "button") || tag === "select",
                 isCheckbox: tag === "input" && type === "checkbox",
                 isSelectElement: tag === "select",
