@@ -1,11 +1,11 @@
 ---
 name: nn-code
-description: 使用全局安装的 nn-code CLI（Rust 二进制包装 + 共享 nn-infer 推理服务）进行多语言（TS/JS、Python、C++、Rust、Kotlin、Java、Swift）只读符号表与引用查询，并自动在 ~/.nn-node 记录完整复盘日志与 64 维再训练样本。
+description: 使用全局安装的纯 Rust nn-code CLI（原生 .nnbin 推理 / 可选共享 nn-infer 服务，零 JS/TS 运行时依赖）进行多语言（Rust、TS/JS、Python、C++、Kotlin、Java、Swift）批量只读符号表、调用深度、值流与搜索策略查询，并自动在 ~/.nn-node 记录完整复盘日志与 64 维再训练样本。
 ---
 
 # nn-code CLI 使用指南
 
-`nn-code` 是多语言只读符号表与引用查询 CLI（编译为原生 Rust 二进制 `nn-code`，与共享 `nn-infer` HTTP 推理服务解耦）。默认开启 debug 模式，所有请求均在 `~/.nn-node` 下自动落盘复盘日志与 64 维候选样本。
+`nn-code` 是多语言只读符号表、调用图、值流与搜索策略 CLI（100% 纯 Rust 原生二进制 `dist/bin/nn-code`，内置 `NNBIN001` `.nnbin` 推理，并可选连接共享 `nn-infer --http` 服务）。默认开启 debug 模式，stdout 默认返回精简批量摘要（目录扫描默认上限 100 条），完整 `facts.json` 与 `candidates.jsonl` 自动落盘至 `~/.nn-node`。
 
 ## 支持语言与子命令
 
@@ -76,7 +76,9 @@ nn-code value-flow \
 - `--repo <path>`: 目标仓库根目录（必填）
 - `--language <lang>`: 目标语言或别名（必填）
 - `--scope <prefix>`: 仓库内相对目录或文件前缀，可重复或逗号分隔（必填）
-- `--symbol <name>`: 精确符号名过滤
+- `--symbol <name[,name2]>`: 精确符号名过滤，支持逗号分隔批量查询或重复传参
+- `--limit <N>`: stdout 返回符号上限（目录扫描默认 `100`，`0` 表示不限制）
+- `--full`: stdout 附带完整 `unifiedFacts`（默认精简输出 `factsSummary`，完整事实仍落盘 `~/.nn-node`）
 - `--file <path>`: 精确仓库相对路径过滤
 - `--model-server <url>`: 复用已运行的 `nn-infer --http` 服务地址
 - `--models-dir <dir>`: 指定 `.nnbin` 模型目录并拉起临时 `nn-infer --http`

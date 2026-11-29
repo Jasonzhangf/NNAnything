@@ -432,21 +432,49 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     const { stdout: callsHelp } = await execFileAsync(rustBin, ["calls", "--help"], { env: binEnv });
     assert.match(callsHelp, /nn-code calls/);
     const { stdout: vfHelp } = await execFileAsync(rustBin, ["value-flow", "--help"], { env: binEnv });
-    assert.match(vfHelp, /cli-value-flow/);
+    assert.match(vfHelp, /nn-code value-flow/);
+
+    // 7. Batch --symbol a,b + --limit + pure-Rust calls & value-flow without Node.js
+    const { stdout: batchStdout } = await execFileAsync(
+      rustBin,
+      ["symbols", "--repo", repo, "--language", "rust", "--scope", "src", "--symbol", "Planner,plan_step", "--limit", "1", "--compact"],
+      { env: binEnv },
+    );
+    const batchOut = JSON.parse(batchStdout.trim());
+    assert.equal(batchOut.status, "ok");
+    assert.equal(batchOut.modelDecision.chosen.candidateRef, "c:judge:true");
+    assert.ok(batchOut.returnedSymbolCount <= 1);
+    assert.ok(batchOut.symbolCount >= 1);
+
+    const { stdout: rsCallsStdout } = await execFileAsync(
+      rustBin,
+      ["calls", "--repo", repo, "--language", "rust", "--scope", "src", "--entry-symbol", "plan_step", "--max-depth", "2", "--compact"],
+      { env: binEnv },
+    );
+    const rsCallsOut = JSON.parse(rsCallsStdout.trim());
+    assert.equal(rsCallsOut.status, "achieved");
+
+    const { stdout: rsVfStdout } = await execFileAsync(
+      rustBin,
+      ["value-flow", "--repo", repo, "--language", "rust", "--scope", "src", "--anchor-symbol", "plan_step", "--compact"],
+      { env: binEnv },
+    );
+    const rsVfOut = JSON.parse(rsVfStdout.trim());
+    assert.equal(rsVfOut.status, "achieved");
 
     let callsErrOut = null;
+    let callsErrCode = 0;
     try {
       await execFileAsync(rustBin, ["calls", "--repo", repo, "--scope", "src", "--compact"], { env: binEnv });
-      assert.fail("expected nn-code calls without --entry-file to fail");
+      assert.fail("expected nn-code calls without --entry-symbol to fail");
     } catch (err) {
+      callsErrCode = err.code ?? 0;
       callsErrOut = JSON.parse(String(err.stdout).trim());
     }
     assert.equal(callsErrOut.status, "rejected");
-    assert.ok(callsErrOut.exitCode !== 0);
-    assert.ok(typeof callsErrOut.stderr === "string" && callsErrOut.stderr.length > 0);
-    const errFacts = JSON.parse(await readFile(join(callsErrOut.replayLogDir, "facts.json"), "utf8"));
-    assert.equal(errFacts.status, "rejected");
-    assert.ok(errFacts.stderr.length > 0);
+    assert.equal(callsErrOut.reasonCode, "MISSING_REQUIRED_ARGS");
+    assert.ok(callsErrCode !== 0);
+    assert.ok(typeof callsErrOut.message === "string" && callsErrOut.message.length > 0);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
