@@ -7,6 +7,11 @@ description: 基于 NNAnything 标准化框架（application/sdk + Rust nn-infer
 
 先读 [标准化应用框架合同](../../../docs/browser-automation-app-framework.md) 与 [nnanything-design](../nnanything-design/SKILL.md)。
 
+## 0. 严禁硬编码铁律（App 与模型通用）
+
+- **所有 App 必须采用非硬编码形式**：禁止在 `application/` 中写死站点专属 DOM ID、CSS 选择器或固定表格列号（如 `#fromStationText`、`#query_ticket`）；页面观测只扫描通用可见元素，提取标签/占位符/角色/可用态与横纵表头语义对齐特征，再按 `nn-infer` 返回的 `controlRef` 索引执行点击与填表。
+- **模型更是绝对禁止任何硬编码**：学生特征向量（64 维）与 `.nnbin` 权重中严禁包含 URL、域名、CSS 选择器、站点家族名或手写规则分支，只允许通用结构、位置、状态跃迁与预期目标语义/字符线索。
+
 ## 1. 标准目录结构
 
 在 `application/<app-name>/` 下创建独立目录（不修改 `lib/core/` 或新增根级目录）：
