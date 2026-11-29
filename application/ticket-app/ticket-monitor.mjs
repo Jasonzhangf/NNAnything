@@ -308,109 +308,131 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         },
         async observeTicketPage(spec) {
           return page.evaluate((targetTrains) => {
-            const onConfirmPassengerPage = location.href.includes("confirmPassenger");
+            const onConfirmPassengerPage = /confirmPassenger|confirm|checkout|order/i.test(location.href)
+              || Boolean(document.querySelector("select[id^='seatType_'], [id*='passenger']"));
+            const els = Array.from(document.querySelectorAll("input, select, button, a, [role='button']"));
             const controls = [];
-            const push = (el, ref, extra = {}) => {
-              if (!el) return;
+            for (let i = 0; i < els.length; i += 1) {
+              const el = els[i];
+              const tag = el.tagName.toLowerCase();
+              const type = (el.getAttribute("type") || "").toLowerCase();
+              if (tag === "input" && type === "hidden") continue;
               const r = el.getBoundingClientRect();
               const st = window.getComputedStyle(el);
               const visible = r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden";
-              const tag = el.tagName.toLowerCase();
-              const type = (el.getAttribute("type") || "").toLowerCase();
+              if (!visible) continue;
+
+              const forLabel = el.id ? (document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.innerText || "") : "";
+              const wrapLabel = el.closest("label, li, td, .form-group")?.innerText || "";
+              const row = el.closest("tr");
+              const rowText = row ? (row.innerText || "").replace(/\s+/g, " ").trim() : "";
+              const label = [
+                el.innerText || "",
+                el.getAttribute("placeholder") || "",
+                el.getAttribute("aria-label") || "",
+                forLabel,
+                el.getAttribute("title") || "",
+                el.getAttribute("name") || "",
+                wrapLabel.slice(0, 40),
+              ].join(" ").replace(/\s+/g, " ").trim();
+
+              const isButtonOrLink = tag === "button" || tag === "a" || el.getAttribute("role") === "button" || (tag === "input" && (type === "submit" || type === "button"));
+              const isBookCue = /(预订|立即预订|Book Now|Reserve)/i.test(el.innerText || "");
+              if (isBookCue && Array.isArray(targetTrains) && targetTrains.length > 0 && row) {
+                const matchesTarget = targetTrains.some((t) => rowText.includes(t));
+                if (!matchesTarget) continue;
+              }
+
               controls.push({
-                controlRef: ref,
+                controlRef: `el-${i}`,
                 foregroundVisible: visible,
-                isEnabled: !el.hasAttribute("disabled") && !/btn72_dis|no-br/i.test(el.className || ""),
-                isInputOrSelect: tag === "input" || tag === "select",
+                isEnabled: !el.hasAttribute("disabled") && !/dis|disabled|no-br/i.test(el.className || ""),
+                isInputOrSelect: (tag === "input" && type !== "submit" && type !== "button") || tag === "select",
                 isCheckbox: tag === "input" && type === "checkbox",
                 isSelectElement: tag === "select",
-                isButtonOrLink: tag === "button" || tag === "a",
-                insideDialogOrModal: Boolean(el.closest("[role='dialog'], .modal, .dhtmlx_window_active")),
-                hasFromStationCue: el.id === "fromStationText",
-                hasToStationCue: el.id === "toStationText",
-                hasDateCue: el.id === "train_date",
-                hasTrainTypeCue: el.name === "cc_type",
-                hasQueryCue: el.id === "query_ticket",
-                hasBookCue: /预订/.test(el.innerText || ""),
-                hasPassengerCue: Boolean(el.closest("#normal_passenger_id")),
-                hasSeatTypeCue: /^seatType_/.test(el.id || ""),
-                hasSubmitOrderCue: el.id === "submitOrder_id",
-                hasDismissCue: el.id === "dialog_smoker_ok" || /确定|关闭/.test(el.innerText || ""),
-                ...extra,
+                isButtonOrLink,
+                insideDialogOrModal: Boolean(el.closest("[role='dialog'], .modal, [class*='modal'], .dhtmlx_window_active")),
+                hasFromStationCue: !isButtonOrLink && /(出发地|始发|from_station|fromStation|origin|depart.*city)/i.test(label),
+                hasToStationCue: !isButtonOrLink && /(目的地|到达|to_station|toStation|destination|arrive.*city)/i.test(label),
+                hasDateCue: !isButtonOrLink && (type === "date" || /(出发日|乘车日期|train_date|depart.*date|date)/i.test(label)),
+                hasTrainTypeCue: type === "checkbox" && /(cc_type|车型|高铁|动车|直达|特快|快速)/i.test(label),
+                hasQueryCue: isButtonOrLink && /(^查询$|搜索车票|Search|Query)/i.test((el.innerText || el.value || "").trim()),
+                hasBookCue: isBookCue,
+                hasPassengerCue: type === "checkbox" && /(passenger|乘车人|乘客|身份证|成人)/i.test(label + " " + (el.closest("ul, section, div")?.id || "")),
+                hasSeatTypeCue: tag === "select" && /(seat|席别|座次|二等座|一等座|商务座)/i.test(label + " " + (el.innerText || "")),
+                hasSubmitOrderCue: isButtonOrLink && /(提交订单|确认订单|Submit Order|Place Order)/i.test((el.innerText || "").trim()),
+                hasDismissCue: isButtonOrLink && /(^确定$|^关闭$|我知道了|Close|Dismiss)/i.test((el.innerText || "").trim()),
               });
-            };
-            push(document.getElementById("dialog_smoker_ok"), "dismiss-smoker");
-            push(document.getElementById("fromStationText"), "from-input");
-            push(document.getElementById("toStationText"), "to-input");
-            push(document.getElementById("train_date"), "date-input");
-            push(document.getElementById("query_ticket"), "query-btn");
-            const rows = Array.from(document.querySelectorAll("#queryLeftTable tr[id^='ticket_']"));
-            for (const tr of rows) {
-              const tNo = (tr.querySelector("a.number")?.innerText || "").trim();
-              if (targetTrains.length === 0 || targetTrains.includes(tNo)) {
-                const btn = tr.querySelector("a.btn72, a[class*='btn']");
-                if (btn) push(btn, `book-${tNo}`);
-                break;
-              }
             }
-            document.querySelectorAll("#normal_passenger_id input[type='checkbox']").forEach((el, i) => push(el, `pax-${i}`));
-            document.querySelectorAll("select[id^='seatType_']").forEach((el, i) => push(el, `seat-${i}`));
-            push(document.getElementById("submitOrder_id"), "submit-order");
             const hasPaymentOrHumanGate = /确认支付|扫码支付|验证码|请完成安全验证/i.test((document.body?.innerText || "").slice(0, 1200));
-            return { url: location.href, onConfirmPassengerPage, hasPaymentOrHumanGate, controls, rowSummary: rows.length };
+            return {
+              url: location.href,
+              onConfirmPassengerPage,
+              hasPaymentOrHumanGate,
+              controls,
+              rowSummary: document.querySelectorAll("tr").length,
+            };
           }, spec.targetTrains || []);
         },
         async clickControl(ref) {
-          await page.evaluate((targetRef) => {
-            if (targetRef === "dismiss-smoker") document.getElementById("dialog_smoker_ok")?.click();
-            else if (targetRef === "query-btn") document.getElementById("query_ticket")?.click();
-            else if (targetRef.startsWith("book-")) {
-              const tNo = targetRef.slice(5);
-              const tr = Array.from(document.querySelectorAll("#queryLeftTable tr[id^='ticket_']"))
-                .find((r) => (r.querySelector("a.number")?.innerText || "").trim() === tNo);
-              tr?.querySelector("a.btn72")?.click();
-            }
-          }, ref);
+          const idx = Number(String(ref).replace(/^el-/, ""));
+          await page.evaluate((i) => {
+            const el = document.querySelectorAll("input, select, button, a, [role='button']")[i];
+            if (el) el.click();
+          }, idx);
           await new Promise((r) => setTimeout(r, 2500));
         },
-        async fillQueryFields(spec) {
-          await page.evaluate((s) => {
-            const fc = document.getElementById("fromStation");
-            const ft = document.getElementById("fromStationText");
-            const tc = document.getElementById("toStation");
-            const tt = document.getElementById("toStationText");
-            const dt = document.getElementById("train_date");
-            if (fc && ft) { fc.value = s.fromCode; ft.value = s.fromStation; }
-            if (tc && tt) { tc.value = s.toCode; tt.value = s.toStation; }
-            if (dt && s.trainDate) dt.value = s.trainDate;
-            if (Array.isArray(s.trainTypes) && s.trainTypes.length > 0) {
-              document.querySelectorAll("input[name='cc_type']").forEach((cb) => {
-                cb.checked = s.trainTypes.includes(cb.value);
-              });
-            }
-          }, spec);
+        async fillQueryFields(spec, refs) {
+          const toIdx = (ref) => (ref ? Number(String(ref).replace(/^el-/, "")) : -1);
+          await page.evaluate(({ s, idxs }) => {
+            const els = document.querySelectorAll("input, select, button, a, [role='button']");
+            const setInput = (idx, text, code) => {
+              const el = idx >= 0 ? els[idx] : null;
+              if (!el || !text) return false;
+              el.focus();
+              el.value = text;
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+              el.dispatchEvent(new Event("change", { bubbles: true }));
+              if (code && el.previousElementSibling && el.previousElementSibling.type === "hidden") {
+                el.previousElementSibling.value = code;
+              }
+              return true;
+            };
+            setInput(idxs.from, s.fromStation, s.fromCode);
+            setInput(idxs.to, s.toStation, s.toCode);
+            setInput(idxs.date, s.trainDate, null);
+          }, {
+            s: spec,
+            idxs: { from: toIdx(refs?.fromRef), to: toIdx(refs?.toRef), date: toIdx(refs?.dateRef) },
+          });
           return {
-            fromStation: Boolean(spec.fromCode && spec.fromStation),
-            toStation: Boolean(spec.toCode && spec.toStation),
-            trainDate: Boolean(spec.trainDate),
+            fromStation: Boolean(refs?.fromRef && spec.fromStation),
+            toStation: Boolean(refs?.toRef && spec.toStation),
+            trainDate: Boolean(refs?.dateRef && spec.trainDate),
           };
         },
-        async prefillConfirmPage(spec) {
-          await page.evaluate((s) => {
+        async prefillConfirmPage(spec, refs) {
+          const toIdx = (ref) => (ref ? Number(String(ref).replace(/^el-/, "")) : -1);
+          await page.evaluate(({ s, paxIdxs, seatIdx }) => {
+            const els = document.querySelectorAll("input, select, button, a, [role='button']");
             const paxNames = Array.isArray(s.passengers) ? s.passengers : [];
-            document.querySelectorAll("#normal_passenger_id li").forEach((li) => {
-              const cb = li.querySelector("input[type='checkbox']");
-              if (!cb) return;
-              const match = paxNames.length === 0 || paxNames.some((p) => (li.innerText || "").includes(p));
+            for (const i of paxIdxs) {
+              const cb = els[i];
+              if (!cb) continue;
+              const text = (cb.closest("li, label, tr")?.innerText || "").trim();
+              const match = paxNames.length === 0 || paxNames.some((p) => text.includes(p));
               if (match && !cb.checked) cb.click();
-            });
-            if (s.seatPreference) {
-              document.querySelectorAll("select[id^='seatType_']").forEach((sel) => {
-                const opt = Array.from(sel.options).find((o) => o.text.includes(s.seatPreference));
-                if (opt) { sel.value = opt.value; sel.dispatchEvent(new Event("change", { bubbles: true })); }
-              });
             }
-          }, spec);
+            const sel = seatIdx >= 0 ? els[seatIdx] : null;
+            if (sel && s.seatPreference) {
+              const opt = Array.from(sel.options || []).find((o) => o.text.includes(s.seatPreference));
+              if (opt) { sel.value = opt.value; sel.dispatchEvent(new Event("change", { bubbles: true })); }
+            }
+          }, {
+            s: spec,
+            paxIdxs: (refs?.passengerRefs || []).map(toIdx).filter((i) => i >= 0),
+            seatIdx: toIdx(refs?.seatRef),
+          });
         },
       };
 
