@@ -2,6 +2,7 @@
 import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 import {
   CLI_INPUT_SCHEMA,
@@ -229,8 +230,8 @@ function buildSymbolStepContext(id, facts, mode) {
     },
     action: {
       previousActionRef: null,
-      receiptRef: isPositive || (isNegative && hasRealCall) ? `ev:parse:${id}` : null,
-      outcome: isPositive ? "success" : isNegative ? "failed" : "unknown",
+      receiptRef: sym ? `ev:parse:${id}` : null,
+      outcome: sym ? "success" : "unknown",
     },
     evaluation: { conditionStates: [] },
     skills: [
@@ -415,9 +416,125 @@ function buildValueFlowCorpus() {
   return { train, dev };
 }
 
-function buildEdgeRelationCorpus() {
+async function extractTsCompilerOracleGroups(partName, dirPath) {
+  await mkdir(dirPath, { recursive: true });
+  const leafPath = join(dirPath, "leaf.ts");
+  const barrelPath = join(dirPath, "barrel.ts");
+  const callerPath = join(dirPath, "caller.ts");
+  const shadowPath = join(dirPath, "shadow.ts");
+
+  await writeFile(leafPath, [
+    "export function oracleTarget(x: number): number { return x + 1; }",
+    "function oraclePrivate(x: number): number { return x - 1; }",
+    "",
+  ].join("\n"), "utf8");
+  await writeFile(barrelPath, [
+    'export { oracleTarget, oracleTarget as aliasedTarget } from "./leaf.js";',
+    "",
+  ].join("\n"), "utf8");
+  await writeFile(callerPath, [
+    'import { oracleTarget, aliasedTarget } from "./barrel.js";',
+    'import * as ns from "./leaf.js";',
+    "export function runDirect(v: number): number { return oracleTarget(v); }",
+    "export function runAlias(v: number): number { return aliasedTarget(v); }",
+    "export function runNs(v: number): number { return ns.oracleTarget(v); }",
+    "export function runDynamic(obj: Record<string, (n: number) => number>, k: string): number { return obj[k](1); }",
+    "",
+  ].join("\n"), "utf8");
+  await writeFile(shadowPath, [
+    "export function withLocalConst(): number { const oracleTarget = 10; return oracleTarget + 1; }",
+    "export function withParam(oracleTarget: number): number { return oracleTarget * 2; }",
+    "export function withPrivateCall(): number { return (globalThis as any).oraclePrivate(1); }",
+    "",
+  ].join("\n"), "utf8");
+
+  const files = [leafPath, barrelPath, callerPath, shadowPath];
+  const program = ts.createProgram(files, {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    strict: false,
+    noEmit: true,
+  });
+  const checker = program.getTypeChecker();
+  const leafSf = program.getSourceFile(leafPath);
+  let targetSym = null;
+  ts.forEachChild(leafSf, (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === "oracleTarget") {
+      targetSym = checker.getSymbolAtLocation(node.name);
+    }
+  });
+
+  const groups = [];
+  let idx = 0;
+  for (const sf of [callerPath, shadowPath, barrelPath].map((p) => program.getSourceFile(p))) {
+    const fileImports = [];
+    ts.forEachChild(sf, (n) => {
+      if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
+        fileImports.push(n.moduleSpecifier.text);
+      }
+    });
+    const visit = (node) => {
+      if (ts.isIdentifier(node) && (node.text === "oracleTarget" || node.text === "aliasedTarget" || node.text === "oraclePrivate")) {
+        // Skip import specifier declarations themselves
+        if (!ts.isImportSpecifier(node.parent) && !ts.isExportSpecifier(node.parent) && !ts.isVariableDeclaration(node.parent) && !ts.isParameter(node.parent)) {
+          let sym = checker.getSymbolAtLocation(node);
+          if (sym && (sym.flags & ts.SymbolFlags.Alias)) {
+            sym = checker.getAliasedSymbol(sym);
+          }
+          const isDynamic = ts.isElementAccessExpression(node.parent) || (ts.isPropertyAccessExpression(node.parent) && node.parent.expression.getText(sf).includes("as any"));
+          const isNs = ts.isPropertyAccessExpression(node.parent) && node.parent.expression.getText(sf) === "ns";
+          const isShadow = sf.fileName === shadowPath && node.text === "oracleTarget";
+          const hasImp = sf.fileName === callerPath && fileImports.length > 0 && !isDynamic;
+          const expectedRef = isDynamic
+            ? "c:judge:unknown"
+            : sym === targetSym
+              ? "c:judge:true"
+              : "c:judge:false";
+          const obs = {
+            exactNameMatch: true,
+            sameFile: false,
+            importPathMatch: hasImp && !isShadow,
+            importAliasMatch: node.text === "aliasedTarget",
+            ownerTypeMatch: false,
+            targetPublic: node.text !== "oraclePrivate",
+            candidateCount: 1,
+            isAmbiguous: false,
+            isDynamicAccess: isDynamic,
+            hasUnknownQualifier: false,
+            isWriteOrDecl: false,
+            isReadOrCall: true,
+            sameScope: false,
+            isLocalShadow: isShadow,
+            isNamespaceImport: isNs,
+          };
+          groups.push({
+            groupRef: `ts-oracle-${partName}-${idx++}`,
+            candidates: EDGE_JUDGE_CANDIDATES.map((candidateRef) => ({
+              candidateRef,
+              input: encodeEdgeRelationVector(obs, candidateRef),
+              optionSemantics: candidateRef,
+              candidateKind: "action",
+            })),
+            allowedCandidateRefs: [expectedRef],
+          });
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return groups;
+}
+
+async function buildEdgeRelationCorpus() {
   const train = [];
   const dev = [];
+  const verification = await extractTsCompilerOracleGroups("ver", join(SANDBOX_ROOT, "src/oracle-edge/verification"));
+  const oracleTrain = await extractTsCompilerOracleGroups("tr", join(SANDBOX_ROOT, "src/oracle-edge/train"));
+  const oracleDev = await extractTsCompilerOracleGroups("dv", join(SANDBOX_ROOT, "src/oracle-edge/dev"));
+  train.push(...oracleTrain);
+  dev.push(...oracleDev);
   // Leak-free structural observation scenarios -> true / false / unknown
   const specs = [
     // True positives: same-file unique, same-file owner match, cross-file direct/aliased/namespace import + exported
@@ -450,7 +567,7 @@ function buildEdgeRelationCorpus() {
     for (let i = 0; i < 14; i += 1) train.push(encode(`edge-tr-${label}-${i}`, mkObs(i), expected));
     for (let i = 0; i < 3; i += 1) dev.push(encode(`edge-dv-${label}-${i}`, mkObs(i + 100), expected));
   }
-  return { train, dev };
+  return { train, dev, verification };
 }
 
 async function writeJsonl(path, rows) {
@@ -465,7 +582,7 @@ async function main() {
   const tsjs = await buildTsJsCorpusFromSandbox();
   const calls = buildCallsCorpus();
   const vf = buildValueFlowCorpus();
-  const edge = buildEdgeRelationCorpus();
+  const edge = await buildEdgeRelationCorpus();
 
   await writeJsonl(join(CORPUS_ROOT, "cli-a-train.jsonl"), cli.train);
   await writeJsonl(join(CORPUS_ROOT, "cli-a-dev.jsonl"), cli.dev);
@@ -477,6 +594,7 @@ async function main() {
   await writeJsonl(join(CORPUS_ROOT, "value-flow-r-dev.jsonl"), vf.dev);
   await writeJsonl(join(CORPUS_ROOT, "edge-r-train.jsonl"), edge.train);
   await writeJsonl(join(CORPUS_ROOT, "edge-r-dev.jsonl"), edge.dev);
+  await writeJsonl(join(CORPUS_ROOT, "edge-r-verification.jsonl"), edge.verification);
 
   const manifest = {
     schema: "nnanything.nn-code.sandbox-corpus-manifest.v1",
@@ -488,7 +606,7 @@ async function main() {
       tsjsR: { train: tsjs.train.length, dev: tsjs.dev.length },
       callsR: { train: calls.train.length, dev: calls.dev.length },
       valueFlowR: { train: vf.train.length, dev: vf.dev.length },
-      edgeR: { train: edge.train.length, dev: edge.dev.length },
+      edgeR: { train: edge.train.length, dev: edge.dev.length, verification: edge.verification.length },
     },
   };
   await writeFile(join(CORPUS_ROOT, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");

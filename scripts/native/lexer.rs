@@ -21,11 +21,12 @@ pub struct Token {
     pub indent: usize,
 }
 
-fn can_precede_regex(prev: Option<&TokKind>) -> bool {
+fn can_precede_regex(prev: Option<&TokKind>, rparen_allows_regex: bool) -> bool {
     match prev {
         None => true,
         Some(TokKind::Arrow) | Some(TokKind::EqEq) | Some(TokKind::AugAssign) | Some(TokKind::Newline) => true,
-        Some(TokKind::Punct(c)) => !matches!(c, ')' | ']' | '}'),
+        Some(TokKind::Punct(')')) => rparen_allows_regex,
+        Some(TokKind::Punct(c)) => !matches!(c, ']' | '}'),
         Some(TokKind::Ident(s)) => matches!(
             s.as_str(),
             "return" | "typeof" | "void" | "delete" | "throw" | "case" | "in" | "of" | "await" | "yield" | "else" | "do"
@@ -46,6 +47,8 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
     // Stack of brace depths for JS/TS template literal `${...}` interpolations
     let mut tpl_interp_depths: Vec<usize> = Vec::new();
     let mut brace_depth = 0usize;
+    let mut paren_allows_regex_stack: Vec<bool> = Vec::new();
+    let mut last_rparen_allows_regex = false;
 
     let is_js_like = lang == "typescript" || lang == "javascript";
 
@@ -110,7 +113,7 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
         }
 
         // JS/TS Regex literal /pattern/flags
-        if is_js_like && c == '/' && can_precede_regex(out.last().map(|t| &t.kind)) {
+        if is_js_like && c == '/' && can_precede_regex(out.last().map(|t| &t.kind), last_rparen_allows_regex) {
             let mut j = i + 1;
             let mut in_class = false;
             let mut closed = false;
@@ -361,6 +364,16 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
             continue;
         }
 
+        if c == '(' {
+            let is_ctrl = matches!(
+                out.last().map(|t| &t.kind),
+                Some(TokKind::Ident(s)) if matches!(s.as_str(), "if" | "while" | "for" | "with" | "catch")
+            );
+            paren_allows_regex_stack.push(is_ctrl);
+        }
+        if c == ')' {
+            last_rparen_allows_regex = paren_allows_regex_stack.pop().unwrap_or(false);
+        }
         if c == '{' { brace_depth += 1; }
         if c == '}' { brace_depth = brace_depth.saturating_sub(1); }
         out.push(Token { kind: TokKind::Punct(c), line, col, indent: line_indent });

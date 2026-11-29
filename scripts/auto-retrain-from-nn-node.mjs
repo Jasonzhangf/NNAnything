@@ -54,28 +54,30 @@ function predictGroup(group, tensors) {
  * Rows are grouped by runId and admitted only if they have finite 64-dim vectors and an explicit goldLabel.
  */
 export function filterCollectedSamples(rows, targetDirection = "tsjsR") {
-  const byRun = new Map();
+  const byGroup = new Map();
   for (const row of rows) {
     if (row?.schema !== "nnanything.nn-code.replay-candidate.v1") continue;
     if (!Array.isArray(row.x) || row.x.length !== 64 || !row.x.every(Number.isFinite)) continue;
     if (typeof row.runId !== "string" || typeof row.candidateRef !== "string") continue;
-    if (targetDirection === "tsjsR" && row.language !== "typescript" && row.language !== "javascript" && row.language !== "python" && row.language !== "cpp" && row.language !== "rust") {
+    if (typeof row.modelRoute === "string" && row.modelRoute !== targetDirection) continue;
+    if (!row.modelRoute && targetDirection === "tsjsR" && row.language !== "typescript" && row.language !== "javascript" && row.language !== "python" && row.language !== "cpp" && row.language !== "rust") {
       continue;
     }
-    if (!byRun.has(row.runId)) byRun.set(row.runId, []);
-    byRun.get(row.runId).push(row);
+    const groupKey = typeof row.groupId === "string" && row.groupId.length > 0 ? row.groupId : row.runId;
+    if (!byGroup.has(groupKey)) byGroup.set(groupKey, []);
+    byGroup.get(groupKey).push(row);
   }
 
   const admitted = [];
   let skippedUnlabeled = 0;
-  for (const [runId, cands] of byRun.entries()) {
+  for (const [groupKey, cands] of byGroup.entries()) {
     const goldRow = cands.find((c) => typeof c.goldLabel === "string" && c.goldLabel.length > 0 && c.trainingEligible === true);
     if (!goldRow) {
       skippedUnlabeled += 1;
       continue;
     }
     admitted.push({
-      groupRef: `nn-node:${runId}`,
+      groupRef: `nn-node:${groupKey}`,
       candidates: cands.map((c) => ({
         candidateRef: c.candidateRef,
         input: c.x,
@@ -94,20 +96,24 @@ export async function runAutoRetrainPipeline({
   modelsDir = join(REPO_ROOT, "training/weights/nn-code-models"),
   stagingDir = join(REPO_ROOT, "training/weights/nn-code-models-candidate"),
   reportOutPath = join(REPO_ROOT, "training/results/nn-code-auto-retrain-report.json"),
+  targetDirection = "tsjsR",
   targetLoss = STANDARD_TARGET_LOSS,
   notifyCollab = false,
   designOwner = "NNAnything.Alice",
 } = {}) {
+  const isEdge = targetDirection === "edgeR";
+  const modelPrefix = isEdge ? "code-r-binding" : "tsjs-symbols";
+  const corpusPrefix = isEdge ? "edge-r" : "tsjs-r";
   const samplePoolPath = join(nnNodeHome, "samples", "candidates.jsonl");
   const rawRows = await readJsonl(samplePoolPath);
-  const { admitted, skippedUnlabeled } = filterCollectedSamples(rawRows, "tsjsR");
+  const { admitted, skippedUnlabeled } = filterCollectedSamples(rawRows, targetDirection);
 
-  const trainPath = join(corpusRoot, "tsjs-r-train.jsonl");
-  const devPath = join(corpusRoot, "tsjs-r-dev.jsonl");
+  const trainPath = join(corpusRoot, `${corpusPrefix}-train.jsonl`);
+  const devPath = join(corpusRoot, `${corpusPrefix}-dev.jsonl`);
   const baseTrain = await readJsonl(trainPath);
   const devGroups = await readJsonl(devPath);
-  const basePkgPath = join(modelsDir, "tsjs-symbols.package.json");
-  const baseBinPath = join(modelsDir, "tsjs-symbols.nnbin");
+  const basePkgPath = join(modelsDir, `${modelPrefix}.package.json`);
+  const baseBinPath = join(modelsDir, `${modelPrefix}.nnbin`);
   const baseLoaded = await loadUnifiedModelPackageFromFile(basePkgPath);
 
   if (admitted.length === 0) {
@@ -209,8 +215,8 @@ export async function runAutoRetrainPipeline({
 
   // Promote: zero regressions and loss <= targetLoss
   await mkdir(stagingDir, { recursive: true });
-  const candPkgPath = join(stagingDir, "tsjs-symbols.package.json");
-  const candBinPath = join(stagingDir, "tsjs-symbols.nnbin");
+  const candPkgPath = join(stagingDir, `${modelPrefix}.package.json`);
+  const candBinPath = join(stagingDir, `${modelPrefix}.nnbin`);
   const nextPkg = createUnifiedModelPackage({
     modelId: baseLoaded.package.modelId,
     version: `${baseLoaded.package.version}+retrain-${Date.now()}`,

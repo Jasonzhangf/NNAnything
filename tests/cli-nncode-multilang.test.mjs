@@ -525,6 +525,59 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     assert.ok(hopQ.fileCount >= 2);
     assert.ok(hopQ.results[0].declarations.some((d) => d.file === "src/adv_target.ts"));
 
+    // 10. R3 regressions: barrel re-exports, param/destructured shadow, if-regex, Rust mod multi-hop, groupId
+    await mkdir(join(repo, "src/barrel"), { recursive: true });
+    await writeFile(join(repo, "src/barrel/leaf.ts"), "export function barrelLeaf(x: number): number { return x + 1; }\n");
+    await writeFile(join(repo, "src/barrel/index.ts"), 'export { barrelLeaf } from "./leaf.js";\n');
+    await writeFile(join(repo, "src/barrel_entry.ts"), 'import { barrelLeaf } from "./barrel/index.js";\nexport function barrelMain() { return barrelLeaf(42); }\n');
+    const { stdout: bQStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src", "--symbol", "barrelLeaf", "--max-depth", "3", "--compact"],
+      { env: binEnv },
+    );
+    const bQ = JSON.parse(bQStdout.trim());
+    assert.ok(bQ.results[0].references.some((r) => r.file === "src/barrel_entry.ts" && r.role === "call" && r.judgment === "known"));
+
+    await writeFile(
+      join(repo, "src/param_shadow.ts"),
+      [
+        "export function pCfg(): number { return 1; }",
+        "export function useP(pCfg: number): number { return pCfg + 1; }",
+        "export function useD(obj: { pCfg: number }): number { const { pCfg } = obj; return pCfg * 2; }",
+      ].join("\n"),
+    );
+    const { stdout: pQStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src/param_shadow.ts", "--symbol", "pCfg", "--compact"],
+      { env: binEnv },
+    );
+    const pQ = JSON.parse(pQStdout.trim());
+    assert.equal(pQ.results[0].references.length, 0);
+
+    await writeFile(
+      join(repo, "src/if_rx.ts"),
+      'export function ck(s: string): void { if (s.length > 0) /has"q/.test(s); }\nexport function afterIfRx(): number { return 1; }\n',
+    );
+    const { stdout: ifRxStdout } = await execFileAsync(
+      rustBin,
+      ["symbols", "--repo", repo, "--language", "ts", "--scope", "src/if_rx.ts", "--compact"],
+      { env: binEnv },
+    );
+    const ifRxOut = JSON.parse(ifRxStdout.trim());
+    assert.ok(ifRxOut.symbols.some((s) => s.name === "afterIfRx"));
+
+    await mkdir(join(repo, "src/rmod"), { recursive: true });
+    await writeFile(join(repo, "src/rmain.rs"), "mod rmod;\nuse crate::rmod::rmod_fn;\npub fn rstart() -> i32 { rmod_fn(1) }\n");
+    await writeFile(join(repo, "src/rmod/mod.rs"), "pub fn rmod_fn(v: i32) -> i32 { v + 1 }\n");
+    const { stdout: rHopStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src/rmain.rs", "--symbol", "rmod_fn", "--max-depth", "2", "--compact"],
+      { env: binEnv },
+    );
+    const rHopOut = JSON.parse(rHopStdout.trim());
+    assert.ok(rHopOut.fileCount >= 2);
+    assert.ok(rHopOut.results[0].declarations.some((d) => d.file === "src/rmod/mod.rs"));
+
     let callsErrOut = null;
     let callsErrCode = 0;
     try {

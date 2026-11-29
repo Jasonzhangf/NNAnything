@@ -28,6 +28,7 @@ test("trained cli/A, tsjs/R, calls/R, and value-flow/R models train from committ
   assert.ok(manifest.directions.callsR.train >= 100);
   assert.ok(manifest.directions.valueFlowR.train >= 100);
   assert.ok(manifest.directions.edgeR.train >= 100);
+  assert.ok(manifest.directions.edgeR.verification >= 1);
 
   const root = await mkdtemp(join(tmpdir(), "nn-code-trained-"));
   try {

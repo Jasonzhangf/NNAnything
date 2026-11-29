@@ -376,6 +376,15 @@ struct ImportRec {
 }
 
 #[derive(Clone)]
+struct ReExportRec {
+    file: String,
+    exported_name: String,
+    local_name: String,
+    raw_specifier: String,
+    is_star: bool,
+}
+
+#[derive(Clone)]
 struct CallSiteRec {
     call_site_ref: String,
     callee_name: String,
@@ -511,6 +520,77 @@ fn find_brace_end_line(tokens: &[Token], start_tok: usize, fallback_line: usize)
     (fallback_line, 1)
 }
 
+fn find_fn_body_brace_end(tokens: &[Token], start_tok: usize, fallback_line: usize) -> (usize, usize) {
+    let n = tokens.len();
+    let mut k = start_tok;
+    // Skip until opening '(' of parameter list (handling optional generic <...>)
+    let mut angle = 0i32;
+    while k < n {
+        match tokens[k].kind {
+            TokKind::Punct('<') => angle += 1,
+            TokKind::Punct('>') if angle > 0 => angle -= 1,
+            TokKind::Punct('(') if angle == 0 => {
+                if let Some(close_p) = find_matching_paren(tokens, k) {
+                    k = close_p + 1;
+                    break;
+                }
+                return find_brace_end_line(tokens, start_tok, fallback_line);
+            }
+            TokKind::Punct('{') if angle == 0 => return find_brace_end_line(tokens, k, fallback_line),
+            TokKind::Punct(';') if angle == 0 => return (tokens[k].line, tokens[k].col + 1),
+            _ => {}
+        }
+        k += 1;
+    }
+    // Skip return type annotation (balanced <...>, (...), and inline type-literal {...}) until body '{'
+    let mut ret_angle = 0i32;
+    let mut ret_paren = 0i32;
+    while k < n {
+        match tokens[k].kind {
+            TokKind::Punct('<') => ret_angle += 1,
+            TokKind::Punct('>') if ret_angle > 0 => ret_angle -= 1,
+            TokKind::Punct('(') => ret_paren += 1,
+            TokKind::Punct(')') if ret_paren > 0 => ret_paren -= 1,
+            TokKind::Punct('{') if ret_angle == 0 && ret_paren == 0 => {
+                // If preceded by ':', '|', or '&', it's an inline return type literal `{ ... }`, skip it!
+                let is_type_lit = k > 0 && matches!(tokens[k - 1].kind, TokKind::Punct(':') | TokKind::Punct('|') | TokKind::Punct('&'));
+                if is_type_lit {
+                    let mut td = 1i32;
+                    k += 1;
+                    while k < n && td > 0 {
+                        match tokens[k].kind {
+                            TokKind::Punct('{') => td += 1,
+                            TokKind::Punct('}') => td -= 1,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    continue;
+                }
+                return find_brace_end_line(tokens, k, fallback_line);
+            }
+            TokKind::Punct('{') => {
+                // Inside <...> or (...), e.g. Promise<{ a: T }>: skip balanced brace
+                let mut td = 1i32;
+                k += 1;
+                while k < n && td > 0 {
+                    match tokens[k].kind {
+                        TokKind::Punct('{') => td += 1,
+                        TokKind::Punct('}') => td -= 1,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                continue;
+            }
+            TokKind::Punct(';') if ret_angle == 0 && ret_paren == 0 => return (tokens[k].line, tokens[k].col + 1),
+            _ => {}
+        }
+        k += 1;
+    }
+    (fallback_line, 1)
+}
+
 fn parse_file_symbols(
     lang: &str,
     rel_file: &str,
@@ -518,6 +598,7 @@ fn parse_file_symbols(
     symbols: &mut Vec<SymbolRec>,
     imports: &mut Vec<ImportRec>,
     import_bindings: &mut Vec<ImportBinding>,
+    reexports: &mut Vec<ReExportRec>,
     call_sites: &mut Vec<CallSiteRec>,
     refs: &mut Vec<RefRec>,
 ) {
@@ -691,6 +772,27 @@ fn parse_file_symbols(
                     let spec = line_txt.split("from").nth(1).unwrap_or("").trim().trim_end_matches(';').trim().trim_matches(|c| c == '"' || c == '\'').to_string();
                     if !spec.is_empty() {
                         imports.push(ImportRec { file: rel_file.to_string(), raw_specifier: spec.clone(), line: start_line });
+                        if kw == "export" {
+                            if pairs.is_empty() {
+                                reexports.push(ReExportRec {
+                                    file: rel_file.to_string(),
+                                    exported_name: "*".to_string(),
+                                    local_name: "*".to_string(),
+                                    raw_specifier: spec.clone(),
+                                    is_star: true,
+                                });
+                            } else {
+                                for (local, orig, is_ns) in &pairs {
+                                    reexports.push(ReExportRec {
+                                        file: rel_file.to_string(),
+                                        exported_name: local.clone(),
+                                        local_name: orig.clone(),
+                                        raw_specifier: spec.clone(),
+                                        is_star: *is_ns,
+                                    });
+                                }
+                            }
+                        }
                         for (local, orig, is_ns) in pairs {
                             import_bindings.push(ImportBinding {
                                 file: rel_file.to_string(),
@@ -817,7 +919,18 @@ fn parse_file_symbols(
                 if !kind.is_empty() && i + 1 < n {
                     if let Some(name) = is_ident(&tokens[i + 1]) {
                         decl_token_indices.insert(i + 1);
-                        let (end_line, end_col) = find_brace_end_line(&tokens, i, total_lines);
+                        if kind == "module" {
+                            imports.push(ImportRec {
+                                file: rel_file.to_string(),
+                                raw_specifier: format!("mod::{name}"),
+                                line: tok.line,
+                            });
+                        }
+                        let (end_line, end_col) = if kind == "function" {
+                            find_fn_body_brace_end(&tokens, i, total_lines)
+                        } else {
+                            find_brace_end_line(&tokens, i, total_lines)
+                        };
                         let owner = scope_stack.iter().rev().find(|(k, _, _, _, _)| k == "impl" || k == "trait").map(|(_, nm, _, _, _)| nm.clone());
                         let eff_kind = if kind == "function" && owner.is_some() { "method" } else { kind };
                         let mut lex = vec!["crate".to_string()];
@@ -852,7 +965,18 @@ fn parse_file_symbols(
                 if !kind.is_empty() && i + 1 < n {
                     if let Some(name) = is_ident(&tokens[i + 1]) {
                         decl_token_indices.insert(i + 1);
-                        let (end_line, end_col) = find_brace_end_line(&tokens, i, total_lines);
+                        if kind == "module" {
+                            imports.push(ImportRec {
+                                file: rel_file.to_string(),
+                                raw_specifier: format!("mod::{name}"),
+                                line: tok.line,
+                            });
+                        }
+                        let (end_line, end_col) = if kind == "function" {
+                            find_fn_body_brace_end(&tokens, i, total_lines)
+                        } else {
+                            find_brace_end_line(&tokens, i, total_lines)
+                        };
                         let lex: Vec<String> = scope_stack.iter().map(|(_, nm, _, _, _)| nm.clone()).collect();
                         symbols.push(SymbolRec {
                             symbol_id: format!("{rel_file}#{name}@{}:{}", tok.line, tok.col),
@@ -925,7 +1049,18 @@ fn parse_file_symbols(
                 if !kind.is_empty() && i + 1 < n {
                     if let Some(name) = is_ident(&tokens[i + 1]) {
                         decl_token_indices.insert(i + 1);
-                        let (end_line, end_col) = find_brace_end_line(&tokens, i, total_lines);
+                        if kind == "module" {
+                            imports.push(ImportRec {
+                                file: rel_file.to_string(),
+                                raw_specifier: format!("mod::{name}"),
+                                line: tok.line,
+                            });
+                        }
+                        let (end_line, end_col) = if kind == "function" {
+                            find_fn_body_brace_end(&tokens, i, total_lines)
+                        } else {
+                            find_brace_end_line(&tokens, i, total_lines)
+                        };
                         let lex: Vec<String> = scope_stack.iter().map(|(_, nm, _, _, _)| nm.clone()).collect();
                         symbols.push(SymbolRec {
                             symbol_id: format!("{rel_file}#{name}@{}:{}", tok.line, tok.col),
@@ -976,7 +1111,18 @@ fn parse_file_symbols(
                     }
                     if let Some(name) = is_ident(&tokens[i + 1]) {
                         decl_token_indices.insert(i + 1);
-                        let (end_line, end_col) = find_brace_end_line(&tokens, i, total_lines);
+                        if kind == "module" {
+                            imports.push(ImportRec {
+                                file: rel_file.to_string(),
+                                raw_specifier: format!("mod::{name}"),
+                                line: tok.line,
+                            });
+                        }
+                        let (end_line, end_col) = if kind == "function" {
+                            find_fn_body_brace_end(&tokens, i, total_lines)
+                        } else {
+                            find_brace_end_line(&tokens, i, total_lines)
+                        };
                         // Detect arrow function: const foo = (...) => {
                         let mut is_arrow = false;
                         for k in (i + 2)..n.min(i + 30) {
@@ -1028,7 +1174,7 @@ fn parse_file_symbols(
                         if has_body {
                             decl_token_indices.insert(i);
                             let owner = scope_stack.iter().rev().find(|(sk, _, _, _, _)| sk == "class" || sk == "interface").map(|(_, nm, _, _, _)| nm.clone());
-                            let (end_line, end_col) = find_brace_end_line(&tokens, i, total_lines);
+                            let (end_line, end_col) = find_fn_body_brace_end(&tokens, i, total_lines);
                             let lex: Vec<String> = scope_stack.iter().map(|(_, nm, _, _, _)| nm.clone()).collect();
                             symbols.push(SymbolRec {
                                 symbol_id: format!("{rel_file}#{kw}@{}:{}", tok.line, tok.col),
@@ -1068,18 +1214,94 @@ fn parse_file_symbols(
     };
 
     let mut local_shadows: HashSet<(String, String)> = HashSet::new();
-    for (idx, tok) in tokens.iter().enumerate() {
-        let Some(name) = is_ident(tok) else { continue; };
-        if idx >= 1 && matches!(is_ident(&tokens[idx - 1]), Some("let") | Some("const") | Some("var")) {
-            if let Some(enc) = find_enclosing(tok.line) {
-                if !decl_token_indices.contains(&idx) {
-                    local_shadows.insert((enc, name.to_string()));
+    let mut type_annotation_indices: HashSet<usize> = HashSet::new();
+
+    // 1. Collect function/method parameters and mark inline type-annotation tokens
+    for &decl_idx in &decl_token_indices {
+        if decl_idx >= n { continue; }
+        let tok = &tokens[decl_idx];
+        let Some(fn_name) = is_ident(tok) else { continue; };
+        if !fn_spans.iter().any(|(nm, sl, _)| nm == fn_name && *sl == tok.line) { continue; }
+        let mut p = decl_idx + 1;
+        let mut ang = 0i32;
+        while p < n.min(decl_idx + 20) {
+            match tokens[p].kind {
+                TokKind::Punct('<') => ang += 1,
+                TokKind::Punct('>') if ang > 0 => ang -= 1,
+                TokKind::Punct('(') if ang == 0 => break,
+                TokKind::Punct('{') | TokKind::Punct(';') if ang == 0 => { p = n; break; }
+                _ => {}
+            }
+            p += 1;
+        }
+        if p < n && matches!(tokens[p].kind, TokKind::Punct('(')) {
+            if let Some(close_p) = find_matching_paren(&tokens, p) {
+                let mut q = p + 1;
+                let mut in_type = false;
+                let mut type_depth = 0i32;
+                let mut expect_param = true;
+                while q < close_p {
+                    match &tokens[q].kind {
+                        TokKind::Punct(':') if !in_type => {
+                            in_type = true;
+                            expect_param = false;
+                        }
+                        TokKind::Punct(',') if !in_type || type_depth == 0 => {
+                            in_type = false;
+                            expect_param = true;
+                        }
+                        TokKind::Punct('=') if !in_type => {
+                            expect_param = false;
+                        }
+                        TokKind::Punct('{') | TokKind::Punct('[') | TokKind::Punct('<') | TokKind::Punct('(') => {
+                            if in_type { type_depth += 1; }
+                        }
+                        TokKind::Punct('}') | TokKind::Punct(']') | TokKind::Punct('>') | TokKind::Punct(')') => {
+                            if in_type && type_depth > 0 { type_depth -= 1; }
+                        }
+                        TokKind::Ident(pname) => {
+                            if in_type {
+                                type_annotation_indices.insert(q);
+                            } else if expect_param && !matches!(pname.as_str(), "self" | "mut" | "ref" | "private" | "public" | "readonly") {
+                                local_shadows.insert((fn_name.to_string(), pname.clone()));
+                            }
+                        }
+                        _ => {}
+                    }
+                    q += 1;
                 }
             }
         }
     }
 
+    // 2. Collect local `let/const/var` (including `{ a, b }` / `[a, b]` destructuring) and `catch (e)`
     for (idx, tok) in tokens.iter().enumerate() {
+        let Some(name) = is_ident(tok) else { continue; };
+        let Some(enc) = find_enclosing(tok.line) else { continue; };
+        if matches!(name, "let" | "const" | "var") && idx + 1 < n {
+            if matches!(tokens[idx + 1].kind, TokKind::Punct('{') | TokKind::Punct('[')) {
+                let close_ch = if matches!(tokens[idx + 1].kind, TokKind::Punct('{')) { '}' } else { ']' };
+                let mut j = idx + 2;
+                while j < n && !matches!(tokens[j].kind, TokKind::Punct(c) if c == close_ch) {
+                    if let Some(dname) = is_ident(&tokens[j]) {
+                        local_shadows.insert((enc.clone(), dname.to_string()));
+                    }
+                    j += 1;
+                }
+            } else if let Some(vname) = is_ident(&tokens[idx + 1]) {
+                if !decl_token_indices.contains(&(idx + 1)) {
+                    local_shadows.insert((enc, vname.to_string()));
+                }
+            }
+        } else if name == "catch" && idx + 2 < n && matches!(tokens[idx + 1].kind, TokKind::Punct('(')) {
+            if let Some(ename) = is_ident(&tokens[idx + 2]) {
+                local_shadows.insert((enc, ename.to_string()));
+            }
+        }
+    }
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if type_annotation_indices.contains(&idx) { continue; }
         let Some(name) = is_ident(tok) else { continue; };
         if is_keyword_call(name) || matches!(name, "let" | "const" | "var" | "pub" | "use" | "from" | "as" | "true" | "false" | "null" | "None" | "Some" | "Ok" | "Err") {
             continue;
@@ -1366,6 +1588,113 @@ fn encode_edge_relation_candidates(
     }).collect()
 }
 
+fn resolve_module_file(repo_real: &Path, caller_file: &str, lang: &str, spec: &str) -> Option<(String, &'static str)> {
+    let caller_dir = Path::new(caller_file).parent().unwrap_or_else(|| Path::new(""));
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if lang == "typescript" || lang == "javascript" {
+        if spec.starts_with("./") || spec.starts_with("../") {
+            let base = caller_dir.join(spec).to_string_lossy().replace('\\', "/");
+            let stem = base.trim_end_matches(".js").trim_end_matches(".ts").trim_end_matches(".mjs").trim_end_matches(".mts");
+            for ext in [".ts", ".tsx", ".js", ".mjs", "/index.ts", "/index.tsx", "/index.js"] {
+                candidates.push(repo_real.join(format!("{stem}{ext}")));
+            }
+        }
+    } else if lang == "rust" {
+        if let Some(mod_name) = spec.strip_prefix("mod::") {
+            candidates.push(repo_real.join(caller_dir).join(format!("{mod_name}.rs")));
+            candidates.push(repo_real.join(caller_dir).join(mod_name).join("mod.rs"));
+        } else if let Some(rest) = spec.strip_prefix("crate::") {
+            let parts: Vec<&str> = rest.split("::").filter(|s| !s.is_empty()).collect();
+            let src_root = if caller_file.starts_with("src/") { repo_real.join("src") } else { repo_real.to_path_buf() };
+            if !parts.is_empty() {
+                let full_p = parts.join("/");
+                candidates.push(src_root.join(format!("{full_p}.rs")));
+                candidates.push(src_root.join(&full_p).join("mod.rs"));
+                if parts.len() > 1 {
+                    let mod_p = parts[..parts.len() - 1].join("/");
+                    candidates.push(src_root.join(format!("{mod_p}.rs")));
+                    candidates.push(src_root.join(&mod_p).join("mod.rs"));
+                }
+            }
+        } else if let Some(rest) = spec.strip_prefix("super::") {
+            let parent = caller_dir.parent().unwrap_or_else(|| Path::new(""));
+            let parts: Vec<&str> = rest.split("::").filter(|s| !s.is_empty()).collect();
+            if !parts.is_empty() {
+                let p = parts.join("/");
+                candidates.push(repo_real.join(parent).join(format!("{p}.rs")));
+                candidates.push(repo_real.join(parent).join(&p).join("mod.rs"));
+            }
+        }
+    } else if lang == "python" {
+        if let Some(rel_mod) = spec.strip_prefix('.') {
+            let sub = rel_mod.replace('.', "/");
+            if !sub.is_empty() {
+                candidates.push(repo_real.join(caller_dir).join(format!("{sub}.py")));
+                candidates.push(repo_real.join(caller_dir).join(&sub).join("__init__.py"));
+            }
+        } else {
+            let sub = spec.replace('.', "/");
+            candidates.push(repo_real.join(format!("{sub}.py")));
+            candidates.push(repo_real.join(&sub).join("__init__.py"));
+            candidates.push(repo_real.join("src").join(format!("{sub}.py")));
+            candidates.push(repo_real.join("src").join(&sub).join("__init__.py"));
+        }
+    } else if lang == "cpp" {
+        let hdr = repo_real.join(caller_dir).join(spec);
+        candidates.push(hdr.clone());
+        if let Some(stem) = spec.strip_suffix(".h").or_else(|| spec.strip_suffix(".hpp")) {
+            candidates.push(repo_real.join(caller_dir).join(format!("{stem}.cpp")));
+            candidates.push(repo_real.join(caller_dir).join(format!("{stem}.cc")));
+        }
+    }
+
+    for cand in candidates {
+        if cand.is_file() {
+            if let Ok(canon) = fs::canonicalize(&cand) {
+                if let Ok(rel) = canon.strip_prefix(repo_real) {
+                    let rel_s = rel.to_string_lossy().replace('\\', "/");
+                    if let Some(dl) = detect_lang_from_ext(&rel_s) {
+                        return Some((rel_s, dl));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_export_target<'a>(
+    repo_real: &Path,
+    caller_file: &str,
+    caller_lang: &str,
+    ib: &ImportBinding,
+    reexports: &[ReExportRec],
+    decls: &[&'a SymbolRec],
+) -> Option<&'a SymbolRec> {
+    let (mut cur_file, mut cur_lang) = resolve_module_file(repo_real, caller_file, caller_lang, &ib.raw_specifier)?;
+    let mut wanted = ib.imported_name.clone();
+    let mut seen = HashSet::new();
+    for _ in 0..4 {
+        if !seen.insert((cur_file.clone(), wanted.clone())) { break; }
+        if let Some(d) = decls.iter().find(|d| d.file == cur_file && (ib.is_namespace || d.name == wanted)) {
+            return Some(d);
+        }
+        if let Some(rx) = reexports.iter().find(|rx| rx.file == cur_file && (rx.is_star || rx.exported_name == wanted)) {
+            if let Some((next_file, next_lang)) = resolve_module_file(repo_real, &cur_file, cur_lang, &rx.raw_specifier) {
+                if !rx.is_star {
+                    wanted = rx.local_name.clone();
+                }
+                cur_file = next_file;
+                cur_lang = next_lang;
+                continue;
+            }
+        }
+        break;
+    }
+    None
+}
+
 fn judge_edge_with_model(
     edge_model: Option<&Model>,
     model_server: Option<&str>,
@@ -1457,6 +1786,18 @@ fn write_log_bundle(
     let _ = fs::write(bundle_dir.join("response.json"), format!("{response_json}\n"));
 
     let chosen_ref = decision.as_ref().map(|(c, _, _)| c.as_str()).unwrap_or("");
+    let group_size = match subcommand {
+        "search" => 13usize,
+        "calls" | "value-flow" => 4usize,
+        _ => 3usize,
+    };
+    let model_route = match subcommand {
+        "search" => "cliA",
+        "query" => "edgeR",
+        "calls" => "callsR",
+        "value-flow" => "valueFlowR",
+        _ => "tsjsR",
+    };
     let mut cand_lines = String::new();
     for (idx, (cref, vec)) in candidates.iter().enumerate() {
         let score_str = decision
@@ -1464,9 +1805,13 @@ fn write_log_bundle(
             .and_then(|(_, _, r)| r.get(idx).map(|(_, s)| format!("{s}")))
             .unwrap_or_else(|| "null".to_string());
         let is_chosen = *cref == chosen_ref;
+        let group_idx = idx / group_size;
+        let group_id = format!("{run_id}:g{group_idx}");
         cand_lines.push_str(&format!(
-            "{{\"schema\":\"nnanything.nn-code.replay-candidate.v1\",\"runId\":{},\"language\":{},\"candidateRef\":{},\"x\":{},\"modelScore\":{},\"chosen\":{},\"trainingEligible\":false,\"goldLabel\":null}}\n",
+            "{{\"schema\":\"nnanything.nn-code.replay-candidate.v1\",\"runId\":{},\"groupId\":{},\"modelRoute\":{},\"language\":{},\"candidateRef\":{},\"x\":{},\"modelScore\":{},\"chosen\":{},\"trainingEligible\":false,\"goldLabel\":null}}\n",
             json_escape(run_id),
+            json_escape(&group_id),
+            json_escape(model_route),
             json_escape(language),
             json_escape(cref),
             format_vec(vec),
@@ -1681,43 +2026,37 @@ fn main() -> ExitCode {
         let mut symbols = Vec::new();
         let mut imports = Vec::new();
         let mut import_bindings = Vec::new();
+        let mut reexports = Vec::new();
         let mut call_sites = Vec::new();
         let mut refs = Vec::new();
         let mut file_lines: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        let mut file_langs: std::collections::HashMap<String, &'static str> = std::collections::HashMap::new();
         let mut parsed_files: HashSet<String> = HashSet::new();
         let mut frontier: VecDeque<(String, &'static str, usize)> = multi_files.into_iter().map(|(r, l)| (r, l, 0usize)).collect();
         let repo_real = fs::canonicalize(&repo_path).unwrap_or_else(|_| repo_path.clone());
 
-        // Bounded multi-hop file expansion: follow relative import/re-export edges outside initial --scope up to max_depth
+        // Bounded multi-hop file expansion: follow import/re-export/mod/include edges across ALL languages
         while let Some((rel, flang, hop)) = frontier.pop_front() {
             if !parsed_files.insert(rel.clone()) { continue; }
+            file_langs.insert(rel.clone(), flang);
             let abs = repo_real.join(&rel);
             if let Ok(src) = fs::read_to_string(&abs) {
                 file_lines.insert(rel.clone(), src.lines().map(|l| l.to_string()).collect());
                 let prev_imp_len = imports.len();
-                parse_file_symbols(flang, &rel, &src, &mut symbols, &mut imports, &mut import_bindings, &mut call_sites, &mut refs);
+                let prev_rx_len = reexports.len();
+                parse_file_symbols(flang, &rel, &src, &mut symbols, &mut imports, &mut import_bindings, &mut reexports, &mut call_sites, &mut refs);
                 if hop < max_depth {
-                    let parent_dir = Path::new(&rel).parent().unwrap_or_else(|| Path::new(""));
                     for imp in &imports[prev_imp_len..] {
-                        if imp.raw_specifier.starts_with("./") || imp.raw_specifier.starts_with("../") {
-                            let base_rel = parent_dir.join(&imp.raw_specifier);
-                            let stem = base_rel.to_string_lossy().replace('\\', "/");
-                            let stem_no_ext = stem.trim_end_matches(".js").trim_end_matches(".ts").trim_end_matches(".mjs").trim_end_matches(".mts");
-                            for ext in [".ts", ".tsx", ".js", ".mjs", ".rs", ".py", ".cpp", ".h", "/index.ts", "/index.js"] {
-                                let cand_path = repo_real.join(format!("{stem_no_ext}{ext}"));
-                                if cand_path.is_file() {
-                                    if let Ok(canon) = fs::canonicalize(&cand_path) {
-                                        if let Ok(cand_rel) = canon.strip_prefix(&repo_real) {
-                                            let rel_s = cand_rel.to_string_lossy().replace('\\', "/");
-                                            if !parsed_files.contains(&rel_s) {
-                                                if let Some(dl) = detect_lang_from_ext(&rel_s) {
-                                                    frontier.push_back((rel_s, dl, hop + 1));
-                                                }
-                                            }
-                                        }
-                                    }
-                                    break;
-                                }
+                        if let Some((next_rel, next_lang)) = resolve_module_file(&repo_real, &rel, flang, &imp.raw_specifier) {
+                            if !parsed_files.contains(&next_rel) {
+                                frontier.push_back((next_rel, next_lang, hop + 1));
+                            }
+                        }
+                    }
+                    for rx in &reexports[prev_rx_len..] {
+                        if let Some((next_rel, next_lang)) = resolve_module_file(&repo_real, &rel, flang, &rx.raw_specifier) {
+                            if !parsed_files.contains(&next_rel) {
+                                frontier.push_back((next_rel, next_lang, hop + 1));
                             }
                         }
                     }
@@ -1757,10 +2096,8 @@ fn main() -> ExitCode {
 
                 let same_file_decl = decls.iter().find(|d| d.file == r.file);
                 let cross_imp = alias_ib.or(ns_ib).or_else(|| import_bindings.iter().find(|ib| ib.file == r.file && ib.local_name == r.name && &ib.imported_name == target_sym));
-                let imp_matched_decl = cross_imp.and_then(|ib| {
-                    let stem = ib.raw_specifier.trim_end_matches(".js").trim_end_matches(".ts").trim_start_matches("./").trim_start_matches("../");
-                    decls.iter().find(|d| d.file.contains(stem) || ib.raw_specifier.contains(&d.name)).copied()
-                });
+                let r_lang = file_langs.get(&r.file).copied().unwrap_or("typescript");
+                let imp_matched_decl = cross_imp.and_then(|ib| resolve_export_target(&repo_real, &r.file, r_lang, ib, &reexports, &decls));
                 let chosen_decl = if r.is_local_shadow {
                     None
                 } else {
@@ -1814,9 +2151,10 @@ fn main() -> ExitCode {
                     if depth >= max_depth { continue; }
                     for cs in call_sites.iter().filter(|c| c.caller_name == cur_sym && c.file == cur_file) {
                         let bound_imp = import_bindings.iter().find(|ib| ib.file == cur_file && !ib.is_namespace && ib.local_name == cs.callee_name);
+                        let cur_lang = file_langs.get(&cur_file).copied().unwrap_or("typescript");
+                        let fn_decls: Vec<&SymbolRec> = symbols.iter().filter(|s| s.kind == "function" || s.kind == "method").collect();
                         let (target, imp_match, alias_match, ambig) = if let Some(ib) = bound_imp {
-                            let stem = ib.raw_specifier.trim_end_matches(".js").trim_end_matches(".ts").trim_start_matches("./").trim_start_matches("../");
-                            let t = symbols.iter().find(|s| s.name == ib.imported_name && (s.kind == "function" || s.kind == "method") && (s.file.contains(stem) || ib.raw_specifier.contains(&s.name)));
+                            let t = resolve_export_target(&repo_real, &cur_file, cur_lang, ib, &reexports, &fn_decls);
                             (t, t.is_some(), ib.local_name != ib.imported_name, t.is_none())
                         } else {
                             let same_f: Vec<&SymbolRec> = symbols.iter().filter(|s| s.file == cur_file && s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
@@ -1896,14 +2234,16 @@ fn main() -> ExitCode {
     let mut symbols = Vec::new();
     let mut imports = Vec::new();
     let mut import_bindings = Vec::new();
+    let mut reexports = Vec::new();
     let mut call_sites = Vec::new();
     let mut refs = Vec::new();
     let mut file_lines: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let repo_real = fs::canonicalize(&repo_path).unwrap_or_else(|_| repo_path.clone());
     for rel in &files {
         let abs = repo_path.join(rel);
         if let Ok(src) = fs::read_to_string(&abs) {
             file_lines.insert(rel.clone(), src.lines().map(|l| l.to_string()).collect());
-            parse_file_symbols(lang, rel, &src, &mut symbols, &mut imports, &mut import_bindings, &mut call_sites, &mut refs);
+            parse_file_symbols(lang, rel, &src, &mut symbols, &mut imports, &mut import_bindings, &mut reexports, &mut call_sites, &mut refs);
         }
     }
     let repo_str = fs::canonicalize(&repo_path).unwrap_or_else(|_| repo_path.clone()).to_string_lossy().to_string();
@@ -1932,26 +2272,32 @@ fn main() -> ExitCode {
                     continue;
                 }
                 for cs in call_sites.iter().filter(|c| c.caller_name == cur_sym && c.file == cur_file) {
-                    let bound_imp = import_bindings.iter().find(|ib| ib.file == cur_file && ib.local_name == cs.callee_name);
-                    let target = if let Some(ib) = bound_imp {
-                        let spec_stem = ib.raw_specifier.trim_end_matches(".js").trim_end_matches(".ts").trim_start_matches("./").trim_start_matches("../");
-                        symbols.iter().find(|s| {
-                            s.name == ib.imported_name
-                                && (s.kind == "function" || s.kind == "method")
-                                && (s.file.contains(spec_stem) || ib.raw_specifier.contains(&s.name))
-                        })
+                    let bound_imp = import_bindings.iter().find(|ib| ib.file == cur_file && !ib.is_namespace && ib.local_name == cs.callee_name);
+                    let fn_decls: Vec<&SymbolRec> = symbols.iter().filter(|s| s.kind == "function" || s.kind == "method").collect();
+                    let (target, imp_match, alias_match, ambig) = if let Some(ib) = bound_imp {
+                        let t = resolve_export_target(&repo_real, &cur_file, lang, ib, &reexports, &fn_decls);
+                        (t, t.is_some(), ib.local_name != ib.imported_name, t.is_none())
                     } else {
                         let same_file: Vec<&SymbolRec> = symbols.iter().filter(|s| s.file == cur_file && s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
                         if same_file.len() == 1 {
-                            Some(same_file[0])
+                            (Some(same_file[0]), false, false, false)
                         } else if same_file.is_empty() {
                             let global: Vec<&SymbolRec> = symbols.iter().filter(|s| s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
-                            if global.len() == 1 { Some(global[0]) } else { None }
+                            if global.len() == 1 { (Some(global[0]), false, false, false) } else { (None, false, false, global.len() > 1) }
                         } else {
-                            None
+                            (None, false, false, true)
                         }
                     };
-                    if target.is_none() {
+                    let same_file = target.map_or(false, |t| t.file == cur_file);
+                    let target_pub = target.map_or(true, |t| t.visibility != "private");
+                    let edge_cands = encode_edge_relation_candidates(
+                        true, same_file, imp_match, alias_match, false, target_pub,
+                        if ambig { 2 } else { 1 }, ambig, false, target.is_none() && !ambig, false, true, same_file,
+                        false, false,
+                    );
+                    let (judge, _) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &edge_cands);
+                    if judge == "c:judge:false" { continue; }
+                    if target.is_none() || judge == "c:judge:unknown" {
                         has_unresolved = true;
                     }
                     let callee_file = target.map(|t| t.file.clone());
@@ -2014,6 +2360,13 @@ fn main() -> ExitCode {
                 _ => true,
             };
             if !dir_match { continue; }
+            let is_w = matches!(r.role.as_str(), "write" | "decl");
+            let edge_cands = encode_edge_relation_candidates(
+                true, true, false, false, false, true, 1, false, r.is_dynamic, false, is_w, !is_w, true, false, false,
+            );
+            let (judge, _) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &edge_cands);
+            if judge == "c:judge:false" { continue; }
+            let j_label = if judge == "c:judge:true" { "known" } else { "unknown" };
             let text = file_lines
                 .get(&r.file)
                 .and_then(|ls| ls.get(r.line.saturating_sub(1)))
@@ -2021,8 +2374,8 @@ fn main() -> ExitCode {
                 .unwrap_or_default();
             let enc_json = r.enclosing_symbol.as_ref().map(|e| json_escape(e)).unwrap_or_else(|| "null".to_string());
             matched_nodes.push(format!(
-                "{{\"file\":{},\"line\":{},\"col\":{},\"role\":{},\"enclosingSymbol\":{enc_json},\"text\":{}}}",
-                json_escape(&r.file), r.line, r.col, json_escape(&r.role), json_escape(&text)
+                "{{\"file\":{},\"line\":{},\"col\":{},\"role\":{},\"enclosingSymbol\":{enc_json},\"judgment\":{},\"text\":{}}}",
+                json_escape(&r.file), r.line, r.col, json_escape(&r.role), json_escape(j_label), json_escape(&text)
             ));
         }
         let status = if matched_nodes.is_empty() { "unknown" } else { "achieved" };
