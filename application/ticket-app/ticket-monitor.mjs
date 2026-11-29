@@ -158,6 +158,18 @@ export async function runTicketMonitorCycle(querySpec, driver, inferClient, opti
             return { status: "completed", nextEvents: [{ type: "ticket.click_book", payload: { snap, refs } }] };
           }
           if (action === "prefill_passenger_and_seat") {
+            if (prefilled && snap.onConfirmPassengerPage) {
+              finalReceipt = {
+                schema: "nnanything.app.ticket-monitor.v1",
+                status: "dryrun_ready_to_submit",
+                dryRun,
+                inferredAction: "dryrun_stop_before_pay",
+                querySpec,
+                anchors: stateMachineAnchors,
+                url: snap.url || "",
+              };
+              return { status: "stopped", detail: "dryrun_stop_before_pay" };
+            }
             return { status: "completed", nextEvents: [{ type: "ticket.prefill_confirm", payload: { snap, refs } }] };
           }
           if (action === "dryrun_stop_before_pay") {
@@ -298,7 +310,39 @@ export async function runTicketMonitorCycle(querySpec, driver, inferClient, opti
         on: "ticket.click_book",
         async run(event) {
           await driver.clickControl(event.payload.refs.bookEnabledRef);
-          const confirmSnap = await driver.observeTicketPage(querySpec);
+          let confirmSnap = await driver.observeTicketPage(querySpec);
+          await writeTrace({
+            kind: "post_book_snap",
+            onConfirmPassengerPage: confirmSnap.onConfirmPassengerPage,
+            hasPaymentOrHumanGate: confirmSnap.hasPaymentOrHumanGate,
+            url: confirmSnap.url || "",
+          });
+          let postClick = null;
+          if (!confirmSnap.onConfirmPassengerPage && !confirmSnap.hasPaymentOrHumanGate) {
+            postClick = await evaluateControlsAndAction(confirmSnap);
+            await writeTrace({
+              kind: "post_book_check",
+              onConfirmPassengerPage: confirmSnap.onConfirmPassengerPage,
+              hasPaymentOrHumanGate: confirmSnap.hasPaymentOrHumanGate,
+              postAction: postClick.action,
+              dismissRef: postClick.refs.dismissRef,
+              url: confirmSnap.url || "",
+            });
+            if (postClick.refs.dismissRef) {
+              await driver.clickControl(postClick.refs.dismissRef);
+              confirmSnap = await driver.observeTicketPage(querySpec);
+            }
+          }
+          for (let w = 0; w < 4 && !confirmSnap.onConfirmPassengerPage && !confirmSnap.hasPaymentOrHumanGate; w += 1) {
+            await new Promise((r) => setTimeout(r, 1000));
+            confirmSnap = await driver.observeTicketPage(querySpec);
+          }
+          if (confirmSnap.onConfirmPassengerPage) {
+            for (let w = 0; w < 3 && !confirmSnap.controls?.some((c) => c.hasSubmitOrderCue || c.hasSeatTypeCue); w += 1) {
+              await new Promise((r) => setTimeout(r, 1000));
+              confirmSnap = await driver.observeTicketPage(querySpec);
+            }
+          }
           return { status: "completed", nextEvents: [{ type: "ticket.recheck", payload: { snap: confirmSnap } }] };
         },
       },
@@ -369,7 +413,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         async observeTicketPage(spec) {
           return page.evaluate((targetTrains) => {
             const onConfirmPassengerPage = /confirmPassenger|confirm|checkout|order/i.test(location.href)
-              || Boolean(document.querySelector("select[id^='seatType_'], [id*='passenger']"));
+              || Boolean(document.querySelector("select[id^='seatType_']") && document.querySelector("input[id^='normalPassenger_'], #submitOrder_id"));
             const els = Array.from(document.querySelectorAll("input, select, button, a, [role='button']"));
             const controls = [];
             for (let i = 0; i < els.length; i += 1) {
@@ -412,7 +456,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
                 isCheckbox: tag === "input" && type === "checkbox",
                 isSelectElement: tag === "select",
                 isButtonOrLink,
-                insideDialogOrModal: Boolean(el.closest("[role='dialog'], .modal, [class*='modal'], .dhtmlx_window_active")),
+                insideDialogOrModal: Boolean(el.closest("[role='dialog'], .modal, [class*='modal'], .dhtmlx_window_active, .up-box, [id*='Alert'], [id*='Dialog']")),
                 hasFromStationCue: !isButtonOrLink && /(出发地|始发|from_station|fromStation|origin|depart.*city)/i.test(label),
                 hasToStationCue: !isButtonOrLink && /(目的地|到达|to_station|toStation|destination|arrive.*city)/i.test(label),
                 hasDateCue: !isButtonOrLink && (type === "date" || /(出发日|乘车日期|train_date|depart.*date|date)/i.test(label)),
@@ -444,10 +488,23 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         },
         async clickControl(ref) {
           const idx = Number(String(ref).replace(/^el-/, ""));
-          await page.evaluate((i) => {
+          const tagged = await page.evaluate((i) => {
             const el = document.querySelectorAll("input, select, button, a, [role='button']")[i];
-            if (el) el.click();
+            if (!el) return false;
+            el.setAttribute("data-nn-click-target", "1");
+            return true;
           }, idx);
+          if (tagged) {
+            await page.click('[data-nn-click-target="1"]').catch(async () => {
+              await page.evaluate((i) => {
+                const el = document.querySelectorAll("input, select, button, a, [role='button']")[i];
+                if (el) el.click();
+              }, idx);
+            });
+            await page.evaluate(() => {
+              document.querySelector('[data-nn-click-target="1"]')?.removeAttribute("data-nn-click-target");
+            }).catch(() => {});
+          }
           await new Promise((r) => setTimeout(r, 2500));
         },
         async fillQueryFields(spec, refs) {
