@@ -407,8 +407,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
                 controlRef: `el-${i}`,
                 foregroundVisible: visible,
                 isEnabled: !el.hasAttribute("disabled")
-                  && !/dis|disabled|no-br/i.test(el.className || "")
-                  && !/no-br|disabled/i.test(el.closest("td")?.className || ""),
+                  && !/dis|disabled/i.test(el.className || ""),
                 isInputOrSelect: (tag === "input" && type !== "submit" && type !== "button") || tag === "select",
                 isCheckbox: tag === "input" && type === "checkbox",
                 isSelectElement: tag === "select",
@@ -426,7 +425,14 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
                 hasDismissCue: isButtonOrLink && /(^确定$|^关闭$|我知道了|Close|Dismiss)/i.test((el.innerText || "").trim()),
               });
             }
-            const hasPaymentOrHumanGate = /确认支付|扫码支付|验证码|请完成安全验证/i.test((document.body?.innerText || "").slice(0, 1200));
+            const loginModalVisible = Array.from(document.querySelectorAll(".modal-login, #J-login, .login-box"))
+              .some((el) => {
+                const r = el.getBoundingClientRect();
+                const st = window.getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden";
+              });
+            const hasPaymentOrHumanGate = loginModalVisible
+              || /确认支付|扫码支付|验证码|请完成安全验证|您尚未登录/i.test((document.body?.innerText || "").slice(0, 1200));
             return {
               url: location.href,
               onConfirmPassengerPage,
