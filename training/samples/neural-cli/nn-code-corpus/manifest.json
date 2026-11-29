@@ -19,6 +19,10 @@
     "valueFlowR": {
       "train": 120,
       "dev": 24
+    },
+    "edgeR": {
+      "train": 168,
+      "dev": 36
     }
   }
 }

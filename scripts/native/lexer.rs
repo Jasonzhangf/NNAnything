@@ -4,6 +4,7 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokKind {
     Ident(String),
+    Number,
     Punct(char),
     DoubleColon,
     Arrow,      // => or ->
@@ -20,8 +21,21 @@ pub struct Token {
     pub indent: usize,
 }
 
+fn can_precede_regex(prev: Option<&TokKind>) -> bool {
+    match prev {
+        None => true,
+        Some(TokKind::Arrow) | Some(TokKind::EqEq) | Some(TokKind::AugAssign) | Some(TokKind::Newline) => true,
+        Some(TokKind::Punct(c)) => !matches!(c, ')' | ']' | '}'),
+        Some(TokKind::Ident(s)) => matches!(
+            s.as_str(),
+            "return" | "typeof" | "void" | "delete" | "throw" | "case" | "in" | "of" | "await" | "yield" | "else" | "do"
+        ),
+        Some(TokKind::Number) | Some(TokKind::DoubleColon) => false,
+    }
+}
+
 pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
-    let mut out = Vec::new();
+    let mut out: Vec<Token> = Vec::new();
     let chars: Vec<char> = src.chars().collect();
     let n = chars.len();
     let mut i = 0usize;
@@ -29,6 +43,11 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
     let mut col = 1usize;
     let mut line_indent = 0usize;
     let mut at_line_start = true;
+    // Stack of brace depths for JS/TS template literal `${...}` interpolations
+    let mut tpl_interp_depths: Vec<usize> = Vec::new();
+    let mut brace_depth = 0usize;
+
+    let is_js_like = lang == "typescript" || lang == "javascript";
 
     while i < n {
         let c = chars[i];
@@ -64,14 +83,6 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
             continue;
         }
 
-        // C++ preprocessor #include
-        if lang == "cpp" && c == '#' {
-            out.push(Token { kind: TokKind::Punct('#'), line, col, indent: line_indent });
-            i += 1;
-            col += 1;
-            continue;
-        }
-
         // Block comments /* ... */ (nested for Rust)
         if lang != "python" && c == '/' && i + 1 < n && chars[i + 1] == '*' {
             let mut depth = 1usize;
@@ -95,6 +106,46 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
                     col += 1;
                 }
             }
+            continue;
+        }
+
+        // JS/TS Regex literal /pattern/flags
+        if is_js_like && c == '/' && can_precede_regex(out.last().map(|t| &t.kind)) {
+            let mut j = i + 1;
+            let mut in_class = false;
+            let mut closed = false;
+            while j < n && chars[j] != '\n' {
+                if chars[j] == '\\' && j + 1 < n && chars[j + 1] != '\n' {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '[' {
+                    in_class = true;
+                } else if chars[j] == ']' {
+                    in_class = false;
+                } else if chars[j] == '/' && !in_class {
+                    j += 1;
+                    while j < n && chars[j].is_ascii_alphabetic() {
+                        j += 1;
+                    }
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if closed {
+                col += j - i;
+                i = j;
+                out.push(Token { kind: TokKind::Number, line, col, indent: line_indent });
+                continue;
+            }
+        }
+
+        // C++ preprocessor #
+        if lang == "cpp" && c == '#' {
+            out.push(Token { kind: TokKind::Punct('#'), line, col, indent: line_indent });
+            i += 1;
+            col += 1;
             continue;
         }
 
@@ -128,6 +179,7 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
                     j += 1;
                 }
                 i = j;
+                out.push(Token { kind: TokKind::Number, line, col, indent: line_indent });
                 continue;
             }
         }
@@ -156,11 +208,83 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
                 }
                 i += 1;
             }
+            out.push(Token { kind: TokKind::Number, line, col, indent: line_indent });
             continue;
         }
 
-        // Standard string / char / template literals (skip content; preserve Rust lifetimes 'a)
-        if c == '"' || c == '`' || (c == '\'' && (lang != "rust" || (i + 2 < n && chars[i + 2] == '\'') || (i + 1 < n && chars[i + 1] == '\\'))) {
+        // Template literal `...${expr}...` (supports nested ${...} interpolations!)
+        if is_js_like && c == '`' {
+            i += 1;
+            col += 1;
+            while i < n {
+                if chars[i] == '\\' && i + 1 < n {
+                    i += 2;
+                    col += 2;
+                    continue;
+                }
+                if chars[i] == '`' {
+                    i += 1;
+                    col += 1;
+                    break;
+                }
+                if chars[i] == '$' && i + 1 < n && chars[i + 1] == '{' {
+                    tpl_interp_depths.push(brace_depth);
+                    brace_depth += 1;
+                    out.push(Token { kind: TokKind::Punct('{'), line, col, indent: line_indent });
+                    i += 2;
+                    col += 2;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Closing '}' of a template interpolation resumes scanning the rest of the template literal
+        if is_js_like && c == '}' && !tpl_interp_depths.is_empty() && brace_depth == tpl_interp_depths.last().copied().unwrap_or(0) + 1 {
+            brace_depth -= 1;
+            tpl_interp_depths.pop();
+            out.push(Token { kind: TokKind::Punct('}'), line, col, indent: line_indent });
+            i += 1;
+            col += 1;
+            while i < n {
+                if chars[i] == '\\' && i + 1 < n {
+                    i += 2;
+                    col += 2;
+                    continue;
+                }
+                if chars[i] == '`' {
+                    i += 1;
+                    col += 1;
+                    break;
+                }
+                if chars[i] == '$' && i + 1 < n && chars[i + 1] == '{' {
+                    tpl_interp_depths.push(brace_depth);
+                    brace_depth += 1;
+                    out.push(Token { kind: TokKind::Punct('{'), line, col, indent: line_indent });
+                    i += 2;
+                    col += 2;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Standard string / char literals (preserve Rust lifetimes 'a)
+        if c == '"' || (c == '\'' && (lang != "rust" || (i + 2 < n && chars[i + 2] == '\'') || (i + 1 < n && chars[i + 1] == '\\'))) {
             let q = c;
             i += 1;
             col += 1;
@@ -183,6 +307,7 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
                 }
                 i += 1;
             }
+            out.push(Token { kind: TokKind::Number, line, col, indent: line_indent });
             continue;
         }
 
@@ -199,12 +324,13 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
             continue;
         }
 
-        // Numbers (skip as single unit so 0x1f doesn't look like Ident)
+        // Numbers
         if c.is_ascii_digit() {
             while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '.') {
                 i += 1;
                 col += 1;
             }
+            out.push(Token { kind: TokKind::Number, line, col, indent: line_indent });
             continue;
         }
 
@@ -235,6 +361,8 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
             continue;
         }
 
+        if c == '{' { brace_depth += 1; }
+        if c == '}' { brace_depth = brace_depth.saturating_sub(1); }
         out.push(Token { kind: TokKind::Punct(c), line, col, indent: line_indent });
         i += 1;
         col += 1;
@@ -249,7 +377,7 @@ pub struct ImportBinding {
     pub local_name: String,
     pub imported_name: String,
     pub raw_specifier: String,
-    pub line: usize,
+    pub is_namespace: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -259,7 +387,8 @@ pub struct RefRec {
     pub line: usize,
     pub col: usize,
     pub enclosing_symbol: Option<String>,
-    pub role: String, // "call", "write", "return", "call_arg", "import", "read"
+    pub role: String, // "call", "write", "return", "import", "read"
     pub qualifier: Option<String>,
     pub is_dynamic: bool,
+    pub is_local_shadow: bool,
 }

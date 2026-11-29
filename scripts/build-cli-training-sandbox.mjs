@@ -56,6 +56,8 @@ export function encodeEdgeRelationVector(obs, candidateRef) {
   v[10] = obs.isWriteOrDecl ? 1 : 0;
   v[11] = obs.isReadOrCall ? 1 : 0;
   v[12] = obs.sameScope ? 1 : 0;
+  v[13] = obs.isLocalShadow ? 1 : 0;
+  v[14] = obs.isNamespaceImport ? 1 : 0;
   const idx = EDGE_JUDGE_CANDIDATES.indexOf(candidateRef);
   if (idx >= 0) v[40 + idx] = 1;
   return v;
@@ -146,7 +148,7 @@ function makeCliGroup(groupRef, goalState, expectedHead, scopeRef, sourceGroup, 
       scopeRef,
       head,
       parameterSlotsComplete: true,
-      priorAttempted: priorAttempted && head !== expectedHead,
+      priorAttempted: false,
       priorFailure: false,
     })),
     allowedCandidateRefs: [`c:${expectedHead}`],
@@ -418,19 +420,21 @@ function buildEdgeRelationCorpus() {
   const dev = [];
   // Leak-free structural observation scenarios -> true / false / unknown
   const specs = [
-    // True positives: same-file unique, same-file owner match, cross-file direct/aliased import + exported
-    ["same_file_unique", (i) => ({ exactNameMatch: true, sameFile: true, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: i % 2 === 0, targetPublic: i % 3 !== 0, candidateCount: 1, isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: i % 4 === 0, isReadOrCall: i % 4 !== 0, sameScope: true }), "c:judge:true"],
-    ["same_file_owner", (i) => ({ exactNameMatch: true, sameFile: true, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: true, targetPublic: true, candidateCount: 2 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: true }), "c:judge:true"],
-    ["cross_import_direct", (i) => ({ exactNameMatch: true, sameFile: false, importPathMatch: true, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 3), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false }), "c:judge:true"],
-    ["cross_import_alias", (i) => ({ exactNameMatch: true, sameFile: false, importPathMatch: true, importAliasMatch: true, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false }), "c:judge:true"],
-    // True negatives: name mismatch, cross-file without import & not unique, cross-file private unexported
-    ["cross_unrelated_no_import", (i) => ({ exactNameMatch: true, sameFile: false, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 2 + (i % 3), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false }), "c:judge:false"],
-    ["cross_private_unexported", (i) => ({ exactNameMatch: true, sameFile: false, importPathMatch: i % 2 === 0, importAliasMatch: false, ownerTypeMatch: false, targetPublic: false, candidateCount: 1 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false }), "c:judge:false"],
-    ["name_mismatch", (i) => ({ exactNameMatch: false, sameFile: i % 2 === 0, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 3), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: i % 2 === 0 }), "c:judge:false"],
+    // True positives: same-file unique, same-file owner match, cross-file direct/aliased/namespace import + exported
+    ["same_file_unique", (i) => ({ exactNameMatch: true, sameFile: true, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: i % 2 === 0, targetPublic: i % 3 !== 0, candidateCount: 1, isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: i % 4 === 0, isReadOrCall: i % 4 !== 0, sameScope: true, isLocalShadow: false, isNamespaceImport: false }), "c:judge:true"],
+    ["same_file_owner", (i) => ({ exactNameMatch: true, sameFile: true, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: true, targetPublic: true, candidateCount: 2 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: true, isLocalShadow: false, isNamespaceImport: false }), "c:judge:true"],
+    ["cross_import_direct", (i) => ({ exactNameMatch: true, sameFile: false, importPathMatch: true, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 3), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false, isLocalShadow: false, isNamespaceImport: false }), "c:judge:true"],
+    ["cross_import_alias", (i) => ({ exactNameMatch: true, sameFile: false, importPathMatch: true, importAliasMatch: true, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false, isLocalShadow: false, isNamespaceImport: false }), "c:judge:true"],
+    ["cross_import_namespace", (i) => ({ exactNameMatch: true, sameFile: false, importPathMatch: true, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false, isLocalShadow: false, isNamespaceImport: true }), "c:judge:true"],
+    // True negatives: unrelated cross-file (even candidateCount=1!), local shadowing, private unexported, name mismatch
+    ["cross_unrelated_no_import", (i) => ({ exactNameMatch: true, sameFile: false, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 3), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false, isLocalShadow: false, isNamespaceImport: false }), "c:judge:false"],
+    ["local_shadow_unrelated", (i) => ({ exactNameMatch: true, sameFile: i % 2 === 0, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: i % 2 === 0, isReadOrCall: i % 2 === 1, sameScope: false, isLocalShadow: true, isNamespaceImport: false }), "c:judge:false"],
+    ["cross_private_unexported", (i) => ({ exactNameMatch: true, sameFile: false, importPathMatch: i % 2 === 0, importAliasMatch: false, ownerTypeMatch: false, targetPublic: false, candidateCount: 1 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false, isLocalShadow: false, isNamespaceImport: false }), "c:judge:false"],
+    ["name_mismatch", (i) => ({ exactNameMatch: false, sameFile: i % 2 === 0, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 3), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: i % 2 === 0, isLocalShadow: false, isNamespaceImport: false }), "c:judge:false"],
     // Unknowns: dynamic bracket access, unknown receiver qualifier, unresolved multi-module ambiguity
-    ["dynamic_bracket", (i) => ({ exactNameMatch: true, sameFile: i % 2 === 0, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 3), isAmbiguous: false, isDynamicAccess: true, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: i % 2 === 0 }), "c:judge:unknown"],
-    ["unknown_qualifier", (i) => ({ exactNameMatch: true, sameFile: i % 2 === 0, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: true, isWriteOrDecl: false, isReadOrCall: true, sameScope: i % 2 === 0 }), "c:judge:unknown"],
-    ["ambiguous_multi_def", (i) => ({ exactNameMatch: true, sameFile: i % 3 === 0, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 2 + (i % 3), isAmbiguous: true, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false }), "c:judge:unknown"],
+    ["dynamic_bracket", (i) => ({ exactNameMatch: true, sameFile: i % 2 === 0, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 3), isAmbiguous: false, isDynamicAccess: true, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: i % 2 === 0, isLocalShadow: false, isNamespaceImport: false }), "c:judge:unknown"],
+    ["unknown_qualifier", (i) => ({ exactNameMatch: true, sameFile: i % 2 === 0, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 1 + (i % 2), isAmbiguous: false, isDynamicAccess: false, hasUnknownQualifier: true, isWriteOrCall: false, isReadOrCall: true, sameScope: i % 2 === 0, isLocalShadow: false, isNamespaceImport: false }), "c:judge:unknown"],
+    ["ambiguous_multi_def", (i) => ({ exactNameMatch: true, sameFile: i % 3 === 0, importPathMatch: false, importAliasMatch: false, ownerTypeMatch: false, targetPublic: true, candidateCount: 2 + (i % 3), isAmbiguous: true, isDynamicAccess: false, hasUnknownQualifier: false, isWriteOrDecl: false, isReadOrCall: true, sameScope: false, isLocalShadow: false, isNamespaceImport: false }), "c:judge:unknown"],
   ];
   const encode = (groupRef, obs, expectedRef) => ({
     groupRef,

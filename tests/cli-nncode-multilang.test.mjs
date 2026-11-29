@@ -483,6 +483,48 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     const qNoModelOut = JSON.parse(qNoModelStdout.trim());
     assert.equal(qNoModelOut.status, "bounded_unknown");
 
+    // 9. Adversarial R2 regressions: regex/template literal/destructuring/shadowing/multi-hop/turbofish
+    await writeFile(join(repo, "src/adv_target.ts"), "export function advTarget(s: string): string { return s; }\n");
+    await writeFile(
+      join(repo, "src/adv_entry.ts"),
+      [
+        "import { advTarget } from './adv_target.js';",
+        "import * as advNs from './adv_target.js';",
+        "export class AdvCtrl {",
+        "  async handle(req: string): Promise<string> {",
+        "    const rx = /unclosed\"quote/;",
+        "    const tpl = `ok ${advTarget(req)}`;",
+        "    return advNs.advTarget(tpl);",
+        "  }",
+        "}",
+        "export const { advDestrA, advDestrB } = { advDestrA: 1, advDestrB: 2 };",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(repo, "src/adv_unrelated.ts"),
+      "export function advOther(): number { const advTarget = 123; return advTarget + 1; }\n",
+    );
+    const { stdout: advQStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src", "--symbol", "advTarget", "--compact"],
+      { env: binEnv },
+    );
+    const advQ = JSON.parse(advQStdout.trim());
+    assert.equal(advQ.status, "achieved");
+    const advRefs = advQ.results[0].references;
+    assert.ok(advRefs.some((r) => r.file === "src/adv_entry.ts" && r.line === 6 && r.judgment === "known"));
+    assert.ok(advRefs.some((r) => r.file === "src/adv_entry.ts" && r.line === 7 && r.judgment === "known"));
+    assert.ok(!advRefs.some((r) => r.file === "src/adv_unrelated.ts"));
+
+    const { stdout: hopQStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src/adv_entry.ts", "--symbol", "advTarget", "--max-depth", "2", "--compact"],
+      { env: binEnv },
+    );
+    const hopQ = JSON.parse(hopQStdout.trim());
+    assert.ok(hopQ.fileCount >= 2);
+    assert.ok(hopQ.results[0].declarations.some((d) => d.file === "src/adv_target.ts"));
+
     let callsErrOut = null;
     let callsErrCode = 0;
     try {
