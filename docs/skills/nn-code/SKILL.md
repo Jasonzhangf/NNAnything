@@ -98,19 +98,19 @@ nn-code value-flow \
 - `~/.nn-node/samples/candidates.jsonl`: 跨请求汇总的 64 维候选样本池
 - `~/.nn-node/debug.jsonl`: 每次运行的摘要日志
 
-## 安装或更新全局二进制与 Skill
+## 标准开发、训练与全局发布流程（每次迭代必须按序执行）
 
-```bash
-node application/cli-runner/install-global.mjs
-```
-
-## 样本回收与自动回归训练闭环
-
-```bash
-# 从 ~/.nn-node/samples/candidates.jsonl 筛选已标注样本并运行 loss<=0.005 自动回归验证
-# 无回归时自动合入训练库并更新候选 .nnbin；若出现回归则拒绝合入并通知设计负责人
-node scripts/auto-retrain-from-nn-node.mjs --notify-collab
-```
+1. 样本回收与真实路径去重：
+   - 从 `~/.nn-node/logs/` 与 `~/.nn-node/samples/candidates.jsonl` 提取真实仓库运行记录，按 `(direction, repo, scope, ...)` 不同真实路径去重（跳过 `/var/folders`、`/tmp` 合成临时目录），过滤与既有样本同向量冲突的标签。
+2. 自动回归重训与 `loss <= 0.005` 门禁：
+   - 运行 `node scripts/auto-retrain-from-nn-node.mjs --notify-collab`（或四方向全量 `node scripts/train-nn-code-models.mjs`）。
+   - 仅当 `finalLoss <= 0.005` 且留出 DEV 集 `regressed === 0`、新样本 `newSampleFailures === 0` 时，才将新样本合入 `training/samples/neural-cli/nn-code-corpus/` 并更新 `.package.json` / `.nnbin`（保持 `uncalibrated/not_applied`）；出现回归或 loss 未达标时拒绝合入并投递设计负责人。
+3. 黑盒回归验收：
+   - 每次 Bug 修复或训练更新必须补齐黑盒 CLI 回归（`tests/cli-nncode-multilang.test.mjs`、`tests/cli-nncode-auto-retrain.test.mjs` 等），并执行 `git diff --check` 与 `node scripts/check-layout.mjs`。
+4. 全局编译安装与 Skill 同步（必须执行，供所有 Antigravity / Codex 会话使用）：
+   - 运行 `node application/cli-runner/install-global.mjs`，编译最新 Rust 二进制 `dist/bin/nn-code` 与 `dist/bin/nn-infer`、链接到 `/Users/fanzhang/.local/bin`，并将本 `SKILL.md` 同步到 `~/.gemini/config/skills/nn-code/SKILL.md`（Antigravity）和 `~/.codex/skills/nn-code/SKILL.md`（Codex）。
+5. 版本提交与推送：
+   - 将源码、黑盒测试、更新后的 `SKILL.md` 及 `training/samples/neural-cli/nn-code-corpus/` 训练样本库提交并推送到远端分支。
 
 ## 错误与 Bug 反馈路由
 
