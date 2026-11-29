@@ -23,14 +23,18 @@ description: 使用全局安装的 nn-code CLI（Rust 二进制包装 + 共享 n
 - TypeScript / JavaScript: `typescript`, `ts`, `javascript`, `js`
 - JVM / Swift: `kotlin` (`kt`), `java`, `swift`
 
-## 常用命令
+## 常用命令（必须带模型目录或共享 `nn-infer` 服务以启用模型打分与样本评分）
+
+默认模型目录：`/Volumes/extension/playground/nnanything-worktrees/cli-integration-20261127/training/weights/nn-code-models`（也可设置环境变量 `NN_CODE_MODELS_DIR` 或启动共享 `nn-infer --http 127.0.0.1:8787 <models-dir>` 后传 `--model-server http://127.0.0.1:8787`）。
 
 ```bash
-# 1. 查询指定目录下的符号表（默认开启 debug 并写入 ~/.nn-node）
+# 1. 查询指定目录下的符号表（启用 tsjs-symbols 模型打分并写入 ~/.nn-node）
 nn-code symbols \
   --repo /path/to/repo \
-  --language python \
+  --language rust \
   --scope src \
+  --models-dir /Volumes/extension/playground/nnanything-worktrees/cli-integration-20261127/training/weights/nn-code-models \
+  --model tsjs-symbols \
   --compact
 
 # 2. 按符号名或文件过滤
@@ -40,14 +44,15 @@ nn-code symbols \
   --scope include,src \
   --symbol step \
   --file src/engine.cpp \
+  --models-dir /Volumes/extension/playground/nnanything-worktrees/cli-integration-20261127/training/weights/nn-code-models \
   --compact
 
-# 3. 接入共享 nn-infer --http 模型打分（或指定 --models-dir 自动拉起）
+# 3. 复用已启动的共享 nn-infer --http 服务（推荐高频查询场景）
 nn-code symbols \
   --repo /path/to/repo \
   --language ts \
   --scope src \
-  --models-dir /path/to/models \
+  --model-server http://127.0.0.1:8787 \
   --model tsjs-symbols \
   --compact
 ```
