@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { appendFile, lstat, mkdir, readdir, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -32,6 +33,12 @@ import {
 
 const CALLS_CANDIDATES = ["c:call:direct", "c:call:indirect", "c:call:depth_limit", "c:call:unresolved"];
 const VALUE_FLOW_CANDIDATES = ["c:flow:origin", "c:flow:sink", "c:flow:closure_unknown", "c:flow:out_of_scope"];
+const DEFAULT_MODELS_DIR_CANDIDATE = resolve(dirname(fileURLToPath(import.meta.url)), "../../training/weights/nn-code-models");
+
+function resolveDefaultModelsDir() {
+  if (process.env.NN_CODE_MODELS_DIR) return process.env.NN_CODE_MODELS_DIR;
+  return existsSync(DEFAULT_MODELS_DIR_CANDIDATE) ? DEFAULT_MODELS_DIR_CANDIDATE : null;
+}
 
 function encodeCallsCandidateVector(obs, candidateRef) {
   const v = new Array(64).fill(0);
@@ -102,7 +109,8 @@ function parseArgs(argv) {
     symbol: null,
     file: null,
     modelServer: process.env.NN_CODE_MODEL_SERVER || null,
-    modelsDir: process.env.NN_CODE_MODELS_DIR || null,
+    modelsDir: resolveDefaultModelsDir(),
+    noModel: false,
     model: "tsjs-symbols",
     logDir: process.env.NN_CODE_LOG_DIR || join(nnNodeHome, "logs"),
     noLog: false,
@@ -115,6 +123,12 @@ function parseArgs(argv) {
     if (arg === "--help" || arg === "-h") return { kind: "help" };
     if (arg === "--no-log") {
       opts.noLog = true;
+      continue;
+    }
+    if (arg === "--no-model") {
+      opts.noModel = true;
+      opts.modelsDir = null;
+      opts.modelServer = null;
       continue;
     }
     if (arg === "--debug") {
@@ -325,8 +339,8 @@ export async function runNnCodeCli(argv) {
       hasUnresolvedBinding: false,
       hasDestinationRef: false,
       followUpRead: false,
-      modelServer: null,
-      modelsDir: null,
+      modelServer: process.env.NN_CODE_MODEL_SERVER || null,
+      modelsDir: resolveDefaultModelsDir(),
       model: "cli-raw",
       logDir: process.env.NN_CODE_LOG_DIR || join(nnNodeHome, "logs"),
       noLog: false,
@@ -457,15 +471,16 @@ export async function runNnCodeCli(argv) {
     const defaultLogDir = process.env.NN_CODE_LOG_DIR || join(nnNodeHome, "logs");
     const hasLogFlag = parsed.args.includes("--no-log") || parsed.args.includes("--log-dir");
     const hasHelpFlag = parsed.args.includes("--help") || parsed.args.includes("-h");
-    let modelsDir = null;
-    let modelServer = null;
+    let modelsDir = resolveDefaultModelsDir();
+    let modelServer = process.env.NN_CODE_MODEL_SERVER || null;
     let modelName = parsed.subcommand === "value-flow" ? "cli-value-flow" : "cli-calls";
     let noLog = parsed.args.includes("--no-log");
     let debug = process.env.NN_CODE_DEBUG !== "0" && !parsed.args.includes("--no-debug");
     const cleanArgs = [];
     for (let i = 0; i < parsed.args.length; i += 1) {
       const a = parsed.args[i];
-      if (a === "--models-dir" && parsed.args[i + 1]) { modelsDir = parsed.args[i + 1]; i += 1; }
+      if (a === "--no-model") { modelsDir = null; modelServer = null; }
+      else if (a === "--models-dir" && parsed.args[i + 1]) { modelsDir = parsed.args[i + 1]; i += 1; }
       else if (a === "--model-server" && parsed.args[i + 1]) { modelServer = parsed.args[i + 1]; i += 1; }
       else if (a === "--model" && parsed.args[i + 1]) { modelName = parsed.args[i + 1]; i += 1; }
       else if (a === "--no-debug" || a === "--debug") { /* handled above */ }
