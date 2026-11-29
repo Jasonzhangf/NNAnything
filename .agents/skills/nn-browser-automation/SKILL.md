@@ -64,6 +64,8 @@ description: 基于 NNAnything 标准化框架（application/sdk + Rust nn-infer
 4. **障碍与凭据安全边界**
    - 遇到登录墙、CAPTCHA 或人工验证（`D`），立即停下并记录 `blocked_obstacle` / `needs_human`，交还用户，绝不绕过验证。
    - 密码与 API Key 只能通过标准本地密码本控件 `loadCredentialBook` / `buildCredentialBook`（`nnanything.credentials-book.v1`，支持 `[{ email/username, password, profileId?, workspaceId? }]` 数组或 `{ defaultPassword?, accounts/pool/entries: [...] }` 如 `name-pool.json`）、环境变量或用户授权输入读取，由本地驱动按 `nn-infer` 识别出的 `account_input` / `password_input` / `submit_auth_button` 控件索引本地填充；严禁将密码传输给 `nn-infer` 推理请求、写入普通日志、账号本、CLI 参数或输出 JSON。
-5. **测试与交付后手工复盘**
+5. **浏览器沙箱复刻与本地样本捕获（`playground/browser/sandbox-host/`）**
+   - 对需要训练或回归的新页面形式（多步登录/注册、延迟就绪按钮、复杂表单、悬浮菜单、作者时间线与评论区），先在 [server.mjs](../../../playground/browser/sandbox-host/server.mjs) / [scenarios.mjs](../../../playground/browser/sandbox-host/scenarios.mjs) 复刻本地页面（`startBrowserSandbox` 监听 `127.0.0.1`），再用 `ego-browser` 真实访问本地沙箱捕获 DOM 观测与 `/api/receipt` 动作后验真值，全程无外部风控干扰、无绕过问题。
+6. **测试与交付后手工复盘**
    - 在 `tests/` 为新 App 编写离线 mock-driver 与 `nn-infer` REST 单元测试（验证节点流程、障碍分支、凭据不泄露与 JSON 交付）。
    - 实测运行后执行手工复盘：核对输出 JSON 字段、目录命名、提取完整度、错误计数与标签页清理情况，确认无误后再汇报完成。
