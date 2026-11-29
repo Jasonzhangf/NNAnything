@@ -317,6 +317,8 @@ export async function runTrainAndVerify(
     const callsEval = await evalUnifiedOnServer("cli-calls", callsResult.devGroups);
     const vfEval = await evalUnifiedOnServer("cli-value-flow", valueFlowResult.devGroups);
     const edgeEval = await evalUnifiedOnServer("code-r-binding", edgeResult.devGroups);
+    const edgeVerGroups = await readJsonl(join(CORPUS_ROOT, "edge-r-verification.jsonl"));
+    const edgeVerEval = await evalUnifiedOnServer("code-r-binding", edgeVerGroups);
 
     const summary = {
       schema: "nnanything.nn-code.training-delivery.v4",
@@ -371,6 +373,8 @@ export async function runTrainAndVerify(
         binPath: edgeResult.binPath,
         devCorrect: edgeEval.devCorrect,
         devTotal: edgeEval.devTotal,
+        verificationCorrect: edgeVerEval.devCorrect,
+        verificationTotal: edgeVerEval.devTotal,
       },
     };
     const reportPath = join(REPO_ROOT, "training/results/nn-code-models-report.json");

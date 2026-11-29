@@ -42,6 +42,8 @@ test("trained cli/A, tsjs/R, calls/R, and value-flow/R models train from committ
       assert.ok(summary[key].finalLoss < summary[key].initialLoss);
       assert.equal(summary[key].devCorrect, summary[key].devTotal);
     }
+    assert.ok(summary.edgeR.verificationTotal >= 20);
+    assert.equal(summary.edgeR.verificationCorrect, summary.edgeR.verificationTotal);
     assert.ok(Math.abs(summary.tsjsR.tsScore - summary.tsjsR.serverScore) < 1e-12);
 
     const repo = join(root, "repo");

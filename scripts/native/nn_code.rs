@@ -583,6 +583,17 @@ fn find_fn_body_brace_end(tokens: &[Token], start_tok: usize, fallback_line: usi
                 }
                 continue;
             }
+            TokKind::Arrow if ret_angle == 0 && ret_paren == 0 => {
+                if k + 1 < n && matches!(tokens[k + 1].kind, TokKind::Punct('{')) {
+                    return find_brace_end_line(tokens, k + 1, fallback_line);
+                }
+                k += 1;
+                while k < n && !matches!(tokens[k].kind, TokKind::Punct(';')) {
+                    k += 1;
+                }
+                if k < n { return (tokens[k].line, tokens[k].col + 1); }
+                return (fallback_line, 1);
+            }
             TokKind::Punct(';') if ret_angle == 0 && ret_paren == 0 => return (tokens[k].line, tokens[k].col + 1),
             _ => {}
         }
@@ -1111,21 +1122,9 @@ fn parse_file_symbols(
                     }
                     if let Some(name) = is_ident(&tokens[i + 1]) {
                         decl_token_indices.insert(i + 1);
-                        if kind == "module" {
-                            imports.push(ImportRec {
-                                file: rel_file.to_string(),
-                                raw_specifier: format!("mod::{name}"),
-                                line: tok.line,
-                            });
-                        }
-                        let (end_line, end_col) = if kind == "function" {
-                            find_fn_body_brace_end(&tokens, i, total_lines)
-                        } else {
-                            find_brace_end_line(&tokens, i, total_lines)
-                        };
                         // Detect arrow function: const foo = (...) => {
                         let mut is_arrow = false;
-                        for k in (i + 2)..n.min(i + 30) {
+                        for k in (i + 2)..n.min(i + 60) {
                             if matches!(tokens[k].kind, TokKind::Arrow) {
                                 is_arrow = true;
                                 break;
@@ -1134,6 +1133,11 @@ fn parse_file_symbols(
                                 break;
                             }
                         }
+                        let (end_line, end_col) = if is_arrow {
+                            find_fn_body_brace_end(&tokens, i + 2, total_lines)
+                        } else {
+                            find_brace_end_line(&tokens, i, total_lines)
+                        };
                         let eff_kind = if is_arrow { "function" } else { "variable" };
                         symbols.push(SymbolRec {
                             symbol_id: format!("{rel_file}#{name}@{}:{}", tok.line, tok.col),
@@ -1274,8 +1278,63 @@ fn parse_file_symbols(
         }
     }
 
-    // 2. Collect local `let/const/var` (including `{ a, b }` / `[a, b]` destructuring) and `catch (e)`
+    // 2. Collect local `let/const/var` (including `{ raw: config }` renamed destructuring), `catch (e)`, and inline arrow closures `(config) => ...`
+    let mut closure_shadows: Vec<(String, usize, usize)> = Vec::new();
     for (idx, tok) in tokens.iter().enumerate() {
+        if matches!(tok.kind, TokKind::Arrow) && idx >= 1 {
+            let body_end_line = if idx + 1 < n && matches!(tokens[idx + 1].kind, TokKind::Punct('{')) {
+                find_brace_end_line(&tokens, idx + 1, total_lines).0
+            } else {
+                let mut e = idx + 1;
+                let mut pd = 0i32;
+                while e < n {
+                    match tokens[e].kind {
+                        TokKind::Punct('(') => pd += 1,
+                        TokKind::Punct(')') => {
+                            if pd == 0 { break; }
+                            pd -= 1;
+                        }
+                        TokKind::Punct(';') | TokKind::Punct(',') if pd == 0 => break,
+                        _ => {}
+                    }
+                    e += 1;
+                }
+                tokens.get(e.min(n - 1)).map(|t| t.line).unwrap_or(tok.line)
+            };
+            if let Some(pname) = is_ident(&tokens[idx - 1]) {
+                closure_shadows.push((pname.to_string(), tok.line, body_end_line));
+            } else if matches!(tokens[idx - 1].kind, TokKind::Punct(')')) {
+                // Find matching '(' backwards
+                let mut depth = 1i32;
+                let mut p_start = idx - 1;
+                while p_start > 0 && depth > 0 {
+                    p_start -= 1;
+                    match tokens[p_start].kind {
+                        TokKind::Punct(')') => depth += 1,
+                        TokKind::Punct('(') => depth -= 1,
+                        _ => {}
+                    }
+                }
+                if depth == 0 {
+                    let param_line = tokens[p_start].line;
+                    let mut q = p_start + 1;
+                    let mut in_type = false;
+                    let mut expect_p = true;
+                    while q < idx - 1 {
+                        match &tokens[q].kind {
+                            TokKind::Punct(':') => { in_type = true; expect_p = false; }
+                            TokKind::Punct(',') => { in_type = false; expect_p = true; }
+                            TokKind::Punct('=') => { expect_p = false; }
+                            TokKind::Ident(pn) if !in_type && expect_p => {
+                                closure_shadows.push((pn.clone(), param_line, body_end_line));
+                            }
+                            _ => {}
+                        }
+                        q += 1;
+                    }
+                }
+            }
+        }
         let Some(name) = is_ident(tok) else { continue; };
         let Some(enc) = find_enclosing(tok.line) else { continue; };
         if matches!(name, "let" | "const" | "var") && idx + 1 < n {
@@ -1284,7 +1343,10 @@ fn parse_file_symbols(
                 let mut j = idx + 2;
                 while j < n && !matches!(tokens[j].kind, TokKind::Punct(c) if c == close_ch) {
                     if let Some(dname) = is_ident(&tokens[j]) {
-                        local_shadows.insert((enc.clone(), dname.to_string()));
+                        // In `{ raw: config }`, `config` is the bound local variable, `raw` is the property key
+                        if !(j + 1 < n && matches!(tokens[j + 1].kind, TokKind::Punct(':'))) {
+                            local_shadows.insert((enc.clone(), dname.to_string()));
+                        }
                     }
                     j += 1;
                 }
@@ -1374,7 +1436,8 @@ fn parse_file_symbols(
         };
 
         let is_local_shadow = qualifier.is_none()
-            && enc.as_ref().map_or(false, |e| local_shadows.contains(&(e.clone(), name.to_string())));
+            && (enc.as_ref().map_or(false, |e| local_shadows.contains(&(e.clone(), name.to_string())))
+                || closure_shadows.iter().any(|(nm, sl, el)| nm == name && tok.line >= *sl && tok.line <= *el));
 
         refs.push(RefRec {
             name: name.to_string(),
@@ -1695,11 +1758,20 @@ fn resolve_export_target<'a>(
     None
 }
 
+struct ScoredCand {
+    group_id: String,
+    model_route: String,
+    candidate_ref: String,
+    vec: Vec<f64>,
+    score: Option<f64>,
+    chosen: bool,
+}
+
 fn judge_edge_with_model(
     edge_model: Option<&Model>,
     model_server: Option<&str>,
     cands: &[(&'static str, Vec<f64>)],
-) -> (&'static str, f64) {
+) -> (&'static str, f64, Vec<f64>) {
     if let Some(url) = model_server {
         let vecs: Vec<Vec<f64>> = cands.iter().map(|(_, v)| v.clone()).collect();
         if let Ok(scores) = query_model_server(url, "code-r-binding", &vecs) {
@@ -1710,23 +1782,21 @@ fn judge_edge_with_model(
                         best_idx = i;
                     }
                 }
-                return (cands[best_idx].0, scores[best_idx]);
+                return (cands[best_idx].0, scores[best_idx], scores);
             }
         }
     }
     if let Some(m) = edge_model {
+        let scores: Vec<f64> = cands.iter().map(|(_, v)| forward_mlp(m, v)).collect();
         let mut best_idx = 0usize;
-        let mut best_score = forward_mlp(m, &cands[0].1);
-        for (i, (_, v)) in cands.iter().enumerate().skip(1) {
-            let sc = forward_mlp(m, v);
-            if sc > best_score {
-                best_score = sc;
+        for i in 1..scores.len() {
+            if scores[i] > scores[best_idx] {
                 best_idx = i;
             }
         }
-        (cands[best_idx].0, best_score)
+        (cands[best_idx].0, scores[best_idx], scores)
     } else {
-        ("c:judge:unknown", 0.0)
+        ("c:judge:unknown", 0.0, vec![])
     }
 }
 
@@ -1843,6 +1913,85 @@ fn write_log_bundle(
             json_escape(repo),
             candidates.len(),
             if decision.is_some() { "true" } else { "false" },
+            json_escape(&bundle_dir.to_string_lossy()),
+            json_escape(&pool_str),
+            duration_ms,
+        );
+        let _ = fs::write(bundle_dir.join("debug.json"), &dbg_line);
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_root.join("debug.jsonl")) {
+            let _ = f.write_all(dbg_line.as_bytes());
+        }
+    }
+    Some((bundle_dir.to_string_lossy().to_string(), sample_pool_path))
+}
+
+fn write_scored_log_bundle(
+    log_dir: &Path,
+    run_id: &str,
+    subcommand: &str,
+    language: &str,
+    repo: &str,
+    argv: &[String],
+    facts_json: &str,
+    response_json: &str,
+    scored_cands: &[ScoredCand],
+    debug: bool,
+    duration_ms: u128,
+) -> Option<(String, Option<String>)> {
+    let bundle_dir = log_dir.join(run_id);
+    if fs::create_dir_all(&bundle_dir).is_err() {
+        return None;
+    }
+    let argv_json: Vec<String> = argv.iter().map(|a| json_escape(a)).collect();
+    let req_json = format!(
+        "{{\"runId\":{},\"timestampMs\":{},\"argv\":[{}]}}\n",
+        json_escape(run_id),
+        now_ms(),
+        argv_json.join(",")
+    );
+    let _ = fs::write(bundle_dir.join("request.json"), req_json);
+    let _ = fs::write(bundle_dir.join("facts.json"), format!("{facts_json}\n"));
+    let _ = fs::write(bundle_dir.join("response.json"), format!("{response_json}\n"));
+
+    let mut cand_lines = String::new();
+    for sc in scored_cands {
+        let score_str = sc.score.map(|v| format!("{v}")).unwrap_or_else(|| "null".to_string());
+        cand_lines.push_str(&format!(
+            "{{\"schema\":\"nnanything.nn-code.replay-candidate.v1\",\"runId\":{},\"groupId\":{},\"modelRoute\":{},\"language\":{},\"candidateRef\":{},\"x\":{},\"modelScore\":{},\"chosen\":{},\"trainingEligible\":false,\"goldLabel\":null}}\n",
+            json_escape(run_id),
+            json_escape(&sc.group_id),
+            json_escape(&sc.model_route),
+            json_escape(language),
+            json_escape(&sc.candidate_ref),
+            format_vec(&sc.vec),
+            score_str,
+            if sc.chosen { "true" } else { "false" },
+        ));
+    }
+    let _ = fs::write(bundle_dir.join("candidates.jsonl"), &cand_lines);
+
+    let mut sample_pool_path = None;
+    if debug {
+        let log_root = log_dir.parent().unwrap_or(log_dir);
+        let samples_dir = env::var_os("NN_CODE_SAMPLE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| log_root.join("samples"));
+        let _ = fs::create_dir_all(&samples_dir);
+        let pool = samples_dir.join("candidates.jsonl");
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&pool) {
+            let _ = f.write_all(cand_lines.as_bytes());
+        }
+        let pool_str = pool.to_string_lossy().to_string();
+        sample_pool_path = Some(pool_str.clone());
+        let dbg_line = format!(
+            "{{\"schema\":\"nnanything.nn-code.debug.v1\",\"runId\":{},\"timestampMs\":{},\"subcommand\":{},\"language\":{},\"repo\":{},\"candidateCount\":{},\"hasModelDecision\":{},\"replayLogDir\":{},\"samplePoolPath\":{},\"durationMs\":{}}}\n",
+            json_escape(run_id),
+            now_ms(),
+            json_escape(subcommand),
+            json_escape(language),
+            json_escape(repo),
+            scored_cands.len(),
+            if scored_cands.iter().any(|c| c.score.is_some()) { "true" } else { "false" },
             json_escape(&bundle_dir.to_string_lossy()),
             json_escape(&pool_str),
             duration_ms,
@@ -2067,8 +2216,8 @@ fn main() -> ExitCode {
         let mut any_unknown = false;
         let mut any_found = false;
         let mut results_json = Vec::new();
-        let mut all_cands: Vec<(&'static str, Vec<f64>)> = Vec::new();
-        let mut last_dec: Option<(String, f64, Vec<(String, f64)>)> = None;
+        let mut scored_cands: Vec<ScoredCand> = Vec::new();
+        let mut group_counter = 0usize;
 
         for target_sym in &symbol_filters {
             let decls: Vec<&SymbolRec> = symbols.iter().filter(|s| &s.name == target_sym).collect();
@@ -2088,15 +2237,21 @@ fn main() -> ExitCode {
             let mut sink_json = Vec::new();
             for r in &refs {
                 if r.role == "decl" { continue; }
-                let alias_ib = import_bindings.iter().find(|ib| ib.file == r.file && !ib.is_namespace && ib.local_name == r.name && &ib.imported_name == target_sym);
+                let r_lang = file_langs.get(&r.file).copied().unwrap_or("typescript");
+                // Match direct name, import alias, or renamed barrel re-export pointing to target_sym!
+                let resolved_ib = import_bindings.iter().find(|ib| {
+                    ib.file == r.file
+                        && !ib.is_namespace
+                        && ib.local_name == r.name
+                        && resolve_export_target(&repo_real, &r.file, r_lang, ib, &reexports, &decls).is_some()
+                });
                 let ns_ib = r.qualifier.as_deref().and_then(|q| {
                     import_bindings.iter().find(|ib| ib.file == r.file && ib.is_namespace && ib.local_name == q)
                 });
-                if &r.name != target_sym && alias_ib.is_none() { continue; }
+                if &r.name != target_sym && resolved_ib.is_none() { continue; }
 
                 let same_file_decl = decls.iter().find(|d| d.file == r.file);
-                let cross_imp = alias_ib.or(ns_ib).or_else(|| import_bindings.iter().find(|ib| ib.file == r.file && ib.local_name == r.name && &ib.imported_name == target_sym));
-                let r_lang = file_langs.get(&r.file).copied().unwrap_or("typescript");
+                let cross_imp = resolved_ib.or(ns_ib);
                 let imp_matched_decl = cross_imp.and_then(|ib| resolve_export_target(&repo_real, &r.file, r_lang, ib, &reexports, &decls));
                 let chosen_decl = if r.is_local_shadow {
                     None
@@ -2106,7 +2261,7 @@ fn main() -> ExitCode {
 
                 let same_file = same_file_decl.is_some() && !r.is_local_shadow;
                 let import_path_match = imp_matched_decl.is_some() && !r.is_local_shadow;
-                let import_alias_match = alias_ib.is_some() && !r.is_local_shadow;
+                let import_alias_match = (&r.name != target_sym || resolved_ib.map_or(false, |ib| ib.local_name != ib.imported_name)) && !r.is_local_shadow;
                 let is_ns_import = ns_ib.is_some() && import_path_match;
                 let owner_match = r.qualifier.as_deref().map_or(false, |q| matches!(q, "this" | "self" | "Self") || chosen_decl.and_then(|d| d.owner_type.as_deref()) == Some(q));
                 let has_unknown_qual = !is_ns_import && r.qualifier.as_deref().map_or(false, |q| !matches!(q, "this" | "self" | "Self") && chosen_decl.and_then(|d| d.owner_type.as_deref()) != Some(q));
@@ -2118,9 +2273,19 @@ fn main() -> ExitCode {
                     decls.len().max(1), is_ambig, r.is_dynamic, has_unknown_qual, is_w, !is_w, same_file,
                     r.is_local_shadow, is_ns_import,
                 );
-                let (judge, score) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &cands);
-                all_cands.extend(cands);
-                last_dec = Some((judge.to_string(), score, vec![(judge.to_string(), score)]));
+                let (judge, score, all_scores) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &cands);
+                let gid = format!("{run_id}:g{group_counter}");
+                group_counter += 1;
+                for (ci, (cref, vec)) in cands.into_iter().enumerate() {
+                    scored_cands.push(ScoredCand {
+                        group_id: gid.clone(),
+                        model_route: "edgeR".to_string(),
+                        candidate_ref: cref.to_string(),
+                        vec,
+                        score: all_scores.get(ci).copied(),
+                        chosen: cref == judge,
+                    });
+                }
 
                 if judge == "c:judge:false" {
                     continue;
@@ -2174,8 +2339,19 @@ fn main() -> ExitCode {
                             if ambig { 2 } else { 1 }, ambig, false, target.is_none() && !ambig, false, true, same_file,
                             false, false,
                         );
-                        let (judge, score) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &cands);
-                        all_cands.extend(cands);
+                        let (judge, score, all_scores) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &cands);
+                        let gid = format!("{run_id}:g{group_counter}");
+                        group_counter += 1;
+                        for (ci, (cref, vec)) in cands.into_iter().enumerate() {
+                            scored_cands.push(ScoredCand {
+                                group_id: gid.clone(),
+                                model_route: "edgeR".to_string(),
+                                candidate_ref: cref.to_string(),
+                                vec,
+                                score: all_scores.get(ci).copied(),
+                                chosen: cref == judge,
+                            });
+                        }
                         if judge == "c:judge:false" { continue; }
                         if judge == "c:judge:unknown" { any_unknown = true; }
                         let j_label = if judge == "c:judge:true" { "known" } else { "unknown" };
@@ -2204,8 +2380,8 @@ fn main() -> ExitCode {
         let dur = now_ms().saturating_sub(started);
         let file_count = parsed_files.len();
         let facts = format!("{{\"status\":{},\"fileCount\":{},\"results\":[{}]}}", json_escape(status), file_count, results_json.join(","));
-        let log_info = if no_log || all_cands.is_empty() { None } else {
-            write_log_bundle(&log_dir, &run_id, "query", "multi", &repo_str, &argv, &facts, &facts, &all_cands, &last_dec, debug, dur)
+        let log_info = if no_log || scored_cands.is_empty() { None } else {
+            write_scored_log_bundle(&log_dir, &run_id, "query", "multi", &repo_str, &argv, &facts, &facts, &scored_cands, debug, dur)
         };
         let replay_str = log_info.as_ref().map(|(d, _)| json_escape(d)).unwrap_or_else(|| "null".to_string());
         println!(
@@ -2258,6 +2434,7 @@ fn main() -> ExitCode {
         let mut edges = Vec::new();
         let mut truncated = false;
         let mut has_unresolved = false;
+        let mut has_unknown_edge = no_model;
         let status = if let Some(es) = entry {
             let mut visited = HashSet::new();
             let mut q = VecDeque::new();
@@ -2295,14 +2472,16 @@ fn main() -> ExitCode {
                         if ambig { 2 } else { 1 }, ambig, false, target.is_none() && !ambig, false, true, same_file,
                         false, false,
                     );
-                    let (judge, _) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &edge_cands);
+                    let (judge, _, _) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &edge_cands);
                     if judge == "c:judge:false" { continue; }
                     if target.is_none() || judge == "c:judge:unknown" {
                         has_unresolved = true;
+                        has_unknown_edge = true;
                     }
+                    let j_label = if judge == "c:judge:true" { "known" } else { "unknown" };
                     let callee_file = target.map(|t| t.file.clone());
                     let resolved_name = target.map(|t| t.name.clone()).unwrap_or_else(|| cs.callee_name.clone());
-                    edges.push((cur_sym.clone(), cur_file.clone(), resolved_name, callee_file.clone(), cs.line, depth + 1));
+                    edges.push((cur_sym.clone(), cur_file.clone(), resolved_name, callee_file.clone(), cs.line, depth + 1, j_label));
                     if let Some(t) = target {
                         if visited.insert((t.file.clone(), t.name.clone())) {
                             nodes.push((t.name.clone(), t.file.clone(), depth + 1));
@@ -2311,22 +2490,23 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            "achieved"
+            if has_unknown_edge { "bounded_unknown" } else { "achieved" }
         } else {
             has_unresolved = true;
             "rejected"
         };
         let has_direct = !edges.is_empty();
-        let has_indirect = edges.iter().any(|(_, _, _, _, _, d)| *d > 1);
-        let cands = encode_calls_candidates(has_direct, has_indirect, truncated || max_depth == 0, has_unresolved || status != "achieved", edges.len());
+        let has_indirect = edges.iter().any(|(_, _, _, _, _, d, _)| *d > 1);
+        let cands = encode_calls_candidates(has_direct, has_indirect, truncated || max_depth == 0, has_unresolved || status == "rejected", edges.len());
         let m_name = model_name.unwrap_or_else(|| "cli-calls".to_string());
         let dec = score_candidates(models_dir.as_deref(), model_server.as_deref(), &m_name, &cands);
         let dur = now_ms().saturating_sub(started);
 
-        let edges_json: Vec<String> = edges.iter().map(|(cr, cf, ce, cef, ln, d)| {
-            format!("{{\"caller\":{},\"callerFile\":{},\"callee\":{},\"calleeFile\":{},\"line\":{ln},\"depth\":{d}}}",
+        let edges_json: Vec<String> = edges.iter().map(|(cr, cf, ce, cef, ln, d, jl)| {
+            format!("{{\"caller\":{},\"callerFile\":{},\"callee\":{},\"calleeFile\":{},\"line\":{ln},\"depth\":{d},\"judgment\":{}}}",
                 json_escape(cr), json_escape(cf), json_escape(ce),
-                cef.as_ref().map(|s| json_escape(s)).unwrap_or_else(|| "null".to_string()))
+                cef.as_ref().map(|s| json_escape(s)).unwrap_or_else(|| "null".to_string()),
+                json_escape(jl))
         }).collect();
         let facts = format!("{{\"status\":{},\"language\":{},\"entrySymbol\":{},\"edgeCount\":{},\"edges\":[{}]}}",
             json_escape(status), json_escape(lang), json_escape(&entry_sym_name), edges.len(), edges_json.join(","));
@@ -2339,7 +2519,7 @@ fn main() -> ExitCode {
             json_escape(&run_id), json_escape(status), json_escape(lang), json_escape(&entry_sym_name),
             nodes.len(), edges.len(), edges_json.join(","), format_decision_json(&dec, false), replay_str
         );
-        return if status == "achieved" { ExitCode::from(0) } else { ExitCode::from(4) };
+        return if status != "rejected" { ExitCode::from(0) } else { ExitCode::from(4) };
     }
 
     if sub == "value-flow" {
@@ -2347,7 +2527,9 @@ fn main() -> ExitCode {
             println!("{{\"status\":\"rejected\",\"reasonCode\":\"MISSING_REQUIRED_ARGS\",\"message\":\"--anchor-symbol is required\"}}");
             return ExitCode::from(4);
         };
+        let decls: Vec<&SymbolRec> = symbols.iter().filter(|s| s.name == asym).collect();
         let mut matched_nodes = Vec::new();
+        let mut any_vf_unknown = no_model;
         for r in &refs {
             if r.name != asym { continue; }
             if let Some(af) = &anchor_file { if &r.file != af { continue; } }
@@ -2361,11 +2543,26 @@ fn main() -> ExitCode {
             };
             if !dir_match { continue; }
             let is_w = matches!(r.role.as_str(), "write" | "decl");
+            // Compute real structural features instead of hardcoding constants
+            let same_file_decl = decls.iter().find(|d| d.file == r.file);
+            let imp_match_decl = import_bindings.iter()
+                .find(|ib| ib.file == r.file && !ib.is_namespace && ib.local_name == r.name)
+                .and_then(|ib| resolve_export_target(&repo_real, &r.file, lang, ib, &reexports, &decls));
+            let same_file = if decls.is_empty() {
+                // Local variable with no top-level symbol decl: intra-file if anchor_file/lexical_path scoped or unique file
+                !r.is_local_shadow || anchor_file.is_some() || anchor_lexical_path.is_some()
+            } else {
+                same_file_decl.is_some() && !r.is_local_shadow
+            };
+            let import_path_match = imp_match_decl.is_some() && !r.is_local_shadow;
+            let eff_shadow = !decls.is_empty() && r.is_local_shadow;
             let edge_cands = encode_edge_relation_candidates(
-                true, true, false, false, false, true, 1, false, r.is_dynamic, false, is_w, !is_w, true, false, false,
+                true, same_file, import_path_match, false, false, true, decls.len().max(1),
+                false, r.is_dynamic, false, is_w, !is_w, same_file, eff_shadow, false,
             );
-            let (judge, _) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &edge_cands);
+            let (judge, _, _) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &edge_cands);
             if judge == "c:judge:false" { continue; }
+            if judge == "c:judge:unknown" { any_vf_unknown = true; }
             let j_label = if judge == "c:judge:true" { "known" } else { "unknown" };
             let text = file_lines
                 .get(&r.file)
@@ -2378,7 +2575,7 @@ fn main() -> ExitCode {
                 json_escape(&r.file), r.line, r.col, json_escape(&r.role), json_escape(j_label), json_escape(&text)
             ));
         }
-        let status = if matched_nodes.is_empty() { "unknown" } else { "achieved" };
+        let status = if matched_nodes.is_empty() { "unknown" } else if any_vf_unknown { "bounded_unknown" } else { "achieved" };
         let cands = encode_vf_candidates(&direction, matched_nodes.is_empty(), false, matched_nodes.len());
         let m_name = model_name.unwrap_or_else(|| "cli-value-flow".to_string());
         let dec = score_candidates(models_dir.as_deref(), model_server.as_deref(), &m_name, &cands);

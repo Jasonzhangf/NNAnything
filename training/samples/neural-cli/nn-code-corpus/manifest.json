@@ -21,9 +21,9 @@
       "dev": 24
     },
     "edgeR": {
-      "train": 174,
-      "dev": 42,
-      "verification": 6
+      "train": 132,
+      "dev": 44,
+      "verification": 44
     }
   }
 }
