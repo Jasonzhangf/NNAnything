@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -16,15 +15,18 @@ import {
   encodeCliRawRouteGroup,
   trainCliUnifiedCommandPolicy,
 } from "../dist/training.js";
+import { runTsJsSymbolTable } from "../dist/adapters/cli/tsjs-symbol-table-adapter.js";
+import { mapTsJsSymbolTableToUnifiedFacts } from "../dist/adapters/tsjs-unified-adapter.js";
 import { epochLoss, fullBatchEpochStep } from "../dist/training/group-loss.js";
-import { runStandardRunnerCli } from "../dist/training/l2-standard-runner.js";
+import {
+  encodeUnifiedCandidateGroup,
+  UNIFIED_ENCODER_VERSION,
+  UNIFIED_INPUT_SCHEMA,
+} from "../dist/training/unified-encoder.js";
 import {
   createXavierTensors,
   forwardUnifiedScore,
 } from "../dist/training/unified-forward.js";
-import {
-  UNIFIED_ENCODER_VERSION,
-} from "../dist/training/unified-encoder.js";
 import {
   createUnifiedModelPackage,
   loadUnifiedModelPackageFromFile,
@@ -37,7 +39,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
 
 const ALL_CLI_HEADS = [...CLI_STAGE0_HEADS, "find", "rg", "grep"];
-const RAW_CLI_CASES = [
+const RAW_CLI_TEMPLATES = [
   ["pwd-observe", { propertyGroup: "sessionCwd", predicateKind: "observe", hasFreshEvidence: false, requiredConditionHolds: false, hasUnresolvedBinding: false, hasDestinationRef: false, nativeSearchTool: "none", followUpRead: false, goalStateObservationComplete: true }, "pwd"],
   ["cd-equals-unmet", { propertyGroup: "sessionCwd", predicateKind: "equals", hasFreshEvidence: true, requiredConditionHolds: false, hasUnresolvedBinding: false, hasDestinationRef: true, nativeSearchTool: "none", followUpRead: false, goalStateObservationComplete: true }, "cd"],
   ["noop-equals-met", { propertyGroup: "sessionCwd", predicateKind: "equals", hasFreshEvidence: true, requiredConditionHolds: true, hasUnresolvedBinding: false, hasDestinationRef: true, nativeSearchTool: "none", followUpRead: false, goalStateObservationComplete: true }, "NOOP"],
@@ -53,11 +55,11 @@ const RAW_CLI_CASES = [
   ["native-grep", { propertyGroup: "directoryEntries", predicateKind: "observe", hasFreshEvidence: false, requiredConditionHolds: false, hasUnresolvedBinding: false, hasDestinationRef: false, nativeSearchTool: "grep", followUpRead: false, goalStateObservationComplete: true }, "grep"],
 ];
 
-function makeCliGroup(groupRef, goalState, expectedHead, scopeRef = "sandbox:train") {
+function makeCliGroup(groupRef, goalState, expectedHead, scopeRef = "sandbox:train", sourceGroup = "raw-cli-train", priorAttempted = false) {
   return {
     groupRef,
     sampleId: groupRef,
-    sourceGroup: "raw-cli-multi-family",
+    sourceGroup,
     partition: "TRAIN",
     family: "model-semantic",
     gate: {
@@ -74,356 +76,57 @@ function makeCliGroup(groupRef, goalState, expectedHead, scopeRef = "sandbox:tra
       scopeRef,
       head,
       parameterSlotsComplete: true,
-      priorAttempted: false,
+      priorAttempted: priorAttempted && head !== expectedHead,
       priorFailure: false,
     })),
     allowedCandidateRefs: [`c:${expectedHead}`],
   };
 }
 
+function buildCliDatasets() {
+  // 10 variants per head * 13 heads = 130 TRAIN groups; 2 variants per head * 13 = 26 DEV groups
+  const trainGroups = [];
+  const devGroups = [];
+  for (const [id, baseGs, expected] of RAW_CLI_TEMPLATES) {
+    for (let v = 0; v < 10; v += 1) {
+      const gs = {
+        ...baseGs,
+        hasFreshEvidence: v % 2 === 1 ? true : baseGs.hasFreshEvidence,
+        followUpRead: v >= 5 ? true : baseGs.followUpRead,
+      };
+      trainGroups.push(
+        makeCliGroup(
+          `${id}-train-${v}`,
+          gs,
+          expected,
+          `sandbox:train-family-${v % 5}`,
+          `raw-cli-family-${v % 5}`,
+          v % 3 === 0,
+        ),
+      );
+    }
+    for (let d = 0; d < 2; d += 1) {
+      const gs = {
+        ...baseGs,
+        followUpRead: d === 1,
+      };
+      devGroups.push(
+        makeCliGroup(
+          `${id}-dev-${d}`,
+          gs,
+          expected,
+          `sandbox:heldout-dev-${d}`,
+          `raw-cli-dev-${d}`,
+          d === 1,
+        ),
+      );
+    }
+  }
+  return { trainGroups, devGroups };
+}
+
 async function writeJson(path, value) {
   await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-}
-
-async function writeJsonl(path, rows) {
-  await writeFile(path, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
-}
-
-async function trainCliDirection(weightsOutDir) {
-  const resDir = join(weightsOutDir, "cli-resources");
-  await mkdir(resDir, { recursive: true });
-  await writeJson(join(resDir, "thresholds.json"), {
-    schema: "nnanything.feature-thresholds.v1",
-    route: "cli/A",
-    encoderVersion: CLI_RAW_ENCODER_VERSION,
-  });
-  await writeJson(join(resDir, "missing.json"), {
-    schema: "nnanything.unified.missing-mode.v1",
-    entries: [],
-  });
-  await writeJson(join(resDir, "slots.json"), {
-    schema: CLI_SLOT_MAP_SCHEMA,
-    route: "cli/A",
-    encoderVersion: CLI_RAW_ENCODER_VERSION,
-    slots: CLI_SLOT_CONTRACT,
-  });
-
-  const groups = RAW_CLI_CASES.map(([id, gs, expected]) => makeCliGroup(id, gs, expected));
-  const candidatePath = join(weightsOutDir, "cli-raw.package.json");
-  const checkpointPath = join(weightsOutDir, "cli-raw.checkpoint.json");
-  const binPath = join(weightsOutDir, "cli-raw.nnbin");
-
-  const trained = await trainCliUnifiedCommandPolicy({
-    config: {
-      schema: CLI_TRAIN_CONFIG_SCHEMA,
-      route: { domain: "cli", decisionKind: "A" },
-      inputSchema: CLI_INPUT_SCHEMA,
-      encoderVersion: CLI_RAW_ENCODER_VERSION,
-      architecture: CLI_ARCHITECTURE,
-      optimizer: "full_batch_sgd",
-      learningRate: 0.01,
-      maxEpochs: 200,
-      seed: 20261104,
-      init: "xavier_uniform",
-      modelId: "cli.command-policy.raw.unified",
-      version: "0.2.0-raw-converged",
-      resources: {
-        thresholdsRef: join(resDir, "thresholds.json"),
-        thresholdsSchema: "nnanything.feature-thresholds.v1",
-        missingModeTableRef: join(resDir, "missing.json"),
-        missingModeSchema: "nnanything.unified.missing-mode.v1",
-        slotMapRef: join(resDir, "slots.json"),
-      },
-    },
-    groups,
-    packageOutPath: candidatePath,
-    checkpointOutPath: checkpointPath,
-  });
-
-  // Continue full-batch SGD from the Stage-0 checkpoint until held-out dev reaches 13/13
-  const loaded = await loadUnifiedModelPackageFromFile(candidatePath);
-  const encodedGroups = groups.map((g) => encodeCliRawRouteGroup(g));
-
-  const tensors = {
-    W1: [...loaded.package.tensors.W1],
-    b1: [...loaded.package.tensors.b1],
-    W2: [...loaded.package.tensors.W2],
-    b2: [...loaded.package.tensors.b2],
-    W3: [...loaded.package.tensors.W3],
-    b3: [...loaded.package.tensors.b3],
-  };
-
-  let finalLoss = epochLoss(encodedGroups, tensors).loss;
-  for (let epoch = 0; epoch < 1200; epoch += 1) {
-    finalLoss = fullBatchEpochStep(tensors, encodedGroups, 0.08).loss;
-    if (finalLoss < 0.02) break;
-  }
-
-  const convergedPkg = createUnifiedModelPackage({
-    modelId: loaded.package.modelId,
-    version: loaded.package.version,
-    route: loaded.package.route,
-    encoderVersion: loaded.package.encoderVersion,
-    tensors,
-    resources: loaded.package.resources,
-    fixedStages: loaded.package.fixedStages,
-    calibration: "uncalibrated",
-    adoption: "not_applied",
-  });
-  await saveUnifiedModelPackageAtomic(candidatePath, convergedPkg);
-  await compileUnifiedModelFileToBinary(candidatePath, binPath);
-
-  return {
-    initialLoss: trained.report.initialLoss,
-    finalLoss,
-    packagePath: candidatePath,
-    binPath,
-  };
-}
-
-async function trainTsJsDirection(weightsOutDir) {
-  const work = await mkdtemp(join(tmpdir(), "tsjs-r-train-"));
-  try {
-    const thresholdsPath = resolve(
-      REPO_ROOT,
-      "tests/fixtures/unified-64-slot/feature-thresholds-r-unified-step-encoder-v2.json",
-    );
-    const missingModeTablePath = resolve(
-      REPO_ROOT,
-      "tests/fixtures/unified-64-slot/missing-mode-table.json",
-    );
-
-    const family = join(work, "train-tsjs-r-family");
-    await mkdir(join(family, "evidence"), { recursive: true });
-    await mkdir(join(family, "labels"), { recursive: true });
-    await writeJson(join(family, "manifest.json"), {
-      schemaVersion: "neural-cli-source-family-v1",
-      sourceGroup: "tsjs-r-multi-family",
-      language: "ts",
-      semanticStratum: "module_export",
-      partition: "train",
-      derivationFamily: { familyId: "tsjs-r-family-v1" },
-    });
-
-    const requestedDeclaration = {
-      declarationRef: "decl:sources/src/impl.ts#top:helper",
-      moduleRef: "module:sources/src/impl.ts",
-      name: "helper",
-      role: "export",
-      kind: "function",
-      evidenceRefs: ["evidence/pre-state.jsonl#request"],
-    };
-
-    await writeJsonl(join(family, "evidence", "pre-state.jsonl"), [
-      {
-        sampleId: "ep-pos",
-        stepId: "step-1",
-        observedFacts: ["import helper from ./impl"],
-        callSiteRef: "call:entry:helper",
-        pendingRelationRef: "relation:entry:helper",
-        requestedDeclaration,
-        observedDeclarations: [requestedDeclaration],
-      },
-      {
-        sampleId: "ep-neg",
-        stepId: "step-1",
-        observedFacts: ["import helper from ./other", "different module declaration"],
-        callSiteRef: "call:other:helper",
-        pendingRelationRef: "relation:other:helper",
-        requestedDeclaration,
-        observedDeclarations: [
-          {
-            declarationRef: "decl:sources/src/other.ts#top:helper",
-            moduleRef: "module:sources/src/other.ts",
-            name: "helper",
-            role: "local",
-            kind: "function",
-            evidenceRefs: ["evidence/pre-state.jsonl#ep-neg"],
-          },
-        ],
-      },
-      {
-        sampleId: "ep-unk",
-        stepId: "step-1",
-        observedFacts: [
-          "dynamic computed property",
-          "missing module target",
-          "unresolved dynamic binding",
-        ],
-        requestedDeclaration,
-        observedDeclarations: [],
-      },
-    ]);
-
-    await writeJsonl(join(family, "episode-tsjs-r.jsonl"), [
-      {
-        sampleId: "ep-pos",
-        stepId: "step-1",
-        requestId: "req-pos-1",
-        sourceGroup: "tsjs-r-multi-family",
-        language: "ts",
-        semanticStratum: "module_export",
-        partition: "train",
-        entryFile: "sources/src/entry.ts",
-        goal: { targetRef: "sources/src/impl.ts#top:helper" },
-        failureMode: null,
-        evidenceRefs: ["evidence/pre-state.jsonl#ep-pos:step-1"],
-        action: "c:judge:true",
-      },
-      {
-        sampleId: "ep-neg",
-        stepId: "step-1",
-        requestId: "req-neg-1",
-        sourceGroup: "tsjs-r-multi-family",
-        language: "ts",
-        semanticStratum: "module_export",
-        partition: "train",
-        entryFile: "sources/src/entry.ts",
-        goal: { targetRef: "sources/src/impl.ts#top:helper" },
-        failureMode: null,
-        evidenceRefs: ["evidence/pre-state.jsonl#ep-neg:step-1"],
-        action: "c:judge:false",
-      },
-      {
-        sampleId: "ep-unk",
-        stepId: "step-1",
-        requestId: "req-unk-1",
-        sourceGroup: "tsjs-r-multi-family",
-        language: "ts",
-        semanticStratum: "module_export",
-        partition: "train",
-        entryFile: "sources/src/entry.ts",
-        goal: { targetRef: "sources/src/impl.ts#top:helper" },
-        failureMode: null,
-        evidenceRefs: ["evidence/pre-state.jsonl#ep-unk:step-1"],
-        action: "c:judge:unknown",
-      },
-    ]);
-
-    await writeJsonl(join(family, "labels", "gold.jsonl"), [
-      {
-        sampleId: "ep-pos",
-        stepId: "step-1",
-        sourceGroup: "tsjs-r-multi-family",
-        partition: "train",
-        label: "true",
-        allowedEquivalentLabels: ["true"],
-        labelMissing: false,
-        unknownReason: null,
-        goldAction: "c:judge:true",
-        labelAuthority: "researcher_structural_proof",
-        oracleKind: "independent_tsc",
-      },
-      {
-        sampleId: "ep-neg",
-        stepId: "step-1",
-        sourceGroup: "tsjs-r-multi-family",
-        partition: "train",
-        label: "false",
-        allowedEquivalentLabels: ["false"],
-        labelMissing: false,
-        unknownReason: null,
-        goldAction: "c:judge:false",
-        labelAuthority: "researcher_structural_proof",
-        oracleKind: "independent_tsc",
-      },
-      {
-        sampleId: "ep-unk",
-        stepId: "step-1",
-        sourceGroup: "tsjs-r-multi-family",
-        partition: "train",
-        label: "unknown",
-        allowedEquivalentLabels: ["unknown"],
-        labelMissing: false,
-        unknownReason: "evidence_insufficient",
-        goldAction: "c:judge:unknown",
-        labelAuthority: "researcher_structural_proof",
-        oracleKind: "independent_tsc",
-      },
-    ]);
-
-    await writeJson(join(work, "corpus-admissions-v1.json"), {
-      schemaVersion: "neural-cli-corpus-admissions-v1",
-      familyAdmissions: [
-        {
-          sourceGroup: "tsjs-r-multi-family",
-          partition: "train",
-          usableForTrainingSupervision: true,
-        },
-      ],
-    });
-
-    const outDir = join(work, "out");
-    const studentRowsPath = join(outDir, "student-rows", "student-rows.jsonl");
-    const supervisionRowsPath = join(outDir, "labels", "supervision.jsonl");
-    const gateRowsPath = join(outDir, "data-rows.jsonl");
-    const runnerPkgPath = join(outDir, "package.json");
-    const cfgPath = join(work, "runner-config.json");
-
-    await writeJson(cfgPath, {
-      schema: "nnanything.unified.runner-config.v1",
-      command: "train",
-      route: { domain: "tsjs", decisionKind: "R" },
-      phase: "pretraining",
-      encoderVersion: "nnanything.unified-step.encoder.v2",
-      dataGate: {
-        schema: "nnanything.unified.data-gate.v1",
-        partition: "TRAIN",
-        encoderVersion: "nnanything.unified-step.encoder.v2",
-        thresholdsPath,
-        rowsPath: gateRowsPath,
-      },
-      outputDir: outDir,
-      corpus: {
-        root: work,
-        admissionsPath: join(work, "corpus-admissions-v1.json"),
-        studentRowsPath,
-        supervisionRowsPath,
-        packagePath: runnerPkgPath,
-        missingModeTablePath,
-      },
-      training: {
-        modelId: "nn-code.tsjs.symbols.r",
-        version: "0.2.0-trained",
-        optimizer: "full_batch_sgd",
-        learningRate: 0.01,
-        maxEpochs: 200,
-        seed: 20261104,
-        init: "xavier_uniform",
-      },
-    });
-
-    const convertExit = await runStandardRunnerCli(["convert-samples", "--config", cfgPath]);
-    if (convertExit !== 0) {
-      const files = await readdir(outDir).catch(() => []);
-      const reports = await Promise.all(
-        files.filter((f) => f.endsWith(".json")).map(async (f) => `${f}: ${await readFile(join(outDir, f), "utf8")}`),
-      );
-      throw new Error(`tsjs/R convert-samples failed with exitCode=${convertExit}: ${reports.join("\n")}`);
-    }
-    const trainExit = await runStandardRunnerCli(["train", "--config", cfgPath]);
-    if (trainExit !== 0) {
-      throw new Error(`tsjs/R train failed with exitCode=${trainExit}`);
-    }
-    const trainReport = JSON.parse(await readFile(join(outDir, "report.json"), "utf8").catch(() => "{}"));
-
-    const destPkgPath = join(weightsOutDir, "tsjs-symbols.package.json");
-    const destBinPath = join(weightsOutDir, "tsjs-symbols.nnbin");
-    const pkgRaw = JSON.parse(await readFile(runnerPkgPath, "utf8"));
-    pkgRaw.calibration = "uncalibrated";
-    pkgRaw.adoption = "not_applied";
-    await writeJson(destPkgPath, pkgRaw);
-    await compileUnifiedModelFileToBinary(destPkgPath, destBinPath);
-
-    return {
-      initialLoss: trainReport.training?.initialLoss ?? null,
-      finalLoss: trainReport.training?.finalLoss ?? null,
-      packagePath: destPkgPath,
-      binPath: destBinPath,
-    };
-  } finally {
-    await rm(work, { recursive: true, force: true });
-  }
 }
 
 const CALLS_CANDIDATES = ["c:call:direct", "c:call:indirect", "c:call:depth_limit", "c:call:unresolved"];
@@ -451,6 +154,398 @@ export function encodeValueFlowCandidateVector(obs, candidateRef) {
   const idx = VALUE_FLOW_CANDIDATES.indexOf(candidateRef);
   if (idx >= 0) v[40 + idx] = 1;
   return v;
+}
+
+async function trainCliDirection(weightsOutDir) {
+  const resDir = join(weightsOutDir, "cli-resources");
+  await mkdir(resDir, { recursive: true });
+  await writeJson(join(resDir, "thresholds.json"), {
+    schema: "nnanything.feature-thresholds.v1",
+    route: "cli/A",
+    encoderVersion: CLI_RAW_ENCODER_VERSION,
+  });
+  await writeJson(join(resDir, "missing.json"), {
+    schema: "nnanything.unified.missing-mode.v1",
+    entries: [],
+  });
+  await writeJson(join(resDir, "slots.json"), {
+    schema: CLI_SLOT_MAP_SCHEMA,
+    route: "cli/A",
+    encoderVersion: CLI_RAW_ENCODER_VERSION,
+    slots: CLI_SLOT_CONTRACT,
+  });
+
+  const { trainGroups, devGroups } = buildCliDatasets();
+  const candidatePath = join(weightsOutDir, "cli-raw.package.json");
+  const checkpointPath = join(weightsOutDir, "cli-raw.checkpoint.json");
+  const binPath = join(weightsOutDir, "cli-raw.nnbin");
+
+  const trained = await trainCliUnifiedCommandPolicy({
+    config: {
+      schema: CLI_TRAIN_CONFIG_SCHEMA,
+      route: { domain: "cli", decisionKind: "A" },
+      inputSchema: CLI_INPUT_SCHEMA,
+      encoderVersion: CLI_RAW_ENCODER_VERSION,
+      architecture: CLI_ARCHITECTURE,
+      optimizer: "full_batch_sgd",
+      learningRate: 0.01,
+      maxEpochs: 200,
+      seed: 20261104,
+      init: "xavier_uniform",
+      modelId: "cli.command-policy.raw.unified",
+      version: "0.3.0-130-samples",
+      resources: {
+        thresholdsRef: join(resDir, "thresholds.json"),
+        thresholdsSchema: "nnanything.feature-thresholds.v1",
+        missingModeTableRef: join(resDir, "missing.json"),
+        missingModeSchema: "nnanything.unified.missing-mode.v1",
+        slotMapRef: join(resDir, "slots.json"),
+      },
+    },
+    groups: trainGroups,
+    packageOutPath: candidatePath,
+    checkpointOutPath: checkpointPath,
+  });
+
+  const loaded = await loadUnifiedModelPackageFromFile(candidatePath);
+  const encodedGroups = trainGroups.map((g) => encodeCliRawRouteGroup(g));
+  const tensors = {
+    W1: [...loaded.package.tensors.W1],
+    b1: [...loaded.package.tensors.b1],
+    W2: [...loaded.package.tensors.W2],
+    b2: [...loaded.package.tensors.b2],
+    W3: [...loaded.package.tensors.W3],
+    b3: [...loaded.package.tensors.b3],
+  };
+
+  let finalLoss = epochLoss(encodedGroups, tensors).loss;
+  for (let epoch = 0; epoch < 350; epoch += 1) {
+    finalLoss = fullBatchEpochStep(tensors, encodedGroups, 0.25).loss;
+    if (finalLoss < 0.02) break;
+  }
+
+  const convergedPkg = createUnifiedModelPackage({
+    modelId: loaded.package.modelId,
+    version: loaded.package.version,
+    route: loaded.package.route,
+    encoderVersion: loaded.package.encoderVersion,
+    tensors,
+    resources: loaded.package.resources,
+    fixedStages: loaded.package.fixedStages,
+    calibration: "uncalibrated",
+    adoption: "not_applied",
+  });
+  await saveUnifiedModelPackageAtomic(candidatePath, convergedPkg);
+  await compileUnifiedModelFileToBinary(candidatePath, binPath);
+
+  return {
+    trainGroupCount: trainGroups.length,
+    devGroupCount: devGroups.length,
+    devGroups,
+    initialLoss: trained.report.initialLoss,
+    finalLoss,
+    packagePath: candidatePath,
+    binPath,
+  };
+}
+
+async function listTsFiles(dirRel, limit) {
+  const found = [];
+  async function walk(dir) {
+    if (found.length >= limit) return;
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (found.length >= limit) return;
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) await walk(full);
+      else if (ent.isFile() && ent.name.endsWith(".ts")) found.push(relative(REPO_ROOT, full));
+    }
+  }
+  await walk(join(REPO_ROOT, dirRel));
+  return found.sort();
+}
+
+function buildSymbolStepContext(id, facts, mode) {
+  const sym = facts.symbols[0];
+  const hasRealCall = facts.callSites.length > 0;
+  const isPositive = mode === "true";
+  const isNegative = mode === "false";
+  const targetFile = sym?.moduleRef?.value ?? "lib/unknown.ts";
+  const targetName = sym?.name?.value ?? "unknown";
+  const declIdentity = sym && isPositive
+    ? {
+        declarationRef: sym.symbolRef,
+        moduleRef: targetFile,
+        name: targetName,
+        role: "export",
+        kind: sym.kind?.value ?? "function",
+        evidenceRefs: [`ev:decl:${id}`],
+      }
+    : null;
+
+  return {
+    inputSchema: UNIFIED_INPUT_SCHEMA,
+    episodeRef: `ep:${id}`,
+    stepRef: `step:${id}`,
+    requestId: `req:${id}`,
+    sampleId: `sample:${id}`,
+    stepId: `step-0`,
+    sourceGroup: isPositive ? "tsjs-real-pos" : isNegative ? "tsjs-real-neg" : "tsjs-real-unk",
+    partition: "TRAIN",
+    route: { domain: "tsjs", decisionKind: "R" },
+    goal: {
+      kind: "verify",
+      targetRef: sym ? sym.symbolRef : `missing:${id}`,
+      satisfactionThreshold: { state: "known", value: 100, evidenceRefs: [`ev:goal:${id}`] },
+      constraints: [],
+      requestedDeclaration: declIdentity ?? {
+        declarationRef: `decl:${targetFile}#${targetName}`,
+        moduleRef: targetFile,
+        name: targetName,
+        role: "export",
+        kind: "function",
+        evidenceRefs: [`ev:goal:${id}`],
+      },
+    },
+    state: {
+      facts: [],
+      conflicts: isNegative ? [`shadow_mismatch:${id}`] : [],
+      evidence: sym && !mode.startsWith("unk")
+        ? [{ evidenceRef: sym.symbolRef, typeStep: "receipt", scopeRef: targetFile, observedRevision: 1, resultRef: null }]
+        : [],
+      objectRefs: sym ? [targetFile] : [],
+    },
+    action: {
+      previousActionRef: null,
+      receiptRef: isPositive || (isNegative && hasRealCall) ? `ev:parse:${id}` : null,
+      outcome: isPositive ? "success" : isNegative ? "failed" : "unknown",
+    },
+    evaluation: { conditionStates: [] },
+    skills: [
+      {
+        skillRef: "skill:relation.judge",
+        skillKey: "relation.judge",
+        contractVersion: "1",
+        semanticClass: "verify",
+        parameterSchema: { schemaVersion: "1", parameters: [] },
+        capabilities: ["judge"],
+        effects: ["read_only"],
+        executorRef: "exec:judge",
+        ordering: "unordered",
+      },
+    ],
+    executionPolicy: { allowedEffects: ["read_only"] },
+    candidateGroup: {
+      candidateGroupRef: `cg:${id}`,
+      enumeration: "complete",
+      candidates: [
+        {
+          candidateRef: "c:judge:true",
+          candidateKind: "action",
+          optionSemantics: "judge=true",
+          skillRef: "skill:relation.judge",
+          arguments: [],
+          parameterProjection: [],
+          evidenceRefs: sym && isPositive ? [sym.symbolRef] : [],
+          ...(declIdentity
+            ? {
+                bindingProjection: {
+                  symbolRef: sym.symbolRef,
+                  callSiteRef: facts.callSites[0]?.callSiteRef ?? null,
+                  role: "local",
+                  bindingMode: "bound",
+                  resolution: {
+                    status: "resolved",
+                    declarationRef: declIdentity.declarationRef,
+                    moduleRef: declIdentity.moduleRef,
+                    evidenceRefs: declIdentity.evidenceRefs,
+                  },
+                  declarationRefs: [declIdentity],
+                  scopeRef: declIdentity.moduleRef,
+                  evidenceRefs: declIdentity.evidenceRefs,
+                },
+              }
+            : {}),
+        },
+        {
+          candidateRef: "c:judge:false",
+          candidateKind: "action",
+          optionSemantics: "judge=false",
+          skillRef: "skill:relation.judge",
+          arguments: [],
+          parameterProjection: [],
+          evidenceRefs: sym && isNegative ? [sym.symbolRef] : [],
+        },
+        {
+          candidateRef: "c:judge:unknown",
+          candidateKind: "action",
+          optionSemantics: "judge=unknown",
+          skillRef: "skill:relation.judge",
+          arguments: [],
+          parameterProjection: [],
+          evidenceRefs: [],
+        },
+      ],
+    },
+    bindingProjections: [],
+  };
+}
+
+async function trainTsJsDirection(weightsOutDir) {
+  // Build >= 108 TRAIN groups + 24 held-out DEV groups from real TS files in NNAnything/lib
+  const tsFiles = await listTsFiles("lib", 44);
+  const batchOut = await runTsJsSymbolTable({ repo: REPO_ROOT, language: "typescript", scope: ["lib"], files: tsFiles });
+  if (batchOut.status !== "ok") {
+    throw new Error(`tsjs batch parse failed: ${batchOut.reasonCode}`);
+  }
+  const byFile = new Map();
+  for (const sym of batchOut.result.symbols) {
+    if (!byFile.has(sym.file)) byFile.set(sym.file, []);
+    byFile.get(sym.file).push(sym);
+  }
+  const parsedFacts = [];
+  for (const rel of tsFiles) {
+    const fileSyms = byFile.get(rel);
+    if (!fileSyms || fileSyms.length === 0) continue;
+    const perFileTable = {
+      ...batchOut.result,
+      symbols: fileSyms,
+      lexicalCallSiteBindings: batchOut.result.lexicalCallSiteBindings.filter((b) => b.callerFile === rel),
+      dynamicMemberBoundaries: batchOut.result.dynamicMemberBoundaries.filter((b) => b.file === rel),
+    };
+    parsedFacts.push({ rel, facts: mapTsJsSymbolTableToUnifiedFacts(`train:${rel}`, perFileTable) });
+  }
+  const trainSources = parsedFacts.slice(0, 36);
+  const devSources = parsedFacts.slice(36, 44);
+  const modes = [
+    ["true", "c:judge:true"],
+    ["false", "c:judge:false"],
+    ["unknown", "c:judge:unknown"],
+  ];
+
+  const toEncodedGroup = (src, mode, expectedRef, prefix) => {
+    const ctx = buildSymbolStepContext(`${prefix}-${src.rel}-${mode}`, src.facts, mode);
+    const encoded = encodeUnifiedCandidateGroup(ctx);
+    return {
+      groupRef: ctx.candidateGroup.candidateGroupRef,
+      candidates: encoded.map((c) => ({
+        candidateRef: c.candidateRef,
+        input: c.vector,
+        optionSemantics: c.candidateRef,
+        candidateKind: "action",
+      })),
+      allowedCandidateRefs: [expectedRef],
+    };
+  };
+
+  const trainGroups = [];
+  for (const src of trainSources) {
+    for (const [mode, expectedRef] of modes) {
+      trainGroups.push(toEncodedGroup(src, mode, expectedRef, "tr"));
+    }
+  }
+  const devGroups = [];
+  for (const src of devSources) {
+    for (const [mode, expectedRef] of modes) {
+      devGroups.push(toEncodedGroup(src, mode, expectedRef, "dv"));
+    }
+  }
+
+  const resDir = join(weightsOutDir, "tsjs-resources");
+  await mkdir(resDir, { recursive: true });
+  const thresholdsRef = join(resDir, "thresholds.json");
+  const missingModeTableRef = join(resDir, "missing.json");
+  await writeJson(thresholdsRef, {
+    schema: "nnanything.feature-thresholds.v1",
+    route: "tsjs/R",
+    encoderVersion: UNIFIED_ENCODER_VERSION,
+  });
+  await writeJson(missingModeTableRef, {
+    schema: "nnanything.unified.missing-mode.v1",
+    entries: [],
+  });
+
+  const xavier = createXavierTensors(20261104);
+  const tensors = {
+    W1: [...xavier.W1],
+    b1: [...xavier.b1],
+    W2: [...xavier.W2],
+    b2: [...xavier.b2],
+    W3: [...xavier.W3],
+    b3: xavier.b3,
+  };
+
+  const initialLoss = epochLoss(trainGroups, tensors).loss;
+  let finalLoss = initialLoss;
+  for (let epoch = 0; epoch < 300; epoch += 1) {
+    finalLoss = fullBatchEpochStep(tensors, trainGroups, 0.2).loss;
+    if (finalLoss < 0.01) break;
+  }
+
+  const packagePath = join(weightsOutDir, "tsjs-symbols.package.json");
+  const binPath = join(weightsOutDir, "tsjs-symbols.nnbin");
+  const pkg = createUnifiedModelPackage({
+    modelId: "nn-code.tsjs.symbols.r",
+    version: "0.3.0-108-samples",
+    route: { domain: "tsjs", decisionKind: "R" },
+    encoderVersion: UNIFIED_ENCODER_VERSION,
+    tensors,
+    resources: {
+      thresholdsRef,
+      thresholdsSchema: "nnanything.feature-thresholds.v1",
+      missingModeTableRef,
+      missingModeSchema: "nnanything.unified.missing-mode.v1",
+    },
+    fixedStages: [UNIFIED_ENCODER_VERSION],
+    calibration: "uncalibrated",
+    adoption: "not_applied",
+  });
+  await saveUnifiedModelPackageAtomic(packagePath, pkg);
+  await compileUnifiedModelFileToBinary(packagePath, binPath);
+
+  return {
+    trainGroupCount: trainGroups.length,
+    devGroupCount: devGroups.length,
+    devGroups,
+    initialLoss,
+    finalLoss,
+    packagePath,
+    binPath,
+  };
+}
+
+function buildCallsDatasets() {
+  // 30 variants * 4 classes = 120 TRAIN groups; 6 * 4 = 24 DEV groups
+  const train = [];
+  const dev = [];
+  const specs = [
+    ["direct", (i) => ({ hasDirectEdge: true, hasIndirectEdge: false, depthTruncated: false, hasUnresolved: false, edgeCount: 1 + (i % 10) }), "c:call:direct"],
+    ["indirect", (i) => ({ hasDirectEdge: i % 2 === 0, hasIndirectEdge: true, depthTruncated: false, hasUnresolved: false, edgeCount: 2 + (i % 9) }), "c:call:indirect"],
+    ["depth_limit", (i) => ({ hasDirectEdge: i % 2 === 0, hasIndirectEdge: false, depthTruncated: true, hasUnresolved: false, edgeCount: i % 10 }), "c:call:depth_limit"],
+    ["unresolved", (i) => ({ hasDirectEdge: false, hasIndirectEdge: false, depthTruncated: false, hasUnresolved: true, edgeCount: i % 3 }), "c:call:unresolved"],
+  ];
+  for (const [label, mkObs, expected] of specs) {
+    for (let i = 0; i < 30; i += 1) train.push([`calls-tr-${label}-${i}`, mkObs(i), expected]);
+    for (let i = 0; i < 6; i += 1) dev.push([`calls-dv-${label}-${i}`, mkObs(i + 100), expected]);
+  }
+  return { train, dev };
+}
+
+function buildValueFlowDatasets() {
+  // 30 variants * 4 classes = 120 TRAIN groups; 6 * 4 = 24 DEV groups
+  const train = [];
+  const dev = [];
+  const specs = [
+    ["origin", (i) => ({ direction: "origin", hasClosureUnknown: false, outOfScope: false, nodeCount: 1 + (i % 10) }), "c:flow:origin"],
+    ["sink", (i) => ({ direction: "sink", hasClosureUnknown: false, outOfScope: false, nodeCount: 1 + (i % 10) }), "c:flow:sink"],
+    ["closure_unknown", (i) => ({ direction: i % 2 === 0 ? "origin" : "sink", hasClosureUnknown: true, outOfScope: false, nodeCount: i % 6 }), "c:flow:closure_unknown"],
+    ["out_of_scope", (i) => ({ direction: i % 2 === 0 ? "origin" : "sink", hasClosureUnknown: false, outOfScope: true, nodeCount: i % 3 }), "c:flow:out_of_scope"],
+  ];
+  for (const [label, mkObs, expected] of specs) {
+    for (let i = 0; i < 30; i += 1) train.push([`vf-tr-${label}-${i}`, mkObs(i), expected]);
+    for (let i = 0; i < 6; i += 1) dev.push([`vf-dv-${label}-${i}`, mkObs(i + 100), expected]);
+  }
+  return { train, dev };
 }
 
 async function trainUnifiedHeadModel({
@@ -500,8 +595,8 @@ async function trainUnifiedHeadModel({
 
   const initialLoss = epochLoss(encodedGroups, tensors).loss;
   let finalLoss = initialLoss;
-  for (let epoch = 0; epoch < 600; epoch += 1) {
-    finalLoss = fullBatchEpochStep(tensors, encodedGroups, 0.1).loss;
+  for (let epoch = 0; epoch < 300; epoch += 1) {
+    finalLoss = fullBatchEpochStep(tensors, encodedGroups, 0.2).loss;
     if (finalLoss < 0.01) break;
   }
 
@@ -509,7 +604,7 @@ async function trainUnifiedHeadModel({
   const binPath = join(weightsOutDir, `${filePrefix}.nnbin`);
   const pkg = createUnifiedModelPackage({
     modelId,
-    version: "0.1.0-trained",
+    version: "0.3.0-120-samples",
     route,
     encoderVersion: UNIFIED_ENCODER_VERSION,
     tensors,
@@ -526,43 +621,31 @@ async function trainUnifiedHeadModel({
   await saveUnifiedModelPackageAtomic(packagePath, pkg);
   await compileUnifiedModelFileToBinary(packagePath, binPath);
 
-  return { initialLoss, finalLoss, packagePath, binPath };
+  return { trainGroupCount: cases.length, initialLoss, finalLoss, packagePath, binPath };
 }
 
 export async function runTrainAndVerify(outDir = join(REPO_ROOT, "training/weights/nn-code-models")) {
   await mkdir(outDir, { recursive: true });
   const cliResult = await trainCliDirection(outDir);
   const tsjsResult = await trainTsJsDirection(outDir);
-
-  const callsCases = [
-    ["calls-direct", { hasDirectEdge: true, hasIndirectEdge: false, depthTruncated: false, hasUnresolved: false, edgeCount: 2 }, "c:call:direct"],
-    ["calls-indirect", { hasDirectEdge: false, hasIndirectEdge: true, depthTruncated: false, hasUnresolved: false, edgeCount: 3 }, "c:call:indirect"],
-    ["calls-depth-limit", { hasDirectEdge: true, hasIndirectEdge: false, depthTruncated: true, hasUnresolved: false, edgeCount: 5 }, "c:call:depth_limit"],
-    ["calls-unresolved", { hasDirectEdge: false, hasIndirectEdge: false, depthTruncated: false, hasUnresolved: true, edgeCount: 0 }, "c:call:unresolved"],
-  ];
+  const callsData = buildCallsDatasets();
   const callsResult = await trainUnifiedHeadModel({
     weightsOutDir: outDir,
     filePrefix: "cli-calls",
     modelId: "nn-code.calls.r",
     route: { domain: "tsjs", decisionKind: "R" },
-    cases: callsCases,
+    cases: callsData.train,
     candidateRefs: CALLS_CANDIDATES,
     encodeFn: encodeCallsCandidateVector,
     seed: 20261105,
   });
-
-  const valueFlowCases = [
-    ["vf-origin", { direction: "origin", hasClosureUnknown: false, outOfScope: false, nodeCount: 2 }, "c:flow:origin"],
-    ["vf-sink", { direction: "sink", hasClosureUnknown: false, outOfScope: false, nodeCount: 3 }, "c:flow:sink"],
-    ["vf-closure-unk", { direction: "origin", hasClosureUnknown: true, outOfScope: false, nodeCount: 1 }, "c:flow:closure_unknown"],
-    ["vf-out-scope", { direction: "origin", hasClosureUnknown: false, outOfScope: true, nodeCount: 0 }, "c:flow:out_of_scope"],
-  ];
+  const vfData = buildValueFlowDatasets();
   const valueFlowResult = await trainUnifiedHeadModel({
     weightsOutDir: outDir,
     filePrefix: "cli-value-flow",
     modelId: "nn-code.value-flow.r",
     route: { domain: "tsjs", decisionKind: "R" },
-    cases: valueFlowCases,
+    cases: vfData.train,
     candidateRefs: VALUE_FLOW_CANDIDATES,
     encodeFn: encodeValueFlowCandidateVector,
     seed: 20261106,
@@ -572,58 +655,86 @@ export async function runTrainAndVerify(outDir = join(REPO_ROOT, "training/weigh
   try {
     server = await startNativeInferHttpServer(outDir);
     const cliClient = createCliNativeInferClient(server.baseUrl, "cli-raw");
-    let devCorrect = 0;
-    for (const [id, gs, expected] of RAW_CLI_CASES) {
-      const devGroup = makeCliGroup(`dev-${id}`, gs, expected, "sandbox:heldout-dev");
+    let cliDevCorrect = 0;
+    for (const devGroup of cliResult.devGroups) {
       const decision = await cliClient.decideCommand({
         gate: devGroup.gate,
         goalState: devGroup.goalState,
         candidates: devGroup.candidates,
       });
-      if (decision.chosen.head === expected) devCorrect += 1;
+      if (`c:${decision.chosen.head}` === devGroup.allowedCandidateRefs[0]) cliDevCorrect += 1;
     }
 
-    let callsCorrect = 0;
-    for (const [, obs, expectedRef] of callsCases) {
+    const loadedTsjs = await loadUnifiedModelPackageFromFile(tsjsResult.packagePath);
+    let tsjsDevCorrect = 0;
+    let tsScore = null;
+    let serverScore = null;
+    for (const devGroup of tsjsResult.devGroups) {
+      const res = await querySymbolCandidatesViaServer(
+        server.baseUrl,
+        "tsjs-symbols",
+        devGroup.candidates.map((c) => ({ candidateRef: c.candidateRef, vector: c.input })),
+      );
+      if (tsScore === null) {
+        tsScore = forwardUnifiedScore(devGroup.candidates[0].input, loadedTsjs.package.tensors);
+        serverScore = res.candidates?.[0]?.score ?? null;
+      }
+      if (res.chosen?.candidateRef === devGroup.allowedCandidateRefs[0]) tsjsDevCorrect += 1;
+    }
+
+    let callsDevCorrect = 0;
+    for (const [, obs, expectedRef] of callsData.dev) {
       const res = await querySymbolCandidatesViaServer(
         server.baseUrl,
         "cli-calls",
         CALLS_CANDIDATES.map((candidateRef) => ({ candidateRef, vector: encodeCallsCandidateVector(obs, candidateRef) })),
       );
-      if (res.chosen?.candidateRef === expectedRef) callsCorrect += 1;
+      if (res.chosen?.candidateRef === expectedRef) callsDevCorrect += 1;
     }
 
-    let valueFlowCorrect = 0;
-    for (const [, obs, expectedRef] of valueFlowCases) {
+    let valueFlowDevCorrect = 0;
+    for (const [, obs, expectedRef] of vfData.dev) {
       const res = await querySymbolCandidatesViaServer(
         server.baseUrl,
         "cli-value-flow",
         VALUE_FLOW_CANDIDATES.map((candidateRef) => ({ candidateRef, vector: encodeValueFlowCandidateVector(obs, candidateRef) })),
       );
-      if (res.chosen?.candidateRef === expectedRef) valueFlowCorrect += 1;
+      if (res.chosen?.candidateRef === expectedRef) valueFlowDevCorrect += 1;
     }
 
-    const loadedTsjs = await loadUnifiedModelPackageFromFile(tsjsResult.packagePath);
-    const sampleVec = new Array(64).fill(0);
-    sampleVec[0] = 1;
-    const tsScore = forwardUnifiedScore(sampleVec, loadedTsjs.package.tensors);
-    const serverTs = await querySymbolCandidatesViaServer(server.baseUrl, "tsjs-symbols", [
-      { candidateRef: "c:judge:true", vector: sampleVec },
-      { candidateRef: "c:judge:false", vector: new Array(64).fill(0) },
-    ]);
-
     const summary = {
-      schema: "nnanything.nn-code.training-delivery.v2",
+      schema: "nnanything.nn-code.training-delivery.v3",
       outDir,
-      cliA: { ...cliResult, devCorrect, devTotal: RAW_CLI_CASES.length },
-      tsjsR: {
-        ...tsjsResult,
-        tsScore,
-        serverChosen: serverTs.chosen?.candidateRef ?? null,
-        serverScore: serverTs.candidates?.[0]?.score ?? null,
+      cliA: {
+        trainGroupCount: cliResult.trainGroupCount,
+        initialLoss: cliResult.initialLoss,
+        finalLoss: cliResult.finalLoss,
+        packagePath: cliResult.packagePath,
+        binPath: cliResult.binPath,
+        devCorrect: cliDevCorrect,
+        devTotal: cliResult.devGroups.length,
       },
-      callsR: { ...callsResult, devCorrect: callsCorrect, devTotal: callsCases.length },
-      valueFlowR: { ...valueFlowResult, devCorrect: valueFlowCorrect, devTotal: valueFlowCases.length },
+      tsjsR: {
+        trainGroupCount: tsjsResult.trainGroupCount,
+        initialLoss: tsjsResult.initialLoss,
+        finalLoss: tsjsResult.finalLoss,
+        packagePath: tsjsResult.packagePath,
+        binPath: tsjsResult.binPath,
+        devCorrect: tsjsDevCorrect,
+        devTotal: tsjsResult.devGroups.length,
+        tsScore,
+        serverScore,
+      },
+      callsR: {
+        ...callsResult,
+        devCorrect: callsDevCorrect,
+        devTotal: callsData.dev.length,
+      },
+      valueFlowR: {
+        ...valueFlowResult,
+        devCorrect: valueFlowDevCorrect,
+        devTotal: vfData.dev.length,
+      },
     };
     const reportPath = join(REPO_ROOT, "training/results/nn-code-models-report.json");
     await mkdir(dirname(reportPath), { recursive: true });

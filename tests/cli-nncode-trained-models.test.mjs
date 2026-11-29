@@ -16,15 +16,18 @@ test("trained cli/A (13/13) and tsjs/R models compile to .nnbin and score live n
     const modelsDir = join(root, "models");
     const summary = await runTrainAndVerify(modelsDir);
 
+    assert.ok(summary.cliA.trainGroupCount >= 100);
     assert.ok(summary.cliA.finalLoss < summary.cliA.initialLoss);
-    assert.equal(summary.cliA.devCorrect, 13);
-    assert.equal(summary.cliA.devTotal, 13);
+    assert.equal(summary.cliA.devCorrect, summary.cliA.devTotal);
+    assert.ok(summary.tsjsR.trainGroupCount >= 100);
+    assert.ok(summary.tsjsR.finalLoss < summary.tsjsR.initialLoss);
+    assert.equal(summary.tsjsR.devCorrect, summary.tsjsR.devTotal);
+    assert.ok(summary.callsR.trainGroupCount >= 100);
     assert.ok(summary.callsR.finalLoss < summary.callsR.initialLoss);
-    assert.equal(summary.callsR.devCorrect, 4);
-    assert.equal(summary.callsR.devTotal, 4);
+    assert.equal(summary.callsR.devCorrect, summary.callsR.devTotal);
+    assert.ok(summary.valueFlowR.trainGroupCount >= 100);
     assert.ok(summary.valueFlowR.finalLoss < summary.valueFlowR.initialLoss);
-    assert.equal(summary.valueFlowR.devCorrect, 4);
-    assert.equal(summary.valueFlowR.devTotal, 4);
+    assert.equal(summary.valueFlowR.devCorrect, summary.valueFlowR.devTotal);
     assert.ok(Math.abs(summary.tsjsR.tsScore - summary.tsjsR.serverScore) < 1e-12);
 
     const repo = join(root, "repo");

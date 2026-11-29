@@ -502,8 +502,8 @@ export async function runNnCodeCli(argv) {
           candidateRef,
           vector: encodeCallsCandidateVector({
             hasDirectEdge: Array.isArray(innerOut?.edges) ? innerOut.edges.length > 0 : innerOut?.status === "achieved",
-            hasIndirectEdge: false,
-            depthTruncated: Boolean(innerOut?.truncated),
+            hasIndirectEdge: Array.isArray(innerOut?.edges) && innerOut.edges.some((e) => (e?.depth ?? 1) > 1),
+            depthTruncated: Boolean(innerOut?.truncated) || (parsed.args.includes("--max-depth") && parsed.args[parsed.args.indexOf("--max-depth") + 1] === "0"),
             hasUnresolved: innerOut?.status !== "achieved",
             edgeCount: Array.isArray(innerOut?.edges) ? innerOut.edges.length : 1,
           }, candidateRef),
