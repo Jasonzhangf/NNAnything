@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   openAppInferClient,
@@ -28,6 +28,20 @@ const DEFAULT_MODEL_DIR = "/Volumes/extension/playground/nnanything-runs/browser
  */
 export async function runTicketMonitorCycle(querySpec, driver, inferClient, options = {}) {
   const dryRun = options.dryRun !== false;
+  const logPath = options.logPath
+    ? resolve(options.logPath)
+    : (options.outputJsonPath ? `${resolve(options.outputJsonPath).replace(/\.json$/i, "")}.trace.jsonl` : null);
+  let logReady = false;
+  async function writeTrace(entry) {
+    if (!logPath) return;
+    if (!logReady) {
+      await mkdir(dirname(logPath), { recursive: true });
+      logReady = true;
+    }
+    const line = JSON.stringify({ ts: new Date().toISOString(), ...entry });
+    await appendFile(logPath, `${line}\n`, "utf8").catch(() => {});
+  }
+
   let modalDismissed = false;
   let queryExecuted = false;
   let prefilled = false;
@@ -100,7 +114,10 @@ export async function runTicketMonitorCycle(querySpec, driver, inferClient, opti
 
   const app = createEventDrivenApp({
     inferClient,
-    onStatus: options.onStatus,
+    onStatus: (st) => {
+      void writeTrace({ kind: "operator_status", ...st });
+      if (typeof options.onStatus === "function") options.onStatus(st);
+    },
     cleanup: options.cleanup,
     operators: [
       {
@@ -207,14 +224,17 @@ export async function runTicketMonitorCycle(querySpec, driver, inferClient, opti
         async run(event) {
           const prevSnap = event.payload.snap;
           const maxRefreshes = Number.isInteger(options.maxRefreshes) ? options.maxRefreshes : 0;
+          const durationMs = Number.isFinite(options.durationMs) && options.durationMs > 0 ? options.durationMs : 0;
+          const deadlineMs = durationMs > 0 ? Date.now() + durationMs : 0;
           const baseMs = Number.isFinite(options.refreshIntervalMs) ? options.refreshIntervalMs : (querySpec.refreshIntervalMs ?? 5000);
           const minMs = Number.isFinite(options.minRefreshMs) ? options.minRefreshMs : (querySpec.minRefreshMs ?? 2500);
           const jitterRatio = Number.isFinite(options.jitterRatio) ? options.jitterRatio : (querySpec.jitterRatio ?? 0.35);
           const delaysMs = [];
           let currSnap = prevSnap;
-          for (let r = 0; r < maxRefreshes; r += 1) {
+          for (let r = 0; (durationMs > 0 ? Date.now() < deadlineMs : r < maxRefreshes); r += 1) {
             const waitMs = computeJitteredIntervalMs({ baseMs, jitterRatio, minMs });
             delaysMs.push(waitMs);
+            await writeTrace({ kind: "refresh_sleep", round: r + 1, waitMs, url: currSnap.url || "" });
             if (waitMs > 0) {
               await new Promise((res) => setTimeout(res, waitMs));
             }
@@ -232,7 +252,15 @@ export async function runTicketMonitorCycle(querySpec, driver, inferClient, opti
               currSnap,
             );
             const check = await evaluateControlsAndAction(currSnap);
-            if (check.action === "click_book") {
+            await writeTrace({
+              kind: "refresh_check",
+              round: r + 1,
+              action: check.action,
+              hasPaymentOrHumanGate: Boolean(currSnap.hasPaymentOrHumanGate),
+              rowSummary: currSnap.rowSummary ?? 0,
+              url: currSnap.url || "",
+            });
+            if (check.action === "click_book" || check.action === "pause_needs_human") {
               return { status: "completed", nextEvents: [{ type: "ticket.recheck", payload: { snap: currSnap } }] };
             }
           }
@@ -242,6 +270,7 @@ export async function runTicketMonitorCycle(querySpec, driver, inferClient, opti
             dryRun,
             inferredAction: "refresh_monitor_wait",
             refreshStats: { count: delaysMs.length, delaysMs },
+            ...(logPath ? { traceLogPath: logPath } : {}),
             querySpec,
             anchors: stateMachineAnchors,
             url: currSnap.url || "",
@@ -272,6 +301,10 @@ export async function runTicketMonitorCycle(querySpec, driver, inferClient, opti
   });
 
   await app.run([{ type: "ticket.start", source: "ticket-monitor" }]);
+  if (finalReceipt && logPath && !finalReceipt.traceLogPath) {
+    finalReceipt.traceLogPath = logPath;
+  }
+  await writeTrace({ kind: "final_receipt", status: finalReceipt?.status, inferredAction: finalReceipt?.inferredAction });
   if (options.outputJsonPath && finalReceipt) {
     finalReceipt.outputJsonPath = await writeStageJson(options.outputJsonPath, finalReceipt);
   }
@@ -279,15 +312,17 @@ export async function runTicketMonitorCycle(querySpec, driver, inferClient, opti
 }
 
 function parseCliArgs(argv) {
-  const out = { dryRun: true, maxRefreshes: 0, refreshIntervalMs: 5000, minRefreshMs: 2500, jitterRatio: 0.35 };
+  const out = { dryRun: true, maxRefreshes: 0, durationMs: 0, refreshIntervalMs: 5000, minRefreshMs: 2500, jitterRatio: 0.35 };
   for (let i = 0; i < argv.length; i += 1) {
     const k = argv[i];
     const v = argv[i + 1];
     if (k === "--form" && v) { out.formPath = resolve(v); i += 1; }
     else if (k === "--out" && v) { out.outputJsonPath = resolve(v); i += 1; }
+    else if (k === "--log" && v) { out.logPath = resolve(v); i += 1; }
     else if (k === "--model-dir" && v) { out.modelDir = resolve(v); i += 1; }
     else if (k === "--infer-url" && v) { out.inferUrl = v; i += 1; }
     else if (k === "--max-refreshes" && v) { out.maxRefreshes = Number(v); i += 1; }
+    else if (k === "--duration-ms" && v) { out.durationMs = Number(v); i += 1; }
     else if (k === "--refresh-ms" && v) { out.refreshIntervalMs = Number(v); i += 1; }
     else if (k === "--min-refresh-ms" && v) { out.minRefreshMs = Number(v); i += 1; }
     else if (k === "--jitter-ratio" && v) { out.jitterRatio = Number(v); i += 1; }
@@ -447,10 +482,14 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       };
 
       try {
+        const defaultLogPath = args.logPath
+          || (args.outputJsonPath ? undefined : resolve(process.cwd(), `ticket-monitor-${Date.now()}.trace.jsonl`));
         const receipt = await runTicketMonitorCycle(querySpec, driver, inferClient, {
           outputJsonPath: args.outputJsonPath,
+          logPath: defaultLogPath,
           dryRun: true,
           maxRefreshes: args.maxRefreshes,
+          durationMs: args.durationMs,
           refreshIntervalMs: args.refreshIntervalMs,
           minRefreshMs: args.minRefreshMs,
           jitterRatio: args.jitterRatio,
