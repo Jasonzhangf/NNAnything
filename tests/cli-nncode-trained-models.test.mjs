@@ -6,28 +6,40 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 
-import { runTrainAndVerify } from "../scripts/train-nn-code-models.mjs";
+import {
+  assertLossPassed,
+  CORPUS_ROOT,
+  runTrainAndVerify,
+  STANDARD_TARGET_LOSS,
+} from "../scripts/train-nn-code-models.mjs";
 
 const execFileAsync = promisify(execFile);
 
-test("trained cli/A (13/13) and tsjs/R models compile to .nnbin and score live nn-code queries via nn-infer --http", async () => {
+test("assertLossPassed rejects non-converged high loss", () => {
+  assert.throws(() => assertLossPassed("cliA", 0.02, STANDARD_TARGET_LOSS), /LOSS_GATE_FAILED/);
+  assert.throws(() => assertLossPassed("cliA", Number.NaN, STANDARD_TARGET_LOSS), /LOSS_GATE_FAILED/);
+  assert.doesNotThrow(() => assertLossPassed("cliA", STANDARD_TARGET_LOSS, STANDARD_TARGET_LOSS));
+});
+
+test("trained cli/A, tsjs/R, calls/R, and value-flow/R models train from committed >=100-sample sandbox corpus, pass loss<=0.005 gate, and score live nn-code queries", async () => {
+  const manifest = JSON.parse(await readFile(join(CORPUS_ROOT, "manifest.json"), "utf8"));
+  assert.ok(manifest.directions.cliA.train >= 100);
+  assert.ok(manifest.directions.tsjsR.train >= 100);
+  assert.ok(manifest.directions.callsR.train >= 100);
+  assert.ok(manifest.directions.valueFlowR.train >= 100);
+
   const root = await mkdtemp(join(tmpdir(), "nn-code-trained-"));
   try {
     const modelsDir = join(root, "models");
     const summary = await runTrainAndVerify(modelsDir);
 
-    assert.ok(summary.cliA.trainGroupCount >= 100);
-    assert.ok(summary.cliA.finalLoss < summary.cliA.initialLoss);
-    assert.equal(summary.cliA.devCorrect, summary.cliA.devTotal);
-    assert.ok(summary.tsjsR.trainGroupCount >= 100);
-    assert.ok(summary.tsjsR.finalLoss < summary.tsjsR.initialLoss);
-    assert.equal(summary.tsjsR.devCorrect, summary.tsjsR.devTotal);
-    assert.ok(summary.callsR.trainGroupCount >= 100);
-    assert.ok(summary.callsR.finalLoss < summary.callsR.initialLoss);
-    assert.equal(summary.callsR.devCorrect, summary.callsR.devTotal);
-    assert.ok(summary.valueFlowR.trainGroupCount >= 100);
-    assert.ok(summary.valueFlowR.finalLoss < summary.valueFlowR.initialLoss);
-    assert.equal(summary.valueFlowR.devCorrect, summary.valueFlowR.devTotal);
+    for (const key of ["cliA", "tsjsR", "callsR", "valueFlowR"]) {
+      assert.ok(summary[key].trainGroupCount >= 100);
+      assert.equal(summary[key].lossPassed, true);
+      assert.ok(summary[key].finalLoss <= STANDARD_TARGET_LOSS);
+      assert.ok(summary[key].finalLoss < summary[key].initialLoss);
+      assert.equal(summary[key].devCorrect, summary[key].devTotal);
+    }
     assert.ok(Math.abs(summary.tsjsR.tsScore - summary.tsjsR.serverScore) < 1e-12);
 
     const repo = join(root, "repo");

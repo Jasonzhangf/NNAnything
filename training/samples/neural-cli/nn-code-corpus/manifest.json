@@ -1,0 +1,24 @@
+{
+  "schema": "nnanything.nn-code.sandbox-corpus-manifest.v1",
+  "sandboxRoot": "training/samples/neural-cli/cli-sandbox",
+  "corpusRoot": "training/samples/neural-cli/nn-code-corpus",
+  "standardTargetLoss": 0.005,
+  "directions": {
+    "cliA": {
+      "train": 130,
+      "dev": 26
+    },
+    "tsjsR": {
+      "train": 108,
+      "dev": 24
+    },
+    "callsR": {
+      "train": 120,
+      "dev": 24
+    },
+    "valueFlowR": {
+      "train": 120,
+      "dev": 24
+    }
+  }
+}
