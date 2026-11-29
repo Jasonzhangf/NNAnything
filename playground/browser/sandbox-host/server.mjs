@@ -76,6 +76,7 @@ export async function startBrowserSandbox(options = {}) {
       receipts.length = 0;
     },
     close() {
+      if (typeof server.closeAllConnections === "function") server.closeAllConnections();
       return new Promise((resolveClose) => server.close(() => resolveClose()));
     },
   };

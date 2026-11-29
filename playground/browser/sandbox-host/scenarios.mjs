@@ -11,6 +11,10 @@ export const SANDBOX_SCENARIOS = Object.freeze([
   "/multi-form",
   "/hover-menu",
   "/dashboard",
+  "/booking-grid",
+  "/confirm-booking",
+  "/hotel-search",
+  "/flight-search",
   "/author/1001",
   "/post/1001-1",
 ]);
@@ -211,6 +215,88 @@ export function renderScenarioHtml(pathname, searchParams) {
         btn.remove();
         await fetch("/api/receipt", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ scenario: "/dashboard", claimed: true }) });
       });`,
+    );
+  }
+
+  if (pathname === "/booking-grid") {
+    const enabled = searchParams.get("available") === "1";
+    return htmlPage(
+      "Sandbox Ticket Booking Grid",
+      `<div class="card" style="max-width:760px">
+        <h1>车票查询与余票列表</h1>
+        <label for="f-origin">出发地</label>
+        <input id="f-origin" type="text" placeholder="出发地 / 始发站" />
+        <label for="f-dest">目的地</label>
+        <input id="f-dest" type="text" placeholder="目的地 / 到达站" />
+        <label for="f-date">出发日</label>
+        <input id="f-date" type="date" value="2026-11-29" />
+        <label><input id="f-g" type="checkbox" style="width:auto" value="G" /> G-高铁</label>
+        <label><input id="f-d" type="checkbox" style="width:auto" value="D" /> D-动车</label>
+        <button id="f-query" type="button">查询</button>
+        <table border="1" cellpadding="6" style="width:100%;margin-top:16px;border-collapse:collapse">
+          <thead><tr><th>车次</th><th>出发站 到达站</th><th>商务座</th><th>一等座</th><th>二等座</th><th>备注</th></tr></thead>
+          <tbody>
+            <tr><td>G908</td><td>深圳北 - 广州南</td><td>14</td><td>有</td><td>有</td><td><a href="/confirm-booking?train=G908" class="btn-book">预订</a></td></tr>
+            <tr><td>G6018</td><td>深圳北 - 广州北</td><td>候补</td><td>候补</td><td>${enabled ? "3" : "无"}</td><td>${enabled ? `<a href="/confirm-booking?train=G6018" class="btn-book">预订</a>` : `<button type="button" class="btn-dis" disabled>预订</button>`}</td></tr>
+          </tbody>
+        </table>
+      </div>`,
+      `document.getElementById("f-query").addEventListener("click", async () => {
+        await fetch("/api/receipt", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ scenario: "/booking-grid", origin: document.getElementById("f-origin").value, dest: document.getElementById("f-dest").value, date: document.getElementById("f-date").value }) });
+      });`,
+    );
+  }
+
+  if (pathname === "/confirm-booking") {
+    const train = searchParams.get("train") || "G6018";
+    return htmlPage(
+      "Sandbox Confirm Passenger",
+      `<div class="card">
+        <h1>核对乘车人信息 (${train})</h1>
+        <ul id="pax-list">
+          <li><label><input type="checkbox" /> 张三 (成人)</label></li>
+          <li><label><input type="checkbox" /> 李四 (成人)</label></li>
+        </ul>
+        <label for="seat-tier">席别</label>
+        <select id="seat-tier">
+          <option value="O">二等座</option>
+          <option value="M">一等座</option>
+          <option value="9">商务座</option>
+        </select>
+        <button id="confirm-submit" type="button">提交订单</button>
+      </div>`,
+    );
+  }
+
+  if (pathname === "/hotel-search") {
+    return htmlPage(
+      "Sandbox Hotel Search",
+      `<div class="card">
+        <h1>Hotel Reservation</h1>
+        <label for="h-city">Destination city</label>
+        <input id="h-city" type="text" placeholder="Destination city" />
+        <label for="h-date">Check-in date</label>
+        <input id="h-date" type="date" value="2026-12-01" />
+        <label for="h-room">Room type</label>
+        <select id="h-room"><option value="std">Standard</option><option value="dlx">Deluxe</option></select>
+        <button id="h-search" type="button">Search</button>
+      </div>`,
+    );
+  }
+
+  if (pathname === "/flight-search") {
+    return htmlPage(
+      "Sandbox Flight Search",
+      `<div class="card">
+        <h1>Flight Booking</h1>
+        <label for="fl-from">Origin city</label>
+        <input id="fl-from" type="text" placeholder="Origin airport or city" />
+        <label for="fl-to">Destination city</label>
+        <input id="fl-to" type="text" placeholder="Destination airport or city" />
+        <label for="fl-date">Departure date</label>
+        <input id="fl-date" type="date" value="2026-12-05" />
+        <button id="fl-query" type="button">Search</button>
+      </div>`,
     );
   }
 
