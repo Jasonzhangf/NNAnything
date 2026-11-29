@@ -9,5 +9,6 @@ export * from "./training/b-r-unified-training.js";
 export * from "./training/l2-search-result-links.js";
 export * from "./training/l2-detail-comments.js";
 export * from "./training/l2-auth-flow.js";
+export * from "./training/l2-ticket-flow.js";
 export * from "./training/binary-model.js";
 export { migrateBasicKindProfile, LEGACY_BASIC_KIND_PROFILE } from "./filters/basic-kinds.js";

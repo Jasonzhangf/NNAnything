@@ -556,6 +556,63 @@ fn encode_auth_action(c: &JsonVal, opt_idx: usize) -> [f64; 64] {
     x
 }
 
+fn encode_ticket_control(c: &JsonVal, opt_idx: usize) -> [f64; 64] {
+    let mut x = [0.0f64; 64];
+    x[opt_idx] = 1.0;
+    let fields = [
+        "foregroundVisible",
+        "isEnabled",
+        "isInputOrSelect",
+        "isCheckbox",
+        "isSelectElement",
+        "isButtonOrLink",
+        "insideDialogOrModal",
+        "hasFromStationCue",
+        "hasToStationCue",
+        "hasDateCue",
+        "hasTrainTypeCue",
+        "hasQueryCue",
+        "hasBookCue",
+        "hasPassengerCue",
+        "hasSeatTypeCue",
+        "hasSubmitOrderCue",
+        "hasDismissCue",
+    ];
+    for (i, key) in fields.iter().enumerate() {
+        let v = c.field_bool(key);
+        x[12 + i] = bool_val(v);
+        x[30 + i] = is_unmeasured(&v);
+    }
+    x[56] = 1.0;
+    x[57] = 1.0;
+    x
+}
+
+fn encode_ticket_action(c: &JsonVal, opt_idx: usize) -> [f64; 64] {
+    let mut x = [0.0f64; 64];
+    x[opt_idx] = 1.0;
+    let fields = [
+        "hasBlockingModal",
+        "hasQueryFormControls",
+        "queryExecutedForTarget",
+        "previousAnchorStillValid",
+        "targetRowBookEnabled",
+        "targetRowBookDisabled",
+        "onConfirmPassengerPage",
+        "passengerAndSeatPrefilled",
+        "hasSubmitOrderButton",
+        "hasPaymentOrHumanGate",
+    ];
+    for (i, key) in fields.iter().enumerate() {
+        let v = c.field_bool(key);
+        x[8 + i] = bool_val(v);
+        x[24 + i] = is_unmeasured(&v);
+    }
+    x[56] = 1.0;
+    x[57] = 1.0;
+    x
+}
+
 // ---------------------------------------------------------------------------
 // Adaptive Dispatch by Model Encoder Version
 // ---------------------------------------------------------------------------
@@ -756,6 +813,51 @@ pub fn adaptive_decide<F: Fn(&[f64; 64]) -> f64>(
                 "pause_needs_human",
             ];
             let vecs: Vec<[f64; 64]> = (0..opts.len()).map(|i| encode_auth_action(st, i)).collect();
+            let ranked = softmax_top(&opts, &vecs, forward);
+            Ok(format!("{{\"action\":{},\"probability\":{:.17}}}", escape_json_str(ranked[0].0), ranked[0].1))
+        }
+        "nnanything.browser.l2-ticket-control.encoder.v1" => {
+            let controls = body.field("controls").and_then(|v| v.as_arr()).ok_or("missing_controls")?;
+            let opts = [
+                "from_station_input",
+                "to_station_input",
+                "train_date_input",
+                "train_type_filter",
+                "query_button",
+                "book_enabled_button",
+                "book_disabled_button",
+                "passenger_checkbox",
+                "seat_type_select",
+                "submit_order_button",
+                "dismiss_modal_button",
+                "non_ticket_control",
+            ];
+            let mut items = Vec::new();
+            for ctrl in controls {
+                let vecs: Vec<[f64; 64]> = (0..opts.len()).map(|i| encode_ticket_control(ctrl, i)).collect();
+                let ranked = softmax_top(&opts, &vecs, forward);
+                let cref = ctrl.field_str("controlRef").unwrap_or("");
+                items.push(format!(
+                    "{{\"controlRef\":{},\"kind\":{},\"probability\":{:.17}}}",
+                    escape_json_str(cref),
+                    escape_json_str(ranked[0].0),
+                    ranked[0].1
+                ));
+            }
+            Ok(format!("{{\"controls\":[{}]}}", items.join(",")))
+        }
+        "nnanything.browser.l2-ticket-action.encoder.v1" => {
+            let st = body.field("state").unwrap_or(body);
+            let opts = [
+                "dismiss_modal",
+                "fill_query_and_search",
+                "refresh_monitor_wait",
+                "click_book",
+                "prefill_passenger_and_seat",
+                "dryrun_stop_before_pay",
+                "pause_needs_human",
+            ];
+            let vecs: Vec<[f64; 64]> = (0..opts.len()).map(|i| encode_ticket_action(st, i)).collect();
             let ranked = softmax_top(&opts, &vecs, forward);
             Ok(format!("{{\"action\":{},\"probability\":{:.17}}}", escape_json_str(ranked[0].0), ranked[0].1))
         }

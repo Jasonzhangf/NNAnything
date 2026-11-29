@@ -22,6 +22,8 @@ export const L2_COMMENT_ACTION_ENCODER_VERSION = "nnanything.browser.l2-comment-
 export const L2_DETAIL_CONTENT_BLOCK_ENCODER_VERSION = "nnanything.browser.l2-detail-content-block.encoder.v1";
 export const L2_AUTH_CONTROL_ENCODER_VERSION = "nnanything.browser.l2-auth-control.encoder.v1";
 export const L2_AUTH_ACTION_ENCODER_VERSION = "nnanything.browser.l2-auth-action.encoder.v1";
+export const L2_TICKET_CONTROL_ENCODER_VERSION = "nnanything.browser.l2-ticket-control.encoder.v1";
+export const L2_TICKET_ACTION_ENCODER_VERSION = "nnanything.browser.l2-ticket-action.encoder.v1";
 
 export const UNIFIED_MODEL_PACKAGE_SCHEMA = "nnanything.unified.model-package.v1";
 export const MODEL_NOT_FOUND = "MODEL_NOT_FOUND" as const;
@@ -216,14 +218,16 @@ function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): vo
       || encoderVersion === L2_COMMENT_ROLE_ENCODER_VERSION
       || encoderVersion === L2_COMMENT_CONTROL_ENCODER_VERSION
       || encoderVersion === L2_DETAIL_CONTENT_BLOCK_ENCODER_VERSION
-      || encoderVersion === L2_AUTH_CONTROL_ENCODER_VERSION)
+      || encoderVersion === L2_AUTH_CONTROL_ENCODER_VERSION
+      || encoderVersion === L2_TICKET_CONTROL_ENCODER_VERSION)
     && route.domain === "browser"
     && route.decisionKind === "R"
   ) {
     return;
   }
   if (
-    encoderVersion === L2_AUTH_ACTION_ENCODER_VERSION
+    (encoderVersion === L2_AUTH_ACTION_ENCODER_VERSION
+      || encoderVersion === L2_TICKET_ACTION_ENCODER_VERSION)
     && route.domain === "browser"
     && route.decisionKind === "A"
   ) {

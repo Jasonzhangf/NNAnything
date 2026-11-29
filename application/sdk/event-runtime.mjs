@@ -239,3 +239,37 @@ export async function evaluateWatchers(watchers, prevSnap, currSnap, ctx = {}) {
   }
   return events;
 }
+
+/**
+ * State-machine barrier watcher for unordered parallel steps within a state:
+ * Fires `transitionEvent` once every key in `requiredCompleted` is true AND
+ * every anchor in `mustKeepPresent` is still present (appeared and not disappeared).
+ */
+export function createStateBarrierWatcher({
+  id,
+  requiredCompleted = [],
+  mustKeepPresent = [],
+  transitionEvent,
+  once = true,
+}) {
+  let fired = false;
+  return {
+    id,
+    evaluate(_prevSnap, currSnap) {
+      if (once && fired) return null;
+      const completed = currSnap?.completedSteps || {};
+      const present = currSnap?.presentAnchors || {};
+      const allDone = requiredCompleted.every((k) => Boolean(completed[k]));
+      const anchorsValid = mustKeepPresent.every((k) => Boolean(present[k]));
+      if (allDone && anchorsValid) {
+        fired = true;
+        return {
+          type: transitionEvent,
+          source: `barrier:${id}`,
+          payload: { completedSteps: [...requiredCompleted], validAnchors: [...mustKeepPresent] },
+        };
+      }
+      return null;
+    },
+  };
+}
