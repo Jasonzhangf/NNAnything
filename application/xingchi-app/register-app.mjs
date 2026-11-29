@@ -86,6 +86,29 @@ export async function runXingchiRegister(accountSpec, driver, options = {}) {
         closedSpace,
       };
     }
+    if (preSnap.hasActiveChallenge) {
+      let formFilled = false;
+      if (typeof driver.fillRegistrationFields === "function") {
+        await driver.fillRegistrationFields({
+          email,
+          password: accountSpec.password,
+          inviteCode: accountSpec.inviteCode || "",
+          controlRefs: decision.controlRefs,
+        });
+        formFilled = true;
+      }
+      const closedSpace = await driver.closeAndRelease();
+      return {
+        schema: "nnanything.app.xingchi-register.v1",
+        email,
+        profileId,
+        status: "needs_human",
+        reason: formFilled ? "form_filled_awaiting_human_challenge" : "active_challenge_or_captcha",
+        formFilled,
+        inferredAction,
+        closedSpace,
+      };
+    }
     controlRefs = decision.controlRefs;
   } else if (preSnap.hasActiveChallenge) {
     const closedSpace = await driver.closeAndRelease();
@@ -243,7 +266,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
             });
           },
           clickControl: clickByRef,
-          async submitRegistrationForm({ email: em, password: pw, inviteCode, controlRefs }) {
+          async fillRegistrationFields({ email: em, password: pw, inviteCode, controlRefs }) {
             if (!controlRefs) return;
             await fillInputByRef(controlRefs.accountRef, em);
             for (const pRef of controlRefs.passwordRefs || []) {
@@ -252,6 +275,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
             if (inviteCode && controlRefs.codeRef) {
               await fillInputByRef(controlRefs.codeRef, inviteCode);
             }
+          },
+          async submitRegistrationForm({ email: em, password: pw, inviteCode, controlRefs }) {
+            if (!controlRefs) return;
+            await this.fillRegistrationFields({ email: em, password: pw, inviteCode, controlRefs });
             await clickByRef(controlRefs.submitRef);
           },
           async closeAndRelease() {

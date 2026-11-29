@@ -182,14 +182,32 @@ async function runAccountEventFlow({ email, profileId, password, driver, inferCl
           const passwordRef = readyEvents.find((e) => e.type === "auth.password_ready")?.payload?.control?.controlRef || null;
           const submitRef = readyEvents.find((e) => e.type === "auth.submit_ready")?.payload?.control?.controlRef || null;
 
-          if (password && accountRef && passwordRef && submitRef && typeof driver.fillAndSubmitLogin === "function") {
-            loginAttempted = true;
-            await driver.fillAndSubmitLogin({ accountRef, passwordRef, submitRef, email, password });
-            const postLoginSnap = await driver.observeDashboard();
-            return {
-              status: "completed",
-              nextEvents: [{ type: "anchor.recheck", payload: { snap: postLoginSnap } }],
-            };
+          if (password && accountRef && passwordRef && submitRef) {
+            if (snap.hasChallengeOrLogin) {
+              if (typeof driver.fillLoginFields === "function") {
+                await driver.fillLoginFields({ accountRef, passwordRef, email, password });
+              }
+              return {
+                status: "completed",
+                nextEvents: [{
+                  type: "flow.needs_human",
+                  payload: {
+                    snap,
+                    evidence: "form_filled_awaiting_human_challenge",
+                    inferredAction: event.payload.inferredAction,
+                  },
+                }],
+              };
+            }
+            if (typeof driver.fillAndSubmitLogin === "function") {
+              loginAttempted = true;
+              await driver.fillAndSubmitLogin({ accountRef, passwordRef, submitRef, email, password });
+              const postLoginSnap = await driver.observeDashboard();
+              return {
+                status: "completed",
+                nextEvents: [{ type: "anchor.recheck", payload: { snap: postLoginSnap } }],
+              };
+            }
           }
 
           return {
@@ -482,7 +500,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
                 await new Promise((r) => setTimeout(r, 1500));
               }
             },
-            async fillAndSubmitLogin({ accountRef, passwordRef, submitRef, email: em, password: pw }) {
+            async fillLoginFields({ accountRef, passwordRef, email: em, password: pw }) {
               async function typeRef(ref, value) {
                 const idx = Number(ref.replace(/^(btn|el)-/, ""));
                 const rect = await page.evaluate((i) => {
@@ -499,6 +517,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
               }
               await typeRef(accountRef, em);
               await typeRef(passwordRef, pw);
+            },
+            async fillAndSubmitLogin({ accountRef, passwordRef, submitRef, email: em, password: pw }) {
+              await this.fillLoginFields({ accountRef, passwordRef, email: em, password: pw });
               await this.clickControl(submitRef);
               await new Promise((r) => setTimeout(r, 2500));
             },

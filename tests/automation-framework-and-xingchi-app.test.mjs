@@ -150,9 +150,14 @@ test("l2-auth-control + l2-auth-action via nn-infer REST drive runXingchiSigninB
     assert.equal(byRef.nav, "non_auth_control");
 
     const qrAct = await client.decide("l2-auth-action", {
-      state: { hasActiveChallengeOrQr: true, hasAnnouncementModal: false, onAuthenticatedDashboard: false, claimedToday: false, hasCheckinControl: false, hasAuthFormControls: true },
+      state: { hasActiveChallengeOrQr: true, hasAnnouncementModal: false, onAuthenticatedDashboard: false, claimedToday: false, hasCheckinControl: false, hasAuthFormControls: false },
     });
     assert.equal(qrAct.action, "pause_needs_human");
+
+    const formWithChallengeAct = await client.decide("l2-auth-action", {
+      state: { hasActiveChallengeOrQr: true, hasAnnouncementModal: false, onAuthenticatedDashboard: false, claimedToday: false, hasCheckinControl: false, hasAuthFormControls: true },
+    });
+    assert.equal(formWithChallengeAct.action, "fill_credentials_and_submit");
 
     const fillAct = await client.decide("l2-auth-action", {
       state: { hasActiveChallengeOrQr: false, hasAnnouncementModal: false, onAuthenticatedDashboard: false, claimedToday: false, hasCheckinControl: false, hasAuthFormControls: true },
@@ -239,18 +244,22 @@ test("l2-auth-control + l2-auth-action via nn-infer REST drive runXingchiSigninB
     assert.equal(submittedRefs.submitRef, "el-submit");
     assert.equal(JSON.stringify(regInferOk).includes("another-secret-value"), false);
 
+    let filledBeforeChallenge = false;
     const regInferBlocked = await runXingchiRegister(
       { email: "new3@agent-pi.com", profileId: "p-new3", password: "another-secret-value" },
       {
         goto: async () => {},
         observeRegisterPage: async () => ({ hasActiveChallenge: true, onDashboard: false, controls: [acctInput, passInput, submitBtn] }),
+        fillRegistrationFields: async () => { filledBeforeChallenge = true; },
         submitRegistrationForm: async () => { throw new Error("must not submit on challenge"); },
-        closeAndRelease: async () => false,
+        closeAndRelease: async () => true,
       },
       { inferClient: client },
     );
     assert.equal(regInferBlocked.status, "needs_human");
-    assert.equal(regInferBlocked.inferredAction, "pause_needs_human");
+    assert.equal(regInferBlocked.formFilled, true);
+    assert.equal(filledBeforeChallenge, true);
+    assert.equal(regInferBlocked.inferredAction, "fill_credentials_and_submit");
   } finally {
     await client.close();
   }

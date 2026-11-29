@@ -27,9 +27,9 @@ description: 基于 NNAnything 标准化框架（application/sdk + Rust nn-infer
    - `D`（目标条件分解/下一步子目标）：判断当前缺口与前置条件（如先关弹窗再填表）。
    - `E`（状态与满足度评估）：判断是否已达成目标或需要继续翻页/加载（如底部/条数满足度）。
    - `A`（页面动作策略）：结合 `State` 与 `R` 的结果选择具体动作（如 `l2-auth-action` 选择 `dismiss_modal`、`fill_credentials_and_submit`、`click_checkin`、`stop_already_done` 或 `pause_needs_human`）。
-3. **Challenge 与登录态区分原则**
+3. **Challenge、填表顺序与登录态区分原则**
    - 普通 `/login`、`Sign in` 文案属于登录表单状态（应判为 `fill_credentials_and_submit`），不得误判为 challenge。
-   - 仅当页面存在真实可见的验证门禁（如高度 > 0 的 `challenges.cloudflare.com` / `cf-turnstile` iframe 或明确阻塞验证提示）时，模型输出 `pause_needs_human` / `blocked_obstacle`，App 立即停下交还用户，绝不绕过。
+   - **先填表、后由人类过风控**：无论登录还是注册，只要页面上存在账号/密码/邀请码表单控件，先由本地凭据表/授权输入把表单字段填好；若页面无阻塞风控则自动提交，若存在可见验证门禁（`challenges.cloudflare.com` / CAPTCHA / 二维码）则**不提交、不绕过**，直接停下交还人类完成风控部分（`form_filled_awaiting_human_challenge`）。仅当页面完全没有表单控件（如整页拦截 `Just a moment...`）时才直接输出 `pause_needs_human`。
 
 ## 3. 基于已有元素识别构建二层语义（L2）训练
 
