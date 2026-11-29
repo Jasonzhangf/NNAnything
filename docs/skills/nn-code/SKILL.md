@@ -85,6 +85,14 @@ nn-code symbols \
 node application/cli-runner/install-global.mjs
 ```
 
+## 样本回收与自动回归训练闭环
+
+```bash
+# 从 ~/.nn-node/samples/candidates.jsonl 筛选已标注样本并运行 loss<=0.005 自动回归验证
+# 无回归时自动合入训练库并更新候选 .nnbin；若出现回归则拒绝合入并通知设计负责人
+node scripts/auto-retrain-from-nn-node.mjs --notify-collab
+```
+
 ## 错误与 Bug 反馈路由
 
 - 使用 `nn-code` 遇到使用错误、异常或 Bug 时，默认通过 Collab 投递给 `appsdk.Grace`（附复现命令、`~/.nn-node/logs/<runId>/` 路径与原始错误信息）。
