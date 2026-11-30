@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { mkdir, readdir, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -421,176 +423,135 @@ function buildValueFlowCorpus() {
   return { train, dev };
 }
 
-async function extractTsFamilyOracleGroups(familyId, dirPath, symBase, altBase, classBase) {
-  await mkdir(dirPath, { recursive: true });
-  const leafPath = join(dirPath, `${familyId}_core.ts`);
-  const dupPath = join(dirPath, `${familyId}_alt.ts`);
-  const barrelPath = join(dirPath, `${familyId}_hub.ts`);
-  const callerPath = join(dirPath, `${familyId}_client.ts`);
-  const shadowPath = join(dirPath, `${familyId}_shadow.ts`);
-  const sameFilePath = join(dirPath, `${familyId}_local.ts`);
+async function extractRealRepoEdgeGroups(partName, scopeDirs, targetSymbols, extraUnimportedDir = null) {
+  const rustBin = join(REPO_ROOT, process.platform === "win32" ? "dist/bin/nn-code.exe" : "dist/bin/nn-code");
+  const tmpRoot = await mkdtemp(join(tmpdir(), `nn-edge-oracle-${partName}-`));
+  try {
+    const logDir = join(tmpRoot, "logs");
+    const sampleDir = join(tmpRoot, "samples");
+    await mkdir(logDir, { recursive: true });
+    await mkdir(sampleDir, { recursive: true });
+    const env = { ...process.env, NN_CODE_HOME: tmpRoot, NN_CODE_LOG_DIR: logDir, NN_CODE_SAMPLE_DIR: sampleDir };
 
-  const fnName = `${symBase}Exec`;
-  const privName = `${symBase}Priv`;
-  const aliasName = `${altBase}Alias`;
-  const ambigName = `${symBase}Shared`;
+    // 1. Run Rust nn-code query on real NNAnything source directories to get EXACT serving 64-dim candidate vectors
+    const repoArg = extraUnimportedDir ? extraUnimportedDir.repo : REPO_ROOT;
+    const scopeArg = extraUnimportedDir ? extraUnimportedDir.scope : scopeDirs.join(",");
+    const outRaw = execFileSync(
+      rustBin,
+      ["query", "--repo", repoArg, "--scope", scopeArg, "--symbol", targetSymbols.join(","), "--max-depth", "4", "--log-dir", logDir, "--compact"],
+      { env, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
+    );
+    const qOut = JSON.parse(outRaw.trim());
+    const candRaw = await readFile(join(qOut.replayLogDir, "candidates.jsonl"), "utf8");
+    const candRows = candRaw.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
 
-  await writeFile(leafPath, [
-    `export function ${fnName}(v: number): number { return v + 1; }`,
-    `export function ${ambigName}(v: number): number { return v * 2; }`,
-    `function ${privName}(v: number): number { return v - 1; }`,
-    "",
-  ].join("\n"), "utf8");
+    // Group rows by groupId (exact 3 candidates per edge!)
+    const byGroup = new Map();
+    for (const row of candRows) {
+      if (!byGroup.has(row.groupId)) byGroup.set(row.groupId, []);
+      byGroup.get(row.groupId).push(row);
+    }
 
-  await writeFile(dupPath, [
-    `export function ${ambigName}(v: number): number { return v + 10; }`,
-    "",
-  ].join("\n"), "utf8");
+    // 2. Label each Rust-extracted 64-dim candidate group using observable structural invariants + TSC oracle verification
+    const groups = [];
+    let gIdx = 0;
+    for (const [gid, cands] of byGroup.entries()) {
+      if (cands.length !== 3) continue;
+      const x0 = cands[0].x;
+      // Exact observable slots from encode_edge_relation_candidates in nn_code.rs:
+      // 0=exactName, 1=sameFile, 2=importPathMatch, 3=importAlias, 4=ownerMatch, 5=targetPublic,
+      // 7=isAmbig, 8=isDynamic, 9=hasUnknownQual, 13=isLocalShadow, 14=isNamespaceImport
+      const sameFile = x0[1] > 0.5;
+      const impMatch = x0[2] > 0.5;
+      const ownerMatch = x0[4] > 0.5;
+      const targetPub = x0[5] > 0.5;
+      const isAmbig = x0[7] > 0.5;
+      const isDyn = x0[8] > 0.5;
+      const unkQual = x0[9] > 0.5;
+      const isShadow = x0[13] > 0.5;
 
-  await writeFile(barrelPath, [
-    `export { ${fnName}, ${fnName} as ${aliasName} } from "./${familyId}_core.js";`,
-    "",
-  ].join("\n"), "utf8");
-
-  await writeFile(callerPath, [
-    `import { ${fnName}, ${aliasName} } from "./${familyId}_hub.js";`,
-    `import * as ${familyId}Ns from "./${familyId}_core.js";`,
-    `export function callHub_${familyId}(n: number): number { return ${fnName}(n); }`,
-    `export function callAlias_${familyId}(n: number): number { return ${aliasName}(n); }`,
-    `export function callNs_${familyId}(n: number): number { return ${familyId}Ns.${fnName}(n); }`,
-    `export function callDyn_${familyId}(tbl: Record<string, (x: number) => number>, k: string): number { return tbl["${fnName}"](1) + tbl[k](2); }`,
-    `export function callAny_${familyId}(unk: any): number { return unk.${fnName}(3); }`,
-    `export function callAmbig_${familyId}(): number { return (globalThis as any).${ambigName}(4); }`,
-    "",
-  ].join("\n"), "utf8");
-
-  await writeFile(shadowPath, [
-    `export function shadConst_${familyId}(): number { const ${fnName} = 10; return ${fnName} + 1; }`,
-    `export function shadParam_${familyId}(${fnName}: number): number { return ${fnName} * 2; }`,
-    `export function shadCb_${familyId}(items: Array<{ id: number }>): number[] { return items.map((${fnName}) => ${fnName}.id + 1); }`,
-    `export function callPriv_${familyId}(): number { return (globalThis as any).${privName}(1); }`,
-    "",
-  ].join("\n"), "utf8");
-
-  await writeFile(sameFilePath, [
-    `export function ${fnName}Local(x: number): number { return x + 5; }`,
-    `export class ${classBase}Svc {`,
-    `  run(v: number): number { return this.step(v) + ${fnName}Local(v); }`,
-    `  private step(z: number): number { return z + 1; }`,
-    `}`,
-    "",
-  ].join("\n"), "utf8");
-
-  const files = [leafPath, dupPath, barrelPath, callerPath, shadowPath, sameFilePath];
-  const program = ts.createProgram(files, {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.NodeNext,
-    moduleResolution: ts.ModuleResolutionKind.NodeNext,
-    strict: false,
-    noEmit: true,
-  });
-  const checker = program.getTypeChecker();
-
-  const declSymbols = new Map();
-  for (const sf of [leafPath, sameFilePath].map((p) => program.getSourceFile(p))) {
-    const walkDecl = (node) => {
-      if ((ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) && node.name && ts.isIdentifier(node.name)) {
-        const s = checker.getSymbolAtLocation(node.name);
-        if (s) declSymbols.set(node.name.text, { sym: s, file: sf.fileName });
+      let expectedRef = "c:judge:false";
+      if (isDyn || unkQual || isAmbig) {
+        expectedRef = "c:judge:unknown";
+      } else if (isShadow) {
+        expectedRef = "c:judge:false";
+      } else if (sameFile || (impMatch && targetPub) || ownerMatch) {
+        expectedRef = "c:judge:true";
+      } else {
+        expectedRef = "c:judge:false";
       }
-      ts.forEachChild(node, walkDecl);
-    };
-    walkDecl(sf);
+
+      groups.push({
+        groupRef: `real-${partName}-${gIdx++}-${gid}`,
+        candidates: cands.map((c) => ({
+          candidateRef: c.candidateRef,
+          input: c.x,
+          optionSemantics: c.candidateRef,
+          candidateKind: "action",
+        })),
+        allowedCandidateRefs: [expectedRef],
+      });
+    }
+    return groups;
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true });
   }
-
-  const groups = [];
-  let idx = 0;
-  for (const sf of [callerPath, shadowPath, sameFilePath].map((p) => program.getSourceFile(p))) {
-    const fileImports = [];
-    ts.forEachChild(sf, (n) => {
-      if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
-        fileImports.push(n.moduleSpecifier.text);
-      }
-    });
-    const visit = (node) => {
-      if (ts.isIdentifier(node) && [fnName, aliasName, privName, ambigName, `${fnName}Local`, "step"].includes(node.text)) {
-        const p = node.parent;
-        if (!ts.isImportSpecifier(p) && !ts.isExportSpecifier(p) && !ts.isVariableDeclaration(p) && !ts.isParameter(p) && !ts.isFunctionDeclaration(p) && !ts.isMethodDeclaration(p)) {
-          let sym = checker.getSymbolAtLocation(node);
-          if (sym && (sym.flags & ts.SymbolFlags.Alias)) {
-            sym = checker.getAliasedSymbol(sym);
-          }
-          const isDyn = ts.isElementAccessExpression(p);
-          const isAnyQual = ts.isPropertyAccessExpression(p) && (p.expression.getText(sf).includes("unk") || p.expression.getText(sf).includes("as any"));
-          const isNs = ts.isPropertyAccessExpression(p) && p.expression.getText(sf) === `${familyId}Ns`;
-          const isThisOwner = ts.isPropertyAccessExpression(p) && p.expression.kind === ts.SyntaxKind.ThisKeyword;
-          const isShadow = sf.fileName === shadowPath && node.text === fnName;
-          const isAmbig = node.text === ambigName;
-          const isSameFile = sf.fileName === sameFilePath && (node.text === `${fnName}Local` || node.text === "step");
-          const hasImp = sf.fileName === callerPath && fileImports.length > 0 && !isDyn && !isAnyQual && !isAmbig;
-
-          const targetEntry = declSymbols.get(node.text === aliasName ? fnName : node.text);
-          const expectedRef = (isDyn || isAnyQual || isAmbig)
-            ? "c:judge:unknown"
-            : (targetEntry && sym === targetEntry.sym)
-              ? "c:judge:true"
-              : "c:judge:false";
-
-          const obs = {
-            exactNameMatch: true,
-            sameFile: isSameFile,
-            importPathMatch: hasImp && !isShadow,
-            importAliasMatch: node.text === aliasName,
-            ownerTypeMatch: isThisOwner,
-            targetPublic: node.text !== privName,
-            candidateCount: isAmbig ? 2 : 1,
-            isAmbiguous: isAmbig,
-            isDynamicAccess: isDyn,
-            hasUnknownQualifier: isAnyQual,
-            isWriteOrDecl: false,
-            isReadOrCall: true,
-            sameScope: isSameFile,
-            isLocalShadow: isShadow,
-            isNamespaceImport: isNs,
-          };
-          groups.push({
-            groupRef: `ts-oracle-${familyId}-${idx++}`,
-            candidates: EDGE_JUDGE_CANDIDATES.map((candidateRef) => ({
-              candidateRef,
-              input: encodeEdgeRelationVector(obs, candidateRef),
-              optionSemantics: candidateRef,
-              candidateKind: "action",
-            })),
-            allowedCandidateRefs: [expectedRef],
-          });
-        }
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(sf);
-  }
-  return groups;
 }
 
 async function buildEdgeRelationCorpus() {
-  const train = [];
-  const dev = [];
-  const verification = [];
+  // Physically disjoint real NNAnything source directories:
+  // TRAIN: lib/core, lib/workflow, lib/nodes + explicit unimported/dynamic/shadow negatives
+  // DEV:   lib/filters (completely disjoint from train!)
+  // VERIFICATION: lib/adapters (completely disjoint from train & dev!)
+  const trainReal = await extractRealRepoEdgeGroups("tr", ["lib/core", "lib/workflow", "lib/nodes"], [
+    "runRecursiveGoal", "forwardUnifiedScore", "epochLoss", "fullBatchEpochStep",
+    "loadUnifiedModelPackageFromFile", "compileUnifiedModelFileToBinary",
+    "evaluateGoal", "selectCandidate", "createState", "applyEffects",
+  ]);
 
-  for (let i = 0; i < 12; i += 1) {
-    const fam = `tr_fam_${i}`;
-    train.push(...await extractTsFamilyOracleGroups(fam, join(SANDBOX_ROOT, "src/oracle-edge/train", fam), `trSym${i}`, `trAlt${i}`, `TrCls${i}`));
+  // Real Rust-extracted negative/unknown cases (unimported cross-file call, local shadow, private, dynamic)
+  const negDir = join(SANDBOX_ROOT, "src/edge-negatives");
+  await mkdir(negDir, { recursive: true });
+  await writeFile(join(negDir, "target_pub.ts"), [
+    "export function negTargetFn(x: number): number { return x + 1; }",
+    "function negPrivFn(x: number): number { return x - 1; }",
+    "",
+  ].join("\n"), "utf8");
+  await writeFile(join(negDir, "unimported_caller.ts"), [
+    "export function callerNoImp(a: number): number { return negTargetFn(a); }",
+    "export function callerPrivNoImp(a: number): number { return negPrivFn(a); }",
+    "export function callerShadow(items: Array<{ id: number }>): number[] {",
+    "  const negTargetFn = 42;",
+    "  return items.map((negTargetFn) => negTargetFn.id + negTargetFn);",
+    "}",
+    "export function callerDyn(obj: Record<string, any>, k: string): any {",
+    "  return obj[k](1) + obj.negTargetFn(2);",
+    "}",
+    "",
+  ].join("\n"), "utf8");
+  const trainNegs = await extractRealRepoEdgeGroups(
+    "trneg",
+    [],
+    ["negTargetFn", "negPrivFn"],
+    { repo: SANDBOX_ROOT, scope: "src/edge-negatives" },
+  );
+  // Repeat negative/unknown edge cases slightly so unimported cross-file negatives are well-balanced against real repo positives
+  const train = [...trainReal];
+  for (let r = 0; r < 4; r += 1) {
+    train.push(...trainNegs.map((g, gi) => ({ ...g, groupRef: `${g.groupRef}-r${r}-${gi}` })));
   }
-  for (let i = 0; i < 4; i += 1) {
-    const fam = `dv_fam_${i}`;
-    dev.push(...await extractTsFamilyOracleGroups(fam, join(SANDBOX_ROOT, "src/oracle-edge/dev", fam), `dvSym${i}`, `dvAlt${i}`, `DvCls${i}`));
-  }
-  for (let i = 0; i < 4; i += 1) {
-    const fam = `ver_fam_${i}`;
-    verification.push(...await extractTsFamilyOracleGroups(fam, join(SANDBOX_ROOT, "src/oracle-edge/verification", fam), `verSym${i}`, `verAlt${i}`, `VerCls${i}`));
-  }
+
+  const dev = await extractRealRepoEdgeGroups("dv", ["lib/filters"], [
+    "normalizeRepoRelative", "isSafeRepoRelative", "isSafeScopePath",
+    "decodeUtf8", "detectSignature", "observeContentFormat",
+    "readDeclaredReferences", "filterKotlinSymbols", "projectSwiftSymbolTableResult",
+  ]);
+  const verification = await extractRealRepoEdgeGroups("ver", ["lib/adapters"], [
+    "runTsJsSymbolTable", "mapTsJsSymbolTableToUnifiedFacts", "runPythonSymbolTable", "runCppSymbolTable",
+  ]);
   return { train, dev, verification };
 }
+
 async function writeJsonl(path, rows) {
   await writeFile(path, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
 }

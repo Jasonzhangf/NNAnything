@@ -578,6 +578,45 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     assert.ok(rHopOut.fileCount >= 2);
     assert.ok(rHopOut.results[0].declarations.some((d) => d.file === "src/rmod/mod.rs"));
 
+    // 11. R5 regressions: unimported cross-file 0 false positive, multi-star export*, export default, default max-depth=4, zero null modelScores
+    await writeFile(join(repo, "src/no_imp_caller.ts"), "export function badCaller() { return barrelLeaf(999); }\n");
+    const { stdout: noImpStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src", "--symbol", "barrelLeaf", "--compact"],
+      { env: binEnv },
+    );
+    const noImpOut = JSON.parse(noImpStdout.trim());
+    assert.ok(!noImpOut.results[0].references.some((r) => r.file === "src/no_imp_caller.ts"));
+
+    await mkdir(join(repo, "src/star_barrel"), { recursive: true });
+    await writeFile(join(repo, "src/star_barrel/a.ts"), "export function starA(): number { return 1; }\n");
+    await writeFile(join(repo, "src/star_barrel/b.ts"), "export function starB(): number { return 2; }\n");
+    await writeFile(join(repo, "src/star_barrel/index.ts"), 'export * from "./a.js";\nexport * from "./b.js";\n');
+    await writeFile(join(repo, "src/star_caller.ts"), 'import { starB } from "./star_barrel/index.js";\nexport function callStarB() { return starB(); }\n');
+    const { stdout: starStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src/star_caller.ts", "--symbol", "starB", "--compact"],
+      { env: binEnv },
+    );
+    const starOut = JSON.parse(starStdout.trim());
+    assert.ok(starOut.results[0].declarations.some((d) => d.file === "src/star_barrel/b.ts"));
+    assert.ok(starOut.results[0].references.some((r) => r.file === "src/star_caller.ts" && r.role === "call" && r.judgment === "known"));
+
+    await writeFile(join(repo, "src/def_mod.ts"), "export default function parseDef(s: string): number { return s.length; }\n");
+    await writeFile(join(repo, "src/def_use.ts"), 'import myDef from "./def_mod.js";\nexport function runDef() { return myDef("ok"); }\n');
+    const { stdout: defStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src", "--symbol", "parseDef", "--compact"],
+      { env: binEnv },
+    );
+    const defOut = JSON.parse(defStdout.trim());
+    assert.ok(defOut.results[0].references.some((r) => r.file === "src/def_use.ts" && r.role === "call" && r.judgment === "known"));
+
+    // Verify 0 null modelScores in query replay candidates.jsonl
+    const qCandsRaw = await readFile(join(defOut.replayLogDir, "candidates.jsonl"), "utf8");
+    const qCandRows = qCandsRaw.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    assert.ok(qCandRows.length > 0 && qCandRows.every((c) => typeof c.modelScore === "number"));
+
     let callsErrOut = null;
     let callsErrCode = 0;
     try {
