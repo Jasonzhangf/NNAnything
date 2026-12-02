@@ -9,7 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"NNBIN001";
@@ -389,7 +389,7 @@ struct ReExportRec {
 struct CallSiteRec {
     call_site_ref: String,
     callee_name: String,
-    caller_name: String,
+    caller_declaration_id: String,
     file: String,
     line: usize,
     col: usize,
@@ -1236,15 +1236,27 @@ fn parse_file_symbols(
 
     // Second pass over lossless tokens: extract call_sites and identifier-level RefRecs
     // (guaranteed zero matches inside comments or string literals!)
-    let mut fn_spans: Vec<(String, usize, usize)> = symbols
+    let mut fn_spans: Vec<&SymbolRec> = symbols
         .iter()
         .filter(|s| s.file == rel_file && (s.kind == "function" || s.kind == "method"))
-        .map(|s| (s.name.clone(), s.start_line, s.end_line))
         .collect();
-    fn_spans.sort_by_key(|(_, sl, el)| (*sl, usize::MAX - *el));
+    let use_columns = matches!(lang, "typescript" | "javascript");
+    fn_spans.sort_by_key(|s| (
+        s.start_line,
+        if use_columns { s.start_col } else { 0 },
+        std::cmp::Reverse(s.end_line),
+        std::cmp::Reverse(if use_columns { s.end_col } else { 0 }),
+    ));
 
-    let find_enclosing = |ln: usize| -> Option<String> {
-        fn_spans.iter().rev().find(|(_, sl, el)| ln >= *sl && ln <= *el).map(|(nm, _, _)| nm.clone())
+    let find_enclosing = |tok: &Token| -> Option<&SymbolRec> {
+        fn_spans.iter().rev().copied().find(|s| {
+            if use_columns {
+                (s.start_line, s.start_col) <= (tok.line, tok.col)
+                    && (tok.line, tok.col) < (s.end_line, s.end_col)
+            } else {
+                s.start_line <= tok.line && tok.line <= s.end_line
+            }
+        })
     };
 
     let mut local_shadows: HashSet<(String, String)> = HashSet::new();
@@ -1255,7 +1267,7 @@ fn parse_file_symbols(
         if decl_idx >= n { continue; }
         let tok = &tokens[decl_idx];
         let Some(fn_name) = is_ident(tok) else { continue; };
-        if !fn_spans.iter().any(|(nm, sl, _)| nm == fn_name && *sl == tok.line) { continue; }
+        if !fn_spans.iter().any(|s| s.name == fn_name && s.start_line == tok.line) { continue; }
         let mut p = decl_idx + 1;
         let mut ang = 0i32;
         while p < n.min(decl_idx + 20) {
@@ -1366,7 +1378,7 @@ fn parse_file_symbols(
             }
         }
         let Some(name) = is_ident(tok) else { continue; };
-        let Some(enc) = find_enclosing(tok.line) else { continue; };
+        let Some(enc) = find_enclosing(tok).map(|s| s.name.clone()) else { continue; };
         if matches!(name, "let" | "const" | "var") && idx + 1 < n {
             if matches!(tokens[idx + 1].kind, TokKind::Punct('{') | TokKind::Punct('[')) {
                 let close_ch = if matches!(tokens[idx + 1].kind, TokKind::Punct('{')) { '}' } else { ']' };
@@ -1398,7 +1410,8 @@ fn parse_file_symbols(
         if is_keyword_call(name) || matches!(name, "let" | "const" | "var" | "pub" | "use" | "from" | "as" | "true" | "false" | "null" | "None" | "Some" | "Ok" | "Err") {
             continue;
         }
-        let enc = find_enclosing(tok.line);
+        let enclosing = find_enclosing(tok);
+        let enc = enclosing.map(|s| s.name.clone());
         let qualifier = if idx >= 2 && matches!(tokens[idx - 1].kind, TokKind::Punct('.') | TokKind::DoubleColon) {
             is_ident(&tokens[idx - 2]).map(|s| s.to_string())
         } else {
@@ -1439,11 +1452,11 @@ fn parse_file_symbols(
         let is_call = call_paren_check;
 
         if is_call {
-            if let Some(caller) = &enc {
+            if let Some(caller) = enclosing {
                 call_sites.push(CallSiteRec {
                     call_site_ref: format!("call:{rel_file}@{}:{}", tok.line, tok.col),
                     callee_name: name.to_string(),
-                    caller_name: caller.clone(),
+                    caller_declaration_id: caller.symbol_id.clone(),
                     file: rel_file.to_string(),
                     line: tok.line,
                     col: tok.col,
@@ -2057,13 +2070,16 @@ fn write_scored_log_bundle(
 
 fn print_help() {
     println!(
-        "nn-code (pure Rust) - Unified multi-language symbol-table, calls, value-flow & search CLI\n\n\
+        "nn-code - Unified multi-language symbol-table, calls, value-flow & search CLI\n\n\
          Usage:\n\
            nn-code query --repo <path> --symbol <s1[,s2]> [--scope <prefix>] [--max-depth <N>] [options]\n\
            nn-code symbols --repo <path> --language <rust|python|cpp|ts|js|kotlin|java|swift> --scope <prefix> [options]\n\
            nn-code calls --repo <path> --language <lang> --scope <prefix> --entry-symbol <name> [--entry-file <path>] [--max-depth <N>]\n\
            nn-code value-flow --repo <path> --language <lang> --scope <prefix> --anchor-symbol <name> [--anchor-file <path>] [--direction <origin|sink>]\n\
-           nn-code search --property-group <group> --predicate <observe|equals> --tool <find|rg|grep|none>\n\n\
+           nn-code search --repo <path> --pattern <text> [--fixed-strings] [--scope <path>]\n\
+           nn-code audit --repo <path> --staged --rules <repo-relative-json-path>\n\n\
+         TS/JS is the default for query, calls and value-flow.\n\
+         TS/JS queries use the TypeScript compiler backend via Node.js.\n\n\
          Options:\n\
            --symbol <name[,name2]> Exact symbol filter (supports comma-separated batch or repeated flag)\n\
            --limit <N>             Max symbols on stdout (default: 100 for directory scans, 0=unlimited)\n\
@@ -2072,11 +2088,46 @@ fn print_help() {
            --model-server <url>    Shared nn-infer --http server URL\n\
            --model <name>          Model name override\n\
            --no-model              Disable model scoring\n\
+           --candidate-view        Run the legacy candidate-scoring path for diagnosis\n\
            --log-dir <dir>         Override log dir (default: ~/.nn-node/logs)\n\
            --no-log                Disable logging and sample collection\n\
            --no-debug              Disable debug summary & sample pool append\n\
            --compact               Emit single-line JSON"
     );
+}
+
+fn is_compiler_response(stdout: &[u8]) -> bool {
+    std::str::from_utf8(stdout).ok().is_some_and(|text| {
+        let text = text.trim_end();
+        !text.contains('\n') && text.ends_with('}') && json::parse_json(text).ok().is_some_and(|reply| {
+            reply.field_str("status").is_some() && reply.field("trace").and_then(|trace| trace.as_obj()).is_some()
+        })
+    })
+}
+
+fn run_compiler_backend(argv: &[String]) -> ExitCode {
+    let entry = env::current_exe()
+        .and_then(fs::canonicalize)
+        .and_then(|path| fs::canonicalize(path.with_file_name("../../application/cli-runner/verified-tsjs.mjs")));
+    let response = entry.and_then(|entry| Command::new("node").arg(entry).args(argv).output());
+    let message = match response {
+        Ok(output) if output.status.code().is_some() && is_compiler_response(&output.stdout) => {
+            let _ = std::io::stderr().write_all(&output.stderr);
+            if std::io::stdout().write_all(&output.stdout).is_err() {
+                return ExitCode::from(2);
+            }
+            return ExitCode::from(output.status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(2));
+        }
+        Ok(output) if !output.stderr.is_empty() => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        Ok(output) if !output.stdout.is_empty() => String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        Ok(output) => output.status.to_string(),
+        Err(error) => error.to_string(),
+    };
+    println!(
+        "{{\"status\":\"rejected\",\"reasonCode\":\"COMPILER_BACKEND_UNAVAILABLE\",\"message\":{},\"trace\":{{\"command\":{},\"stoppedAt\":\"backend_launch\"}}}}",
+        json_escape(&message), json_escape(&argv[0])
+    );
+    ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
@@ -2088,13 +2139,39 @@ fn main() -> ExitCode {
     }
 
     let sub = argv[0].as_str();
-    if !matches!(sub, "query" | "symbols" | "calls" | "call-depth" | "value-flow" | "search") {
+    if !matches!(sub, "query" | "symbols" | "calls" | "call-depth" | "value-flow" | "search" | "audit") {
         println!("{{\"status\":\"rejected\",\"reasonCode\":\"UNSUPPORTED_SUBCOMMAND\",\"message\":{}}}", json_escape(&format!("unsupported subcommand: {sub}")));
         return ExitCode::from(4);
     }
-    if argv[1..].iter().any(|a| a == "--help" || a == "-h") {
+    if argv.get(1).is_some_and(|arg| arg == "--help" || arg == "-h") {
         print_help();
         return ExitCode::from(0);
+    }
+    let mut typed_language = None;
+    let mut candidate_view = false;
+    let mut has_pattern = false;
+    let mut flags = argv[1..].iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--language" => typed_language = flags.next().map(String::as_str),
+            "--pattern" => { has_pattern = true; flags.next(); }
+            "--candidate-view" => candidate_view = true,
+            "--compact" | "--no-model" | "--no-log" | "--no-debug" | "--debug" | "--full" | "--staged"
+            | "--fixed-strings" | "--regex" | "--ignore-case" | "--case-sensitive" | "--hidden"
+            | "--no-ignore" | "--unresolved" | "--follow-up-read" => {}
+            _ => { flags.next(); }
+        }
+    }
+    let uses_compiler = matches!(sub, "query" | "symbols" | "calls" | "call-depth" | "value-flow")
+        && match typed_language {
+            Some(language) => matches!(language, "ts" | "typescript" | "js" | "javascript" | "tsjs"),
+            None => sub != "symbols",
+        };
+    if sub == "audit"
+        || (sub == "search" && has_pattern)
+        || (uses_compiler && !candidate_view)
+    {
+        return run_compiler_backend(&argv);
     }
 
     let nn_node_home = env::var_os("NN_CODE_HOME")
@@ -2139,6 +2216,7 @@ fn main() -> ExitCode {
             "--debug" => debug = true,
             "--no-model" => { no_model = true; models_dir = None; model_server = None; }
             "--full" => full = true,
+            "--candidate-view" => {}
             "--compact" => {}
             "--unresolved" => unresolved = true,
             "--follow-up-read" => follow_up = true,
@@ -2216,6 +2294,10 @@ fn main() -> ExitCode {
             return ExitCode::from(4);
         }
         let lang_opt = language_raw.as_deref().and_then(normalize_lang);
+        if language_raw.is_some() && lang_opt.is_none() {
+            println!("{{\"status\":\"rejected\",\"reasonCode\":\"UNSUPPORTED_LANGUAGE\",\"message\":\"--language must be a supported language\"}}");
+            return ExitCode::from(4);
+        }
         let multi_files = match discover_files_multi(&repo_path, &scopes, lang_opt) {
             Ok(f) => f,
             Err(e) => {
@@ -2233,6 +2315,9 @@ fn main() -> ExitCode {
         let mut file_lines: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
         let mut file_langs: std::collections::HashMap<String, &'static str> = std::collections::HashMap::new();
         let mut parsed_files: HashSet<String> = HashSet::new();
+        let mut files_past_depth = std::collections::BTreeSet::new();
+        let mut read_trace = Vec::new();
+        let mut read_failed = false;
         let mut frontier: VecDeque<(String, &'static str, usize)> = multi_files.into_iter().map(|(r, l)| (r, l, 0usize)).collect();
         let repo_real = fs::canonicalize(&repo_path).unwrap_or_else(|_| repo_path.clone());
 
@@ -2241,32 +2326,42 @@ fn main() -> ExitCode {
             if !parsed_files.insert(rel.clone()) { continue; }
             file_langs.insert(rel.clone(), flang);
             let abs = repo_real.join(&rel);
-            if let Ok(src) = fs::read_to_string(&abs) {
-                file_lines.insert(rel.clone(), src.lines().map(|l| l.to_string()).collect());
-                let prev_imp_len = imports.len();
-                let prev_rx_len = reexports.len();
-                parse_file_symbols(flang, &rel, &src, &mut symbols, &mut imports, &mut import_bindings, &mut reexports, &mut call_sites, &mut refs);
+            let src = match fs::read_to_string(&abs) {
+                Ok(src) => src,
+                Err(error) => {
+                    read_failed = true;
+                    read_trace.push(format!(
+                        "{{\"file\":{},\"language\":{},\"outcome\":\"failed\",\"error\":{}}}",
+                        json_escape(&rel), json_escape(flang), json_escape(&error.to_string())
+                    ));
+                    continue;
+                }
+            };
+            read_trace.push(format!(
+                "{{\"file\":{},\"language\":{},\"outcome\":\"read\"}}",
+                json_escape(&rel), json_escape(flang)
+            ));
+            file_lines.insert(rel.clone(), src.lines().map(|l| l.to_string()).collect());
+            let prev_imp_len = imports.len();
+            let prev_rx_len = reexports.len();
+            parse_file_symbols(flang, &rel, &src, &mut symbols, &mut imports, &mut import_bindings, &mut reexports, &mut call_sites, &mut refs);
+            let specifiers = imports[prev_imp_len..].iter().map(|im| im.raw_specifier.as_str())
+                .chain(reexports[prev_rx_len..].iter().map(|rx| rx.raw_specifier.as_str()));
+            for specifier in specifiers {
+                let Some((next_rel, next_lang)) = resolve_module_file(&repo_real, &rel, flang, specifier) else { continue; };
+                if parsed_files.contains(&next_rel) { continue; }
                 if hop < max_depth {
-                    for imp in &imports[prev_imp_len..] {
-                        if let Some((next_rel, next_lang)) = resolve_module_file(&repo_real, &rel, flang, &imp.raw_specifier) {
-                            if !parsed_files.contains(&next_rel) {
-                                frontier.push_back((next_rel, next_lang, hop + 1));
-                            }
-                        }
-                    }
-                    for rx in &reexports[prev_rx_len..] {
-                        if let Some((next_rel, next_lang)) = resolve_module_file(&repo_real, &rel, flang, &rx.raw_specifier) {
-                            if !parsed_files.contains(&next_rel) {
-                                frontier.push_back((next_rel, next_lang, hop + 1));
-                            }
-                        }
-                    }
+                    frontier.push_back((next_rel, next_lang, hop + 1));
+                } else {
+                    files_past_depth.insert(next_rel);
                 }
             }
         }
+        files_past_depth.retain(|file| !parsed_files.contains(file));
 
         let mut any_unknown = false;
         let mut any_found = false;
+        let mut depth_limited = !files_past_depth.is_empty();
         let mut results_json = Vec::new();
         let mut scored_cands: Vec<ScoredCand> = Vec::new();
         let mut group_counter = 0usize;
@@ -2278,8 +2373,9 @@ fn main() -> ExitCode {
                 let owner_j = s.owner_type.as_ref().map(|o| json_escape(o)).unwrap_or_else(|| "null".to_string());
                 let sig = file_lines.get(&s.file).and_then(|ls| ls.get(s.start_line.saturating_sub(1))).map(|x| x.trim().to_string()).unwrap_or_default();
                 format!(
-                    "{{\"file\":{},\"line\":{},\"endLine\":{},\"kind\":{},\"ownerType\":{owner_j},\"visibility\":{},\"signature\":{}}}",
-                    json_escape(&s.file), s.start_line, s.end_line, json_escape(&s.kind), json_escape(&s.visibility), json_escape(&sig)
+                    "{{\"symbolId\":{},\"file\":{},\"line\":{},\"col\":{},\"endLine\":{},\"endCol\":{},\"kind\":{},\"ownerType\":{owner_j},\"visibility\":{},\"signature\":{}}}",
+                    json_escape(&s.symbol_id), json_escape(&s.file), s.start_line, s.start_col, s.end_line, s.end_col,
+                    json_escape(&s.kind), json_escape(&s.visibility), json_escape(&sig)
                 )
             }).collect();
 
@@ -2362,19 +2458,24 @@ fn main() -> ExitCode {
             if let Some(es) = decls.first() {
                 let mut visited = HashSet::new();
                 let mut q = VecDeque::new();
-                visited.insert((es.file.clone(), es.name.clone()));
-                q.push_back((es.name.clone(), es.file.clone(), 0usize));
-                while let Some((cur_sym, cur_file, depth)) = q.pop_front() {
-                    if depth >= max_depth { continue; }
-                    for cs in call_sites.iter().filter(|c| c.caller_name == cur_sym && c.file == cur_file) {
-                        let bound_imp = import_bindings.iter().find(|ib| ib.file == cur_file && !ib.is_namespace && ib.local_name == cs.callee_name);
-                        let cur_lang = file_langs.get(&cur_file).copied().unwrap_or("typescript");
+                visited.insert(es.symbol_id.as_str());
+                q.push_back((*es, 0usize));
+                while let Some((caller, depth)) = q.pop_front() {
+                    let cur_file = &caller.file;
+                    let caller_sites = call_sites.iter().filter(|c| c.caller_declaration_id == caller.symbol_id);
+                    if depth >= max_depth {
+                        depth_limited |= caller_sites.count() > 0;
+                        continue;
+                    }
+                    for cs in caller_sites {
+                        let bound_imp = import_bindings.iter().find(|ib| ib.file == *cur_file && !ib.is_namespace && ib.local_name == cs.callee_name);
+                        let cur_lang = file_langs.get(cur_file).copied().unwrap_or("typescript");
                         let fn_decls: Vec<&SymbolRec> = symbols.iter().filter(|s| s.kind == "function" || s.kind == "method").collect();
                         let (target, imp_match, alias_match, ambig) = if let Some(ib) = bound_imp {
-                            let t = resolve_export_target(&repo_real, &cur_file, cur_lang, ib, &reexports, &fn_decls);
+                            let t = resolve_export_target(&repo_real, cur_file, cur_lang, ib, &reexports, &fn_decls);
                             (t, t.is_some(), ib.local_name != ib.imported_name, t.is_none())
                         } else {
-                            let same_f: Vec<&SymbolRec> = symbols.iter().filter(|s| s.file == cur_file && s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
+                            let same_f: Vec<&SymbolRec> = symbols.iter().filter(|s| s.file == *cur_file && s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
                             if same_f.len() == 1 {
                                 (Some(same_f[0]), false, false, false)
                             } else if same_f.is_empty() {
@@ -2384,7 +2485,7 @@ fn main() -> ExitCode {
                                 (None, false, false, true)
                             }
                         };
-                        let same_file = target.map_or(false, |t| t.file == cur_file);
+                        let same_file = target.map_or(false, |t| t.file == *cur_file);
                         let target_pub = target.map_or(true, |t| t.visibility != "private");
                         let cands = encode_edge_relation_candidates(
                             true, same_file, imp_match, alias_match, false, target_pub,
@@ -2410,12 +2511,13 @@ fn main() -> ExitCode {
                         let cf_j = target.map(|t| json_escape(&t.file)).unwrap_or_else(|| "null".to_string());
                         let rname = target.map(|t| t.name.as_str()).unwrap_or(&cs.callee_name);
                         callee_json.push(format!(
-                            "{{\"caller\":{},\"callerFile\":{},\"callee\":{},\"calleeFile\":{cf_j},\"line\":{},\"depth\":{},\"judgment\":{},\"score\":{score}}}",
-                            json_escape(&cur_sym), json_escape(&cur_file), json_escape(rname), cs.line, depth + 1, json_escape(j_label)
+                            "{{\"caller\":{},\"callerFile\":{},\"callerDeclarationId\":{},\"callee\":{},\"calleeFile\":{cf_j},\"callSiteRef\":{},\"line\":{},\"col\":{},\"depth\":{},\"judgment\":{},\"score\":{score}}}",
+                            json_escape(&caller.name), json_escape(cur_file), json_escape(&caller.symbol_id), json_escape(rname),
+                            json_escape(&cs.call_site_ref), cs.line, cs.col, depth + 1, json_escape(j_label)
                         ));
                         if let Some(t) = target {
-                            if visited.insert((t.file.clone(), t.name.clone())) {
-                                q.push_back((t.name.clone(), t.file.clone(), depth + 1));
+                            if visited.insert(t.symbol_id.as_str()) {
+                                q.push_back((t, depth + 1));
                             }
                         }
                     }
@@ -2428,16 +2530,22 @@ fn main() -> ExitCode {
             ));
         }
 
-        let status = if !any_found { "not_found" } else if any_unknown { "bounded_unknown" } else { "achieved" };
+        let status = if read_failed || depth_limited || any_unknown { "bounded_unknown" } else if !any_found { "not_found" } else { "achieved" };
         let dur = now_ms().saturating_sub(started);
         let file_count = parsed_files.len();
-        let facts = format!("{{\"status\":{},\"fileCount\":{},\"results\":[{}]}}", json_escape(status), file_count, results_json.join(","));
+        let scope_json = scopes.iter().map(|s| json_escape(s)).collect::<Vec<_>>().join(",");
+        let deferred_json = files_past_depth.iter().map(|file| json_escape(file)).collect::<Vec<_>>().join(",");
+        let trace = format!(
+            "{{\"backend\":\"token_scan\",\"relationAuthority\":\"model_candidate\",\"scopes\":[{scope_json}],\"maxDepth\":{max_depth},\"depthLimited\":{depth_limited},\"filesPastDepth\":[{deferred_json}],\"reads\":[{}]}}",
+            read_trace.join(",")
+        );
+        let facts = format!("{{\"status\":{},\"fileCount\":{},\"results\":[{}],\"trace\":{trace}}}", json_escape(status), file_count, results_json.join(","));
         let log_info = if no_log || scored_cands.is_empty() { None } else {
             write_scored_log_bundle(&log_dir, &run_id, "query", "multi", &repo_str, &argv, &facts, &facts, &scored_cands, debug, dur)
         };
         let replay_str = log_info.as_ref().map(|(d, _)| json_escape(d)).unwrap_or_else(|| "null".to_string());
         println!(
-            "{{\"schema\":\"nnanything.nn-code.query.v1\",\"runId\":{},\"status\":{},\"fileCount\":{},\"results\":[{}],\"replayLogDir\":{},\"durationMs\":{dur}}}",
+            "{{\"schema\":\"nnanything.nn-code.query.v1\",\"runId\":{},\"status\":{},\"fileCount\":{},\"results\":[{}],\"trace\":{trace},\"replayLogDir\":{},\"durationMs\":{dur}}}",
             json_escape(&run_id), json_escape(status), file_count, results_json.join(","), replay_str
         );
         return ExitCode::from(0);
@@ -2490,24 +2598,24 @@ fn main() -> ExitCode {
         let status = if let Some(es) = entry {
             let mut visited = HashSet::new();
             let mut q = VecDeque::new();
-            visited.insert((es.file.clone(), es.name.clone()));
+            visited.insert(es.symbol_id.as_str());
             nodes.push((es.name.clone(), es.file.clone(), 0usize));
-            q.push_back((es.name.clone(), es.file.clone(), 0usize));
-            while let Some((cur_sym, cur_file, depth)) = q.pop_front() {
+            q.push_back((es, 0usize));
+            while let Some((caller, depth)) = q.pop_front() {
+                let cur_file = &caller.file;
+                let caller_sites = call_sites.iter().filter(|c| c.caller_declaration_id == caller.symbol_id);
                 if depth >= max_depth {
-                    if call_sites.iter().any(|c| c.caller_name == cur_sym && c.file == cur_file) {
-                        truncated = true;
-                    }
+                    truncated |= caller_sites.count() > 0;
                     continue;
                 }
-                for cs in call_sites.iter().filter(|c| c.caller_name == cur_sym && c.file == cur_file) {
-                    let bound_imp = import_bindings.iter().find(|ib| ib.file == cur_file && !ib.is_namespace && ib.local_name == cs.callee_name);
+                for cs in caller_sites {
+                    let bound_imp = import_bindings.iter().find(|ib| ib.file == *cur_file && !ib.is_namespace && ib.local_name == cs.callee_name);
                     let fn_decls: Vec<&SymbolRec> = symbols.iter().filter(|s| s.kind == "function" || s.kind == "method").collect();
                     let (target, imp_match, alias_match, ambig) = if let Some(ib) = bound_imp {
-                        let t = resolve_export_target(&repo_real, &cur_file, lang, ib, &reexports, &fn_decls);
+                        let t = resolve_export_target(&repo_real, cur_file, lang, ib, &reexports, &fn_decls);
                         (t, t.is_some(), ib.local_name != ib.imported_name, t.is_none())
                     } else {
-                        let same_file: Vec<&SymbolRec> = symbols.iter().filter(|s| s.file == cur_file && s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
+                        let same_file: Vec<&SymbolRec> = symbols.iter().filter(|s| s.file == *cur_file && s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
                         if same_file.len() == 1 {
                             (Some(same_file[0]), false, false, false)
                         } else if same_file.is_empty() {
@@ -2517,7 +2625,7 @@ fn main() -> ExitCode {
                             (None, false, false, true)
                         }
                     };
-                    let same_file = target.map_or(false, |t| t.file == cur_file);
+                    let same_file = target.map_or(false, |t| t.file == *cur_file);
                     let target_pub = target.map_or(true, |t| t.visibility != "private");
                     let edge_cands = encode_edge_relation_candidates(
                         true, same_file, imp_match, alias_match, false, target_pub,
@@ -2533,11 +2641,11 @@ fn main() -> ExitCode {
                     let j_label = if judge == "c:judge:true" { "known" } else { "unknown" };
                     let callee_file = target.map(|t| t.file.clone());
                     let resolved_name = target.map(|t| t.name.clone()).unwrap_or_else(|| cs.callee_name.clone());
-                    edges.push((cur_sym.clone(), cur_file.clone(), resolved_name, callee_file.clone(), cs.line, depth + 1, j_label));
+                    edges.push((caller, cs, resolved_name, callee_file, depth + 1, j_label));
                     if let Some(t) = target {
-                        if visited.insert((t.file.clone(), t.name.clone())) {
+                        if visited.insert(t.symbol_id.as_str()) {
                             nodes.push((t.name.clone(), t.file.clone(), depth + 1));
-                            q.push_back((t.name.clone(), t.file.clone(), depth + 1));
+                            q.push_back((t, depth + 1));
                         }
                     }
                 }
@@ -2548,16 +2656,17 @@ fn main() -> ExitCode {
             "rejected"
         };
         let has_direct = !edges.is_empty();
-        let has_indirect = edges.iter().any(|(_, _, _, _, _, d, _)| *d > 1);
+        let has_indirect = edges.iter().any(|(_, _, _, _, d, _)| *d > 1);
         let cands = encode_calls_candidates(has_direct, has_indirect, truncated || max_depth == 0, has_unresolved || status == "rejected", edges.len());
         let m_name = model_name.unwrap_or_else(|| "cli-calls".to_string());
         let dec = score_candidates(models_dir.as_deref(), model_server.as_deref(), &m_name, &cands);
         let dur = now_ms().saturating_sub(started);
 
-        let edges_json: Vec<String> = edges.iter().map(|(cr, cf, ce, cef, ln, d, jl)| {
-            format!("{{\"caller\":{},\"callerFile\":{},\"callee\":{},\"calleeFile\":{},\"line\":{ln},\"depth\":{d},\"judgment\":{}}}",
-                json_escape(cr), json_escape(cf), json_escape(ce),
-                cef.as_ref().map(|s| json_escape(s)).unwrap_or_else(|| "null".to_string()),
+        let edges_json: Vec<String> = edges.iter().map(|(caller, call, callee, callee_file, d, jl)| {
+            format!("{{\"caller\":{},\"callerFile\":{},\"callerDeclarationId\":{},\"callee\":{},\"calleeFile\":{},\"callSiteRef\":{},\"line\":{},\"col\":{},\"depth\":{d},\"judgment\":{}}}",
+                json_escape(&caller.name), json_escape(&caller.file), json_escape(&caller.symbol_id), json_escape(callee),
+                callee_file.as_ref().map(|s| json_escape(s)).unwrap_or_else(|| "null".to_string()),
+                json_escape(&call.call_site_ref), call.line, call.col,
                 json_escape(jl))
         }).collect();
         let facts = format!("{{\"status\":{},\"language\":{},\"entrySymbol\":{},\"edgeCount\":{},\"edges\":[{}]}}",

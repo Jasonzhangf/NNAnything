@@ -1,0 +1,544 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { repoRelative } from "../../dist/adapters/cli/source-path.js";
+
+const WORD_OPTIONS = new Set([
+  "--repo", "--language", "--scope", "--symbol", "--file", "--entry-symbol", "--entry-file",
+  "--max-depth", "--anchor-file", "--anchor-symbol", "--anchor-lexical-path", "--anchor-line",
+  "--anchor-column", "--direction", "--tsconfig", "--rules", "--pattern", "--glob", "--limit",
+  "--tool", "--result-mode", "--log-dir", "--model", "--model-server", "--models-dir",
+]);
+const SWITCH_OPTIONS = new Set([
+  "--compact", "--no-model", "--no-log", "--no-debug", "--full", "--staged",
+  "--fixed-strings", "--regex", "--ignore-case", "--case-sensitive", "--hidden", "--no-ignore",
+]);
+const omittedDirectories = new Set([".git", "node_modules", "dist", "target"]);
+const invalidEncoding = new TextDecoder("utf-8", { fatal: true });
+
+class RequestError extends Error {
+  constructor(reasonCode, message) {
+    super(message);
+    this.reasonCode = reasonCode;
+  }
+}
+
+function argumentsOf(argv) {
+  const result = new Map();
+  for (let i = 0; i < argv.length; i += 1) {
+    const flag = argv[i];
+    if (SWITCH_OPTIONS.has(flag)) {
+      result.set(flag, [true]);
+      continue;
+    }
+    if (!WORD_OPTIONS.has(flag) || i + 1 === argv.length) throw new Error(`invalid argument ${flag}`);
+    const value = argv[++i];
+    const values = result.get(flag) ?? [];
+    values.push(value);
+    result.set(flag, values);
+  }
+  return {
+    has: flag => result.has(flag),
+    one: flag => result.get(flag)?.at(-1),
+    many: flag => result.get(flag) ?? [],
+  };
+}
+
+function setOf(list) {
+  return [...new Set(list.flatMap(item => item.split(",")).filter(Boolean))];
+}
+
+function checkedNumber(value, fallback, maximum = Number.MAX_SAFE_INTEGER) {
+  if (value === undefined) return fallback;
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > maximum) throw new Error(`invalid numeric bound ${value}`);
+  return Number(value);
+}
+
+function repoPath(root, entry) {
+  const abspath = resolve(root, entry);
+  if (repoRelative(root, abspath) === null) throw new Error(`path outside repository ${entry}`);
+  return abspath;
+}
+
+function readWorktree(file) {
+  try {
+    return invalidEncoding.decode(readFileSync(file));
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+    if (error instanceof TypeError || error.code === "EACCES" || error.code === "EPERM") return undefined;
+    throw error;
+  }
+}
+
+function worktreeView(root) {
+  const texts = new Map();
+  function contained(path) {
+    if (!existsSync(path)) return false;
+    return repoRelative(root, realpathSync(path)) !== null;
+  }
+  return {
+    fileExists: file => contained(file) && lstatSync(file).isFile(),
+    readFile(file) {
+      if (!texts.has(file)) texts.set(file, contained(file) ? readWorktree(file) : undefined);
+      return texts.get(file);
+    },
+    directoryExists: dir => contained(dir) && lstatSync(dir).isDirectory(),
+    getDirectories: dir => contained(dir)
+      ? readdirSync(dir, { withFileTypes: true }).filter(child => child.isDirectory()).map(child => child.name) : [],
+    realpath: file => contained(file) ? realpathSync(file) : file,
+  };
+}
+
+function discover(root, scopes, language, tsjsFilePattern) {
+  const files = new Set();
+  const issues = [];
+  const visited = new Set();
+  function walk(file) {
+    if (visited.has(file)) return;
+    visited.add(file);
+    const rel = repoRelative(root, file);
+    try {
+      const info = lstatSync(file);
+      if (info.isSymbolicLink()) return;
+      if (info.isDirectory()) {
+        for (const child of readdirSync(file).sort()) {
+          if (!omittedDirectories.has(child)) walk(resolve(file, child));
+        }
+      } else if (info.isFile() && tsjsFilePattern.test(file)) {
+        const js = /\.[cm]?jsx?$/i.test(file);
+        if ((language === "typescript" && !js) || (language === "javascript" && js) || language === "tsjs") files.add(rel);
+      }
+    } catch (error) {
+      issues.push({ file: rel, outcome: "failed", diagnostics: [String(error.code ?? error.message)] });
+    }
+  }
+  for (const scope of scopes) walk(repoPath(root, scope));
+  return { files: [...files].sort(), issues };
+}
+
+function emit(report, exit) {
+  process.stdout.write(JSON.stringify(report) + "\n");
+  return exit;
+}
+
+function runProcess(command, argv, cwd, input) {
+  const proc = spawnSync(command, argv, { cwd, input, maxBuffer: 64 * 1024 * 1024 });
+  if (proc.error) throw proc.error;
+  if (proc.status === null) throw new Error(`${command} stopped by ${proc.signal}`);
+  return proc;
+}
+
+function textSearch(root, scopes, args) {
+  if (!args.has("--pattern")) throw new Error("--pattern is required");
+  const tool = args.one("--tool") ?? "rg";
+  if (tool !== "rg") throw new Error("text search supports --tool rg");
+  const flags = ["--no-config", "--json", "--color", "never"];
+  if (args.has("--fixed-strings") && args.has("--regex")) throw new Error("choose one pattern syntax");
+  if (args.has("--ignore-case") && args.has("--case-sensitive")) throw new Error("choose one case mode");
+  for (const flag of ["--fixed-strings", "--ignore-case", "--case-sensitive", "--hidden", "--no-ignore"]) {
+    if (args.has(flag)) flags.push(flag);
+  }
+  for (const glob of args.many("--glob")) flags.push("--glob", glob);
+  for (const pattern of args.many("--pattern")) flags.push("-e", pattern);
+  const limit = checkedNumber(args.one("--limit"), 0);
+  if (limit > 0) flags.push("--max-count", String(limit));
+  flags.push("--", ...scopes.map(scope => repoPath(root, scope)));
+  const result = runProcess("rg", flags, root);
+  const matches = [];
+  const reads = [];
+  let summary = null;
+  let binaryPaths = 0;
+  for (const line of result.stdout.toString("utf8").split("\n").filter(Boolean)) {
+    const event = JSON.parse(line);
+    if (event.type === "summary") summary = event.data.stats;
+    if (event.type === "begin") {
+      if (event.data.path.text === undefined) binaryPaths += 1;
+      else reads.push(repoRelative(root, event.data.path.text));
+    }
+    if (event.type !== "match" || event.data.path.text === undefined) continue;
+    const row = event.data;
+    matches.push({
+      file: repoRelative(root, row.path.text), line: row.line_number,
+      text: row.lines.text ?? null, bytes: row.lines.bytes ?? null,
+      submatches: row.submatches.map(sub => ({ fromByte: sub.start, toByte: sub.end, text: sub.match.text ?? null })),
+    });
+  }
+  const failed = result.status > 1 || binaryPaths > 0;
+  const status = failed ? "incomplete" : matches.length ? "matches" : "not_found";
+  return {
+    matches, status, exit: failed ? 2 : result.status,
+    trace: { backend: "rg", scopes, filesWithMatchEvents: reads, summary, limitPerFile: limit || null,
+      error: result.stderr.toString("utf8").trim() || null, nonUtf8Paths: binaryPaths },
+  };
+}
+
+function edgesFrom(index, rows, depth) {
+  const pending = rows.map(row => ({ declaration: row.declaration, depth: 0, path: [] }));
+  const visited = new Set(pending.map(row => row.declaration.symbolId));
+  const edges = [];
+  let depthLimited = false;
+  for (let cursor = 0; cursor < pending.length; cursor += 1) {
+    const source = pending[cursor];
+    const next = index.calls.get(source.declaration.symbolId) ?? [];
+    if (source.depth >= depth) {
+      depthLimited ||= next.length > 0;
+      continue;
+    }
+    for (const edge of next) {
+      const path = [...source.path, edge.callSiteRef];
+      edges.push({ ...edge, path, depth: source.depth + 1 });
+      const target = edge.evidence.target;
+      if (target !== null && !visited.has(target.symbolId)) {
+        visited.add(target.symbolId);
+        pending.push({ declaration: target, depth: source.depth + 1, path });
+      }
+    }
+  }
+  return { edges, depthLimited };
+}
+
+async function analyzeFlow(root, files, view, args, compiler, existingIndex) {
+  const [{ readCliValueFlowGoal }, { analyzeValueFlow }] = await Promise.all([
+    import("../../dist/adapters/cli/value-flow-contract.js"),
+    import("../../dist/filters/cli-value-flow-policy.js"),
+  ]);
+  const anchorFile = args.one("--anchor-file") ?? args.one("--file");
+  const anchorSymbol = args.one("--anchor-symbol") ?? args.one("--symbol");
+  const maxDepth = checkedNumber(args.one("--max-depth"), 3, 3);
+  const goal = readCliValueFlowGoal({
+    kind: "cli.programming.value_flow", anchorFile, anchorSymbol,
+    direction: args.one("--direction") ?? "origin", maxDepth,
+    scopePaths: setOf(args.many("--scope")).length ? setOf(args.many("--scope")) : ["."],
+    resultMode: args.one("--result-mode") ?? "all", satisfactionThreshold: 1,
+    ...(args.has("--anchor-lexical-path") ? { anchorLexicalPath: args.one("--anchor-lexical-path") } : {}),
+    ...(args.has("--anchor-line") ? { anchorLine: checkedNumber(args.one("--anchor-line")) } : {}),
+    ...(args.has("--anchor-column") ? { anchorColumn: checkedNumber(args.one("--anchor-column")) } : {}),
+  });
+  const tsconfig = args.has("--tsconfig") ? repoPath(root, args.one("--tsconfig")) : undefined;
+  const index = existingIndex ?? compiler.indexTsJsCode({ root, files, view, tsconfig });
+  const failedReads = new Map(index.trace.reads.filter(read => read.outcome === "failed").map(read => [read.file, read.diagnostics]));
+  const dynamicScopes = new Set(index.trace.dynamicScopes.map(site => site.file));
+  const capturedWrites = new Set(index.trace.capturedWrites.map(site => site.file));
+  const targetByCall = new Map(index.callTargets.map(({ source, target }) => [
+    source.file + ":" + source.line + ":" + source.col, target,
+  ]));
+  const invocations = new Map();
+  for (const [site, target] of targetByCall) {
+    const observed = invocations.get(target.symbolId) ?? [];
+    observed.push(site);
+    invocations.set(target.symbolId, observed);
+  }
+  const corpus = [];
+  const reads = [];
+  for (const file of files) {
+    const text = view.readFile(repoPath(root, file));
+    const diagnostics = failedReads.get(file) ?? (text === undefined ? ["SOURCE_UNREADABLE"] : []);
+    const deferred = [
+      ...(dynamicScopes.has(file) ? ["DYNAMIC_LEXICAL_SCOPE"] : []),
+      ...(capturedWrites.has(file) ? ["CAPTURED_BINDING_WRITE_UNPROVEN"] : []),
+    ];
+    const outcome = diagnostics.length ? "failed" : deferred.length ? "deferred" : "read";
+    reads.push({ file, outcome, ...(outcome === "read" ? {} : { diagnostics: [...diagnostics, ...deferred] }) });
+    if (text !== undefined && outcome === "read") corpus.push({ relPath: file, sourceText: text });
+  }
+  const result = analyzeValueFlow({
+    goal, corpus, knownFiles: files,
+    resolveCallTarget(file, span) {
+      const target = targetByCall.get(file + ":" + span.startLine + ":" + span.startColumn);
+      return target === undefined || invocations.get(target.symbolId).length !== 1
+        ? null : { file: target.file, offset: target.offset };
+    },
+  });
+  const incomplete = failedReads.size > 0 || index.trace.deferredProjectFiles.length > 0
+    || reads.some(row => row.outcome !== "read");
+  return { ...result, ...(incomplete ? { status: "unknown", resolution: "incomplete_read" } : {}),
+    trace: { backend: "typescript_value_flow", reads, bindingReads: index.trace.reads,
+      deferredProjectFiles: index.trace.deferredProjectFiles,
+      capturedWrites: index.trace.capturedWrites,
+      multipleInvocations: [...invocations].filter(([, sites]) => sites.length > 1).map(([symbolId, sites]) => ({ symbolId, sites })),
+      scopes: goal.scopePaths, maxDepth: goal.maxDepth } };
+}
+
+function referencesFor(index, declarations) {
+  const exits = new Map();
+  for (const row of declarations) {
+    for (const hit of index.references.get(row.referenceKey) ?? []) exits.set(hit.file + ":" + hit.offset, hit);
+  }
+  return [...exits.values()];
+}
+
+async function typedQuery(root, scopes, args, sub, compiler) {
+  const raw = args.one("--language") ?? "tsjs";
+  const language = ({ ts: "typescript", js: "javascript" })[raw] ?? raw;
+  if (!["javascript", "typescript", "tsjs"].includes(language)) throw new Error(`unsupported language ${raw}`);
+  const { files, issues } = discover(root, scopes, language, compiler.tsjsFilePattern);
+  const view = worktreeView(root);
+  if (sub === "value-flow") {
+    const flow = await analyzeFlow(root, files, view, args, compiler);
+    if (issues.length) {
+      return emit({ ...flow, status: "unknown", resolution: "incomplete_read",
+        trace: { ...flow.trace, reads: [...flow.trace.reads, ...issues] } }, 2);
+    }
+    return emit(flow, flow.status === "achieved" ? 0 : flow.status === "unknown" ? 2 : 1);
+  }
+
+  const tsconfig = args.has("--tsconfig") ? repoPath(root, args.one("--tsconfig")) : undefined;
+  const index = compiler.indexTsJsCode({ root, files, view, tsconfig });
+  const moduleGaps = index.dependencies.filter(edge => edge.resolution === "unresolved" || edge.resolution === "dynamic");
+  const trace = { ...index.trace, scopes, reads: [...index.trace.reads, ...issues], moduleGaps, modelRole: "not_used_for_confirmation" };
+  const failed = trace.reads.some(receipt => receipt.outcome === "failed") || moduleGaps.length > 0
+    || trace.dynamicScopes.length > 0 || trace.deferredProjectFiles.length > 0;
+  let rows = index.declarations;
+  const requestedFile = args.one(sub === "calls" || sub === "call-depth" ? "--entry-file" : "--file");
+  const file = requestedFile === undefined ? null : repoRelative(root, repoPath(root, requestedFile));
+  if (file !== null) rows = rows.filter(row => row.declaration.file === file);
+  const aliases = index.aliases.filter(alias => file === null || alias.source.file === file);
+  const declarationsById = new Map(index.declarations.map(row => [row.declaration.symbolId, row]));
+  const aliasTarget = alias => declarationsById.get(alias.target.symbolId);
+  const aliasReceipt = ({ name, source, target, aliasPath }) => ({ name, source, target, aliasPath });
+  function named(name) {
+    const selected = new Map(rows.filter(row => row.declaration.name === name).map(row => [row.declaration.symbolId, row]));
+    for (const alias of aliases) {
+      const target = alias.name === name ? aliasTarget(alias) : undefined;
+      if (target !== undefined) selected.set(target.declaration.symbolId, target);
+    }
+    return [...selected.values()];
+  }
+
+  if (sub === "symbols") {
+    const names = setOf(args.many("--symbol"));
+    const limit = checkedNumber(args.one("--limit"), names.length ? 0 : 100);
+    const selected = rows.filter(row => names.length === 0 || names.includes(row.declaration.name));
+    const shown = limit ? selected.slice(0, limit) : selected;
+    return emit({
+      schema: "nnanything.nn-code.result.v1", status: failed ? "bounded_unknown" : "ok", language,
+      symbolCount: selected.length, returnedSymbolCount: shown.length, truncatedByLimit: shown.length !== selected.length,
+      symbols: shown.map(row => row.declaration), importCount: index.dependencies.length,
+      ...(args.has("--full") ? { imports: index.dependencies,
+        aliases: aliases.filter(alias => names.length === 0 || names.includes(alias.name)).map(aliasReceipt) } : {}), trace,
+    }, 0);
+  }
+
+  const isCalls = sub === "calls" || sub === "call-depth";
+  const depth = checkedNumber(args.one("--max-depth"), isCalls ? 1 : 4);
+  if (isCalls) {
+    const symbol = args.one("--entry-symbol");
+    if (symbol === undefined) throw new RequestError("MISSING_REQUIRED_ARGS", "--entry-symbol is required");
+    const targets = named(symbol);
+    if (targets.length !== 1) return emit({
+      schema: "nnanything.nn-code.calls.v1",
+      status: failed || targets.length > 1 ? "bounded_unknown" : "not_found",
+      reasonCode: targets.length > 1 ? "AMBIGUOUS_DECLARATION" : failed ? "INCOMPLETE_READ" : null,
+      declarations: targets.map(row => row.declaration), edges: [], trace,
+    }, 0);
+    const paths = edgesFrom(index, targets, depth);
+    return emit({
+      schema: "nnanything.nn-code.calls.v1", language, entrySymbol: symbol, maxDepth: depth,
+      status: failed || paths.depthLimited || paths.edges.some(edge => edge.judgment === "unknown") ? "bounded_unknown" : "achieved",
+      edges: paths.edges, edgeCount: paths.edges.length, truncated: paths.depthLimited, trace,
+    }, 0);
+  }
+
+  const text = args.has("--pattern") ? textSearch(root, scopes, args) : null;
+  const requested = setOf(args.many("--symbol"));
+  if (!requested.length && text === null) throw new Error("--symbol or --pattern is required");
+  const spans = new Map();
+  for (const hit of text?.matches ?? []) {
+    if (hit.text === null) continue;
+    const key = hit.file + ":" + hit.line;
+    const line = Buffer.from(hit.text);
+    const row = spans.get(key) ?? [];
+    for (const match of hit.submatches) {
+      row.push({
+        start: line.subarray(0, match.fromByte).toString("utf8").length + 1,
+        end: line.subarray(0, match.toByte).toString("utf8").length + 1,
+      });
+    }
+    spans.set(key, row);
+  }
+  const overlaps = site => (spans.get(site.file + ":" + site.line) ?? [])
+    .some(span => span.start < site.endCol && span.end > site.col);
+  const selections = text === null ? [] : rows.filter(row =>
+    overlaps(row.declaration) || (index.references.get(row.referenceKey) ?? []).some(overlaps));
+  for (const alias of aliases) {
+    if (!overlaps(alias.source)) continue;
+    const target = aliasTarget(alias);
+    if (target !== undefined && !selections.includes(target)) selections.push(target);
+  }
+  const names = [...new Set([...requested, ...selections.map(row => row.declaration.name)])];
+  let incomplete = failed || text?.status === "incomplete";
+  const results = names.map(name => {
+    const matching = requested.includes(name) ? named(name)
+      : selections.filter(row => row.declaration.name === name);
+    const refs = referencesFor(index, matching);
+    const paths = edgesFrom(index, matching, depth);
+    incomplete ||= paths.depthLimited || paths.edges.some(edge => edge.judgment === "unknown");
+    return {
+      symbol: name, declarations: matching.map(row => row.declaration), references: refs, callees: paths.edges,
+      aliases: aliases.filter(alias => alias.name === name).map(aliasReceipt),
+      depthLimited: paths.depthLimited,
+      valueFlow: {
+        origins: refs.filter(ref => ref.role === "write" || ref.role === "read_write"),
+        sinks: refs.filter(ref => ref.role !== "write"),
+      },
+    };
+  });
+  const flow = args.has("--anchor-symbol") ? await analyzeFlow(root, files, view, args, compiler, index) : null;
+  return emit({
+    schema: "nnanything.nn-code.query.v1",
+    status: incomplete || (flow !== null && flow.status !== "achieved") ? "bounded_unknown"
+      : results.some(row => row.declarations.length) ? "achieved" : "not_found",
+    results, fileCount: trace.reads.length, matches: text?.matches ?? [], ...(flow === null ? {} : { flow }),
+    trace: { ...trace, maxDepth: depth, ...(text === null ? {} : { text: text.trace }) },
+  }, 0);
+}
+
+function git(root, argv, input) {
+  const result = runProcess("git", argv, root, input);
+  if (result.status !== 0) throw new Error(result.stderr.toString("utf8").trim() || `git ${argv[0]} failed`);
+  return result.stdout;
+}
+
+function gitView(root, rows, stage, tsjsFilePattern) {
+  const blobs = new Map();
+  const directories = new Map();
+  const gaps = [];
+  for (const row of invalidEncoding.decode(rows).split("\0").filter(Boolean)) {
+    const tab = row.indexOf("\t");
+    const columns = row.slice(0, tab).split(" ");
+    if (stage && columns[2] !== "0") throw new Error("unmerged Git index");
+    const relativePath = row.slice(tab + 1);
+    if (!/^100(?:644|755)$/.test(columns[0])) {
+      if (columns[0] === "160000" || tsjsFilePattern.test(relativePath)) {
+        gaps.push({ file: relativePath, outcome: "failed", diagnostics: ["GIT_ENTRY_NOT_REGULAR_SOURCE"] });
+      }
+      continue;
+    }
+    const name = repoPath(root, relativePath);
+    blobs.set(name, stage ? columns[1] : columns[2]);
+    let previous = name;
+    for (let dir = dirname(name); repoRelative(root, dir) !== null; dir = dirname(dir)) {
+      if (!directories.has(dir)) directories.set(dir, new Set());
+      if (previous !== name) directories.get(dir).add(relative(dir, previous));
+      if (dir === root) break;
+      previous = dir;
+    }
+  }
+  const texts = new Map();
+  return {
+    gaps, blobs,
+    tracked: [...blobs.keys()].map(file => repoRelative(root, file)).filter(file => tsjsFilePattern.test(file)).sort(),
+    fileExists: file => blobs.has(file),
+    readFile(file) {
+      const identity = blobs.get(file);
+      if (identity === undefined) return undefined;
+      if (!texts.has(identity)) {
+        const bytes = git(root, ["cat-file", "blob", identity]);
+        try {
+          texts.set(identity, invalidEncoding.decode(bytes));
+        } catch {
+          texts.set(identity, undefined);
+        }
+      }
+      return texts.get(identity);
+    },
+    directoryExists: dir => directories.has(dir),
+    getDirectories: dir => [...(directories.get(dir) ?? [])],
+    realpath: file => file,
+  };
+}
+
+function rulesOf(text) {
+  if (text === undefined) throw new Error("rules file is missing from the audited Git version");
+  const rules = JSON.parse(text);
+  if (!Array.isArray(rules.forbid) || !rules.forbid.length) throw new Error("rules.forbid must be a nonempty array");
+  const ids = new Set();
+  for (const rule of rules.forbid) {
+    if (typeof rule?.id !== "string" || !rule.id || ids.has(rule.id)
+      || ![rule.from, rule.to].every(prefix => typeof prefix === "string"
+        && prefix.endsWith("/") && !isAbsolute(prefix) && !prefix.split("/").some(segment => segment === ".." || segment === "."))) {
+      throw new Error("each rule requires a unique id and repository-relative from/to directory prefixes");
+    }
+    ids.add(rule.id);
+  }
+  if (rules.external !== undefined && (!Array.isArray(rules.external) || rules.external.some(item => typeof item !== "string"))) {
+    throw new Error("rules.external must contain exact external specifiers");
+  }
+  return rules;
+}
+
+function edgeKey(edge) {
+  return JSON.stringify([edge.file, edge.kind, edge.specifier, edge.expression, edge.target, edge.resolution]);
+}
+
+function audit(root, args, compiler) {
+  if (!args.has("--staged") || !args.has("--rules")) throw new Error("audit requires --staged and --rules");
+  const gitRoot = invalidEncoding.decode(git(root, ["rev-parse", "--show-toplevel"])).trim();
+  if (realpathSync(gitRoot) !== root) throw new Error("--repo must point to the Git root");
+  const head = runProcess("git", ["rev-parse", "--verify", "-q", "HEAD^{tree}"], root);
+  if (head.status !== 0 && head.status !== 1) throw new Error("cannot resolve baseline HEAD");
+  const before = gitView(root, head.status === 0 ? git(root, ["ls-tree", "-r", "-z", "HEAD"]) : Buffer.alloc(0), false, compiler.tsjsFilePattern);
+  const after = gitView(root, git(root, ["ls-files", "--stage", "-z"]), true, compiler.tsjsFilePattern);
+  const rulePath = repoPath(root, args.one("--rules"));
+  const policyView = before.fileExists(rulePath) ? before : after;
+  const rules = rulesOf(policyView.readFile(rulePath));
+  const external = new Set(rules.external ?? []);
+  const inScope = file => rules.forbid.some(rule => file.startsWith(rule.from));
+  const gapInScope = gap => inScope(gap.file + "/") || rules.forbid.some(rule => rule.from.startsWith(gap.file + "/"));
+  const tsconfig = args.has("--tsconfig") ? repoPath(root, args.one("--tsconfig")) : undefined;
+  const baseline = compiler.tsjsDependencies(root, before.tracked.filter(inScope), before, { external, tsconfig });
+  const staged = compiler.tsjsDependencies(root, after.tracked.filter(inScope), after, { external, tsconfig });
+  const beforeReads = [...baseline.reads, ...before.gaps.filter(gapInScope)];
+  const stagedReads = [...staged.reads, ...after.gaps.filter(gapInScope)];
+  const existing = new Map();
+  for (const edge of baseline.edges) {
+    const key = edgeKey(edge);
+    existing.set(key, (existing.get(key) ?? 0) + 1);
+  }
+  const added = staged.edges.filter(edge => {
+    const key = edgeKey(edge);
+    const count = existing.get(key) ?? 0;
+    if (count === 0) return true;
+    existing.set(key, count - 1);
+    return false;
+  });
+  const violations = added.flatMap(edge => rules.forbid
+    .filter(rule => edge.file.startsWith(rule.from) && edge.target?.startsWith(rule.to))
+    .map(rule => ({ rule: rule.id, edge })));
+  const indexChanged = before.blobs.size !== after.blobs.size
+    || [...after.blobs].some(([file, oid]) => before.blobs.get(file) !== oid);
+  const unresolved = [
+    ...added.filter(edge => edge.resolution === "unresolved" || (!indexChanged && edge.resolution === "dynamic")),
+    ...(indexChanged ? staged.edges.filter(edge => edge.resolution === "dynamic") : []),
+  ];
+  const failed = [...beforeReads, ...stagedReads].some(read => read.outcome === "failed");
+  const status = violations.length ? "violations" : failed || unresolved.length ? "incomplete" : "passed";
+  return emit({ schema: "nnanything.nn-code.dependency-audit.v1", status, added, unresolved, violations,
+    trace: { backend: "typescript_compiler", baseline: "HEAD", post: "git_index", rulesSource: policyView === before ? "HEAD" : "git_index",
+      beforeReads, stagedReads },
+  }, status === "passed" ? 0 : status === "violations" ? 1 : 2);
+}
+
+const sub = process.argv[2];
+const trace = { command: sub, scopes: [], backend: sub === "search" ? "rg" : "typescript_compiler", stoppedAt: "arguments" };
+try {
+  const args = argumentsOf(process.argv.slice(3));
+  const requested = setOf(args.many("--scope"));
+  const scopes = requested.length ? requested : ["."];
+  trace.scopes = scopes;
+  trace.stoppedAt = "repository";
+  const root = realpathSync(args.one("--repo") ?? process.cwd());
+  if (sub === "search") {
+    trace.stoppedAt = "search";
+    const report = textSearch(root, scopes, args);
+    process.exitCode = emit({ schema: "nnanything.nn-code.text-search.v1", ...report }, report.exit);
+  } else {
+    trace.stoppedAt = "backend_load";
+    const compiler = await import("../../dist/adapters/cli/tsjs-code-index.js");
+    trace.stoppedAt = "analysis";
+    process.exitCode = sub === "audit" ? audit(root, args, compiler) : await typedQuery(root, scopes, args, sub, compiler);
+  }
+} catch (error) {
+  const reasonCode = error instanceof RequestError ? error.reasonCode : "ANALYSIS_FAILED";
+  process.exitCode = emit({ status: "rejected", reasonCode, message: String(error?.message ?? error), trace }, error instanceof RequestError ? 4 : 2);
+}

@@ -2435,6 +2435,7 @@ function deriveEpisodeFromRealFacts(
   readonly followUpFailure: MultiStepBindingVerification | null;
 } {
   const observedBindings: BindingEdge[] = [];
+  const moduleReads = observations.filter(observation => observation.kind === "module");
   let followUpFailure: MultiStepBindingVerification | null = null;
   for (const edge of nextEpisode.observedBindings ?? []) {
     if (verification !== null && edge.edgeRef === verification.edgeRef) {
@@ -2447,18 +2448,18 @@ function deriveEpisodeFromRealFacts(
       bindingIdentity.sourceModuleRef,
     ].filter((moduleRef): moduleRef is string => moduleRef !== null);
     const everyRequiredModuleObserved = requiredModuleRefs.every(moduleRef =>
-      observations.some(observation =>
+      moduleReads.some(observation =>
         observation.moduleRefs.some(observationRef =>
           sameModulePath(observationRef, moduleRef))));
     if (!everyRequiredModuleObserved) {
       observedBindings.push(edge);
       continue;
     }
-    const readObservation = observations.find(observation =>
+    const readObservation = moduleReads.find(observation =>
       bindingIdentity.sourceModuleRef !== null
       && observation.moduleRefs.some(observationRef =>
         sameModulePath(observationRef, bindingIdentity.sourceModuleRef)))
-      ?? observations.at(-1);
+      ?? moduleReads.at(-1);
     if (readObservation === undefined) {
       observedBindings.push(edge);
       continue;
@@ -2577,6 +2578,7 @@ interface MultiStepPreviousExecution {
 
 interface MultiStepReadObservation {
   readonly stepId: string;
+  readonly kind: "module" | "computed_call_site";
   readonly moduleRef: string | null;
   readonly moduleRefs: readonly string[];
   readonly facts: readonly string[];
@@ -7292,6 +7294,9 @@ export async function runTsJsUnifiedMultiStepDecision(
         ]);
         readObservation = {
           stepId,
+          // The call-site producer covers its selected expression. Its read
+          // receipt does not establish a module-wide set of binding facts.
+          kind: computedObserve ? "computed_call_site" : "module",
           moduleRef: readInput.moduleRef,
           moduleRefs: executionModuleRefs,
           facts: execution.observedFacts,

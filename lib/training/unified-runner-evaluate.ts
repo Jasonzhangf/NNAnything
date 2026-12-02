@@ -226,7 +226,7 @@ export interface UnifiedEvaluateReport {
   readonly sampleDetails: readonly UnifiedEvaluateSampleDetail[];
   readonly executionEntries: readonly UnifiedEvaluateExecutionEntry[];
   readonly overall: RelationOracleReport["overall"];
-  readonly unknownRecall: number;
+  readonly unknownRecall: number | null;
   readonly validUnknown: RelationOracleReport["validUnknown"];
   readonly violations: readonly string[];
   readonly unassessed: readonly string[];
@@ -791,7 +791,13 @@ function studentRunOfMultiStep(
         code: "EXECUTION_RECEIPT_MISSING",
         message: `sample ${sampleId} produced no terminal judge step`,
         affectedStepId: undefined,
-        detail: { stepIds: result.steps.map(step => step.stepId) },
+        detail: {
+          stepIds: result.steps.map(step => step.stepId),
+          queryCompletion: run.queryCompletion,
+          positiveRootGaps: run.positiveRootGaps,
+          completionEvidenceRefs: run.completionEvidenceRefs,
+          ...recursiveGoalFailureDetail(result),
+        },
       },
     };
   }
@@ -924,7 +930,7 @@ function formatMarkdown(report: UnifiedEvaluateReport): string {
     `- Student Predictions: \`${report.studentPrediction.total}\``,
     `- Per-Step: \`${report.perStepEvaluation.correct}/${report.perStepEvaluation.unknown}/${report.perStepEvaluation.incorrect}\``,
     `- Root: \`${report.rootEvaluation.evaluated}/${report.rootEvaluation.satisfied}/${report.rootEvaluation.unsatisfied}/${report.rootEvaluation.unknown}\``,
-    `- Unknown Recall: \`${report.unknownRecall.toFixed(4)}\``,
+    `- Unknown Recall: \`${report.unknownRecall?.toFixed(4) ?? "n/a"}\``,
     `- Valid Unknown: \`correct=${report.validUnknown.correct}, missed=${report.validUnknown.missed}, wrong=${report.validUnknown.wrongTrueOrFalse}, final=${report.validUnknown.finalUnknown}\``,
     `- Overall: \`${report.overall}\``,
     `- Violations: \`${report.violations.length}\``,
@@ -1068,7 +1074,7 @@ async function runUnifiedEvaluation(
       sampleDetails,
       executionEntries: input.executionEntries ?? [],
       overall: oracle.overall,
-      unknownRecall: oracle.unknownRecall,
+      unknownRecall: oracle.gold.unknown > 0 ? oracle.unknownRecall : null,
       validUnknown: oracle.validUnknown,
       violations: oracle.violations,
       unassessed: oracle.perStepEvaluation.entries.filter(entry => entry.outcome === "unknown").map(entry => `${entry.sampleId}:${entry.stepId}`),

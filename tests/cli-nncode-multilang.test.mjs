@@ -465,7 +465,7 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     // 8. Single-shot multi-lang nn-code query with in-loop code-r-binding.nnbin judgment
     const { stdout: qStdout } = await execFileAsync(
       rustBin,
-      ["query", "--repo", repo, "--scope", "src", "--symbol", "createStepper,plan_step", "--max-depth", "2", "--compact"],
+      ["query", "--candidate-view", "--repo", repo, "--scope", "src", "--symbol", "createStepper,plan_step", "--max-depth", "2", "--compact"],
       { env: binEnv },
     );
     const qOut = JSON.parse(qStdout.trim());
@@ -473,11 +473,12 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     assert.equal(qOut.status, "achieved");
     assert.equal(qOut.results.length, 2);
     assert.ok(qOut.results[0].declarations.length >= 1);
-    assert.ok(qOut.results[0].references.some((r) => r.judgment === "known"));
+    assert.equal(qOut.trace.relationAuthority, "model_candidate");
+    assert.ok(qOut.results[1].declarations.some((decl) => decl.file === "src/lib.rs"));
 
     const { stdout: qNoModelStdout } = await execFileAsync(
       rustBin,
-      ["query", "--repo", repo, "--scope", "src", "--symbol", "createStepper", "--no-model", "--compact"],
+      ["query", "--candidate-view", "--repo", repo, "--scope", "src", "--symbol", "createStepper", "--no-model", "--compact"],
       { env: binEnv },
     );
     const qNoModelOut = JSON.parse(qNoModelStdout.trim());
@@ -514,7 +515,8 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     const advRefs = advQ.results[0].references;
     assert.ok(advRefs.some((r) => r.file === "src/adv_entry.ts" && r.line === 6 && r.judgment === "known"));
     assert.ok(advRefs.some((r) => r.file === "src/adv_entry.ts" && r.line === 7 && r.judgment === "known"));
-    assert.ok(!advRefs.some((r) => r.file === "src/adv_unrelated.ts"));
+    const exportedId = advQ.results[0].declarations.find(decl => decl.file === "src/adv_target.ts").symbolId;
+    assert.ok(!advRefs.some((ref) => ref.file === "src/adv_unrelated.ts" && ref.evidence.target.symbolId === exportedId));
 
     const { stdout: hopQStdout } = await execFileAsync(
       rustBin,
@@ -552,7 +554,8 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
       { env: binEnv },
     );
     const pQ = JSON.parse(pQStdout.trim());
-    assert.equal(pQ.results[0].references.length, 0);
+    const functionId = pQ.results[0].declarations.find(decl => decl.kind === "function").symbolId;
+    assert.ok(pQ.results[0].references.every(ref => ref.evidence.target.symbolId !== functionId));
 
     await writeFile(
       join(repo, "src/if_rx.ts"),
@@ -571,7 +574,7 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     await writeFile(join(repo, "src/rmod/mod.rs"), "pub fn rmod_fn(v: i32) -> i32 { v + 1 }\n");
     const { stdout: rHopStdout } = await execFileAsync(
       rustBin,
-      ["query", "--repo", repo, "--scope", "src/rmain.rs", "--symbol", "rmod_fn", "--max-depth", "2", "--compact"],
+      ["query", "--language", "rust", "--repo", repo, "--scope", "src/rmain.rs", "--symbol", "rmod_fn", "--max-depth", "2", "--compact"],
       { env: binEnv },
     );
     const rHopOut = JSON.parse(rHopStdout.trim());
@@ -613,7 +616,12 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     assert.ok(defOut.results[0].references.some((r) => r.file === "src/def_use.ts" && r.role === "call" && r.judgment === "known"));
 
     // Verify 0 null modelScores in query replay candidates.jsonl
-    const qCandsRaw = await readFile(join(defOut.replayLogDir, "candidates.jsonl"), "utf8");
+    const { stdout: scoredDefStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--candidate-view", "--repo", repo, "--scope", "src", "--symbol", "parseDef", "--compact"],
+      { env: binEnv },
+    );
+    const qCandsRaw = await readFile(join(JSON.parse(scoredDefStdout).replayLogDir, "candidates.jsonl"), "utf8");
     const qCandRows = qCandsRaw.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
     assert.ok(qCandRows.length > 0 && qCandRows.every((c) => typeof c.modelScore === "number"));
 

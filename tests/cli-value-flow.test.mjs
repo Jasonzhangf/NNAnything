@@ -752,7 +752,7 @@ test("any retained unresolved site forces unknown while confirmed local edges re
   const source = `export function f(a: any) {
   const x = a;
   let unrelated = 0;
-  unrelated += 1;
+  const ignored = unrelated += 1;
   const out = x;
   return out;
 }

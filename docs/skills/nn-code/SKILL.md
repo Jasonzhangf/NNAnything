@@ -1,20 +1,31 @@
 ---
 name: nn-code
-description: 使用全局安装的纯 Rust nn-code CLI（原生 .nnbin 推理 / 可选共享 nn-infer 服务，零 JS/TS 运行时依赖）进行多语言（Rust、TS/JS、Python、C++、Kotlin、Java、Swift）批量只读符号表、调用深度、值流与搜索策略查询，并自动在 ~/.nn-node 记录完整复盘日志与 64 维再训练样本。
+description: 使用 nn-code 执行文本搜索、TS/JS 源码绑定和有证据的只读追踪、Git 暂存区依赖方向检查，以及其他语言的候选查询。
 ---
 
 # nn-code CLI 使用指南
 
-`nn-code` 是多语言只读符号表、调用图、值流与搜索策略 CLI（100% 纯 Rust 原生二进制 `dist/bin/nn-code`，内置 `NNBIN001` `.nnbin` 推理，并可选连接共享 `nn-infer --http` 服务）。默认开启 debug 模式，stdout 默认返回精简批量摘要（目录扫描默认上限 100 条），完整 `facts.json` 与 `candidates.jsonl` 自动落盘至 `~/.nn-node`。
+`nn-code` 通过原生二进制 `dist/bin/nn-code` 启动。`query`、`calls` 和 `value-flow` 默认走 TS/JS。可用 `--language ts`、`js` 或 `tsjs` 指定范围。TS/JS 使用 Node.js 和项目锁定的 TypeScript 编译器。文本搜索使用 `rg`，Git 暂存区检查使用 `git` 和同一 TypeScript 模块依赖解析。旧多语言候选的诊断入口是 `--candidate-view`，保留 `NNBIN001` 推理和独立 replay 日志。
 
 ## 支持语言与子命令
 
 ### 子命令
-- `nn-code query`: 单次多语言复合定位（一次返回声明、跨文件引用/别名追踪、前向调用链与值读写变化，并由 `code-r-binding` 在环裁决 `known`/`unknown`）
+- `nn-code query`：一次返回声明、跨文件引用、别名路径、静态调用及读写位置。TS/JS 的 `known` 来自编译器证据。可从字面量或正则命中开始，并使用明确的值锚点追加值流。
 - `nn-code symbols`: 多语言符号表与导入关系查询（模型 `tsjs-symbols`）
 - `nn-code calls` / `nn-code call-depth`: 调用深度 / 被调图查询（模型 `cli-calls`）
 - `nn-code value-flow`: 精确词边界与读写角色值流追踪（模型 `cli-value-flow`）
-- `nn-code search`: 原生搜索与 Shell 原语策略选择（模型 `cli-raw`）
+- `nn-code search --pattern`：执行实际文本搜索，返回匹配和搜索回执。退出码 0 表示命中，1 表示无命中，2 表示失败或覆盖不足。
+- `nn-code audit --staged --rules <path>`：比较 HEAD 和 index 的 TS/JS 模块依赖。退出码 0 表示通过，1 表示有新增违规，2 表示无法完成审计。
+
+```bash
+nn-code query --repo . --language tsjs --scope lib --pattern 'runRecursiveGoal' --fixed-strings --max-depth 2
+nn-code value-flow --repo . --language js --anchor-file src/entry.js --anchor-symbol result --direction origin
+nn-code audit --repo . --staged --rules docs/dependency-rules.json
+```
+
+`query` 的深度限制作用于调用边。`trace` 记录编译器读取的文件，以及跨项目配置时暂未解析的文件。值流的 `--max-depth` 作用于传播路径，接受 0 到 3。静态调用只确认有唯一可验证声明的目标。动态分派、重赋值、无法绑定的调用以及无法验证的控制流保留未决原因。请求在启动或分析阶段失败时，回执保留停止阶段。
+
+审计规则 JSON 的 `forbid` 为 `[{"id":"core-to-app","from":"lib/core/","to":"application/"}]` 形状。上述规则仅为例子。可选 `external` 数组列项目已批准的精确外部说明符。已有仓库采用 HEAD 中的规则，首次提交可用暂存的规则。审计使用两个 Git 版本中的配置和源码，工作区未暂存修改不参与。有暂存变更且受规则约束的源码含目标未决的动态加载时，审计会保留该缺口。可在仓库既有 pre-commit 中调用此命令并传递退出状态。
 
 ### `symbols` 支持语言
 
@@ -24,9 +35,9 @@ description: 使用全局安装的纯 Rust nn-code CLI（原生 .nnbin 推理 / 
 - TypeScript / JavaScript: `typescript`, `ts`, `javascript`, `js`
 - JVM / Swift: `kotlin` (`kt`), `java`, `swift`
 
-## 常用命令（默认自动加载内置模型目录进行 `nn-infer --http` 打分）
+## 旧候选诊断命令
 
-无需额外传参，`nn-code` 默认自动加载 `training/weights/nn-code-models`（如需关闭模型打分可传 `--no-model`；高频调用也可先启动共享 `nn-infer --http 127.0.0.1:8787` 后传 `--model-server http://127.0.0.1:8787`）。
+候选诊断自动加载 `training/weights/nn-code-models`。可传 `--no-model` 关闭评分，也可通过 `--model-server` 选择共享推理服务。TS/JS 确认结果不读取候选评分。
 
 ```bash
 # 1. 查询指定目录下的符号表（默认自动调用 tsjs-symbols 打分并写入 ~/.nn-node）

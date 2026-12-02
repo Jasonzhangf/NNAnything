@@ -66,7 +66,7 @@ test("trained cli/A, tsjs/R, calls/R, and value-flow/R models train from committ
     for (const [lang, scope] of [["python", "src/sample.py"], ["ts", "src/sample.ts"]]) {
       const { stdout } = await execFileAsync(
         rustBin,
-        ["symbols", "--repo", repo, "--language", lang, "--scope", scope, "--models-dir", modelsDir, "--model", "tsjs-symbols", "--compact"],
+        ["symbols", "--candidate-view", "--repo", repo, "--language", lang, "--scope", scope, "--models-dir", modelsDir, "--model", "tsjs-symbols", "--compact"],
         { env, maxBuffer: 10 * 1024 * 1024 },
       );
       const parsed = JSON.parse(stdout.trim());
@@ -94,7 +94,7 @@ test("trained cli/A, tsjs/R, calls/R, and value-flow/R models train from committ
     // 3. calls (cli-calls.nnbin)
     const { stdout: callsOutRaw } = await execFileAsync(
       rustBin,
-      ["calls", "--repo", repo, "--entry-file", "src/sample.ts", "--entry-symbol", "greet", "--max-depth", "1", "--scope", "src", "--models-dir", modelsDir, "--model", "cli-calls"],
+      ["calls", "--candidate-view", "--repo", repo, "--entry-file", "src/sample.ts", "--entry-symbol", "greet", "--max-depth", "1", "--scope", "src", "--models-dir", modelsDir, "--model", "cli-calls"],
       { env, maxBuffer: 10 * 1024 * 1024 },
     );
     const callsOut = JSON.parse(callsOutRaw.trim());
@@ -104,7 +104,7 @@ test("trained cli/A, tsjs/R, calls/R, and value-flow/R models train from committ
     // 4. value-flow (cli-value-flow.nnbin)
     const { stdout: vfOutRaw } = await execFileAsync(
       rustBin,
-      ["value-flow", "--repo", repo, "--anchor-file", "src/sample.ts", "--anchor-symbol", "y", "--anchor-lexical-path", "greet", "--scope", "src", "--direction", "origin", "--models-dir", modelsDir, "--model", "cli-value-flow"],
+      ["value-flow", "--candidate-view", "--repo", repo, "--anchor-file", "src/sample.ts", "--anchor-symbol", "y", "--anchor-lexical-path", "greet", "--scope", "src", "--direction", "origin", "--models-dir", modelsDir, "--model", "cli-value-flow"],
       { env, maxBuffer: 10 * 1024 * 1024 },
     );
     const vfOut = JSON.parse(vfOutRaw.trim());

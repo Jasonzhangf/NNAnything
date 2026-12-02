@@ -112,6 +112,11 @@ export type ValueFlowAnalysisInput = Readonly<{
   // analyzer can only resolve imports against the already-read corpus.
   knownFiles?: readonly string[];
   budgetExhausted?: boolean;
+  // Public TS/JS analysis passes a compiler-proven declaration for the precise
+  // call site. A null result leaves that call open for value-flow purposes.
+  resolveCallTarget?: (
+    file: string, call: DeclSpan,
+  ) => Readonly<{ file: string; offset: number }> | null;
   // Per-file pure-value header indexes built once when `read_source_file`
   // writes the source into the request WorkingSet. When absent the analyzer
   // builds them itself (direct API/tests); `indexParseCount` then reflects
@@ -848,7 +853,7 @@ type Analyzer = {
   unresolved: Map<string, ValueFlowUnresolvedSite>;
   calls: CallRecord[];
   scopeReturns: Map<string, string[]>;
-  scopeParams: Map<string, string[]>;
+  scopeParams: Map<string, (string | null)[]>;
   functionNames: Map<string, string[]>;
   scopeExported: Map<string, boolean>;
   scopeBodySpans: Map<string, { startLine: number; endLine: number }>;
@@ -1354,6 +1359,70 @@ function bodyStatements(body: ts.Node): readonly ts.Statement[] {
   return Object.freeze([]);
 }
 
+function literalBoolean(expression: ts.Expression | undefined): boolean | undefined {
+  if (expression === undefined) return undefined;
+  const kind = unwrapExpression(expression).kind;
+  if (kind === ts.SyntaxKind.TrueKeyword) return true;
+  if (kind === ts.SyntaxKind.FalseKeyword) return false;
+  return undefined;
+}
+
+function shortCircuit(operator: ts.SyntaxKind, left: ts.Expression): "left" | "right" | "unproven" | undefined {
+  const truth = literalBoolean(left);
+  if (operator === ts.SyntaxKind.AmpersandAmpersandToken || operator === ts.SyntaxKind.BarBarToken) {
+    if (truth === undefined) return "unproven";
+    return truth === (operator === ts.SyntaxKind.BarBarToken) ? "left" : "right";
+  }
+  if (operator === ts.SyntaxKind.QuestionQuestionToken) {
+    if (unwrapExpression(left).kind === ts.SyntaxKind.NullKeyword) return "right";
+    return truth === undefined ? "unproven" : "left";
+  }
+  return undefined;
+}
+
+function loopConditionEffect(node: ts.Node): ts.Node | undefined {
+  if (ts.isFunctionLike(node)) return undefined;
+  if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node)
+    || ts.isDeleteExpression(node) || ts.isAwaitExpression(node) || ts.isYieldExpression(node)
+    || ts.isPostfixUnaryExpression(node)
+    || ts.isPrefixUnaryExpression(node) && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
+    || ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) return node;
+  return ts.forEachChild(node, loopConditionEffect);
+}
+
+function unsupportedValueFlow(body: ts.Node): { node: ts.Node; reason: string } | undefined {
+  const final = bodyStatements(body).at(-1);
+  return ts.forEachChild(body, function visit(node): { node: ts.Node; reason: string } | undefined {
+    if (ts.isFunctionLike(node)) return undefined;
+    if (ts.isThrowStatement(node) || ts.isBreakStatement(node) || ts.isContinueStatement(node)
+      || ts.isReturnStatement(node) && node !== final) return { node, reason: "ABRUPT_CONTROL_FLOW_UNPROVEN" };
+    if (ts.isCatchClause(node) || ts.isSwitchStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)
+      || ts.isDoStatement(node) && literalBoolean(node.expression) !== false
+      || ts.isWhileStatement(node) && literalBoolean(node.expression) === true
+      || ts.isForStatement(node) && (node.condition === undefined || literalBoolean(node.condition) === true)) {
+      return { node, reason: "CONTROL_FLOW_UNPROVEN" };
+    }
+    const loopCondition = ts.isForStatement(node) ? node.condition
+      : ts.isWhileStatement(node) || ts.isDoStatement(node) ? node.expression : undefined;
+    if (loopCondition !== undefined) {
+      const effect = loopConditionEffect(loopCondition);
+      if (effect !== undefined) return { node: effect, reason: "LOOP_CONDITION_EFFECT_UNPROVEN" };
+    }
+    if (ts.isBinaryExpression(node) && (shortCircuit(node.operatorToken.kind, node.left) === "unproven"
+      || node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken
+      || node.operatorToken.kind === ts.SyntaxKind.BarBarEqualsToken
+      || node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken)) {
+      return { node, reason: "SHORT_CIRCUIT_UNPROVEN" };
+    }
+    if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
+      && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
+      return { node, reason: "PROPERTY_VALUE_UNPROVEN" };
+    }
+    return ts.forEachChild(node, visit);
+  });
+}
+
 function collectScopeDeclarations(scope: ScopeInfo): Map<string, string> {
   const declarations = new Map<string, string>();
   function visit(node: ts.Node): void {
@@ -1364,7 +1433,10 @@ function collectScopeDeclarations(scope: ScopeInfo): Map<string, string> {
       || ts.isMethodDeclaration(node)
       || ts.isClassDeclaration(node)
     ) return;
-    if (ts.isVariableDeclaration(node)) {
+    if (ts.isVariableDeclaration(node)
+      && (!ts.isVariableDeclarationList(node.parent)
+        || !(node.parent.flags & ts.NodeFlags.BlockScoped)
+        || ts.isVariableStatement(node.parent.parent) && node.parent.parent.parent === scope.body)) {
       bindingLeaves(node.name, identifier => {
         const declSpan = spanOf(scope.file.sourceFile, identifier);
         declarations.set(identifier.text, declIdFor(scope.file.relPath, scope.chain, identifier.text, declSpan));
@@ -1376,6 +1448,26 @@ function collectScopeDeclarations(scope: ScopeInfo): Map<string, string> {
     for (const statement of scope.body.statements) visit(statement);
   } else visit(scope.body);
   return declarations;
+}
+
+function addBlockBindings(
+  ctx: EvalContext,
+  statements: readonly ts.Statement[],
+  loopDeclarations?: ts.VariableDeclarationList,
+): EvalContext {
+  const symbols = new Map(ctx.symbols);
+  const lists = statements.flatMap(statement => ts.isVariableStatement(statement) ? [statement.declarationList] : []);
+  if (loopDeclarations !== undefined) lists.push(loopDeclarations);
+  for (const list of lists) {
+    if (!(list.flags & ts.NodeFlags.BlockScoped)) continue;
+    for (const declaration of list.declarations) {
+      bindingLeaves(declaration.name, identifier => {
+        const span = spanOf(ctx.file.sourceFile, identifier);
+        symbols.set(identifier.text, declIdFor(ctx.file.relPath, ctx.chain, identifier.text, span));
+      });
+    }
+  }
+  return { ...ctx, symbols };
 }
 
 function resolveModuleSpecifier(
@@ -1508,6 +1600,7 @@ export class ValueFlowAnalyzer {
       kind: ValueFlowUnknownKind,
       reasonCode: string,
     ) => string,
+    private readonly resolveCallTarget?: ValueFlowAnalysisInput["resolveCallTarget"],
   ) {
     this.searchPaths = Object.freeze([...new Set(searchCandidates)]);
     for (const file of corpus) {
@@ -1814,7 +1907,7 @@ export class ValueFlowAnalyzer {
       });
       const resultReached = sites.some(site => site.siteId === call.callResultSiteId);
       if (!argReached && !resultReached) continue;
-      const targets = this.resolveCalleeKeys(call.fromFile, call.calleeName);
+      const targets = this.resolveCalleeKeys(call.fromFile, call.calleeName, call.span);
       for (const target of targets) addKeys(target, `${target.split("::").slice(0, 1).join("::")}::`);
     }
     // E4: for `origin` queries, pull in the target function's callers and the
@@ -1911,7 +2004,16 @@ export class ValueFlowAnalyzer {
     return Object.freeze(added);
   }
 
-  private resolveCalleeKeys(fromFile: string, name: string): readonly string[] {
+  private resolveCalleeKeys(fromFile: string, name: string, span: DeclSpan): readonly string[] {
+    if (this.resolveCallTarget !== undefined) {
+      const proof = this.resolveCallTarget(fromFile, span);
+      if (proof === null) return [];
+      const enclosing = (this.headerByPath.get(proof.file)?.scopes ?? [])
+        .filter(site => site.chain.length > 0 && site.nodeStart <= proof.offset && proof.offset < site.nodeEnd)
+        .sort((left, right) => (left.nodeEnd - left.nodeStart) - (right.nodeEnd - right.nodeStart));
+      const target = enclosing[0];
+      return target === undefined ? [] : [target.key];
+    }
     const explicit = [...this.headerByKey.values()]
       .filter(header => header.relPath === fromFile && header.chain[header.chain.length - 1] === name);
     if (explicit.length > 0) return Object.freeze(explicit.map(header => header.key));
@@ -2088,6 +2190,7 @@ export class ValueFlowAnalyzer {
           siteSpan: anchorNotFoundSpan,
         }];
       }
+      unresolved.push(...this.a.unresolved.values());
       const next = this.nextImportCandidates(new Set([...this.readFileOrder]));
       const diagnostics = this.snapshotDiagnostics(0);
       this.clearAnalysisState();
@@ -2307,6 +2410,12 @@ export class ValueFlowAnalyzer {
   }
 
   private analyzeScope(scope: ScopeInfo): void {
+    const unsupported = this.resolveCallTarget === undefined ? undefined : unsupportedValueFlow(scope.body);
+    if (unsupported !== undefined) {
+      this.addUnresolved("unresolved_missing_or_ambiguous_target", unsupported.reason,
+        spanOf(scope.file.sourceFile, unsupported.node), scope.file.relPath);
+      return;
+    }
     const symbols = new Map<string, string>();
     const importSiteByDecl = new Map<string, string>();
     const global = this.globalSymbols.get(scope.file.relPath);
@@ -2336,7 +2445,7 @@ export class ValueFlowAnalyzer {
     for (const [name, decl] of localDeclarations) symbols.set(name, decl);
 
     let rd: ReachingDefs = new Map();
-    const paramSites: string[] = [];
+    const paramSites: (string | null)[] = scope.params.map(() => null);
     const ctx: EvalContext = {
       file: scope.file,
       chain: scope.chain,
@@ -2349,7 +2458,7 @@ export class ValueFlowAnalyzer {
     // distinguish read callers from open-world unread files without guessing.
     this.a.scopeBodySpans.set(scope.key, scope.bodySpan);
     this.a.scopeExported.set(scope.key, scope.exported);
-    for (const param of scope.params) {
+    for (const [position, param] of scope.params.entries()) {
       const identifier = ts.isIdentifier(param.name) ? param.name : null;
       if (identifier === null) continue;
       const declSpan = spanOf(scope.file.sourceFile, param);
@@ -2361,7 +2470,7 @@ export class ValueFlowAnalyzer {
         siteId, declId, filePath: scope.file.relPath, symbolName: identifier.text, chain: scope.chain,
         pointRole: "def_param", declSpan, pointSpan,
       });
-      paramSites.push(siteId);
+      paramSites[position] = siteId;
       this.strongAssign(rd, declId, siteId, []);
       // A parameter default (`io: FileReadIo = defaultIo`) is the parameter's
       // own initialization when no caller supplies an argument. Record it as a
@@ -2424,7 +2533,7 @@ export class ValueFlowAnalyzer {
       for (const declaration of statement.declarationList.declarations) current = this.interpretVariableDeclaration(declaration, current, ctx);
       return current;
     }
-    if (ts.isExpressionStatement(statement)) return this.evalExpression(statement.expression, rd, ctx).rd;
+    if (ts.isExpressionStatement(statement)) return this.interpretDiscardedExpression(statement.expression, rd, ctx);
     if (ts.isReturnStatement(statement)) {
       if (statement.expression === undefined) return rd;
       const result = this.evalExpression(statement.expression, rd, ctx);
@@ -2443,6 +2552,10 @@ export class ValueFlowAnalyzer {
     }
     if (ts.isIfStatement(statement)) {
       const conditionRd = this.evalExpression(statement.expression, rd, ctx).rd;
+      const truth = literalBoolean(statement.expression);
+      if (truth === true) return this.interpretStatement(statement.thenStatement, conditionRd, ctx);
+      if (truth === false) return statement.elseStatement === undefined ? conditionRd
+        : this.interpretStatement(statement.elseStatement, conditionRd, ctx);
       const trueFact = makeFact(this.a.pool, ctx.file.relPath, ctx.file.sourceFile, "if_true", statement.expression);
       const falseFact = makeFact(this.a.pool, ctx.file.relPath, ctx.file.sourceFile, "if_false", statement.expression);
       const trueFactId = this.a.pool.factId(ctx.file.relPath, trueFact);
@@ -2481,39 +2594,92 @@ export class ValueFlowAnalyzer {
     if (ts.isForOfStatement(statement) || ts.isForInStatement(statement)) {
       const iterRd = this.evalExpression(statement.expression, rd, ctx).rd;
       let bodyIn = iterRd;
+      const iterationCtx = ts.isVariableDeclarationList(statement.initializer)
+        ? addBlockBindings(ctx, [], statement.initializer)
+        : ctx;
       if (ts.isVariableDeclarationList(statement.initializer)) {
         bodyIn = statement.initializer.declarations.reduce(
-          (current, declaration) => this.interpretVariableDeclaration(declaration, current, ctx),
+          (current, declaration) => this.interpretVariableDeclaration(declaration, current, iterationCtx),
           iterRd,
         );
       }
       const loopFact = makeFact(this.a.pool, ctx.file.relPath, ctx.file.sourceFile, "loop_body", statement.expression);
       const loopFactId = this.a.pool.factId(ctx.file.relPath, loopFact);
-      const loopCtx: EvalContext = { ...ctx, activeBranch: canonicalizeChain([...ctx.activeBranch, loopFact]), inLoop: true };
+      const loopCtx: EvalContext = { ...iterationCtx, activeBranch: canonicalizeChain([...ctx.activeBranch, loopFact]), inLoop: true };
       return this.interpretStatement(statement.statement, rdApplyBranch(this.a.pool, bodyIn, loopFactId), loopCtx);
     }
-    if (ts.isBlock(statement)) return this.interpretStatements(statement.statements, rd, ctx);
+    if (ts.isBlock(statement)) {
+      return this.interpretStatements(statement.statements, rd, addBlockBindings(ctx, statement.statements));
+    }
     if (ts.isSwitchStatement(statement)) {
       let current = this.evalExpression(statement.expression, rd, ctx).rd;
+      const scope = addBlockBindings(ctx, statement.caseBlock.clauses.flatMap(clause => [...clause.statements]));
       for (const clause of statement.caseBlock.clauses) {
         const fact = ts.isCaseClause(clause)
           ? makeFact(this.a.pool, ctx.file.relPath, ctx.file.sourceFile, "switch_case", clause)
           : makeFact(this.a.pool, ctx.file.relPath, ctx.file.sourceFile, "switch_default", clause);
-        const clauseCtx: EvalContext = { ...ctx, activeBranch: canonicalizeChain([...ctx.activeBranch, fact]) };
+        const clauseCtx: EvalContext = { ...scope, activeBranch: canonicalizeChain([...ctx.activeBranch, fact]) };
         current = this.interpretStatements(clause.statements, rdApplyBranch(this.a.pool, current, this.a.pool.factId(ctx.file.relPath, fact)), clauseCtx);
       }
       return current;
     }
     if (ts.isTryStatement(statement)) {
-      let current = this.interpretStatements(statement.tryBlock.statements, rd, ctx);
-      if (statement.catchClause !== undefined) current = this.interpretStatements(statement.catchClause.block.statements, current, ctx);
-      if (statement.finallyBlock !== undefined) current = this.interpretStatements(statement.finallyBlock.statements, current, ctx);
+      const catchInput = statement.catchClause === undefined ? null : rdClone(rd);
+      let current = this.interpretStatement(statement.tryBlock, rd, ctx);
+      if (statement.catchClause !== undefined && catchInput !== null) {
+        const clause = statement.catchClause;
+        rdJoinInto(this.a.pool, catchInput, current);
+        const catchCtx = { ...ctx, symbols: new Map(ctx.symbols) };
+        if (clause.variableDeclaration !== undefined) {
+          bindingLeaves(clause.variableDeclaration.name, identifier => {
+            const span = spanOf(ctx.file.sourceFile, identifier);
+            catchCtx.symbols.set(identifier.text, declIdFor(ctx.file.relPath, ctx.chain, identifier.text, span));
+          });
+        }
+        this.addUnresolved("unresolved_missing_or_ambiguous_target", "EXCEPTION_PATH_UNPROVEN",
+          spanOf(ctx.file.sourceFile, clause), ctx.file.relPath);
+        const handled = this.interpretStatement(clause.block, catchInput, catchCtx);
+        rdJoinInto(this.a.pool, current, handled);
+      }
+      if (statement.finallyBlock !== undefined) current = this.interpretStatement(statement.finallyBlock, current, ctx);
       return current;
     }
     if (ts.isThrowStatement(statement) && statement.expression !== undefined) {
       return this.evalExpression(statement.expression, rd, ctx).rd;
     }
     return rd;
+  }
+
+  private writeLocal(target: ts.Identifier, input: EvalResult, ctx: EvalContext): EvalResult {
+    const pointSpan = spanOf(ctx.file.sourceFile, target);
+    const symbol = target.text;
+    const declId = ctx.symbols.get(symbol) ?? declIdFor(ctx.file.relPath, ctx.chain, symbol, pointSpan);
+    ctx.symbols.set(symbol, declId);
+    const siteId = siteIdFor(ctx.file.relPath, ctx.chain, symbol, "def_assign", pointSpan, pointSpan);
+    addSite(this.a, { siteId, declId, filePath: ctx.file.relPath, symbolName: symbol, chain: ctx.chain, pointRole: "def_assign", declSpan: pointSpan, pointSpan });
+    for (const root of input.roots) addEdge(this.a, root, siteId, "local_assign", null, pointSpan, chainSingle(this.a.pool, ctx.activeBranch), ctx.inLoop);
+    this.strongAssign(input.rd, declId, siteId, ctx.activeBranch);
+    return { roots: Object.freeze([siteId]), rd: input.rd };
+  }
+
+  private interpretDiscardedExpression(expression: ts.Expression, rd: ReachingDefs, ctx: EvalContext): ReachingDefs {
+    const expr = unwrapExpression(expression);
+    if ((ts.isPrefixUnaryExpression(expr) || ts.isPostfixUnaryExpression(expr))
+      && (expr.operator === ts.SyntaxKind.PlusPlusToken || expr.operator === ts.SyntaxKind.MinusMinusToken)
+      && ts.isIdentifier(expr.operand) && ctx.symbols.has(expr.operand.text)) {
+      return this.writeLocal(expr.operand, this.evalExpression(expr.operand, rd, ctx), ctx).rd;
+    }
+    if (ts.isBinaryExpression(expr) && ts.isIdentifier(expr.left) && ctx.symbols.has(expr.left.text)
+      && expr.operatorToken.kind > ts.SyntaxKind.FirstAssignment
+      && expr.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      && expr.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandEqualsToken
+      && expr.operatorToken.kind !== ts.SyntaxKind.BarBarEqualsToken
+      && expr.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionEqualsToken) {
+      const left = this.evalExpression(expr.left, rd, ctx);
+      const right = this.evalExpression(expr.right, left.rd, ctx);
+      return this.writeLocal(expr.left, { roots: [...left.roots, ...right.roots], rd: right.rd }, ctx).rd;
+    }
+    return this.evalExpression(expr, rd, ctx).rd;
   }
 
   private interpretLoop(statement: ts.ForStatement | ts.WhileStatement | ts.DoStatement, rdIn: ReachingDefs, ctx: EvalContext): ReachingDefs {
@@ -2523,6 +2689,7 @@ export class ValueFlowAnalyzer {
     let update: ts.Expression | null = null;
     if (ts.isForStatement(statement)) {
       if (statement.initializer !== undefined) {
+        if (ts.isVariableDeclarationList(statement.initializer)) ctx = addBlockBindings(ctx, [], statement.initializer);
         initRd = ts.isVariableDeclarationList(statement.initializer)
           ? statement.initializer.declarations.reduce((rd, declaration) => this.interpretVariableDeclaration(declaration, rd, ctx), initRd)
           : this.evalExpression(statement.initializer, initRd, ctx).rd;
@@ -2537,6 +2704,10 @@ export class ValueFlowAnalyzer {
       testNode = statement.expression;
       body = statement.statement;
     }
+    const condition = ts.isForStatement(statement) ? statement.condition : statement.expression;
+    if (literalBoolean(condition) === false) {
+      return ts.isDoStatement(statement) ? this.interpretStatement(body, initRd, ctx) : initRd;
+    }
     const loopFact = makeFact(this.a.pool, ctx.file.relPath, ctx.file.sourceFile, "loop_body", testNode);
     const loopFactId = this.a.pool.factId(ctx.file.relPath, loopFact);
     const loopCtx: EvalContext = { ...ctx, activeBranch: canonicalizeChain([...ctx.activeBranch, loopFact]), inLoop: true };
@@ -2550,7 +2721,7 @@ export class ValueFlowAnalyzer {
       let bodyIn = rdApplyBranch(this.a.pool, head, loopFactId);
       if (ts.isDoStatement(statement)) bodyIn = rdApplyBranch(this.a.pool, initRd, loopFactId);
       let bodyOut = this.interpretStatement(body, bodyIn, loopCtx);
-      if (update !== null) bodyOut = this.evalExpression(update, bodyOut, loopCtx).rd;
+      if (update !== null) bodyOut = this.interpretDiscardedExpression(update, bodyOut, loopCtx);
       const next = rdClone(entry);
       rdJoinInto(this.a.pool, next, bodyOut);
       head = next;
@@ -2642,25 +2813,22 @@ export class ValueFlowAnalyzer {
         }
         const right = this.evalExpression(expr.right, rdIn, ctx);
         if (ts.isIdentifier(expr.left) && operator === ts.SyntaxKind.EqualsToken) {
-          const symbol = expr.left.text;
-          const declId = ctx.symbols.get(symbol) ?? declIdFor(ctx.file.relPath, ctx.chain, symbol, spanOf(ctx.file.sourceFile, expr.left));
-          ctx.symbols.set(symbol, declId);
-          const pointSpan = spanOf(ctx.file.sourceFile, expr.left);
-          const siteId = siteIdFor(ctx.file.relPath, ctx.chain, symbol, "def_assign", pointSpan, pointSpan);
-          addSite(this.a, { siteId, declId, filePath: ctx.file.relPath, symbolName: symbol, chain: ctx.chain, pointRole: "def_assign", declSpan: pointSpan, pointSpan });
-          for (const root of right.roots) addEdge(this.a, root, siteId, "local_assign", null, pointSpan, chainSingle(this.a.pool, ctx.activeBranch), ctx.inLoop);
-          this.strongAssign(right.rd, declId, siteId, ctx.activeBranch);
-          return { roots: Object.freeze([siteId]), rd: right.rd };
+          return this.writeLocal(expr.left, right, ctx);
         }
         const left = this.evalExpression(expr.left, right.rd, ctx);
         return { roots: right.roots, rd: left.rd };
       }
       const left = this.evalExpression(expr.left, rdIn, ctx);
+      const shortcut = shortCircuit(operator, expr.left);
+      if (shortcut === "left") return left;
+      if (shortcut === "right") return this.evalExpression(expr.right, left.rd, ctx);
       const right = this.evalExpression(expr.right, left.rd, ctx);
       return { roots: Object.freeze([...left.roots, ...right.roots]), rd: right.rd };
     }
     if (ts.isConditionalExpression(expr)) {
       const condition = this.evalExpression(expr.condition, rdIn, ctx);
+      const truth = literalBoolean(expr.condition);
+      if (truth !== undefined) return this.evalExpression(truth ? expr.whenTrue : expr.whenFalse, condition.rd, ctx);
       const trueFact = makeFact(this.a.pool, ctx.file.relPath, ctx.file.sourceFile, "ternary_true", expr.condition);
       const falseFact = makeFact(this.a.pool, ctx.file.relPath, ctx.file.sourceFile, "ternary_false", expr.condition);
       const trueFactId = this.a.pool.factId(ctx.file.relPath, trueFact);
@@ -2767,19 +2935,23 @@ export class ValueFlowAnalyzer {
     }
     const valueRoots = [...receiverRoots, ...argRoots];
     const calleeName = ts.isIdentifier(callee) ? callee.text : null;
-    if (calleeName === null) {
-      return { roots: Object.freeze(valueRoots.length > 0 ? valueRoots : [this.leaf(expr, ctx)]), rd };
-    }
-    const target = this.resolveCallee(ctx.file.relPath, calleeName);
-    if (target === null) {
+    if (this.resolveCallTarget === undefined && calleeName === null) {
       return { roots: Object.freeze(valueRoots.length > 0 ? valueRoots : [this.leaf(expr, ctx)]), rd };
     }
     const callSpan = spanOf(ctx.file.sourceFile, expr);
+    const target = this.resolveCallee(ctx.file.relPath, calleeName ?? "", callSpan);
+    if (target === null) {
+      if (this.resolveCallTarget !== undefined) {
+        this.addUnresolved("unresolved_missing_or_ambiguous_target", "STATIC_CALLEE_UNPROVEN", callSpan, ctx.file.relPath);
+        return { roots: Object.freeze([this.leaf(expr, ctx)]), rd };
+      }
+      return { roots: Object.freeze(valueRoots.length > 0 ? valueRoots : [this.leaf(expr, ctx)]), rd };
+    }
     const resultSiteId = siteIdFor(ctx.file.relPath, ctx.chain, "call", "call_result", callSpan, callSpan);
     addSite(this.a, { siteId: resultSiteId, declId: null, filePath: ctx.file.relPath, symbolName: "call", chain: ctx.chain, pointRole: "call_result", declSpan: callSpan, pointSpan: callSpan });
     this.a.calls.push({
       fromFile: ctx.file.relPath,
-      calleeName,
+      calleeName: calleeName ?? "",
       callResultSiteId: resultSiteId,
       callArgSiteIds: Object.freeze(argSites),
       callArgAccessPaths: Object.freeze(argAccessPaths),
@@ -2804,7 +2976,7 @@ export class ValueFlowAnalyzer {
     siteSpan: DeclSpan,
     filePath: string | null,
   ): void {
-    const key = `${kind}:${reasonCode}:${spanId(siteSpan)}`;
+    const key = `${filePath ?? ""}:${kind}:${reasonCode}:${spanId(siteSpan)}`;
     if (!this.a.unresolved.has(key)) {
       // Bind occurrence identity once at creation so a later emitAnalysis pass
       // cannot allocate a new sequence number and re-emit the same fact.
@@ -2813,7 +2985,8 @@ export class ValueFlowAnalyzer {
     }
   }
 
-  private resolveCallee(fromFile: string, name: string): string | null {
+  private resolveCallee(fromFile: string, name: string, span: DeclSpan): string | null {
+    if (this.resolveCallTarget !== undefined) return this.resolveCalleeKeys(fromFile, name, span)[0] ?? null;
     const local = (this.a.functionNames.get(fromFile) ?? []).filter(key => key.endsWith(`::${name}`) || key.endsWith(`.${name}`));
     if (local.length === 1) return local[0] ?? null;
     const imports = this.imports.get(fromFile)?.get(name);
@@ -2829,14 +3002,16 @@ export class ValueFlowAnalyzer {
 
   private linkCalls(): void {
     for (const call of this.a.calls) {
-      const target = this.resolveCallee(call.fromFile, call.calleeName);
+      const target = this.resolveCallee(call.fromFile, call.calleeName, call.span);
       if (target === null) continue;
       const params = this.a.scopeParams.get(target) ?? [];
       call.callArgSiteIds.forEach((argSiteId, index) => {
         const paramSite = params[index];
-        if (paramSite !== undefined) {
+        if (paramSite !== undefined && paramSite !== null) {
           const accessPath = call.callArgAccessPaths[index] ?? null;
           addEdge(this.a, argSiteId, paramSite, "arg_to_param", accessPath, call.span, chainSingle(this.a.pool, []), false);
+        } else if (paramSite === null && this.resolveCallTarget !== undefined) {
+          this.addUnresolved("unresolved_missing_or_ambiguous_target", "FORMAL_BINDING_UNPROVEN", call.span, call.fromFile);
         }
       });
       const returns = this.a.scopeReturns.get(target) ?? [];
@@ -3038,6 +3213,7 @@ export function analyzeValueFlow(input: ValueFlowAnalysisInput): ValueFlowAnalys
       input.searchCandidates ?? Object.freeze([]),
       input.fileHeaderByPath ?? null,
       allocateUnlocatedUnknownId,
+      input.resolveCallTarget,
     );
     const result = analyzer.run();
     return input.budgetExhausted === true
