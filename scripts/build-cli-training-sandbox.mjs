@@ -371,56 +371,261 @@ async function buildTsJsCorpusFromSandbox() {
   return { train, dev };
 }
 
-function buildCallsCorpus() {
-  const train = [];
-  const dev = [];
-  const specs = [
-    ["direct", (i) => ({ hasDirectEdge: true, hasIndirectEdge: false, depthTruncated: false, hasUnresolved: false, edgeCount: 1 + (i % 10) }), "c:call:direct"],
-    ["indirect", (i) => ({ hasDirectEdge: i % 2 === 0, hasIndirectEdge: true, depthTruncated: false, hasUnresolved: false, edgeCount: 2 + (i % 9) }), "c:call:indirect"],
-    ["depth_limit", (i) => ({ hasDirectEdge: i % 2 === 0, hasIndirectEdge: false, depthTruncated: true, hasUnresolved: false, edgeCount: i % 10 }), "c:call:depth_limit"],
-    ["unresolved", (i) => ({ hasDirectEdge: false, hasIndirectEdge: false, depthTruncated: false, hasUnresolved: true, edgeCount: i % 3 }), "c:call:unresolved"],
-  ];
-  const encode = (groupRef, obs, expectedRef) => ({
-    groupRef,
-    candidates: CALLS_CANDIDATES.map((candidateRef) => ({
-      candidateRef,
-      input: encodeCallsCandidateVector(obs, candidateRef),
-      optionSemantics: candidateRef,
-      candidateKind: "action",
-    })),
-    allowedCandidateRefs: [expectedRef],
-  });
-  for (const [label, mkObs, expected] of specs) {
-    for (let i = 0; i < 30; i += 1) train.push(encode(`calls-tr-${label}-${i}`, mkObs(i), expected));
-    for (let i = 0; i < 6; i += 1) dev.push(encode(`calls-dv-${label}-${i}`, mkObs(i + 100), expected));
+async function collectTsFiles(rootDir, scopeDirs) {
+  const out = [];
+  const walk = async (dir) => {
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (ent.name === "node_modules" || ent.name === "dist" || ent.name === ".git") continue;
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        await walk(full);
+      } else if (ent.isFile() && /\.(?:ts|tsx|js|jsx|mjs)$/.test(ent.name) && !ent.name.endsWith(".d.ts")) {
+        out.push(full);
+      }
+    }
+  };
+  for (const s of scopeDirs) {
+    const abs = join(rootDir, s);
+    await walk(abs);
   }
-  return { train, dev };
+  return out.sort();
 }
 
-function buildValueFlowCorpus() {
-  const train = [];
-  const dev = [];
-  const specs = [
-    ["origin", (i) => ({ direction: "origin", hasClosureUnknown: false, outOfScope: false, nodeCount: 1 + (i % 10) }), "c:flow:origin"],
-    ["sink", (i) => ({ direction: "sink", hasClosureUnknown: false, outOfScope: false, nodeCount: 1 + (i % 10) }), "c:flow:sink"],
-    ["closure_unknown", (i) => ({ direction: i % 2 === 0 ? "origin" : "sink", hasClosureUnknown: true, outOfScope: false, nodeCount: i % 6 }), "c:flow:closure_unknown"],
-    ["out_of_scope", (i) => ({ direction: i % 2 === 0 ? "origin" : "sink", hasClosureUnknown: false, outOfScope: true, nodeCount: i % 3 }), "c:flow:out_of_scope"],
-  ];
-  const encode = (groupRef, obs, expectedRef) => ({
-    groupRef,
-    candidates: VALUE_FLOW_CANDIDATES.map((candidateRef) => ({
-      candidateRef,
-      input: encodeValueFlowCandidateVector(obs, candidateRef),
-      optionSemantics: candidateRef,
-      candidateKind: "action",
-    })),
-    allowedCandidateRefs: [expectedRef],
-  });
-  for (const [label, mkObs, expected] of specs) {
-    for (let i = 0; i < 30; i += 1) train.push(encode(`vf-tr-${label}-${i}`, mkObs(i), expected));
-    for (let i = 0; i < 6; i += 1) dev.push(encode(`vf-dv-${label}-${i}`, mkObs(i + 100), expected));
+function findIdentifierAtPos(sourceFile, targetLine1, targetCol1) {
+  const lineStarts = sourceFile.getLineStarts();
+  if (targetLine1 < 1 || targetLine1 > lineStarts.length) return null;
+  const pos = lineStarts[targetLine1 - 1] + Math.max(0, targetCol1 - 1);
+  let found = null;
+  function visit(node) {
+    if (node.getStart(sourceFile) <= pos && pos < node.getEnd()) {
+      if (ts.isIdentifier(node)) {
+        found = node;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    }
   }
-  return { train, dev };
+  ts.forEachChild(sourceFile, visit);
+  return found;
+}
+
+function judgeEdgeWithTscOracle(program, checker, repoArg, row, declRangesBySymbol) {
+  const absSource = resolve(repoArg, row.sourceFile);
+  const sf = program.getSourceFile(absSource);
+  if (!sf) {
+    return null;
+  }
+  const identNode = findIdentifierAtPos(sf, row.sourceLine, row.sourceCol);
+  if (!identNode) {
+    return null;
+  }
+
+  // 1. Non-shorthand object-literal property key `{ key: value }` is never a lexical reference
+  if (ts.isPropertyAssignment(identNode.parent) && identNode.parent.name === identNode) {
+    return "c:judge:false";
+  }
+  // 2. Dynamic element access `obj[k]`
+  if (ts.isElementAccessExpression(identNode.parent) && identNode.parent.argumentExpression === identNode) {
+    return "c:judge:unknown";
+  }
+
+  let sym = checker.getSymbolAtLocation(identNode);
+  if (sym && (sym.flags & ts.SymbolFlags.Alias) !== 0) {
+    sym = checker.getAliasedSymbol(sym);
+  }
+
+  // 3. Unresolved property access on `any` / `Record<string, any>` -> bounded unknown
+  if (!sym) {
+    if (ts.isPropertyAccessExpression(identNode.parent) && identNode.parent.name === identNode) {
+      return "c:judge:unknown";
+    }
+    return "c:judge:false";
+  }
+
+  const decls = sym.getDeclarations() ?? [];
+  const targetRanges = declRangesBySymbol.get(row.targetSymbol) ?? [];
+  const targetFiles = row.targetDeclFiles ?? [];
+  for (const d of decls) {
+    const dSf = d.getSourceFile();
+    const relDecl = relative(repoArg, dSf.fileName).replace(/\\/g, "/");
+    const dLine = dSf.getLineAndCharacterOfPosition(d.getStart(dSf)).line + 1;
+    if (targetRanges.length > 0) {
+      if (
+        targetRanges.some(
+          (tr) => tr.file === relDecl && dLine >= Math.max(1, tr.line - 1) && dLine <= Math.max(tr.line, tr.endLine),
+        )
+      ) {
+        return "c:judge:true";
+      }
+    } else if (targetFiles.includes(relDecl) && sym.getName() === row.targetSymbol) {
+      return "c:judge:true";
+    }
+  }
+
+  return "c:judge:false";
+}
+
+async function buildRealCallsCorpus() {
+  const rustBin = join(REPO_ROOT, process.platform === "win32" ? "dist/bin/nn-code.exe" : "dist/bin/nn-code");
+  const tmpRoot = await mkdtemp(join(tmpdir(), "nn-calls-real-"));
+  try {
+    const logDir = join(tmpRoot, "logs");
+    await mkdir(logDir, { recursive: true });
+    const env = { ...process.env, NN_CODE_HOME: tmpRoot, NN_CODE_LOG_DIR: logDir };
+
+    const specs = [
+      // Real NNAnything functions across core, workflow, nodes, filters
+      ["lib/core", "createGoalState", [0, 1, 2, 4]],
+      ["lib/core", "evaluateGoal", [0, 1, 2, 4]],
+      ["lib/core", "selectCandidate", [0, 1, 2, 4]],
+      ["lib/workflow", "runRecursiveGoal", [0, 1, 2, 4]],
+      ["lib/workflow", "compileFlowedGraph", [0, 1, 2]],
+      ["lib/filters", "normalizeRepoRelative", [0, 1, 2]],
+      ["lib/filters", "isSafeRepoRelative", [0, 1, 2]],
+      ["lib/filters", "readDeclaredReferences", [0, 1, 2]],
+      ["lib/filters", "filterKotlinSymbols", [0, 1, 2]],
+      ["lib/filters", "projectSwiftSymbolTableResult", [0, 1, 2]],
+      ["lib/training", "epochLoss", [0, 1, 2]],
+      ["lib/training", "fullBatchEpochStep", [0, 1, 2]],
+      ["lib/training", "forwardUnifiedScore", [0, 1, 2]],
+      ["lib/training", "loadUnifiedModelPackageFromFile", [0, 1, 2]],
+      ["lib/training", "compileUnifiedModelFileToBinary", [0, 1, 2]],
+      ["lib/adapters", "runTsJsSymbolTable", [0, 1, 2]],
+      ["lib/adapters", "runPythonSymbolTable", [0, 1, 2]],
+      ["lib/adapters", "runCppSymbolTable", [0, 1, 2]],
+      // Unresolved / missing entry symbols
+      ["lib/core", "nonExistentEntrySymbolXYZ", [1, 2]],
+      ["lib/filters", "missingFilterSymbolABC", [1, 2]],
+    ];
+
+    // Also add 44 sandbox module functions across depths [0, 1, 2]
+    for (let i = 0; i < 44; i += 1) {
+      const modName = `mod_${String(i).padStart(2, "0")}`;
+      specs.push([`__sandbox__:src/modules`, `invoke_${modName}`, [0, 1, 2]]);
+    }
+
+    const allGroups = [];
+    for (const [scopeRaw, sym, depths] of specs) {
+      const isSandbox = scopeRaw.startsWith("__sandbox__:");
+      const repoArg = isSandbox ? SANDBOX_ROOT : REPO_ROOT;
+      const scopeArg = isSandbox ? scopeRaw.slice("__sandbox__:".length) : scopeRaw;
+      for (const depth of depths) {
+        let outRaw = "";
+        try {
+          outRaw = execFileSync(
+            rustBin,
+            ["calls", "--repo", repoArg, "--language", "ts", "--scope", scopeArg, "--entry-symbol", sym, "--max-depth", String(depth), "--log-dir", logDir, "--compact"],
+            { env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+          );
+        } catch (err) {
+          outRaw = err.stdout ? String(err.stdout) : "";
+        }
+        if (!outRaw.trim()) continue;
+        const parsed = JSON.parse(outRaw.trim());
+        const candRaw = await readFile(join(parsed.replayLogDir, "candidates.jsonl"), "utf8");
+        const cands = candRaw.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+        if (cands.length !== 4) continue;
+        let expected = "c:call:direct";
+        if (parsed.status === "rejected" || parsed.status === "bounded_unknown" || (parsed.edges && parsed.edges.some((e) => e.judgment === "unknown"))) {
+          expected = "c:call:unresolved";
+        } else if (parsed.truncated || depth === 0) {
+          expected = "c:call:depth_limit";
+        } else if (parsed.edges && parsed.edges.some((e) => e.depth > 1)) {
+          expected = "c:call:indirect";
+        }
+        allGroups.push({
+          groupRef: `real-calls-${sym}-d${depth}-${allGroups.length}`,
+          candidates: cands.map((c) => ({
+            candidateRef: c.candidateRef,
+            input: c.x,
+            optionSemantics: c.candidateRef,
+            candidateKind: "action",
+          })),
+          allowedCandidateRefs: [expected],
+        });
+      }
+    }
+
+    const train = allGroups.filter((_, i) => i % 5 !== 0);
+    const dev = allGroups.filter((_, i) => i % 5 === 0);
+    return { train, dev };
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+async function buildRealValueFlowCorpus() {
+  const rustBin = join(REPO_ROOT, process.platform === "win32" ? "dist/bin/nn-code.exe" : "dist/bin/nn-code");
+  const tmpRoot = await mkdtemp(join(tmpdir(), "nn-vf-real-"));
+  try {
+    const logDir = join(tmpRoot, "logs");
+    await mkdir(logDir, { recursive: true });
+    const env = { ...process.env, NN_CODE_HOME: tmpRoot, NN_CODE_LOG_DIR: logDir };
+
+    const specs = [
+      ["lib/core", "goal", ["origin", "sink"]],
+      ["lib/core", "state", ["origin", "sink"]],
+      ["lib/core", "candidates", ["origin", "sink"]],
+      ["lib/workflow", "request", ["origin", "sink"]],
+      ["lib/workflow", "result", ["origin", "sink"]],
+      ["lib/filters", "rawPath", ["origin", "sink"]],
+      ["lib/filters", "repoRoot", ["origin", "sink"]],
+      ["lib/training", "tensors", ["origin", "sink"]],
+      ["lib/training", "groups", ["origin", "sink"]],
+      ["lib/training", "learningRate", ["origin", "sink"]],
+      ["lib/training", "loss", ["origin", "sink"]],
+      ["lib/core", "nonExistentFlowVarXYZ", ["origin", "sink"]],
+      ["lib/filters", "missingFlowVarABC", ["origin", "sink"]],
+    ];
+    for (let i = 0; i < 44; i += 1) {
+      const modName = `mod_${String(i).padStart(2, "0")}`;
+      specs.push([`__sandbox__:src/modules`, `compute_${modName}`, ["origin", "sink"]]);
+      if (i < 16) {
+        specs.push([`__sandbox__:src/modules`, `missing_vf_${modName}`, ["origin", "sink"]]);
+      }
+    }
+
+    const allGroups = [];
+    for (const [scopeRaw, sym, dirs] of specs) {
+      const isSandbox = scopeRaw.startsWith("__sandbox__:");
+      const repoArg = isSandbox ? SANDBOX_ROOT : REPO_ROOT;
+      const scopeArg = isSandbox ? scopeRaw.slice("__sandbox__:".length) : scopeRaw;
+      for (const dir of dirs) {
+        const outRaw = execFileSync(
+          rustBin,
+          ["value-flow", "--repo", repoArg, "--language", "ts", "--scope", scopeArg, "--anchor-symbol", sym, "--direction", dir, "--log-dir", logDir, "--compact"],
+          { env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+        );
+        const parsed = JSON.parse(outRaw.trim());
+        const candRaw = await readFile(join(parsed.replayLogDir, "candidates.jsonl"), "utf8");
+        const cands = candRaw.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+        if (cands.length !== 4) continue;
+        let expected = dir === "origin" ? "c:flow:origin" : "c:flow:sink";
+        if (parsed.status === "unknown" || (parsed.nodes && parsed.nodes.length === 0)) {
+          expected = "c:flow:out_of_scope";
+        } else if (parsed.status === "bounded_unknown") {
+          expected = "c:flow:closure_unknown";
+        }
+        allGroups.push({
+          groupRef: `real-vf-${sym}-${dir}-${allGroups.length}`,
+          candidates: cands.map((c) => ({
+            candidateRef: c.candidateRef,
+            input: c.x,
+            optionSemantics: c.candidateRef,
+            candidateKind: "action",
+          })),
+          allowedCandidateRefs: [expected],
+        });
+      }
+    }
+
+    const train = allGroups.filter((_, i) => i % 5 !== 0);
+    const dev = allGroups.filter((_, i) => i % 5 === 0);
+    return { train, dev };
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
 }
 
 async function extractRealRepoEdgeGroups(partName, scopeDirs, targetSymbols, extraUnimportedDir = null) {
@@ -436,6 +641,7 @@ async function extractRealRepoEdgeGroups(partName, scopeDirs, targetSymbols, ext
     // 1. Run Rust nn-code query on real NNAnything source directories to get EXACT serving 64-dim candidate vectors
     const repoArg = extraUnimportedDir ? extraUnimportedDir.repo : REPO_ROOT;
     const scopeArg = extraUnimportedDir ? extraUnimportedDir.scope : scopeDirs.join(",");
+    const effectiveScopes = extraUnimportedDir ? [extraUnimportedDir.scope] : scopeDirs;
     const outRaw = execFileSync(
       rustBin,
       ["query", "--repo", repoArg, "--scope", scopeArg, "--symbol", targetSymbols.join(","), "--max-depth", "4", "--log-dir", logDir, "--compact"],
@@ -445,6 +651,24 @@ async function extractRealRepoEdgeGroups(partName, scopeDirs, targetSymbols, ext
     const candRaw = await readFile(join(qOut.replayLogDir, "candidates.jsonl"), "utf8");
     const candRows = candRaw.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
 
+    // Build declaration range lookup from query results (used ONLY to match tsc's resolved declaration against target symbol)
+    const declRangesBySymbol = new Map();
+    for (const res of qOut.results ?? []) {
+      declRangesBySymbol.set(res.symbol, res.declarations ?? []);
+    }
+
+    // 2. Instantiate real TypeScript compiler Program + TypeChecker as the independent Oracle!
+    const rootTsFiles = await collectTsFiles(repoArg, effectiveScopes);
+    const program = ts.createProgram(rootTsFiles, {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.NodeNext,
+      moduleResolution: ts.ModuleResolutionKind.NodeNext,
+      allowJs: true,
+      skipLibCheck: true,
+      noEmit: true,
+    });
+    const checker = program.getTypeChecker();
+
     // Group rows by groupId (exact 3 candidates per edge!)
     const byGroup = new Map();
     for (const row of candRows) {
@@ -452,37 +676,19 @@ async function extractRealRepoEdgeGroups(partName, scopeDirs, targetSymbols, ext
       byGroup.get(row.groupId).push(row);
     }
 
-    // 2. Label each Rust-extracted 64-dim candidate group using observable structural invariants + TSC oracle verification
+    // 3. Label each Rust-extracted 64-dim candidate group SOLELY via independent tsc TypeChecker Oracle (ZERO x0 self-labeling!)
     const groups = [];
     let gIdx = 0;
     for (const [gid, cands] of byGroup.entries()) {
       if (cands.length !== 3) continue;
-      const x0 = cands[0].x;
-      // Exact observable slots from encode_edge_relation_candidates in nn_code.rs:
-      // 0=exactName, 1=sameFile, 2=importPathMatch, 3=importAlias, 4=ownerMatch, 5=targetPublic,
-      // 7=isAmbig, 8=isDynamic, 9=hasUnknownQual, 13=isLocalShadow, 14=isNamespaceImport
-      const sameFile = x0[1] > 0.5;
-      const impMatch = x0[2] > 0.5;
-      const ownerMatch = x0[4] > 0.5;
-      const targetPub = x0[5] > 0.5;
-      const isAmbig = x0[7] > 0.5;
-      const isDyn = x0[8] > 0.5;
-      const unkQual = x0[9] > 0.5;
-      const isShadow = x0[13] > 0.5;
-
-      let expectedRef = "c:judge:false";
-      if (isDyn || unkQual || isAmbig) {
-        expectedRef = "c:judge:unknown";
-      } else if (isShadow) {
-        expectedRef = "c:judge:false";
-      } else if (sameFile || (impMatch && targetPub) || ownerMatch) {
-        expectedRef = "c:judge:true";
-      } else {
-        expectedRef = "c:judge:false";
-      }
+      const meta = cands[0];
+      if (!meta.sourceFile || !meta.sourceLine || !meta.targetSymbol) continue;
+      const expectedRef = judgeEdgeWithTscOracle(program, checker, repoArg, meta, declRangesBySymbol);
+      if (!expectedRef) continue;
 
       groups.push({
         groupRef: `real-${partName}-${gIdx++}-${gid}`,
+        oracleSource: "typescript.createProgram.TypeChecker",
         candidates: cands.map((c) => ({
           candidateRef: c.candidateRef,
           input: c.x,
@@ -503,10 +709,11 @@ async function buildEdgeRelationCorpus() {
   // TRAIN: lib/core, lib/workflow, lib/nodes + explicit unimported/dynamic/shadow negatives
   // DEV:   lib/filters (completely disjoint from train!)
   // VERIFICATION: lib/adapters (completely disjoint from train & dev!)
-  const trainReal = await extractRealRepoEdgeGroups("tr", ["lib/core", "lib/workflow", "lib/nodes"], [
+  const trainReal = await extractRealRepoEdgeGroups("tr", ["lib/core", "lib/workflow", "lib/nodes", "lib/training"], [
+    "createEventEnvelope", "expectRecord", "expectString", "expectNonEmptyString",
+    "compileWorkflow", "contractError", "loadWorkflow", "projectRecursiveGoalCompletion",
     "runRecursiveGoal", "forwardUnifiedScore", "epochLoss", "fullBatchEpochStep",
     "loadUnifiedModelPackageFromFile", "compileUnifiedModelFileToBinary",
-    "evaluateGoal", "selectCandidate", "createState", "applyEffects",
   ]);
 
   // Real Rust-extracted negative/unknown cases (unimported cross-file call, local shadow, private, dynamic)
@@ -535,8 +742,17 @@ async function buildEdgeRelationCorpus() {
     ["negTargetFn", "negPrivFn"],
     { repo: SANDBOX_ROOT, scope: "src/edge-negatives" },
   );
-  // Repeat negative/unknown edge cases slightly so unimported cross-file negatives are well-balanced against real repo positives
-  const train = [...trainReal];
+  // Balance real repo groups: cap identical (x[0..15], label) patterns at 25 so training converges in seconds without changing held-out dev/verification
+  const patternCounts = new Map();
+  const train = [];
+  for (const g of trainReal) {
+    const pKey = `${JSON.stringify(g.candidates[0].input.slice(0, 16))}:${g.allowedCandidateRefs[0]}`;
+    const c = patternCounts.get(pKey) ?? 0;
+    if (c < 25) {
+      patternCounts.set(pKey, c + 1);
+      train.push(g);
+    }
+  }
   for (let r = 0; r < 4; r += 1) {
     train.push(...trainNegs.map((g, gi) => ({ ...g, groupRef: `${g.groupRef}-r${r}-${gi}` })));
   }
@@ -562,8 +778,8 @@ async function main() {
 
   const cli = buildCliCorpus();
   const tsjs = await buildTsJsCorpusFromSandbox();
-  const calls = buildCallsCorpus();
-  const vf = buildValueFlowCorpus();
+  const calls = await buildRealCallsCorpus();
+  const vf = await buildRealValueFlowCorpus();
   const edge = await buildEdgeRelationCorpus();
 
   await writeJsonl(join(CORPUS_ROOT, "cli-a-train.jsonl"), cli.train);

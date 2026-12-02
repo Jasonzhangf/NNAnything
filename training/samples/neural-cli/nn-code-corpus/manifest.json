@@ -13,17 +13,17 @@
       "dev": 24
     },
     "callsR": {
-      "train": 120,
-      "dev": 24
+      "train": 155,
+      "dev": 39
     },
     "valueFlowR": {
-      "train": 120,
-      "dev": 24
+      "train": 116,
+      "dev": 30
     },
     "edgeR": {
-      "train": 674,
-      "dev": 138,
-      "verification": 978
+      "train": 240,
+      "dev": 73,
+      "verification": 549
     }
   }
 }

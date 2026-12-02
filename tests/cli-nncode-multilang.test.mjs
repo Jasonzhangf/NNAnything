@@ -617,6 +617,145 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     const qCandRows = qCandsRaw.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
     assert.ok(qCandRows.length > 0 && qCandRows.every((c) => typeof c.modelScore === "number"));
 
+    // 12. Missing R4/R5 regressions: renamed barrel, arrow return-type span, callback shadow, calls --no-model, value-flow shadow, dist/ exclusion
+    await mkdir(join(repo, "src/renamed_barrel"), { recursive: true });
+    await writeFile(join(repo, "src/renamed_barrel/orig.ts"), "export function origHelper(n: number): number { return n + 10; }\n");
+    await writeFile(join(repo, "src/renamed_barrel/index.ts"), 'export { origHelper as aliasedHelper } from "./orig.js";\n');
+    await writeFile(join(repo, "src/renamed_use.ts"), 'import { aliasedHelper } from "./renamed_barrel/index.js";\nexport function useRenamed() { return aliasedHelper(3); }\n');
+    const { stdout: renStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src", "--symbol", "origHelper", "--compact"],
+      { env: binEnv },
+    );
+    const renOut = JSON.parse(renStdout.trim());
+    assert.equal(renOut.results[0].declarations.filter((d) => d.file === "src/renamed_barrel/orig.ts").length, 1);
+    assert.ok(renOut.results[0].references.some((r) => r.file === "src/renamed_use.ts" && r.role === "call" && r.judgment === "known"));
+
+    await writeFile(
+      join(repo, "src/arrow_ret.ts"),
+      [
+        "export const mkObj = (v: number): { val: number } => {",
+        "  const doubled = v * 2;",
+        "  return { val: doubled };",
+        "};",
+        "export function afterArrow(): number { return 1; }",
+      ].join("\n"),
+    );
+    const { stdout: arrStdout } = await execFileAsync(
+      rustBin,
+      ["symbols", "--repo", repo, "--language", "ts", "--scope", "src/arrow_ret.ts", "--compact"],
+      { env: binEnv },
+    );
+    const arrOut = JSON.parse(arrStdout.trim());
+    const mkObjSym = arrOut.symbols.find((s) => s.name === "mkObj");
+    assert.ok(mkObjSym && mkObjSym.declSpan.endLine >= 4);
+
+    await writeFile(
+      join(repo, "src/cb_shadow.ts"),
+      [
+        "export const cbConfig = 99;",
+        "export function mapItems(items: number[]): number[] {",
+        "  return items.map((cbConfig) => cbConfig + 1);",
+        "}",
+      ].join("\n"),
+    );
+    const { stdout: cbStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src/cb_shadow.ts", "--symbol", "cbConfig", "--compact"],
+      { env: binEnv },
+    );
+    const cbOut = JSON.parse(cbStdout.trim());
+    assert.equal(cbOut.results[0].references.length, 0);
+
+    const { stdout: noModelCallsStdout } = await execFileAsync(
+      rustBin,
+      ["calls", "--repo", repo, "--language", "ts", "--scope", "src/barrel_entry.ts", "--entry-symbol", "barrelMain", "--no-model", "--compact"],
+      { env: binEnv },
+    );
+    const noModelCallsOut = JSON.parse(noModelCallsStdout.trim());
+    assert.equal(noModelCallsOut.status, "bounded_unknown");
+
+    await writeFile(join(repo, "src/vf_top.ts"), "export const vfVar = 1;\nexport function useVfTop(): number { return vfVar + 1; }\n");
+    await writeFile(join(repo, "src/vf_other.ts"), "export function otherVf(): number { const vfVar = 2; return vfVar + 3; }\n");
+    const { stdout: vfShadowStdout } = await execFileAsync(
+      rustBin,
+      ["value-flow", "--repo", repo, "--language", "ts", "--scope", "src/vf_top.ts,src/vf_other.ts", "--anchor-symbol", "vfVar", "--direction", "sink", "--compact"],
+      { env: binEnv },
+    );
+    const vfShadowOut = JSON.parse(vfShadowStdout.trim());
+    assert.ok(!vfShadowOut.nodes.some((n) => n.file === "src/vf_other.ts"));
+
+    await mkdir(join(repo, "dist"), { recursive: true });
+    await writeFile(join(repo, "dist/built_only.js"), "export function builtOnlyFn() { return 1; }\n");
+    await writeFile(join(repo, "src/use_dist.ts"), 'import { builtOnlyFn } from "../dist/built_only.js";\nexport function runBuilt() { return builtOnlyFn(); }\n');
+    const { stdout: distStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src/use_dist.ts", "--symbol", "builtOnlyFn", "--compact"],
+      { env: binEnv },
+    );
+    const distOut = JSON.parse(distStdout.trim());
+    assert.ok(!distOut.results[0].declarations.some((d) => d.file.startsWith("dist/")));
+
+    // 13. R6 regressions: object key false positive vs shorthand, standalone export default, multi-class this.step(), multi-decl callees
+    await writeFile(
+      join(repo, "src/obj_key.ts"),
+      [
+        "export function targetFn(x: number): number { return x + 1; }",
+        'export const metaObj = { targetFn: "just_a_key_name" };',
+        "export const shortObj = { targetFn };",
+      ].join("\n"),
+    );
+    const { stdout: objKeyStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src/obj_key.ts", "--symbol", "targetFn", "--compact"],
+      { env: binEnv },
+    );
+    const objKeyOut = JSON.parse(objKeyStdout.trim());
+    assert.ok(!objKeyOut.results[0].references.some((r) => r.line === 2));
+    assert.ok(objKeyOut.results[0].references.some((r) => r.line === 3 && r.judgment === "known"));
+
+    await writeFile(join(repo, "src/sep_def.ts"), "const sepHandler = (x: number): number => x + 1;\nexport default sepHandler;\n");
+    await writeFile(join(repo, "src/use_sep_def.ts"), 'import myHandler from "./sep_def.js";\nexport function runSep() { return myHandler(5); }\n');
+    const { stdout: sepStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src", "--symbol", "sepHandler", "--compact"],
+      { env: binEnv },
+    );
+    const sepOut = JSON.parse(sepStdout.trim());
+    assert.ok(sepOut.results[0].references.some((r) => r.file === "src/use_sep_def.ts" && r.role === "call" && r.judgment === "known"));
+
+    await writeFile(
+      join(repo, "src/two_cls.ts"),
+      [
+        "export class FirstCls {",
+        "  step(): number { return 1; }",
+        "  entry(): number { return this.step(); }",
+        "}",
+        "export class SecondCls {",
+        "  step(): number { return 2; }",
+        "}",
+      ].join("\n"),
+    );
+    const { stdout: twoClsStdout } = await execFileAsync(
+      rustBin,
+      ["calls", "--repo", repo, "--language", "ts", "--scope", "src/two_cls.ts", "--entry-symbol", "entry", "--compact"],
+      { env: binEnv },
+    );
+    const twoClsOut = JSON.parse(twoClsStdout.trim());
+    assert.equal(twoClsOut.status, "achieved");
+    assert.ok(twoClsOut.edges.some((e) => e.callee === "step" && e.calleeFile === "src/two_cls.ts" && e.judgment === "known"));
+
+    await writeFile(join(repo, "src/multi_a.ts"), "export function helperA() { return 1; }\nexport function multiDup() { return helperA(); }\n");
+    await writeFile(join(repo, "src/multi_b.ts"), "export function helperB() { return 2; }\nexport function multiDup() { return helperB(); }\n");
+    const { stdout: multiStdout } = await execFileAsync(
+      rustBin,
+      ["query", "--repo", repo, "--scope", "src/multi_a.ts,src/multi_b.ts", "--symbol", "multiDup", "--compact"],
+      { env: binEnv },
+    );
+    const multiOut = JSON.parse(multiStdout.trim());
+    assert.ok(multiOut.results[0].callees.some((c) => c.callee === "helperA"));
+    assert.ok(multiOut.results[0].callees.some((c) => c.callee === "helperB"));
+
     let callsErrOut = null;
     let callsErrCode = 0;
     try {

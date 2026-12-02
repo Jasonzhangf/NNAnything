@@ -390,6 +390,8 @@ struct CallSiteRec {
     call_site_ref: String,
     callee_name: String,
     caller_name: String,
+    caller_owner_type: Option<String>,
+    qualifier: Option<String>,
     file: String,
     line: usize,
     col: usize,
@@ -625,6 +627,7 @@ fn parse_file_symbols(
     let mut i = 0usize;
     let mut decl_token_indices: HashSet<usize> = HashSet::new();
     let mut skip_ref_indices: HashSet<usize> = HashSet::new();
+    let mut default_export_names: HashSet<String> = HashSet::new();
 
     while i < n {
         let tok = &tokens[i];
@@ -843,6 +846,40 @@ fn parse_file_symbols(
                 }
                 i = j + 1;
                 continue;
+            }
+
+            // Standalone `export default <ident>;` or anonymous `export default function/class`
+            if (lang == "typescript" || lang == "javascript") && brace_depth == 0 && kw == "export" && i + 1 < n && is_ident(&tokens[i + 1]) == Some("default") {
+                if i + 2 < n {
+                    if let Some(def_next) = is_ident(&tokens[i + 2]) {
+                        if matches!(def_next, "function" | "class") {
+                            let is_named = i + 3 < n && is_ident(&tokens[i + 3]).is_some();
+                            if !is_named {
+                                let (end_line, end_col) = if def_next == "function" {
+                                    find_fn_body_brace_end(&tokens, i + 2, total_lines)
+                                } else {
+                                    find_brace_end_line(&tokens, i + 2, total_lines)
+                                };
+                                symbols.push(SymbolRec {
+                                    symbol_id: format!("{rel_file}#default@{}:{}", tok.line, tok.col),
+                                    name: "default".to_string(),
+                                    kind: def_next.to_string(),
+                                    file: rel_file.to_string(),
+                                    start_line: tok.line,
+                                    start_col: tok.col,
+                                    end_line,
+                                    end_col,
+                                    lexical_scope: vec![],
+                                    owner_type: None,
+                                    visibility: "public".to_string(),
+                                    is_default_export: true,
+                                });
+                            }
+                        } else if def_next != "async" && def_next != "abstract" {
+                            default_export_names.insert(def_next.to_string());
+                        }
+                    }
+                }
             }
 
             // Rust use statement (supports grouped `use path::{a as b, c};`)
@@ -1234,17 +1271,28 @@ fn parse_file_symbols(
         i += 1;
     }
 
+    if !default_export_names.is_empty() {
+        for sym in symbols.iter_mut() {
+            if sym.file == rel_file && default_export_names.contains(&sym.name) {
+                sym.is_default_export = true;
+            }
+        }
+    }
+
     // Second pass over lossless tokens: extract call_sites and identifier-level RefRecs
     // (guaranteed zero matches inside comments or string literals!)
-    let mut fn_spans: Vec<(String, usize, usize)> = symbols
+    let mut fn_spans: Vec<(String, usize, usize, Option<String>)> = symbols
         .iter()
         .filter(|s| s.file == rel_file && (s.kind == "function" || s.kind == "method"))
-        .map(|s| (s.name.clone(), s.start_line, s.end_line))
+        .map(|s| (s.name.clone(), s.start_line, s.end_line, s.owner_type.clone()))
         .collect();
-    fn_spans.sort_by_key(|(_, sl, el)| (*sl, usize::MAX - *el));
+    fn_spans.sort_by_key(|(_, sl, el, _)| (*sl, usize::MAX - *el));
 
+    let find_enclosing_with_owner = |ln: usize| -> Option<(String, Option<String>)> {
+        fn_spans.iter().rev().find(|(_, sl, el, _)| ln >= *sl && ln <= *el).map(|(nm, _, _, ow)| (nm.clone(), ow.clone()))
+    };
     let find_enclosing = |ln: usize| -> Option<String> {
-        fn_spans.iter().rev().find(|(_, sl, el)| ln >= *sl && ln <= *el).map(|(nm, _, _)| nm.clone())
+        find_enclosing_with_owner(ln).map(|(nm, _)| nm)
     };
 
     let mut local_shadows: HashSet<(String, String)> = HashSet::new();
@@ -1255,7 +1303,7 @@ fn parse_file_symbols(
         if decl_idx >= n { continue; }
         let tok = &tokens[decl_idx];
         let Some(fn_name) = is_ident(tok) else { continue; };
-        if !fn_spans.iter().any(|(nm, sl, _)| nm == fn_name && *sl == tok.line) { continue; }
+        if !fn_spans.iter().any(|(nm, sl, _, _)| nm == fn_name && *sl == tok.line) { continue; }
         let mut p = decl_idx + 1;
         let mut ang = 0i32;
         while p < n.min(decl_idx + 20) {
@@ -1398,9 +1446,24 @@ fn parse_file_symbols(
         if is_keyword_call(name) || matches!(name, "let" | "const" | "var" | "pub" | "use" | "from" | "as" | "true" | "false" | "null" | "None" | "Some" | "Ok" | "Err") {
             continue;
         }
-        let enc = find_enclosing(tok.line);
+        // Skip non-shorthand object-literal / struct-literal property key definitions `{ key: val }`
+        if matches!(lang, "typescript" | "javascript" | "rust")
+            && idx >= 1
+            && idx + 1 < n
+            && matches!(tokens[idx - 1].kind, TokKind::Punct('{') | TokKind::Punct(','))
+            && matches!(tokens[idx + 1].kind, TokKind::Punct(':'))
+        {
+            continue;
+        }
+        let enc_info = find_enclosing_with_owner(tok.line);
+        let enc = enc_info.as_ref().map(|(nm, _)| nm.clone());
+        let enc_owner = enc_info.and_then(|(_, ow)| ow);
         let qualifier = if idx >= 2 && matches!(tokens[idx - 1].kind, TokKind::Punct('.') | TokKind::DoubleColon) {
-            is_ident(&tokens[idx - 2]).map(|s| s.to_string())
+            if matches!(tokens[idx - 2].kind, TokKind::Punct('?')) && idx >= 3 {
+                Some(is_ident(&tokens[idx - 3]).unwrap_or("<expr>").to_string())
+            } else {
+                Some(is_ident(&tokens[idx - 2]).unwrap_or("<expr>").to_string())
+            }
         } else {
             None
         };
@@ -1444,6 +1507,8 @@ fn parse_file_symbols(
                     call_site_ref: format!("call:{rel_file}@{}:{}", tok.line, tok.col),
                     callee_name: name.to_string(),
                     caller_name: caller.clone(),
+                    caller_owner_type: enc_owner.clone(),
+                    qualifier: qualifier.clone(),
                     file: rel_file.to_string(),
                     line: tok.line,
                     col: tok.col,
@@ -1657,6 +1722,7 @@ fn encode_edge_relation_candidates(
     same_scope: bool,
     is_local_shadow: bool,
     is_namespace_import: bool,
+    has_declared_target: bool,
 ) -> Vec<(&'static str, Vec<f64>)> {
     let refs = ["c:judge:true", "c:judge:false", "c:judge:unknown"];
     refs.iter().enumerate().map(|(idx, &r)| {
@@ -1676,6 +1742,7 @@ fn encode_edge_relation_candidates(
         v[12] = if same_scope { 1.0 } else { 0.0 };
         v[13] = if is_local_shadow { 1.0 } else { 0.0 };
         v[14] = if is_namespace_import { 1.0 } else { 0.0 };
+        v[15] = if has_declared_target { 1.0 } else { 0.0 };
         v[40 + idx] = 1.0;
         (r, v)
     }).collect()
@@ -1816,6 +1883,121 @@ struct ScoredCand {
     vec: Vec<f64>,
     score: Option<f64>,
     chosen: bool,
+    source_file: String,
+    source_line: usize,
+    source_col: usize,
+    target_symbol: String,
+    target_decl_files: Vec<String>,
+}
+
+fn is_builtin_callee(name: &str, qualifier: Option<&str>, symbols: &[SymbolRec]) -> bool {
+    if let Some(q) = qualifier {
+        if matches!(
+            q,
+            "Array" | "Object" | "JSON" | "Math" | "Promise" | "console" | "Number" | "String"
+                | "Reflect" | "Symbol" | "Date" | "Buffer" | "process" | "assert"
+        ) {
+            return true;
+        }
+        if !matches!(q, "this" | "self" | "Self")
+            && matches!(
+                name,
+                "has" | "get" | "set" | "add" | "delete" | "clear" | "push" | "pop" | "shift" | "unshift"
+                    | "map" | "filter" | "reduce" | "forEach" | "find" | "some" | "every" | "includes"
+                    | "indexOf" | "slice" | "splice" | "join" | "split" | "trim" | "startsWith" | "endsWith"
+                    | "replace" | "match" | "sort" | "reverse" | "keys" | "values" | "entries" | "flat"
+                    | "flatMap" | "concat" | "toString" | "valueOf" | "then" | "catch" | "finally"
+            )
+            && !symbols.iter().any(|s| s.name == name && s.owner_type.as_deref() == Some(q))
+        {
+            return true;
+        }
+        false
+    } else {
+        matches!(
+            name,
+            "Map" | "Set" | "WeakMap" | "WeakSet" | "Promise" | "Error" | "TypeError" | "RangeError"
+                | "SyntaxError" | "RegExp" | "Date" | "URL" | "URLSearchParams" | "TextEncoder"
+                | "TextDecoder" | "Buffer" | "Array" | "Object" | "Number" | "String" | "Boolean"
+                | "Symbol" | "BigInt" | "parseInt" | "parseFloat" | "isNaN" | "isFinite"
+                | "encodeURIComponent" | "decodeURIComponent" | "setTimeout" | "clearTimeout"
+                | "setInterval" | "clearInterval" | "require"
+        )
+    }
+}
+
+fn resolve_call_target<'a>(
+    repo_real: &Path,
+    cur_file: &str,
+    lang: &str,
+    cs: &CallSiteRec,
+    symbols: &'a [SymbolRec],
+    import_bindings: &[ImportBinding],
+    reexports: &[ReExportRec],
+) -> (Option<&'a SymbolRec>, bool, bool, bool, bool) {
+    let fn_decls: Vec<&SymbolRec> = symbols.iter().filter(|s| s.kind == "function" || s.kind == "method").collect();
+    if cs.qualifier.is_none() {
+        if let Some(ib) = import_bindings.iter().find(|ib| ib.file == cur_file && !ib.is_namespace && ib.local_name == cs.callee_name) {
+            let t = resolve_export_target(repo_real, cur_file, lang, ib, reexports, &fn_decls);
+            return (t, t.is_some(), ib.local_name != ib.imported_name, t.is_none(), false);
+        }
+    } else if let Some(q) = cs.qualifier.as_deref() {
+        if let Some(ns_ib) = import_bindings.iter().find(|ib| ib.file == cur_file && ib.is_namespace && ib.local_name == q) {
+            let synth = ImportBinding {
+                file: ns_ib.file.clone(),
+                local_name: cs.callee_name.clone(),
+                imported_name: cs.callee_name.clone(),
+                raw_specifier: ns_ib.raw_specifier.clone(),
+                is_namespace: false,
+            };
+            let t = resolve_export_target(repo_real, cur_file, lang, &synth, reexports, &fn_decls);
+            return (t, t.is_some(), false, t.is_none(), false);
+        }
+    }
+
+    let same_f: Vec<&SymbolRec> = symbols
+        .iter()
+        .filter(|s| {
+            s.file == cur_file
+                && s.name == cs.callee_name
+                && (s.kind == "function" || s.kind == "method")
+                && match cs.qualifier.as_deref() {
+                    Some("this" | "self" | "Self") => cs.caller_owner_type.is_some() && s.owner_type == cs.caller_owner_type,
+                    Some(q) => s.owner_type.as_deref() == Some(q),
+                    None => s.owner_type.is_none(),
+                }
+        })
+        .collect();
+    if same_f.len() == 1 {
+        let t = same_f[0];
+        let owner_m = cs.qualifier.as_deref().map_or(false, |q| {
+            (matches!(q, "this" | "self" | "Self") && t.owner_type == cs.caller_owner_type)
+                || t.owner_type.as_deref() == Some(q)
+        });
+        return (Some(t), false, false, false, owner_m);
+    }
+    if same_f.len() > 1 {
+        return (None, false, false, true, false);
+    }
+
+    let global: Vec<&SymbolRec> = symbols
+        .iter()
+        .filter(|s| s.name == cs.callee_name && (s.kind == "function" || s.kind == "method"))
+        .collect();
+    if global.len() == 1 && cs.qualifier.is_none() {
+        return (Some(global[0]), false, false, false, false);
+    }
+    if let Some(q) = cs.qualifier.as_deref() {
+        let by_owner: Vec<&SymbolRec> = global
+            .iter()
+            .copied()
+            .filter(|s| s.owner_type.as_deref() == Some(q))
+            .collect();
+        if by_owner.len() == 1 {
+            return (Some(by_owner[0]), false, false, false, true);
+        }
+    }
+    (None, false, false, global.len() > 1, false)
 }
 
 fn judge_edge_with_model(
@@ -2007,13 +2189,19 @@ fn write_scored_log_bundle(
     let mut cand_lines = String::new();
     for sc in scored_cands {
         let score_str = sc.score.map(|v| format!("{v}")).unwrap_or_else(|| "null".to_string());
+        let tfiles: Vec<String> = sc.target_decl_files.iter().map(|f| json_escape(f)).collect();
         cand_lines.push_str(&format!(
-            "{{\"schema\":\"nnanything.nn-code.replay-candidate.v1\",\"runId\":{},\"groupId\":{},\"modelRoute\":{},\"language\":{},\"candidateRef\":{},\"x\":{},\"modelScore\":{},\"chosen\":{},\"trainingEligible\":false,\"goldLabel\":null}}\n",
+            "{{\"schema\":\"nnanything.nn-code.replay-candidate.v1\",\"runId\":{},\"groupId\":{},\"modelRoute\":{},\"language\":{},\"candidateRef\":{},\"sourceFile\":{},\"sourceLine\":{},\"sourceCol\":{},\"targetSymbol\":{},\"targetDeclFiles\":[{}],\"x\":{},\"modelScore\":{},\"chosen\":{},\"trainingEligible\":false,\"goldLabel\":null}}\n",
             json_escape(run_id),
             json_escape(&sc.group_id),
             json_escape(&sc.model_route),
             json_escape(language),
             json_escape(&sc.candidate_ref),
+            json_escape(&sc.source_file),
+            sc.source_line,
+            sc.source_col,
+            json_escape(&sc.target_symbol),
+            tfiles.join(","),
             format_vec(&sc.vec),
             score_str,
             if sc.chosen { "true" } else { "false" },
@@ -2302,8 +2490,20 @@ fn main() -> ExitCode {
                 });
                 if &r.name != target_sym && resolved_ib.is_none() { continue; }
 
-                let same_file_decl = decls.iter().find(|d| d.file == r.file);
-                let cross_imp = resolved_ib.or(ns_ib);
+                let decl_files: Vec<String> = decls.iter().map(|d| d.file.clone()).collect();
+                let enc_owner = r.enclosing_symbol.as_deref().and_then(|enc_name| {
+                    symbols.iter().find(|s| s.file == r.file && s.name == enc_name).and_then(|s| s.owner_type.as_deref())
+                });
+                let same_file_decl = match r.qualifier.as_deref() {
+                    Some("this" | "self" | "Self") if enc_owner.is_some() => decls
+                        .iter()
+                        .find(|d| d.file == r.file && d.owner_type.as_deref() == enc_owner),
+                    Some(q) => decls
+                        .iter()
+                        .find(|d| d.file == r.file && d.owner_type.as_deref() == Some(q)),
+                    _ => decls.iter().find(|d| d.file == r.file),
+                };
+                let cross_imp = if r.qualifier.is_none() { resolved_ib } else { ns_ib };
                 let imp_matched_decl = cross_imp.and_then(|ib| resolve_export_target(&repo_real, &r.file, r_lang, ib, &reexports, &decls));
                 let chosen_decl = if r.is_local_shadow {
                     None
@@ -2315,15 +2515,21 @@ fn main() -> ExitCode {
                 let import_path_match = imp_matched_decl.is_some() && !r.is_local_shadow;
                 let import_alias_match = (&r.name != target_sym || resolved_ib.map_or(false, |ib| ib.local_name != ib.imported_name)) && !r.is_local_shadow;
                 let is_ns_import = ns_ib.is_some() && import_path_match;
-                let owner_match = r.qualifier.as_deref().map_or(false, |q| matches!(q, "this" | "self" | "Self") || chosen_decl.and_then(|d| d.owner_type.as_deref()) == Some(q));
-                let has_unknown_qual = !is_ns_import && r.qualifier.as_deref().map_or(false, |q| !matches!(q, "this" | "self" | "Self") && chosen_decl.and_then(|d| d.owner_type.as_deref()) != Some(q));
+                let owner_match = r.qualifier.as_deref().map_or(false, |q| {
+                    (matches!(q, "this" | "self" | "Self") && chosen_decl.and_then(|d| d.owner_type.as_deref()) == enc_owner && enc_owner.is_some())
+                        || chosen_decl.and_then(|d| d.owner_type.as_deref()) == Some(q)
+                });
+                let has_unknown_qual = !decls.is_empty() && !is_ns_import && r.qualifier.as_deref().map_or(false, |q| {
+                    !(matches!(q, "this" | "self" | "Self") && chosen_decl.and_then(|d| d.owner_type.as_deref()) == enc_owner && enc_owner.is_some())
+                        && chosen_decl.and_then(|d| d.owner_type.as_deref()) != Some(q)
+                });
                 let target_public = chosen_decl.map_or(true, |d| d.visibility != "private");
                 let is_ambig = decls.len() > 1 && !same_file && !import_path_match && !owner_match && !r.is_local_shadow;
                 let is_w = matches!(r.role.as_str(), "write" | "decl");
                 let cands = encode_edge_relation_candidates(
                     true, same_file, import_path_match, import_alias_match, owner_match, target_public,
                     decls.len().max(1), is_ambig, r.is_dynamic, has_unknown_qual, is_w, !is_w, same_file,
-                    r.is_local_shadow, is_ns_import,
+                    r.is_local_shadow, is_ns_import, !decls.is_empty(),
                 );
                 let (judge, score, all_scores) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &cands);
                 let gid = format!("{run_id}:g{group_counter}");
@@ -2336,6 +2542,11 @@ fn main() -> ExitCode {
                         vec,
                         score: all_scores.get(ci).copied(),
                         chosen: cref == judge,
+                        source_file: r.file.clone(),
+                        source_line: r.line,
+                        source_col: r.col,
+                        target_symbol: target_sym.clone(),
+                        target_decl_files: decl_files.clone(),
                     });
                 }
 
@@ -2357,66 +2568,64 @@ fn main() -> ExitCode {
                 if is_w { origin_json.push(entry_str); } else { sink_json.push(entry_str); }
             }
 
-            // Forward callees from target_sym up to max_depth
+            // Forward callees from ALL matching declarations of target_sym up to max_depth
             let mut callee_json = Vec::new();
-            if let Some(es) = decls.first() {
-                let mut visited = HashSet::new();
-                let mut q = VecDeque::new();
-                visited.insert((es.file.clone(), es.name.clone()));
-                q.push_back((es.name.clone(), es.file.clone(), 0usize));
-                while let Some((cur_sym, cur_file, depth)) = q.pop_front() {
-                    if depth >= max_depth { continue; }
-                    for cs in call_sites.iter().filter(|c| c.caller_name == cur_sym && c.file == cur_file) {
-                        let bound_imp = import_bindings.iter().find(|ib| ib.file == cur_file && !ib.is_namespace && ib.local_name == cs.callee_name);
-                        let cur_lang = file_langs.get(&cur_file).copied().unwrap_or("typescript");
-                        let fn_decls: Vec<&SymbolRec> = symbols.iter().filter(|s| s.kind == "function" || s.kind == "method").collect();
-                        let (target, imp_match, alias_match, ambig) = if let Some(ib) = bound_imp {
-                            let t = resolve_export_target(&repo_real, &cur_file, cur_lang, ib, &reexports, &fn_decls);
-                            (t, t.is_some(), ib.local_name != ib.imported_name, t.is_none())
-                        } else {
-                            let same_f: Vec<&SymbolRec> = symbols.iter().filter(|s| s.file == cur_file && s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
-                            if same_f.len() == 1 {
-                                (Some(same_f[0]), false, false, false)
-                            } else if same_f.is_empty() {
-                                let glob: Vec<&SymbolRec> = symbols.iter().filter(|s| s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
-                                if glob.len() == 1 { (Some(glob[0]), false, false, false) } else { (None, false, false, glob.len() > 1) }
-                            } else {
-                                (None, false, false, true)
-                            }
-                        };
-                        let same_file = target.map_or(false, |t| t.file == cur_file);
-                        let target_pub = target.map_or(true, |t| t.visibility != "private");
-                        let cands = encode_edge_relation_candidates(
-                            true, same_file, imp_match, alias_match, false, target_pub,
-                            if ambig { 2 } else { 1 }, ambig, false, target.is_none() && !ambig, false, true, same_file,
-                            false, false,
-                        );
-                        let (judge, score, all_scores) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &cands);
-                        let gid = format!("{run_id}:g{group_counter}");
-                        group_counter += 1;
-                        for (ci, (cref, vec)) in cands.into_iter().enumerate() {
-                            scored_cands.push(ScoredCand {
-                                group_id: gid.clone(),
-                                model_route: "edgeR".to_string(),
-                                candidate_ref: cref.to_string(),
-                                vec,
-                                score: all_scores.get(ci).copied(),
-                                chosen: cref == judge,
-                            });
-                        }
-                        if judge == "c:judge:false" { continue; }
-                        if judge == "c:judge:unknown" { any_unknown = true; }
-                        let j_label = if judge == "c:judge:true" { "known" } else { "unknown" };
-                        let cf_j = target.map(|t| json_escape(&t.file)).unwrap_or_else(|| "null".to_string());
-                        let rname = target.map(|t| t.name.as_str()).unwrap_or(&cs.callee_name);
-                        callee_json.push(format!(
-                            "{{\"caller\":{},\"callerFile\":{},\"callee\":{},\"calleeFile\":{cf_j},\"line\":{},\"depth\":{},\"judgment\":{},\"score\":{score}}}",
-                            json_escape(&cur_sym), json_escape(&cur_file), json_escape(rname), cs.line, depth + 1, json_escape(j_label)
-                        ));
-                        if let Some(t) = target {
-                            if visited.insert((t.file.clone(), t.name.clone())) {
-                                q.push_back((t.name.clone(), t.file.clone(), depth + 1));
-                            }
+            let mut visited = HashSet::new();
+            let mut q = VecDeque::new();
+            for es in &decls {
+                if visited.insert((es.file.clone(), es.name.clone(), es.owner_type.clone())) {
+                    q.push_back((es.name.clone(), es.file.clone(), es.owner_type.clone(), 0usize));
+                }
+            }
+            while let Some((cur_sym, cur_file, cur_owner, depth)) = q.pop_front() {
+                if depth >= max_depth { continue; }
+                for cs in call_sites.iter().filter(|c| c.caller_name == cur_sym && c.file == cur_file && (cur_owner.is_none() || c.caller_owner_type == cur_owner)) {
+                    if is_builtin_callee(&cs.callee_name, cs.qualifier.as_deref(), &symbols) {
+                        continue;
+                    }
+                    let cur_lang = file_langs.get(&cur_file).copied().unwrap_or("typescript");
+                    let (target, imp_match, alias_match, ambig, owner_match) = resolve_call_target(
+                        &repo_real, &cur_file, cur_lang, cs, &symbols, &import_bindings, &reexports,
+                    );
+                    let same_file = target.map_or(false, |t| t.file == cur_file);
+                    let target_pub = target.map_or(true, |t| t.visibility != "private");
+                    let cands = encode_edge_relation_candidates(
+                        true, same_file, imp_match, alias_match, owner_match, target_pub,
+                        if ambig { 2 } else { 1 }, ambig, false, cs.qualifier.is_some() && target.is_none() && !ambig, false, true, same_file,
+                        false, false, target.is_some(),
+                    );
+                    let (judge, score, all_scores) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &cands);
+                    let gid = format!("{run_id}:g{group_counter}");
+                    group_counter += 1;
+                    let t_files: Vec<String> = target.map(|t| vec![t.file.clone()]).unwrap_or_default();
+                    let t_sym = target.map(|t| t.name.clone()).unwrap_or_else(|| cs.callee_name.clone());
+                    for (ci, (cref, vec)) in cands.into_iter().enumerate() {
+                        scored_cands.push(ScoredCand {
+                            group_id: gid.clone(),
+                            model_route: "edgeR".to_string(),
+                            candidate_ref: cref.to_string(),
+                            vec,
+                            score: all_scores.get(ci).copied(),
+                            chosen: cref == judge,
+                            source_file: cs.file.clone(),
+                            source_line: cs.line,
+                            source_col: cs.col,
+                            target_symbol: t_sym.clone(),
+                            target_decl_files: t_files.clone(),
+                        });
+                    }
+                    if judge == "c:judge:false" { continue; }
+                    if judge == "c:judge:unknown" { any_unknown = true; }
+                    let j_label = if judge == "c:judge:true" { "known" } else { "unknown" };
+                    let cf_j = target.map(|t| json_escape(&t.file)).unwrap_or_else(|| "null".to_string());
+                    let rname = target.map(|t| t.name.as_str()).unwrap_or(&cs.callee_name);
+                    callee_json.push(format!(
+                        "{{\"caller\":{},\"callerFile\":{},\"callee\":{},\"calleeFile\":{cf_j},\"line\":{},\"depth\":{},\"judgment\":{},\"score\":{score}}}",
+                        json_escape(&cur_sym), json_escape(&cur_file), json_escape(rname), cs.line, depth + 1, json_escape(j_label)
+                    ));
+                    if let Some(t) = target {
+                        if visited.insert((t.file.clone(), t.name.clone(), t.owner_type.clone())) {
+                            q.push_back((t.name.clone(), t.file.clone(), t.owner_type.clone(), depth + 1));
                         }
                     }
                 }
@@ -2501,28 +2710,18 @@ fn main() -> ExitCode {
                     continue;
                 }
                 for cs in call_sites.iter().filter(|c| c.caller_name == cur_sym && c.file == cur_file) {
-                    let bound_imp = import_bindings.iter().find(|ib| ib.file == cur_file && !ib.is_namespace && ib.local_name == cs.callee_name);
-                    let fn_decls: Vec<&SymbolRec> = symbols.iter().filter(|s| s.kind == "function" || s.kind == "method").collect();
-                    let (target, imp_match, alias_match, ambig) = if let Some(ib) = bound_imp {
-                        let t = resolve_export_target(&repo_real, &cur_file, lang, ib, &reexports, &fn_decls);
-                        (t, t.is_some(), ib.local_name != ib.imported_name, t.is_none())
-                    } else {
-                        let same_file: Vec<&SymbolRec> = symbols.iter().filter(|s| s.file == cur_file && s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
-                        if same_file.len() == 1 {
-                            (Some(same_file[0]), false, false, false)
-                        } else if same_file.is_empty() {
-                            let global: Vec<&SymbolRec> = symbols.iter().filter(|s| s.name == cs.callee_name && (s.kind == "function" || s.kind == "method")).collect();
-                            if global.len() == 1 { (Some(global[0]), false, false, false) } else { (None, false, false, global.len() > 1) }
-                        } else {
-                            (None, false, false, true)
-                        }
-                    };
+                    if is_builtin_callee(&cs.callee_name, cs.qualifier.as_deref(), &symbols) {
+                        continue;
+                    }
+                    let (target, imp_match, alias_match, ambig, owner_match) = resolve_call_target(
+                        &repo_real, &cur_file, lang, cs, &symbols, &import_bindings, &reexports,
+                    );
                     let same_file = target.map_or(false, |t| t.file == cur_file);
                     let target_pub = target.map_or(true, |t| t.visibility != "private");
                     let edge_cands = encode_edge_relation_candidates(
-                        true, same_file, imp_match, alias_match, false, target_pub,
-                        if ambig { 2 } else { 1 }, ambig, false, target.is_none() && !ambig, false, true, same_file,
-                        false, false,
+                        true, same_file, imp_match, alias_match, owner_match, target_pub,
+                        if ambig { 2 } else { 1 }, ambig, false, cs.qualifier.is_some() && target.is_none() && !ambig, false, true, same_file,
+                        false, false, target.is_some(),
                     );
                     let (judge, _, _) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &edge_cands);
                     if judge == "c:judge:false" { continue; }
@@ -2610,7 +2809,7 @@ fn main() -> ExitCode {
             let eff_shadow = !decls.is_empty() && r.is_local_shadow;
             let edge_cands = encode_edge_relation_candidates(
                 true, same_file, import_path_match, false, false, true, decls.len().max(1),
-                false, r.is_dynamic, false, is_w, !is_w, same_file, eff_shadow, false,
+                false, r.is_dynamic, false, is_w, !is_w, same_file, eff_shadow, false, !decls.is_empty(),
             );
             let (judge, _, _) = judge_edge_with_model(edge_model.as_ref(), model_server.as_deref(), &edge_cands);
             if judge == "c:judge:false" { continue; }
