@@ -5,25 +5,23 @@ description: 使用 nn-code 执行文本搜索、TS/JS 源码绑定和有证据�
 
 # nn-code CLI 使用指南
 
-`nn-code` 通过原生二进制 `dist/bin/nn-code` 启动。`query`、`calls` 和 `value-flow` 默认走 TS/JS。可用 `--language ts`、`js` 或 `tsjs` 指定范围。TS/JS 使用 Node.js 和项目锁定的 TypeScript 编译器。文本搜索使用 `rg`，Git 暂存区检查使用 `git` 和同一 TypeScript 模块依赖解析。旧多语言候选的诊断入口是 `--candidate-view`，保留 `NNBIN001` 推理和独立 replay 日志。
+`nn-code` 通过原生二进制 `dist/bin/nn-code` 启动。模型路径需要显式提供 `--model-package`。`query` 加载 TS/JS 关系模型，`search` 加载 CLI 搜索模型。TS/JS 编译器、直接文本搜索和 Git 依赖检查的对照入口使用 `--evidence-only`。旧多语言候选通过 `--candidate-view` 诊断，保留 `NNBIN001` 推理和独立 replay 日志。
 
 ## 支持语言与子命令
 
 ### 子命令
-- `nn-code query`：一次返回声明、跨文件引用、别名路径、静态调用及读写位置。TS/JS 的 `known` 来自编译器证据。可从字面量或正则命中开始，并使用明确的值锚点追加值流。
-- `nn-code symbols`: 多语言符号表与导入关系查询（模型 `tsjs-symbols`）
-- `nn-code calls` / `nn-code call-depth`: 调用深度 / 被调图查询（模型 `cli-calls`）
-- `nn-code value-flow`: 精确词边界与读写角色值流追踪（模型 `cli-value-flow`）
-- `nn-code search --pattern`：执行实际文本搜索，返回匹配和搜索回执。退出码 0 表示命中，1 表示无命中，2 表示失败或覆盖不足。
-- `nn-code audit --staged --rules <path>`：比较 HEAD 和 index 的 TS/JS 模块依赖。退出码 0 表示通过，1 表示有新增违规，2 表示无法完成审计。
+- `nn-code query`：模型判定明确给出的 TS/JS 调用点是否绑定到另一个模块中的具名顶层导出函数。`--call-site` 采用 `call:entry.ts@2:32-2:45` 形式，可用重复的 `--read-file` 提供额外证据文件。`trace` 保留观察和模型选中动作。未证实的关系返回未完成。
+- `nn-code search --pattern`：模型选择并执行单目录范围的区分大小写字面搜索。传 `--fixed-strings` 和 CLI 搜索包，并通过 `NN_HANDWIRED_ROOT` 或 `--handwired-root` 提供推理运行时。退出码 0 表示命中，1 表示覆盖完整且无命中，2 表示失败或覆盖不足。
+- TS/JS 的通用 `symbols`、`calls`、`value-flow` 和暂存区 `audit` 当前使用 `--evidence-only` 运行对照。
 
 ```bash
-nn-code query --repo . --language tsjs --scope lib --pattern 'runRecursiveGoal' --fixed-strings --max-depth 2
-nn-code value-flow --repo . --language js --anchor-file src/entry.js --anchor-symbol result --direction origin
-nn-code audit --repo . --staged --rules docs/dependency-rules.json
+nn-code query --repo . --model-package ./tsjs-candidate.json \
+  --call-site 'call:entry.ts@2:32-2:45' --target-file primary.ts --symbol mapRecord
+nn-code search --repo . --model-package ./cli-hybrid-package.json --scope lib --pattern 'runRecursiveGoal' --fixed-strings
+nn-code audit --evidence-only --repo . --staged --rules docs/dependency-rules.json
 ```
 
-`query` 的深度限制作用于调用边。`trace` 记录编译器读取的文件，以及跨项目配置时暂未解析的文件。值流的 `--max-depth` 作用于传播路径，接受 0 到 3。静态调用只确认有唯一可验证声明的目标。动态分派、重赋值、无法绑定的调用以及无法验证的控制流保留未决原因。请求在启动或分析阶段失败时，回执保留停止阶段。
+在 `--evidence-only` 对照模式下，`query` 的深度限制作用于调用边。`trace` 记录编译器读取的文件，以及跨项目配置时暂未解析的文件。值流的 `--max-depth` 作用于传播路径，接受 0 到 3。请求在启动或分析阶段失败时，回执保留停止阶段。
 
 审计规则 JSON 的 `forbid` 为 `[{"id":"core-to-app","from":"lib/core/","to":"application/"}]` 形状。上述规则仅为例子。可选 `external` 数组列项目已批准的精确外部说明符。已有仓库采用 HEAD 中的规则，首次提交可用暂存的规则。审计使用两个 Git 版本中的配置和源码，工作区未暂存修改不参与。有暂存变更且受规则约束的源码含目标未决的动态加载时，审计会保留该缺口。可在仓库既有 pre-commit 中调用此命令并传递退出状态。
 

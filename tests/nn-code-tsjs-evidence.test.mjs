@@ -17,7 +17,7 @@ for (const language of ["ts", "js"]) {
       const file = `two.${language}`;
       const firstLine = "export function first(){ return target(); } export function second(){ return 0; }";
       await writeFile(join(repo, file), `${firstLine}\nexport function target(){ return 9; }\n`);
-      const args = ["query", "--repo", repo, "--language", language, "--scope", file, "--no-model", "--no-log"];
+      const args = ["query", "--evidence-only", "--repo", repo, "--language", language, "--scope", file, "--no-model", "--no-log"];
       const read = async (flags) => JSON.parse((await run(binary, [...args, ...flags])).stdout);
       const result = await read(["--symbol", "first,second,missing"]);
       const [first, second, missing] = result.results;

@@ -507,7 +507,7 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     );
     const { stdout: advQStdout } = await execFileAsync(
       rustBin,
-      ["query", "--repo", repo, "--scope", "src", "--symbol", "advTarget", "--compact"],
+      ["query", "--evidence-only", "--repo", repo, "--scope", "src", "--symbol", "advTarget", "--compact"],
       { env: binEnv },
     );
     const advQ = JSON.parse(advQStdout.trim());
@@ -520,7 +520,7 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
 
     const { stdout: hopQStdout } = await execFileAsync(
       rustBin,
-      ["query", "--repo", repo, "--scope", "src/adv_entry.ts", "--symbol", "advTarget", "--max-depth", "2", "--compact"],
+      ["query", "--evidence-only", "--repo", repo, "--scope", "src/adv_entry.ts", "--symbol", "advTarget", "--max-depth", "2", "--compact"],
       { env: binEnv },
     );
     const hopQ = JSON.parse(hopQStdout.trim());
@@ -534,7 +534,7 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     await writeFile(join(repo, "src/barrel_entry.ts"), 'import { barrelLeaf } from "./barrel/index.js";\nexport function barrelMain() { return barrelLeaf(42); }\n');
     const { stdout: bQStdout } = await execFileAsync(
       rustBin,
-      ["query", "--repo", repo, "--scope", "src", "--symbol", "barrelLeaf", "--max-depth", "3", "--compact"],
+      ["query", "--evidence-only", "--repo", repo, "--scope", "src", "--symbol", "barrelLeaf", "--max-depth", "3", "--compact"],
       { env: binEnv },
     );
     const bQ = JSON.parse(bQStdout.trim());
@@ -550,7 +550,7 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     );
     const { stdout: pQStdout } = await execFileAsync(
       rustBin,
-      ["query", "--repo", repo, "--scope", "src/param_shadow.ts", "--symbol", "pCfg", "--compact"],
+      ["query", "--evidence-only", "--repo", repo, "--scope", "src/param_shadow.ts", "--symbol", "pCfg", "--compact"],
       { env: binEnv },
     );
     const pQ = JSON.parse(pQStdout.trim());
@@ -563,7 +563,7 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     );
     const { stdout: ifRxStdout } = await execFileAsync(
       rustBin,
-      ["symbols", "--repo", repo, "--language", "ts", "--scope", "src/if_rx.ts", "--compact"],
+      ["symbols", "--evidence-only", "--repo", repo, "--language", "ts", "--scope", "src/if_rx.ts", "--compact"],
       { env: binEnv },
     );
     const ifRxOut = JSON.parse(ifRxStdout.trim());
@@ -585,7 +585,7 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     await writeFile(join(repo, "src/no_imp_caller.ts"), "export function badCaller() { return barrelLeaf(999); }\n");
     const { stdout: noImpStdout } = await execFileAsync(
       rustBin,
-      ["query", "--repo", repo, "--scope", "src", "--symbol", "barrelLeaf", "--compact"],
+      ["query", "--evidence-only", "--repo", repo, "--scope", "src", "--symbol", "barrelLeaf", "--compact"],
       { env: binEnv },
     );
     const noImpOut = JSON.parse(noImpStdout.trim());
@@ -598,7 +598,7 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     await writeFile(join(repo, "src/star_caller.ts"), 'import { starB } from "./star_barrel/index.js";\nexport function callStarB() { return starB(); }\n');
     const { stdout: starStdout } = await execFileAsync(
       rustBin,
-      ["query", "--repo", repo, "--scope", "src/star_caller.ts", "--symbol", "starB", "--compact"],
+      ["query", "--evidence-only", "--repo", repo, "--scope", "src/star_caller.ts", "--symbol", "starB", "--compact"],
       { env: binEnv },
     );
     const starOut = JSON.parse(starStdout.trim());
@@ -609,7 +609,7 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     await writeFile(join(repo, "src/def_use.ts"), 'import myDef from "./def_mod.js";\nexport function runDef() { return myDef("ok"); }\n');
     const { stdout: defStdout } = await execFileAsync(
       rustBin,
-      ["query", "--repo", repo, "--scope", "src", "--symbol", "parseDef", "--compact"],
+      ["query", "--evidence-only", "--repo", repo, "--scope", "src", "--symbol", "parseDef", "--compact"],
       { env: binEnv },
     );
     const defOut = JSON.parse(defStdout.trim());
@@ -628,7 +628,7 @@ test("nn-code CLI extracts Python, C++, Rust, and TS/JS symbols with shared nn-i
     let callsErrOut = null;
     let callsErrCode = 0;
     try {
-      await execFileAsync(rustBin, ["calls", "--repo", repo, "--scope", "src", "--compact"], { env: binEnv });
+      await execFileAsync(rustBin, ["calls", "--evidence-only", "--repo", repo, "--scope", "src", "--compact"], { env: binEnv });
       assert.fail("expected nn-code calls without --entry-symbol to fail");
     } catch (err) {
       callsErrCode = err.code ?? 0;

@@ -2079,7 +2079,8 @@ fn print_help() {
            nn-code search --repo <path> --pattern <text> [--fixed-strings] [--scope <path>]\n\
            nn-code audit --repo <path> --staged --rules <repo-relative-json-path>\n\n\
          TS/JS is the default for query, calls and value-flow.\n\
-         TS/JS queries use the TypeScript compiler backend via Node.js.\n\n\
+         TS/JS model query requires --model-package, --call-site, --target-file, and --symbol.\n\
+         The compiler and direct rg path require --evidence-only.\n\n\
          Options:\n\
            --symbol <name[,name2]> Exact symbol filter (supports comma-separated batch or repeated flag)\n\
            --limit <N>             Max symbols on stdout (default: 100 for directory scans, 0=unlimited)\n\
@@ -2088,6 +2089,11 @@ fn print_help() {
            --model-server <url>    Shared nn-infer --http server URL\n\
            --model <name>          Model name override\n\
            --no-model              Disable model scoring\n\
+           --model-package <file>  Saved TS/JS unified model package\n\
+           --call-site <ref>       Source call reference, e.g. call:entry.ts@2:32-2:45\n\
+           --target-file <path>   File containing the requested exported function\n\
+           --read-file <path>     Add an observed source file to the call-site request\n\
+           --evidence-only        Run compiler or rg comparison without a model\n\
            --candidate-view        Run the legacy candidate-scoring path for diagnosis\n\
            --log-dir <dir>         Override log dir (default: ~/.nn-node/logs)\n\
            --no-log                Disable logging and sample collection\n\
@@ -2149,26 +2155,41 @@ fn main() -> ExitCode {
     }
     let mut typed_language = None;
     let mut candidate_view = false;
+    let mut evidence_only = false;
     let mut has_pattern = false;
+    let mut has_model_package = false;
+    let mut has_legacy_model_selector = false;
+    let mut model_disabled = false;
     let mut flags = argv[1..].iter();
     while let Some(flag) = flags.next() {
         match flag.as_str() {
             "--language" => typed_language = flags.next().map(String::as_str),
             "--pattern" => { has_pattern = true; flags.next(); }
+            "--model-package" => { has_model_package = true; flags.next(); }
+            "--model" | "--models-dir" | "--model-server" => {
+                has_legacy_model_selector = true;
+                flags.next();
+            }
+            "--no-model" => model_disabled = true,
             "--candidate-view" => candidate_view = true,
-            "--compact" | "--no-model" | "--no-log" | "--no-debug" | "--debug" | "--full" | "--staged"
+            "--evidence-only" => evidence_only = true,
+            "--compact" | "--no-log" | "--no-debug" | "--debug" | "--full" | "--staged"
             | "--fixed-strings" | "--regex" | "--ignore-case" | "--case-sensitive" | "--hidden"
             | "--no-ignore" | "--unresolved" | "--follow-up-read" => {}
             _ => { flags.next(); }
         }
     }
+    if candidate_view && (evidence_only || (model_disabled && (has_model_package || has_legacy_model_selector))) {
+        println!("{{\"status\":\"rejected\",\"reasonCode\":\"CONFLICTING_QUERY_MODE\",\"trace\":{{\"backend\":\"candidate_diagnostic\",\"stoppedAt\":\"arguments\"}}}}");
+        return ExitCode::from(4);
+    }
     let uses_compiler = matches!(sub, "query" | "symbols" | "calls" | "call-depth" | "value-flow")
         && match typed_language {
-            Some(language) => matches!(language, "ts" | "typescript" | "js" | "javascript" | "tsjs"),
+            Some(language) => matches!(normalize_lang(language), None | Some("typescript" | "javascript")),
             None => sub != "symbols",
         };
-    if sub == "audit"
-        || (sub == "search" && has_pattern)
+    if evidence_only || has_model_package || sub == "audit"
+        || (sub == "search" && (has_pattern || !candidate_view))
         || (uses_compiler && !candidate_view)
     {
         return run_compiler_backend(&argv);
@@ -2267,7 +2288,7 @@ fn main() -> ExitCode {
         let replay_str = log_info.as_ref().map(|(d, _)| json_escape(d)).unwrap_or_else(|| "null".to_string());
         let pool_str = log_info.as_ref().and_then(|(_, p)| p.as_ref()).map(|p| json_escape(p)).unwrap_or_else(|| "null".to_string());
         println!(
-            "{{\"schema\":\"nnanything.nn-code.search.v1\",\"runId\":{},\"status\":\"ok\",\"debug\":{},\"modelDecision\":{},\"replayLogDir\":{},\"samplePoolPath\":{},\"durationMs\":{dur}}}",
+            "{{\"schema\":\"nnanything.nn-code.search.v1\",\"runId\":{},\"status\":\"ok\",\"diagnostic\":{candidate_view},\"debug\":{},\"modelDecision\":{},\"replayLogDir\":{},\"samplePoolPath\":{},\"durationMs\":{dur}}}",
             json_escape(&run_id), debug, format_decision_json(&dec, true), replay_str, pool_str
         );
         return ExitCode::from(0);
@@ -2545,7 +2566,7 @@ fn main() -> ExitCode {
         };
         let replay_str = log_info.as_ref().map(|(d, _)| json_escape(d)).unwrap_or_else(|| "null".to_string());
         println!(
-            "{{\"schema\":\"nnanything.nn-code.query.v1\",\"runId\":{},\"status\":{},\"fileCount\":{},\"results\":[{}],\"trace\":{trace},\"replayLogDir\":{},\"durationMs\":{dur}}}",
+            "{{\"schema\":\"nnanything.nn-code.query.v1\",\"runId\":{},\"status\":{},\"diagnostic\":{candidate_view},\"fileCount\":{},\"results\":[{}],\"trace\":{trace},\"replayLogDir\":{},\"durationMs\":{dur}}}",
             json_escape(&run_id), json_escape(status), file_count, results_json.join(","), replay_str
         );
         return ExitCode::from(0);
@@ -2676,7 +2697,7 @@ fn main() -> ExitCode {
         };
         let replay_str = log_info.as_ref().map(|(d, _)| json_escape(d)).unwrap_or_else(|| "null".to_string());
         println!(
-            "{{\"schema\":\"nnanything.nn-code.calls.v1\",\"runId\":{},\"status\":{},\"language\":{},\"entrySymbol\":{},\"maxDepth\":{max_depth},\"nodeCount\":{},\"edgeCount\":{},\"truncated\":{truncated},\"edges\":[{}],\"modelDecision\":{},\"replayLogDir\":{},\"durationMs\":{dur}}}",
+            "{{\"schema\":\"nnanything.nn-code.calls.v1\",\"runId\":{},\"status\":{},\"diagnostic\":{candidate_view},\"language\":{},\"entrySymbol\":{},\"maxDepth\":{max_depth},\"nodeCount\":{},\"edgeCount\":{},\"truncated\":{truncated},\"edges\":[{}],\"modelDecision\":{},\"replayLogDir\":{},\"durationMs\":{dur}}}",
             json_escape(&run_id), json_escape(status), json_escape(lang), json_escape(&entry_sym_name),
             nodes.len(), edges.len(), edges_json.join(","), format_decision_json(&dec, false), replay_str
         );
@@ -2748,7 +2769,7 @@ fn main() -> ExitCode {
         };
         let replay_str = log_info.as_ref().map(|(d, _)| json_escape(d)).unwrap_or_else(|| "null".to_string());
         println!(
-            "{{\"schema\":\"nnanything.nn-code.value-flow.v1\",\"runId\":{},\"status\":{},\"language\":{},\"anchorSymbol\":{},\"direction\":{},\"nodeCount\":{},\"nodes\":[{}],\"modelDecision\":{},\"replayLogDir\":{},\"durationMs\":{dur}}}",
+            "{{\"schema\":\"nnanything.nn-code.value-flow.v1\",\"runId\":{},\"status\":{},\"diagnostic\":{candidate_view},\"language\":{},\"anchorSymbol\":{},\"direction\":{},\"nodeCount\":{},\"nodes\":[{}],\"modelDecision\":{},\"replayLogDir\":{},\"durationMs\":{dur}}}",
             json_escape(&run_id), json_escape(status), json_escape(lang), json_escape(&asym), json_escape(&direction),
             matched_nodes.len(), matched_nodes.join(","), format_decision_json(&dec, false), replay_str
         );
@@ -2834,7 +2855,7 @@ fn main() -> ExitCode {
     let pool_str = log_info.as_ref().and_then(|(_, p)| p.as_ref()).map(|p| json_escape(p)).unwrap_or_else(|| "null".to_string());
 
     println!(
-        "{{\"schema\":\"nnanything.nn-code.result.v1\",\"runId\":{},\"status\":\"ok\",\"debug\":{},\"language\":{},\"repo\":{},\"symbolCount\":{total_symbol_count},\"returnedSymbolCount\":{},\"truncatedByLimit\":{truncated_by_limit},\"importsObserved\":{imports_observed},\"importCount\":{imp_count_str},\"imports\":{imp_arr_str},\"symbols\":[{}]{extra_facts_field},\"modelDecision\":{},\"replayLogDir\":{},\"samplePoolPath\":{},\"durationMs\":{dur}}}",
+        "{{\"schema\":\"nnanything.nn-code.result.v1\",\"runId\":{},\"status\":\"ok\",\"diagnostic\":{candidate_view},\"debug\":{},\"language\":{},\"repo\":{},\"symbolCount\":{total_symbol_count},\"returnedSymbolCount\":{},\"truncatedByLimit\":{truncated_by_limit},\"importsObserved\":{imports_observed},\"importCount\":{imp_count_str},\"imports\":{imp_arr_str},\"symbols\":[{}]{extra_facts_field},\"modelDecision\":{},\"replayLogDir\":{},\"samplePoolPath\":{},\"durationMs\":{dur}}}",
         json_escape(&run_id), debug, json_escape(lang), json_escape(&repo_str),
         out_symbols.len(), sym_json.join(","), format_decision_json(&dec, false), replay_str, pool_str
     );

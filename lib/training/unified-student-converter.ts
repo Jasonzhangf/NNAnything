@@ -4383,6 +4383,14 @@ export async function loadStepwiseEpisodeFamily(
   const manifest = await loadStepwiseFamilyManifest(familyDir);
   const observationsPath = join(familyDir, STEPWISE_STUDENT_OBSERVATIONS_FILE);
   const records = parseJsonl(await readFile(observationsPath, "utf8"), observationsPath);
+  return readStepwiseEpisodeRecords(manifest, records, observationsPath);
+}
+
+export function readStepwiseEpisodeRecords(
+  manifest: Awaited<ReturnType<typeof loadStepwiseFamilyManifest>>,
+  records: readonly unknown[],
+  observationsPath = "live source observation",
+): readonly RelationStepEpisode[] {
   const episodes: RelationStepEpisode[] = [];
   const seenSamples = new Set<string>();
   const seenSteps = new Set<string>();

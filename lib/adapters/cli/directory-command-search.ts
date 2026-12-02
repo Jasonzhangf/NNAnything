@@ -307,7 +307,7 @@ export function createIncrementalStreamParser(input: Readonly<{
       relPath,
       lineNumber,
       lineByteLength,
-      lineText: lineText.length <= 4096 ? lineText : `${lineText.slice(0, 256)}...[+${lineText.length - 256} chars]`,
+      lineText,
       matchedLineHasTrailingLF: hasLF,
     });
     matchedFileSet.add(relPath);
@@ -326,9 +326,7 @@ export function createIncrementalStreamParser(input: Readonly<{
       const lineNumber = Number.parseInt(recordBuffer.subarray(nulIndex + 1, colonIndex).toString("ascii"), 10);
       const byteLength = lfIndex - (colonIndex + 1);
       const lineSlice = recordBuffer.subarray(colonIndex + 1, lfIndex);
-      const lineText = byteLength <= 4096
-        ? lineSlice.toString("utf8")
-        : `${lineSlice.subarray(0, 256).toString("utf8")}...[+${byteLength - 256} bytes]`;
+      const lineText = lineSlice.toString("utf8");
       const relPath = normalizeRelPath(scopeRoot, rawFilePath);
       if (matchesFileFilter(relPath, fileFilter)) {
         filteredMatches.push({
@@ -538,7 +536,7 @@ function buildSearchArgs(input: Readonly<{
     if (rg !== null) {
       return {
         cmd: rg,
-        args: ["--json", "-n", "-F", "--no-follow", ...ignoreArgs, ...depthArgs, ...filterArgs, "-e", queryLiteral, "--", "."],
+        args: ["--no-config", "--json", "-n", "-F", "--no-follow", ...ignoreArgs, ...depthArgs, ...filterArgs, "-e", queryLiteral, "--", "."],
         toolUsed: "rg",
       };
     }

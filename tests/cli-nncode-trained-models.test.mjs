@@ -84,7 +84,7 @@ test("trained cli/A, tsjs/R, calls/R, and value-flow/R models train from committ
     // 2. search (cli-raw.nnbin)
     const { stdout: searchOutRaw } = await execFileAsync(
       rustBin,
-      ["search", "--property-group", "directoryEntries", "--predicate", "observe", "--tool", "rg", "--models-dir", modelsDir, "--model", "cli-raw", "--compact"],
+      ["search", "--candidate-view", "--property-group", "directoryEntries", "--predicate", "observe", "--tool", "rg", "--models-dir", modelsDir, "--model", "cli-raw", "--compact"],
       { env, maxBuffer: 10 * 1024 * 1024 },
     );
     const searchOut = JSON.parse(searchOutRaw.trim());

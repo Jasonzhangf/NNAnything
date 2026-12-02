@@ -339,6 +339,7 @@ type TsJsIndexInput = {
   files: readonly string[];
   view: TsJsSourceView;
   tsconfig?: string;
+  requireValueEvidenceFor?: string;
 };
 
 function indexProject(input: TsJsIndexInput, config: string | null) {
@@ -346,6 +347,7 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
   const options: ts.CompilerOptions = {
     ...optionsFor(view, config),
     allowJs: true, noEmit: true, skipLibCheck: true,
+    ...(input.requireValueEvidenceFor === undefined ? {} : { checkJs: true }),
   };
   const failed = new Map<string, readonly string[]>();
   const deferred = new Set<string>();
@@ -387,6 +389,14 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
   });
   for (const source of sources) {
     const errors = parseDiagnostics(source);
+    if (errors.length === 0 && input.requireValueEvidenceFor !== undefined
+      && repoRelative(root, source.fileName) === input.requireValueEvidenceFor) {
+      for (const error of program.getSemanticDiagnostics(source)) {
+        if (error.category === ts.DiagnosticCategory.Error) {
+          errors.push(`TS${error.code}: ${ts.flattenDiagnosticMessageText(error.messageText, "\n")}`);
+        }
+      }
+    }
     if (errors.length) failed.set(source.fileName, errors);
     else {
       const dynamic = dynamicScope(source);
@@ -405,6 +415,16 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
   function symbolOf(node: ts.Node) {
     let symbol = directSymbol(node);
     if (symbol !== undefined && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    return symbol;
+  }
+  function callValueSymbol(node: ts.Node) {
+    const visited = new Set<ts.Symbol>();
+    let symbol = directSymbol(node);
+    while (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias)) {
+      if (visited.has(symbol) || symbol.declarations?.some(ts.isTypeOnlyImportOrExportDeclaration)) return undefined;
+      visited.add(symbol);
+      symbol = checker.getImmediateAliasedSymbol(symbol);
+    }
     return symbol;
   }
   const aliasPaths = new Map<ts.Symbol, readonly Location[]>();
@@ -539,7 +559,7 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
         if (ts.isCallExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(expr) && !expr.questionDotToken
           && ts.isIdentifier(expr.expression)
           && checker.getSymbolAtLocation(expr.expression)?.declarations?.some(ts.isNamespaceImport)) selected = expr.name;
-        const bound = selected === undefined ? undefined : symbolOf(selected);
+        const bound = selected === undefined ? undefined : callValueSymbol(selected);
         const resolvedCallable = bound === undefined || reassigned.has(bound) || dynamicSources.has(source.fileName)
           ? undefined : staticCallableDeclaration(bound);
         const verified = resolvedCallable !== undefined && owns(resolvedCallable.getSourceFile().fileName)

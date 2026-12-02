@@ -20,7 +20,7 @@ async function fixture(t, files) {
 }
 
 function cli(repo, command, ...args) {
-  const result = spawnSync(binary, [command, "--repo", repo, ...args], { encoding: "utf8" });
+  const result = spawnSync(binary, [command, "--evidence-only", "--repo", repo, ...args], { encoding: "utf8" });
   assert.ifError(result.error);
   return { exit: result.status, body: JSON.parse(result.stdout || result.stderr) };
 }
@@ -305,7 +305,7 @@ test("dependency audit compares Git index edges, including aliases and type-only
   const hooks = join(repo, ".git", "fixture-hooks");
   await mkdir(hooks);
   await writeFile(join(hooks, "pre-commit"),
-    "#!/bin/sh\nexec \"$NN_CODE_TEST_BINARY\" audit --repo . --staged --rules policy.json\n", { mode: 0o755 });
+    "#!/bin/sh\nexec \"$NN_CODE_TEST_BINARY\" audit --evidence-only --repo . --staged --rules policy.json\n", { mode: 0o755 });
   const commitWithHook = message => spawnSync("git", [
     "-c", "core.hooksPath=" + hooks, "-c", "user.name=Fixture",
     "-c", "user.email=fixture@example.invalid", "commit", "-qm", message,

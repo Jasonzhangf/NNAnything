@@ -8,10 +8,11 @@ const WORD_OPTIONS = new Set([
   "--max-depth", "--anchor-file", "--anchor-symbol", "--anchor-lexical-path", "--anchor-line",
   "--anchor-column", "--direction", "--tsconfig", "--rules", "--pattern", "--glob", "--limit",
   "--tool", "--result-mode", "--log-dir", "--model", "--model-server", "--models-dir",
+  "--model-package", "--handwired-root", "--call-site", "--target-file", "--read-file",
 ]);
 const SWITCH_OPTIONS = new Set([
   "--compact", "--no-model", "--no-log", "--no-debug", "--full", "--staged",
-  "--fixed-strings", "--regex", "--ignore-case", "--case-sensitive", "--hidden", "--no-ignore",
+  "--fixed-strings", "--regex", "--ignore-case", "--case-sensitive", "--hidden", "--no-ignore", "--evidence-only",
 ]);
 const omittedDirectories = new Set([".git", "node_modules", "dist", "target"]);
 const invalidEncoding = new TextDecoder("utf-8", { fatal: true });
@@ -41,6 +42,7 @@ function argumentsOf(argv) {
     has: flag => result.has(flag),
     one: flag => result.get(flag)?.at(-1),
     many: flag => result.get(flag) ?? [],
+    keys: () => [...result.keys()],
   };
 }
 
@@ -268,7 +270,7 @@ function referencesFor(index, declarations) {
 }
 
 async function typedQuery(root, scopes, args, sub, compiler) {
-  const raw = args.one("--language") ?? "tsjs";
+  const raw = args.one("--language")?.toLowerCase() ?? "tsjs";
   const language = ({ ts: "typescript", js: "javascript" })[raw] ?? raw;
   if (!["javascript", "typescript", "tsjs"].includes(language)) throw new Error(`unsupported language ${raw}`);
   const { files, issues } = discover(root, scopes, language, compiler.tsjsFilePattern);
@@ -523,12 +525,33 @@ const sub = process.argv[2];
 const trace = { command: sub, scopes: [], backend: sub === "search" ? "rg" : "typescript_compiler", stoppedAt: "arguments" };
 try {
   const args = argumentsOf(process.argv.slice(3));
-  const requested = setOf(args.many("--scope"));
+  const scopeValues = args.many("--scope");
+  if (scopeValues.some(value => value.split(",").includes(""))) {
+    throw new RequestError("INVALID_SCOPE", "explicit scope components must be nonempty");
+  }
+  const requested = setOf(scopeValues);
   const scopes = requested.length ? requested : ["."];
   trace.scopes = scopes;
   trace.stoppedAt = "repository";
   const root = realpathSync(args.one("--repo") ?? process.cwd());
-  if (sub === "search") {
+  if (!args.has("--evidence-only")) {
+    trace.backend = "model";
+    trace.stoppedAt = "request";
+    if (sub === "search") {
+      const { searchWithModel } = await import("./model-command-search.mjs");
+      const report = await searchWithModel(root, scopes, args);
+      process.exitCode = emit(report, report.status === "matches" ? 0 : report.status === "not_found" ? 1 : 2);
+    } else if (sub === "query") {
+      const { queryTsJsRelation } = await import("./model-tsjs-relation.mjs");
+      const report = await queryTsJsRelation(root, scopes, args, worktreeView(root));
+      process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+    } else {
+      throw new RequestError("MODEL_OPERATION_UNAVAILABLE", "no approved model execution is connected for this operation");
+    }
+  } else if (["--model-package", "--model", "--models-dir", "--model-server", "--handwired-root",
+    "--call-site", "--target-file", "--read-file"].some(flag => args.has(flag))) {
+    throw new RequestError("CONFLICTING_QUERY_MODE", "model options cannot be used with --evidence-only");
+  } else if (sub === "search") {
     trace.stoppedAt = "search";
     const report = textSearch(root, scopes, args);
     process.exitCode = emit({ schema: "nnanything.nn-code.text-search.v1", ...report }, report.exit);
