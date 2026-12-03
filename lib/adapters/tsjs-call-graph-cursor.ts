@@ -413,6 +413,10 @@ export function openCallGraphRelation(cursor: CallGraphCursor, pendingRelationRe
   } });
 }
 
+export function callGraphStepCondition(pendingRelationRef: Ref, candidateGroupRef: Ref): Ref {
+  return JSON.stringify(["call_graph_step", pendingRelationRef, candidateGroupRef]);
+}
+
 export interface ConfirmedCallGraphEdge extends CallGraphWitness {
   readonly confirmedEdgeRef: Ref;
   readonly calleeDeclarationRef: Ref;
@@ -429,7 +433,8 @@ type CallGraphModelOutcome = Readonly<{
   stateRef: Ref;
   evidenceRefs: readonly Ref[];
 }> & (
-  | { kind: "observe" | "advance" | "false" }
+  | { kind: "observe" | "advance"; nextCandidateGroupRef?: Ref }
+  | { kind: "false" }
   | { kind: "true"; edge: ConfirmedCallGraphEdge }
   | { kind: "unknown"; reason: CallGraphUnknownReason }
   | { kind: "execution"; errorRef: Ref }
@@ -480,8 +485,12 @@ export function recordCallGraphOutcome(cursor: CallGraphCursor, outcome: CallGra
   const target = cursor.ledgers.relations.find(item => item.pendingRelationRef === outcome.pendingRelationRef)!;
   const evidenceRefs = [...new Set([...target.evidenceRefs, ...outcome.evidenceRefs])];
   if (outcome.kind === "observe" || outcome.kind === "advance") {
+    const next = outcome.nextCandidateGroupRef;
+    if (next !== undefined && (!next || next === active.candidateGroupRef)) {
+      throw new TypeError("a subsequent call graph decision requires a new candidate group");
+    }
     return update(cursor, {
-      active: { ...active, decisionReceiptRef: outcome.decisionReceiptRef },
+      active: { ...active, candidateGroupRef: next ?? active.candidateGroupRef, decisionReceiptRef: outcome.decisionReceiptRef },
       ledgers: { relations: cursor.ledgers.relations.map(item => item === target
         ? { ...item, evidenceRefs, receiptRef: outcome.decisionReceiptRef } : item) },
     });

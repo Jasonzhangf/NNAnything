@@ -3,7 +3,7 @@ import type {
   AcceptedRoot, RecursiveGoalStopReason, RemainingRequirement,
 } from "../workflow/recursive-goal/contracts.js";
 import {
-  callGraphCoverage, stopCallGraph, type CallGraphCursor, type CallGraphObservedSite,
+  callGraphCoverage, callGraphStepCondition, stopCallGraph, type CallGraphCursor, type CallGraphObservedSite,
   type CallGraphRequest, type CallGraphWitness,
 } from "./tsjs-call-graph-cursor.js";
 
@@ -27,7 +27,8 @@ interface CandidateGroupIdentity {
   readonly callSiteRelationRef: string;
 }
 
-type DecisionReceipt = { readonly candidateGroupRef: string; readonly evidenceRefs: readonly string[] } & (
+type DecisionReceipt = { readonly candidateGroupRef: string; readonly evidenceRefs: readonly string[];
+  readonly actionRef?: string } & (
   | { readonly kind: "observe" | "advance" | "true" | "false" }
   | { readonly kind: "unknown"; readonly reason: NonNullable<GraphRelation["unknownReason"]> }
   | { readonly kind: "coverage"; readonly reason: "coverage_incomplete" | "out_of_scope" }
@@ -40,6 +41,17 @@ type RuntimeReceipt = { readonly stateRef: string } & (
   | { readonly kind: "scope_failure"; readonly scopeCursorRef: string; readonly errorRef: string }
   | DecisionReceipt
 );
+
+function groupFollowsReceipt(runtime: CallGraphContinuationRuntime, groupRef: string,
+  group: CandidateGroupIdentity, previousRef: string, receipt: RuntimeReceipt): boolean {
+  if (receipt.kind !== "observe" && receipt.kind !== "advance") return false;
+  const state = runtime.stateGroups?.get(receipt.stateRef);
+  const stage = runtime.stages?.get(callGraphStepCondition(group.pendingRelationRef, groupRef));
+  return receipt.actionRef !== undefined && state?.candidateGroupRef === groupRef
+    && state.previousReceiptRef === previousRef && state.previousActionRef === receipt.actionRef
+    && stage?.candidateGroupRef === groupRef && stage.pendingRelationRef === group.pendingRelationRef
+    && stage.stateRef === receipt.stateRef;
+}
 
 /** A read-only projection of the accepted root and existing runtime tables.
  * The adapter supplies it from runtime facts, independently of the saved cursor.
@@ -54,6 +66,12 @@ export interface CallGraphContinuationRuntime {
   readonly receipts: ReadonlyMap<string, RuntimeReceipt>;
   readonly witnesses: ReadonlyMap<string, PathEvidence>;
   readonly groups: ReadonlyMap<string, CandidateGroupIdentity>;
+  /** The next group and action link projected from the committed State at each read result. */
+  readonly stateGroups?: ReadonlyMap<string, { readonly candidateGroupRef: string;
+    readonly previousReceiptRef: string; readonly previousActionRef: string }>;
+  /** Stage definitions derived by this root, keyed by the actual engine condition ID. */
+  readonly stages?: ReadonlyMap<string, { readonly candidateGroupRef: string;
+    readonly pendingRelationRef: string; readonly stateRef: string }>;
   readonly errors: ReadonlySet<string>;
   readonly scope: readonly ScopeCursor[];
 }
@@ -224,6 +242,7 @@ export function restoreCallGraphCursor(value: unknown, runtime: CallGraphContinu
   const scopeFailures = new Set<string>();
   const sourceOwners = new Map<string, string>();
   const decisionsByRelation = new Map<string, { ref: string; receipt: RuntimeReceipt & DecisionReceipt }[]>();
+  const successorGroups = new Set(Array.from(runtime.stateGroups?.values() ?? [], state => state.candidateGroupRef));
   for (const [ref, receipt] of runtime.receipts) {
     checkRuntimeRefs(runtime, receipt);
     if (receipt.kind === "source") {
@@ -248,8 +267,17 @@ export function restoreCallGraphCursor(value: unknown, runtime: CallGraphContinu
         "decision receipt has no owning relation");
       const history = decisionsByRelation.get(relation.pendingRelationRef) ?? [];
       if (history.length === 0) decisionsByRelation.set(relation.pendingRelationRef, history);
-      requireGraph(history.every(previous => previous.receipt.candidateGroupRef === receipt.candidateGroupRef
-        && (previous.receipt.kind === "observe" || previous.receipt.kind === "advance")), "decision receipt follows a terminal result");
+      const previous = history.at(-1);
+      if (previous === undefined) {
+        requireGraph(!successorGroups.has(receipt.candidateGroupRef), "first candidate group cannot follow a prior receipt");
+      } else {
+        requireGraph(previous.receipt.kind === "observe" || previous.receipt.kind === "advance",
+          "decision receipt follows a terminal result");
+        requireGraph(previous.receipt.candidateGroupRef === receipt.candidateGroupRef
+          ? !runtime.stateGroups?.has(previous.receipt.stateRef)
+          : groupFollowsReceipt(runtime, receipt.candidateGroupRef, group, previous.ref, previous.receipt),
+        "candidate group does not follow the previous read state");
+      }
       history.push({ ref, receipt });
     }
   }
@@ -428,13 +456,25 @@ export function restoreCallGraphCursor(value: unknown, runtime: CallGraphContinu
       && group?.pendingRelationRef === active.pendingRelationRef && group.callSiteRelationRef === active.callSiteRelationRef
       && relation?.callSiteRelationRef === active.callSiteRelationRef && relation.status === "pending"
       && relation.receiptRef === active.decisionReceiptRef
-      && (active.decisionReceiptRef === null || (receipt !== undefined && "candidateGroupRef" in receipt
-        && receipt.candidateGroupRef === active.candidateGroupRef)),
+      && (active.decisionReceiptRef === null ? !successorGroups.has(active.candidateGroupRef)
+        : (receipt !== undefined && "candidateGroupRef" in receipt && (receipt.kind === "observe" || receipt.kind === "advance")
+          && (runtime.stateGroups?.has(receipt.stateRef)
+            ? groupFollowsReceipt(runtime, active.candidateGroupRef, group, active.decisionReceiptRef, receipt)
+            : receipt.candidateGroupRef === active.candidateGroupRef))),
     "active candidate group does not belong to the pending relation");
   }
   const remaining = runtime.remainingRequirements.filter(item => item.frameId === root.rootFrameId)
     .map(item => item.conditionId);
-  requireGraph(sameRefs(remaining, active === null ? [] : [active.pendingRelationRef]), "remaining requirements mismatch");
+  let remainingCondition: string[] = [];
+  if (active !== null) {
+    const conditionId = runtime.stages === undefined ? active.pendingRelationRef
+      : callGraphStepCondition(active.pendingRelationRef, active.candidateGroupRef);
+    const stage = runtime.stages?.get(conditionId);
+    requireGraph(runtime.stages === undefined || (stage?.pendingRelationRef === active.pendingRelationRef
+      && stage.candidateGroupRef === active.candidateGroupRef && runtime.states.has(stage.stateRef)), "remaining stage differs from the active candidate group");
+    remainingCondition = [conditionId];
+  }
+  requireGraph(sameRefs(remaining, remainingCondition), "remaining requirements mismatch");
   requireGraph(runtime.stopReason === (stop === null ? "step_boundary" : stopReasons[stop.reason])
     && isDeepStrictEqual(stop, runtime.stop), "runtime stop reason or source mismatch");
   if (stop !== null) {

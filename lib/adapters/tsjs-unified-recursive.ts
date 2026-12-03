@@ -6916,7 +6916,7 @@ export async function loadTsJsObservedCallGraphRelations(packagePath: string) {
   return {
     binding: runtime.binding,
     prepare: (request: Omit<TsJsUnifiedMultiStepDecisionRequest, "packagePath">) =>
-      prepareTsJsUnifiedMultiStep({ ...request, packagePath }, () => Promise.resolve(runtime)),
+      prepareTsJsUnifiedMultiStep({ ...request, packagePath }, () => Promise.resolve(runtime), true),
   };
 }
 
@@ -6939,6 +6939,7 @@ export function runTsJsUnifiedMultiStepDecision(
 async function prepareTsJsUnifiedMultiStep(
   request: TsJsUnifiedMultiStepDecisionRequest,
   loadRuntime: () => ReturnType<typeof loadTsJsMultiStepRuntime>,
+  continueObservedGraphRelation = false,
 ) {
   const grantedEffects = grantedSet(request.grantedEffects);
   if (!grantedEffects.has("read_only")) {
@@ -7451,6 +7452,22 @@ async function prepareTsJsUnifiedMultiStep(
               new Set(state.stepSequence),
               episodes,
             );
+            const callSiteObservation = readInput.observe?.kind === "call_site" ? readInput.observe.targetRef : null;
+            if (nextEpisode === null && continueObservedGraphRelation && (callSiteObservation !== null || binding !== null)) {
+              executedCallSite = callSiteObservation;
+              nextEpisode = {
+                ...startEpisode,
+                stepId: JSON.stringify([startId, state.ledger.length + 1]),
+                previousExecution: { state: "not_observed", evidenceRefs: [] },
+                observedBindings: state.context.bindingEdges,
+                remainingObligations: (state.context.remainingObligations ?? []).filter(obligation => {
+                  if (obligation.pendingRelationRef !== pendingRelationRef) return true;
+                  if (obligation.kind === "advance") return obligation.ref !== binding?.edgeRef;
+                  return !obligation.arguments.some(argument => argument.name === "target"
+                    && argument.type === "call_site" && argument.valueRef === callSiteObservation);
+                }),
+              };
+            }
           }
           if (nextEpisode === null) {
             if (computedObserve || continuationMode) {
@@ -7466,7 +7483,7 @@ async function prepareTsJsUnifiedMultiStep(
             stepId,
             pendingRelationRef,
             optionSemantics: actionKind === "submit_read" ? "advance" : "observe",
-            targetRef: continuationMode ? executedCallSite : executedSourceModule,
+            targetRef: executedCallSite ?? executedSourceModule,
           });
           if (incompatibility !== null) {
             return multiStepAtomicFailure(
@@ -7630,9 +7647,7 @@ async function prepareTsJsUnifiedMultiStep(
           fromStepId: stepId,
           pendingRelationRef,
           optionSemantics: actionKind === "submit_read" ? "advance" : "observe",
-          targetRef: continuationMode && executedCallSite !== null
-            ? executedCallSite
-            : executedSourceModuleForNext ?? chosen.candidate.targetRef ?? pendingRelationRef,
+          targetRef: executedCallSite ?? executedSourceModuleForNext ?? chosen.candidate.targetRef ?? pendingRelationRef,
           outcome: "success",
           evidenceRefs: execution.evidenceRefs,
         };

@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import {
   callGraphCoverage,
+  callGraphStepCondition,
   closeCallGraphExpansion,
   createCallGraphCursor,
   evaluateCallGraphCursor,
@@ -336,6 +337,33 @@ test("continuation rejects a candidate group from another pending call", async (
   });
   assert.deepEqual(restoreCallGraphCursor(observed, runtime), observed);
   assert.throws(() => restoreCallGraphCursor(cursor, runtime), /decision receipt/);
+  const nextGroup = "group:A:B:after-read";
+  const advanced = recordCallGraphOutcome(cursor, { ...selected, nextCandidateGroupRef: nextGroup });
+  const conditionId = callGraphStepCondition(selected.pendingRelationRef, nextGroup);
+  const previousActionRef = "action:read";
+  const advancedRuntime = {
+    ...runtime,
+    groups: new Map(runtime.groups).set(nextGroup, runtime.groups.get(selected.candidateGroupRef)),
+    receipts: new Map(runtime.receipts).set(selected.decisionReceiptRef, {
+      ...runtime.receipts.get(selected.decisionReceiptRef), actionRef: previousActionRef,
+    }),
+    stateGroups: new Map([[selected.stateRef, { candidateGroupRef: nextGroup,
+      previousReceiptRef: selected.decisionReceiptRef, previousActionRef }]]),
+    stages: new Map([[conditionId, { candidateGroupRef: nextGroup,
+      pendingRelationRef: selected.pendingRelationRef, stateRef: selected.stateRef }]]),
+    remainingRequirements: [{ frameId: "frame:root", conditionId }],
+  };
+  assert.deepEqual(restoreCallGraphCursor(JSON.parse(JSON.stringify(advanced)), advancedRuntime), advanced);
+  assert.throws(() => restoreCallGraphCursor(advanced, { ...advancedRuntime, remainingRequirements: runtime.remainingRequirements }),
+    /remaining requirements/);
+  const nextDecision = { ...selected, kind: "false", candidateGroupRef: nextGroup, decisionReceiptRef: "decision:next-group", evidenceRefs: [] };
+  const finished = recordCallGraphOutcome(advanced, nextDecision);
+  const nextReceipt = { kind: "false", candidateGroupRef: nextGroup, stateRef: selected.stateRef, evidenceRefs: [] };
+  const finishedRuntime = { ...advancedRuntime, remainingRequirements: [],
+    receipts: new Map(advancedRuntime.receipts).set(nextDecision.decisionReceiptRef, nextReceipt) };
+  assert.deepEqual(restoreCallGraphCursor(JSON.parse(JSON.stringify(finished)), finishedRuntime), finished);
+  const extra = new Map(finishedRuntime.receipts).set("decision:after-terminal", nextReceipt);
+  assert.throws(() => restoreCallGraphCursor(finished, { ...finishedRuntime, receipts: extra }), /terminal result/);
   const falseDecision = { ...selected, kind: "false", decisionReceiptRef: "decision:after-observe", evidenceRefs: [] };
   const afterObserve = recordCallGraphOutcome(observed, falseDecision);
   const falseRuntime = { ...runtime, remainingRequirements: [], receipts: new Map(runtime.receipts) };
@@ -874,7 +902,7 @@ test("a traversal preserves the model decision but does not visit an edge with a
   assert.deepEqual(sourceRead.diagnostics, ["SOURCE_NOT_IN_OBSERVED_SET"]);
 });
 
-test("a graph model observes the anchored caller with a real read and keeps the relation pending", {
+test("a graph model observes the anchored caller and evaluates the same relation with the real receipt", {
   skip: !relationPackage && "requires a saved TS/JS model package",
 }, async t => {
   const { runTsJsObservedCallGraph } = await import("../dist/adapters/tsjs-observed-call-graph.js");
@@ -882,9 +910,10 @@ test("a graph model observes the anchored caller with a real read and keeps the 
   t.after(() => rm(repo, { recursive: true, force: true }));
   const entryFile = "entry.ts";
   const targetFile = "middle.ts";
-  await writeFile(join(repo, entryFile), 'import { branch } from "./middle.js";\nexport function root() { return branch(); }\n');
+  const entryLine = "export function root() { return branch() + extra(); }";
+  await writeFile(join(repo, entryFile), `import { branch, extra } from "./middle";\n${entryLine}\n`);
   const otherCall = "Math.abs(42)";
-  const otherSource = `export function branch() { return ${otherCall}; }\n`;
+  const otherSource = `export function branch() { return ${otherCall}; }\nexport function extra() { return 1; }\n`;
   await writeFile(join(repo, targetFile), otherSource);
   const requestId = "graph-observe-known";
   const entry = "decl:entry.ts#top:root";
@@ -892,18 +921,19 @@ test("a graph model observes the anchored caller with a real read and keeps the 
   const pendingRelationRef = "relation:direct-observe";
   const family = { sourceGroup: requestId, language: "typescript", semanticStratum: "module_export",
     partition: "LIVE", derivationFamily: requestId };
-  const bridge = await observeTsJsStepwiseRequest({
+  const bridgeInput = {
     ...family, sampleId: requestId, entryFile, route: "lexical", stepId: "step:0", fromStepId: null,
     request: { requestRef: requestId,
       requestedDeclaration: { declarationRef: "decl:middle.ts#top:branch", moduleRef: `module:${targetFile}`,
         name: "branch", role: "export", kind: "function", evidenceRefs: [] },
       relationObligation: { requestRef: requestId, pendingRelationRef, callSiteRef, calleeName: null } },
     producerRequest: { repo, language: "typescript", scope: ["."], files: [entryFile] },
-    remainingObligations: [{ kind: "observe", ref: `module:${targetFile}`, pendingRelationRef,
+    remainingObligations: [`module:${targetFile}`, "second-reference-to-the-same-call"].map(ref => ({ kind: "observe", ref, pendingRelationRef,
       arguments: [{ name: "target", type: "call_site", valueRef: callSiteRef }],
-      informationGain: { state: "known", value: "resolves_target", evidenceRefs: [] } }],
+      informationGain: { state: "known", value: "resolves_target", evidenceRefs: [] } })),
     localCandidateCursor: { pendingRelationRef, state: "closed", evidenceRefs: [] },
-  });
+  };
+  const bridge = await observeTsJsStepwiseRequest(bridgeInput);
   assert.ok(bridge.record, bridge.reasons.join("; "));
   const [episode] = readStepwiseEpisodeRecords(family, [bridge.record]);
   const observation = { declarationRef: entry, receiptRef: episode.receipts[0].receiptId, sites: [
@@ -915,20 +945,200 @@ test("a graph model observes the anchored caller with a real read and keeps the 
     scopeProofs: [{ scopeRef: ".", enumeratedRefs: [entryFile, targetFile] }],
     observations: [observation],
   };
-  const result = await runTsJsObservedCallGraph(graphRequest);
+  const captures = [];
+  const result = await runTsJsObservedCallGraph({ ...graphRequest, onStepSelection: capture => captures.push(capture) });
   assert.equal(result.kind, "run_result", JSON.stringify(result));
-  assert.equal(result.report.atomicResults.length, 1);
+  assert.equal(result.report.atomicResults.length, 2, JSON.stringify({ control: result.report.control, choices: captures.map(c => c.chosen) }));
   const { candidateChoice, executionReceipt, observedPostState } = result.report.atomicResults[0].sourceResult.value;
   assert.equal(candidateChoice.optionSemantics, "observe");
   assert.equal(executionReceipt.action, "submit_observe");
   assert.equal(executionReceipt.outcome, "success");
   assert.deepEqual(executionReceipt.evidenceRefs, ["ev:step:0:entry.ts:read"]);
-  assert.ok(observedPostState.observedFacts.includes("import:branch as branch<-./middle.js"));
+  assert.ok(observedPostState.observedFacts.includes("import:branch as branch<-./middle"));
   const { cursor } = result.report.frames.find(frame => frame.frameId === result.acceptedRoot.rootFrameId);
-  assert.equal(cursor.active.pendingRelationRef, pendingRelationRef);
-  assert.equal(cursor.active.decisionReceiptRef, executionReceipt.receiptId);
+  const next = result.report.atomicResults[1].sourceResult.value;
+  assert.equal(next.previousActionRef, executionReceipt.actionRef);
+  assert.equal(captures[1].context.action.receiptRef, executionReceipt.receiptId);
+  assert.equal(captures[1].context.currentRelation.pendingRelationRef, pendingRelationRef);
+  assert.ok(captures[1].context.state.facts.some(fact => fact.value.value === "import:branch as branch<-./middle"));
+  assert.notEqual(captures[1].context.candidateGroup.candidateGroupRef, observedPostState.candidateGroupRef);
+  assert.ok(!captures[1].candidates.some(candidate => candidate.candidateRef === candidateChoice.candidateRef));
+  assert.ok(!captures[1].candidates.some(candidate => candidate.optionSemantics === "observe"));
+  assert.equal(next.executionReceipt.terminalJudgement, "judge=unknown");
+  const [readStep, judgeStep] = result.report.atomicResults;
+  const judgeFrame = result.report.frames.find(frame => frame.frameId === judgeStep.frameId);
+  assert.equal(judgeFrame.goal.parentStateRef, readStep.observedStateRef);
+  const readEvidence = result.report.evidence.filter(item => item.payload.kind === "relation"
+    && item.payload.sourceRef === executionReceipt.evidenceRefs[0]);
+  assert.equal(readEvidence.length, 1);
+  assert.equal(readEvidence[0].stateRef, readStep.observedStateRef);
+  assert.equal(cursor.ledgers.relations.find(relation => relation.pendingRelationRef === pendingRelationRef).receiptRef,
+    next.executionReceipt.receiptId);
   assert.deepEqual(cursor.ledgers.edgeOccurrences, []);
   assert.equal(evaluateCallGraphCursor(cursor), "unknown");
+
+  const limited = await runTsJsObservedCallGraph({ ...graphRequest, requestId: `${requestId}:budget`, limits: { maxDerivedGoals: 1 } });
+  assert.equal(limited.kind, "run_result");
+  assert.equal(limited.report.control.stopReason, "budget");
+  assert.equal(limited.report.atomicResults.length, 1);
+  const limitedRead = limited.report.atomicResults[0].sourceResult.value.executionReceipt;
+  const limitedCursor = limited.report.frames.find(frame => frame.frameId === limited.acceptedRoot.rootFrameId).cursor;
+  assert.equal(limitedRead.outcome, "success");
+  assert.equal(limitedCursor.active.pendingRelationRef, pendingRelationRef);
+  assert.equal(limitedCursor.active.decisionReceiptRef, limitedRead.receiptId);
+  assert.deepEqual(limitedCursor.ledgers.edgeOccurrences, []);
+
+  const { restoreCallGraphCursor } = await import("../dist/adapters/tsjs-call-graph-continuation.js");
+  const checkpoint = limited.report.continuation;
+  const readStateRef = limited.report.atomicResults[0].observedStateRef;
+  const stages = new Map(checkpoint.dependencies.map(({ condition }) => [condition.id, {
+    candidateGroupRef: condition.goal.candidateGroupRef, pendingRelationRef: condition.goal.pendingRelationRef,
+    stateRef: condition.goal.parentStateRef,
+  }]));
+  const stateGroups = new Map(checkpoint.states.flatMap(({ id, value }) => value.last === null ? [] : [[id, {
+    candidateGroupRef: value.last.localState.candidateGroupRef,
+    previousReceiptRef: value.last.localState.context.action.receiptRef,
+    previousActionRef: value.last.localState.context.action.previousActionRef,
+  }]]));
+  const groups = new Map([...stages.values()].map(stage => [stage.candidateGroupRef, {
+    pendingRelationRef: stage.pendingRelationRef, callSiteRelationRef: observation.sites[0].callSiteRelationRef,
+  }]));
+  const accepted = checkpoint.acceptedRoot;
+  const rootWitness = graphRequest.entryWitness;
+  const sourceReceipt = limited.report.evidence.find(item => item.id === observation.receiptRef);
+  const { scopeRef, enumeratedRefs } = graphRequest.scopeProofs[0];
+  const stop = { reason: "budget_exhausted", sourceRef: accepted.requestId, receiptRef: null, errorRef: checkpoint.primaryErrorId };
+  const actualRead = { kind: "observe", candidateGroupRef: limited.report.atomicResults[0].sourceResult.value.observedPostState.candidateGroupRef,
+    actionRef: limitedRead.actionRef, stateRef: readStateRef,
+    evidenceRefs: limited.report.evidence.filter(item => item.payload.kind === "relation" && item.stateRef === readStateRef
+      && limitedRead.evidenceRefs.includes(item.payload.sourceRef)).map(item => item.id) };
+  const runtime = {
+    acceptedRoot: { ...accepted, rootGoal: graphRequest.graph }, stopReason: limited.report.control.stopReason, stop,
+    remainingRequirements: checkpoint.remainingRequirements, stages, groups, stateGroups,
+    states: new Set(checkpoint.states.map(state => state.id)),
+    evidence: new Set(limited.report.evidence.map(item => item.id)),
+    receipts: new Map([[sourceReceipt.id, {
+      kind: "source", stateRef: sourceReceipt.stateRef, expansionRef: `${accepted.requestId}:expansion:0:${entry}`,
+      declarationRef: sourceReceipt.payload.declarationRef,
+      sites: [{ callSiteRelationRef: callSiteRef, candidates: [{ pendingRelationRef, bindingCandidateRef: null }] }],
+    }], [limitedRead.receiptId, actualRead]]),
+    witnesses: new Map([[rootWitness.witnessPathRef, { ...rootWitness, declarationRef: entry, reachedDepth: 0, edge: null }]]),
+    errors: new Set(checkpoint.errors.map(error => error.errorId)),
+    scope: [{ scopeRef, cursorRef: `${accepted.requestId}:scope:0`, status: "closed", enumeratedRefs, nextRef: null }],
+  };
+  const saved = JSON.parse(JSON.stringify(stopCallGraph(limitedCursor, stop)));
+  assert.deepEqual(restoreCallGraphCursor(saved, runtime), saved);
+  const activeStage = stages.get(checkpoint.remainingRequirements[0].conditionId);
+  assert.equal(activeStage.stateRef, readStateRef);
+  for (const groupRef of ["impostor-group", actualRead.candidateGroupRef]) {
+    const conditionId = callGraphStepCondition(pendingRelationRef, groupRef);
+    assert.throws(() => restoreCallGraphCursor({ ...saved, active: { ...saved.active, candidateGroupRef: groupRef } }, {
+      ...runtime, groups: new Map(groups).set(groupRef, groups.get(activeStage.candidateGroupRef)),
+      stages: new Map(stages).set(conditionId, { ...activeStage, candidateGroupRef: groupRef }),
+      remainingRequirements: [{ frameId: accepted.rootFrameId, conditionId }],
+    }), /active candidate group/);
+  }
+  for (const receipt of [{ ...actualRead, actionRef: "wrong-action" }, { ...actualRead, stateRef: rootWitness.stateRef },
+    { ...actualRead, kind: "false" }]) {
+    assert.throws(() => restoreCallGraphCursor(saved, {
+      ...runtime, receipts: new Map(runtime.receipts).set(limitedRead.receiptId, receipt),
+    }), /active candidate group|decision receipt history/);
+  }
+
+  const secondRequest = `${requestId}:extra`;
+  const secondColumn = entryLine.indexOf("extra()") + 1;
+  const secondSiteRef = `call:${entryFile}@2:${secondColumn}-2:${secondColumn + "extra()".length}`;
+  const secondPendingRef = JSON.stringify([pendingRelationRef, activeStage.candidateGroupRef]);
+  const secondBridge = await observeTsJsStepwiseRequest({
+    ...family, sampleId: secondRequest, entryFile, route: "lexical", stepId: "step:0", fromStepId: null,
+    request: { requestRef: secondRequest,
+      requestedDeclaration: { declarationRef: "decl:middle.ts#top:extra", moduleRef: `module:${targetFile}`,
+        name: "extra", role: "export", kind: "function", evidenceRefs: [] },
+      relationObligation: { requestRef: secondRequest, pendingRelationRef: secondPendingRef, callSiteRef: secondSiteRef, calleeName: null } },
+    producerRequest: { repo, language: "typescript", scope: ["."], files: [entryFile] },
+    remainingObligations: [], localCandidateCursor: { pendingRelationRef: secondPendingRef, state: "closed", evidenceRefs: [] },
+  });
+  assert.ok(secondBridge.record, secondBridge.reasons.join("; "));
+  const [secondEpisode] = readStepwiseEpisodeRecords(family, [secondBridge.record]);
+  const collision = await runTsJsObservedCallGraph({ ...graphRequest, requestId: `${requestId}:two-relations`,
+    observations: [{ ...observation, sites: [...observation.sites, { callSiteRelationRef: secondSiteRef,
+      candidates: [{ episode: secondEpisode, bindingCandidateRef: null }],
+    }] }],
+  });
+  assert.equal(collision.kind, "run_result");
+  const collisionCursor = collision.report.frames.find(frame => frame.frameId === collision.acceptedRoot.rootFrameId).cursor;
+  assert.equal(collision.report.atomicResults.length, 3, JSON.stringify(collision.report.errors));
+  assert.deepEqual(collisionCursor.ledgers.relations.map(relation => relation.pendingRelationRef), [pendingRelationRef, secondPendingRef]);
+  assert.ok(collisionCursor.ledgers.relations.every(relation => relation.status !== "pending"));
+
+  const sourceBridge = await observeTsJsStepwiseRequest({
+    ...bridgeInput, producerRequest: { ...bridgeInput.producerRequest, files: [entryFile, targetFile] },
+  });
+  assert.ok(sourceBridge.record, sourceBridge.reasons.join("; "));
+  const [{ observedBindings: [observedEdge] }] = readStepwiseEpisodeRecords(family, [sourceBridge.record]);
+  // Add the actual import identity to the caller-only fixture, with the target's contents withheld.
+  const edgeEvidence = [callSiteRef, observation.receiptRef];
+  const unreadEdge = {
+    ...observedEdge,
+    sourceContent: { state: "not_requested", resultRefs: [], reason: null, evidenceRefs: [] },
+    sourceModule: { ...observedEdge.sourceModule, evidenceRefs: edgeEvidence },
+    targetModule: { ...observedEdge.targetModule, evidenceRefs: edgeEvidence },
+    visibility: { ...observedEdge.visibility, evidenceRefs: edgeEvidence },
+    evidenceRefs: edgeEvidence,
+  };
+  const advanceEpisode = { ...episode, observedBindings: [unreadEdge], remainingObligations: [{
+    kind: "advance", ref: unreadEdge.edgeRef, pendingRelationRef,
+    arguments: [{ name: "target", type: "binding_edge", valueRef: unreadEdge.edgeRef }],
+    informationGain: { state: "known", value: "advances_chain", evidenceRefs: edgeEvidence },
+  }] };
+  const advanceRequest = { ...graphRequest, requestId: `${requestId}:bound-read`, observations: [{ ...observation, sites: [{
+    callSiteRelationRef: callSiteRef, candidates: [{ episode: advanceEpisode, bindingCandidateRef: null }],
+  }] }] };
+  const advances = [];
+  const advanced = await runTsJsObservedCallGraph({ ...advanceRequest, onStepSelection: capture => advances.push(capture) });
+  assert.equal(advanced.kind, "run_result");
+  assert.equal(advanced.report.atomicResults.length, 2);
+  const [advanceResult, advanceJudge] = advanced.report.atomicResults.map(step => step.sourceResult.value);
+  assert.equal(advanceResult.executionReceipt.action, "submit_read");
+  assert.equal(advanceResult.executionReceipt.outcome, "success");
+  assert.ok(advanceResult.observedPostState.observedFacts.includes("export:branch"));
+  assert.equal(advanceJudge.executionReceipt.action, "submit_terminal_judgement");
+  assert.equal(advanceJudge.previousActionRef, advanceResult.executionReceipt.actionRef);
+  assert.equal(advances[1].context.action.receiptRef, advanceResult.executionReceipt.receiptId);
+  assert.ok(!advances[1].candidates.some(candidate => candidate.optionSemantics === "advance"));
+
+  const twoReads = { ...advanceEpisode, remainingObligations: [...advanceEpisode.remainingObligations, episode.remainingObligations[0]] };
+  const readCaptures = [];
+  const combined = await runTsJsObservedCallGraph({ ...advanceRequest, requestId: `${requestId}:two-reads`,
+    observations: [{ ...observation, sites: [{ callSiteRelationRef: callSiteRef,
+      candidates: [{ episode: twoReads, bindingCandidateRef: null }],
+    }] }],
+    onStepSelection: capture => readCaptures.push(capture),
+  });
+  assert.equal(combined.kind, "run_result");
+  const combinedReceipts = combined.report.atomicResults.map(step => step.sourceResult.value.executionReceipt);
+  assert.deepEqual(combinedReceipts.map(receipt => receipt.action), ["submit_read", "submit_observe", "submit_terminal_judgement"]);
+  assert.equal(readCaptures[1].context.action.receiptRef, combinedReceipts[0].receiptId);
+  assert.equal(readCaptures[2].context.action.receiptRef, combinedReceipts[1].receiptId);
+  const verifiedContent = readCaptures[1].context.bindingEdges.find(edge => edge.edgeRef === unreadEdge.edgeRef).sourceContent;
+  assert.equal(verifiedContent.state, "observed");
+  assert.deepEqual(verifiedContent.evidenceRefs, combinedReceipts[0].evidenceRefs);
+  assert.deepEqual(readCaptures[2].context.bindingEdges.find(edge => edge.edgeRef === unreadEdge.edgeRef).sourceContent, verifiedContent);
+  assert.ok(!readCaptures[2].candidates.some(candidate => candidate.optionSemantics === "advance" || candidate.optionSemantics === "observe"));
+
+  const failedBinding = await runTsJsObservedCallGraph({ ...advanceRequest, requestId: `${requestId}:changed-export`,
+    onStepSelection: () => writeFileSync(join(repo, targetFile), "export function other() {}\n"),
+  }).finally(() => writeFile(join(repo, targetFile), otherSource));
+  assert.equal(failedBinding.kind, "run_result");
+  assert.equal(failedBinding.report.atomicResults.length, 1);
+  const actual = failedBinding.report.atomicResults[0].sourceResult.value;
+  assert.equal(actual.executionReceipt.outcome, "success");
+  assert.ok(actual.observedPostState.observedFacts.includes("export:other"));
+  const failedCursor = failedBinding.report.frames.find(frame => frame.frameId === failedBinding.acceptedRoot.rootFrameId).cursor;
+  const [{ kind, receiptRef }] = failedCursor.gaps;
+  assert.equal(kind, "coverage_incomplete");
+  assert.equal(receiptRef, actual.executionReceipt.receiptId);
+  assert.deepEqual(failedCursor.ledgers.edgeOccurrences, []);
 
   const variantFile = `${entryFile}.ts`;
   const entryPath = join(repo, entryFile);

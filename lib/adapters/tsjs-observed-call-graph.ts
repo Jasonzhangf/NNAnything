@@ -13,7 +13,7 @@ import {
 import { runTsJsSymbolTable, verifyTsJsAnchoredCallOwner } from "./cli/tsjs-symbol-table-adapter.js";
 import { confirmTsJsModelRelation } from "./cli/tsjs-code-index.js";
 import {
-  closeCallGraphExpansion, createCallGraphCursor, nextCallGraphExpansion, nextCallGraphRelation,
+  callGraphStepCondition, closeCallGraphExpansion, createCallGraphCursor, nextCallGraphExpansion, nextCallGraphRelation,
   openCallGraphExpansion, openCallGraphRelation, previousCallGraphExpansion, recordCallGraphOutcome,
   recordCallGraphScope, recordCallGraphSites, reuseCallGraphExpansion,
   type CallGraphCursor, type CallGraphRequest, type CallGraphWitness,
@@ -66,6 +66,7 @@ type Confirmation = ReturnType<typeof confirmTsJsModelRelation>;
 type GraphGoal = { readonly kind: typeof GRAPH_KIND; readonly repo: string; readonly graph: CallGraphRequest } | {
   readonly kind: typeof STEP_KIND;
   readonly pendingRelationRef: string;
+  readonly candidateGroupRef: string;
   readonly parentStateRef: string;
   readonly parentWitnessPathRef: string;
 };
@@ -78,6 +79,8 @@ interface GraphState {
     readonly decisionEvidenceRef: string;
     readonly actionEvidenceRefs: readonly string[];
     readonly confirmationReason: Confirmation["reason"];
+    readonly localState: Prepared["initialStateValue"];
+    readonly localEvidence: readonly LocalEvidence[];
   } | null;
 }
 
@@ -128,13 +131,19 @@ function consumeRelation(
     pendingRelationRef: last.pendingRelationRef,
     candidateGroupRef: last.payload.observedPostState.candidateGroupRef,
     decisionReceiptRef: receipt.receiptId,
-    stateRef: receipt.postStateRef,
+    stateRef: last.localState.stateRef,
     evidenceRefs: last.completion.evidenceRefs,
   };
   if (receipt.action === "submit_read" || receipt.action === "submit_observe") {
+    if (last.localState.terminal) {
+      return recordCallGraphOutcome(cursor, {
+        ...outcome, kind: "coverage", reason: "coverage_incomplete", evidenceRefs: last.actionEvidenceRefs,
+      });
+    }
     return recordCallGraphOutcome(cursor, {
       ...outcome, kind: receipt.action === "submit_read" ? "advance" : "observe",
       evidenceRefs: last.actionEvidenceRefs,
+      nextCandidateGroupRef: last.localState.candidateGroupRef,
     });
   }
   if (last.confirmationReason === "compiler_confirmation_failed") {
@@ -297,6 +306,37 @@ export async function runTsJsObservedCallGraph(
   const stepEvaluator = relationDependencies?.enabledEvaluators[0];
   const stepSelector = relationDependencies?.selectors[0];
 
+  function localStep(goal: Extract<GraphGoal, { kind: typeof STEP_KIND }>, state: GraphState, relation: Prepared) {
+    if (goal.candidateGroupRef === relation.initialStateValue.candidateGroupRef) {
+      return { state: relation.initialStateValue, evidence: relation.admittedInitialEvidence, continued: false };
+    }
+    const last = state.last;
+    if (last?.pendingRelationRef !== goal.pendingRelationRef || last.localState.terminal
+      || last.localState.candidateGroupRef !== goal.candidateGroupRef) {
+      throw new TypeError("call graph decision has no matching observed relation state");
+    }
+    return { state: last.localState, evidence: last.localEvidence, continued: true };
+  }
+
+  function dispatchRelation(cursor: CallGraphCursor, stateRef: string): Awaited<ReturnType<GraphAdapter["derive"]>> {
+    const active = cursor.active!;
+    const parent = cursor.frontier.find(item => item.entryRef === active.expansionRef)!;
+    return {
+      nextCursor: cursor,
+      expansion: "more",
+      conditions: [{
+        id: callGraphStepCondition(active.pendingRelationRef, active.candidateGroupRef),
+        goal: {
+          kind: STEP_KIND, pendingRelationRef: active.pendingRelationRef, candidateGroupRef: active.candidateGroupRef,
+          parentStateRef: stateRef, parentWitnessPathRef: parent.witnessPathRef,
+        },
+        bindings: rootBindings, mode: "atomic", selectorId: stepSelector!.id, evaluatorId: stepEvaluator!.id,
+        satisfactionThreshold: 100, dependsOn: [], lifetime: "stage", activation: "required",
+        allowedEffects: [...grants],
+      }],
+    };
+  }
+
   const adapter: GraphAdapter = {
     validateRequest: async () => ({
       requestId: request.requestId, rootGoal, rootBindings, satisfactionThreshold: 100, state: initialState,
@@ -306,7 +346,8 @@ export async function runTsJsObservedCallGraph(
     supports: ({ goal, skill }) => goal.kind === GRAPH_KIND
       ? skill.id === GRAPH_SKILL : skill.evaluatorId === stepEvaluator?.id,
     evaluate: async ({ goal, state }) => {
-      if (goal.kind === STEP_KIND && state.last?.pendingRelationRef === goal.pendingRelationRef) {
+      if (goal.kind === STEP_KIND && state.last?.pendingRelationRef === goal.pendingRelationRef
+        && state.last.payload.observedPostState.candidateGroupRef === goal.candidateGroupRef) {
         return {
           evaluatorId: stepEvaluator!.id, result: "satisfied", satisfaction: 100,
           necessaryConditionsMet: true, evidenceRefs: [state.last.decisionEvidenceRef],
@@ -320,20 +361,24 @@ export async function runTsJsObservedCallGraph(
     select: async input => {
       if (input.goal.kind === GRAPH_KIND) return { kind: "selected", skillId: GRAPH_SKILL };
       const { relation } = prepared.get(input.goal.pendingRelationRef)!;
+      const step = localStep(input.goal, input.state, relation);
       return relation.dependencies.adapter.select({
-        ...input, goal: relation.rootGoal, bindings: relation.rootBindings, state: relation.initialStateValue,
-        evidence: relation.admittedInitialEvidence,
+        ...input, goal: relation.rootGoal, bindings: relation.rootBindings, state: step.state, evidence: step.evidence,
       });
     },
     derive: async input => {
       let cursor = input.cursor ?? initialCursor;
       if (cursor.active !== null) {
+        const { pendingRelationRef, candidateGroupRef } = cursor.active;
         const last = input.state.last;
         const groupSettled = input.conditions.some(condition =>
-          condition.conditionId === cursor.active!.pendingRelationRef && condition.fact === "satisfied");
+          condition.conditionId === callGraphStepCondition(pendingRelationRef, candidateGroupRef)
+          && condition.fact === "satisfied");
         if (last === null || !groupSettled) return { conditions: [], nextCursor: cursor, expansion: "closed" };
         cursor = consumeRelation(cursor, last, prepared.get(last.pendingRelationRef)!.targetRef);
-        if (cursor.active !== null) return { conditions: [], nextCursor: cursor, expansion: "closed" };
+        if (cursor.active !== null) {
+          return dispatchRelation(cursor, last.localState.stateRef);
+        }
       }
       for (;;) {
         if (!cursor.frontier.some(item => item.status === "active")) {
@@ -371,40 +416,32 @@ export async function runTsJsObservedCallGraph(
         }
         const parent = cursor.frontier.find(item => item.status === "active")!;
         const { relation } = prepared.get(next.pendingRelationRef)!;
-        return {
-          nextCursor: openCallGraphRelation(cursor, next.pendingRelationRef, relation.initialStateValue.candidateGroupRef),
-          expansion: "more",
-          conditions: [{
-            id: next.pendingRelationRef, goal: {
-              kind: STEP_KIND, pendingRelationRef: next.pendingRelationRef,
-              parentStateRef: parent.stateRef, parentWitnessPathRef: parent.witnessPathRef,
-            },
-            bindings: rootBindings, mode: "atomic", selectorId: stepSelector!.id, evaluatorId: stepEvaluator!.id,
-            satisfactionThreshold: 100, dependsOn: [], lifetime: "stage", activation: "required",
-            allowedEffects: [...grants],
-          }],
-        };
+        return dispatchRelation(openCallGraphRelation(cursor, next.pendingRelationRef, relation.initialStateValue.candidateGroupRef),
+          parent.stateRef);
       }
     },
     executeAtomic: async input => {
       if (input.goal.kind !== STEP_KIND) throw new TypeError("call graph expansion is a composite step");
       const pending = input.goal.pendingRelationRef;
       const { relation, confirm } = prepared.get(pending)!;
+      const step = localStep(input.goal, input.state, relation);
       const local = relation.dependencies.adapter;
       const receipt = local.validateAtomicReceipt(await local.executeAtomic({
-        ...input, goal: relation.rootGoal, bindings: relation.rootBindings, state: relation.initialStateValue,
-        evidence: relation.admittedInitialEvidence,
+        ...input, goal: relation.rootGoal, bindings: relation.rootBindings, state: step.state, evidence: step.evidence,
       }));
       if (receipt.newState === null || receipt.outcome !== "succeeded" || !receipt.sourceResult
         || !("tag" in receipt.sourceResult)) return { ...receipt, newState: null };
       const stateRef = receipt.newState.id;
-      const evidenceByRef = new Map([...relation.admittedInitialEvidence, ...receipt.evidence].map(item => [item.id, item]));
-      const completion = relation.assess(receipt.newState.value, [...evidenceByRef.values()]);
+      const evidenceByRef = new Map([...step.evidence, ...receipt.evidence].map(item => [item.id, item]));
+      const localEvidence = [...evidenceByRef.values()];
+      const completion = relation.assess(receipt.newState.value, localEvidence);
+      const previousEvidence = new Set(step.continued ? step.evidence.map(item => item.id) : []);
       const graphEvidenceRefs = new Map<string, string>();
       const evidence: EvidenceRecord<GraphEvidence>[] = [];
-      for (const actual of evidenceByRef.values()) {
+      for (const actual of localEvidence) {
         const id = JSON.stringify([pending, actual.id]);
         graphEvidenceRefs.set(actual.id, id);
+        if (previousEvidence.has(actual.id)) continue;
         evidence.push({ id, stateRef, validity: actual.validity, payload: {
           kind: "relation", sourceRef: actual.id, sourceStateRef: actual.stateRef, source: actual.payload,
         } });
@@ -430,6 +467,7 @@ export async function runTsJsObservedCallGraph(
             ...completion, evidenceRefs: completionEvidenceRefs,
           },
           confirmationReason,
+          localState: receipt.newState.value, localEvidence,
           actionEvidenceRefs: receipt.evidence.filter(item => item.validity === "valid")
             .map(item => graphEvidenceRefs.get(item.id)!),
         } } },
