@@ -1192,7 +1192,7 @@ function collectBlockScopedDecls(
     } else if (ts.isEnumDeclaration(statement)) {
       out.push(lexicalDeclDraft(statement.name.text, statement, sf, spanOf));
     } else if (ts.isVariableStatement(statement)) {
-      if ((statement.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0) continue;
+      if ((statement.declarationList.flags & ts.NodeFlags.BlockScoped) === 0) continue;
       for (const declaration of statement.declarationList.declarations) {
         for (const name of bindingNameTextsOf(declaration.name)) {
           out.push(lexicalDeclDraft(name, declaration, sf, spanOf));
@@ -1215,10 +1215,9 @@ function collectVarDeclsRecursive(
     if (child === undefined) continue;
     if (isRuntimeFunctionLikeNode(child)) continue;
     if (
-      ts.isVariableStatement(child)
-      && (child.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0
+      ts.isVariableDeclarationList(child) && (child.flags & ts.NodeFlags.BlockScoped) === 0
     ) {
-      for (const declaration of child.declarationList.declarations) {
+      for (const declaration of child.declarations) {
         for (const name of bindingNameTextsOf(declaration.name)) {
           out.push(lexicalDeclDraft(name, declaration, sf, spanOf));
         }
@@ -1324,8 +1323,10 @@ function collectLexicalCallDrafts(
     }
     if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
       const scope = new Map<string, LexicalDeclDraft[]>();
-      if (ts.isForStatement(node) && node.initializer !== undefined && ts.isVariableDeclarationList(node.initializer)) {
-        for (const declaration of node.initializer.declarations) {
+      const initializer = node.initializer;
+      if (initializer !== undefined && ts.isVariableDeclarationList(initializer)
+        && (initializer.flags & ts.NodeFlags.BlockScoped) !== 0) {
+        for (const declaration of initializer.declarations) {
           for (const name of bindingNameTextsOf(declaration.name)) {
             addDeclaration(scope, lexicalDeclDraft(name, declaration, sf, spanOf));
           }

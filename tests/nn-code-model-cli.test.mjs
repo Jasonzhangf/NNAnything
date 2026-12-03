@@ -219,6 +219,41 @@ test("matching an export endpoint cannot confirm a different directly imported m
   }
 });
 
+test("a loop binding shadows the import only in its actual scope", {
+  skip: !relationPackage && "requires a saved nn-code TS/JS model package",
+}, async t => {
+  for (const ext of ["ts", "js"]) {
+    const annotation = ext === "ts" ? ": number" : "";
+    const caller = `entry.${ext}`;
+    const target = `primary.${ext}`;
+    const root = await fixture(t, {
+      [caller]: [
+        'import { mapRecord } from "./primary.js";',
+        `function local(n${annotation}) { return n + 10; }`,
+        "export function run() {",
+        "  for (const [mapRecord] of [[local]]) {",
+        "    return mapRecord(5);",
+        "  }",
+        "  return mapRecord(5);",
+        "}",
+      ].join("\n"),
+      [target]: `export function mapRecord(n${annotation}) { return n; }\n`,
+    });
+    const query = (line, column) => cli(root, "query", "--model-package", relationPackage,
+      "--target-file", target, "--symbol", "mapRecord", "--call-site",
+      `call:${caller}@${line}:${column}-${line}:${column + "mapRecord(5)".length}`);
+    const inside = query(5, 12);
+    assert.equal(inside.body.trace.selections.length > 0, true, JSON.stringify(inside.body));
+    assert.notEqual(inside.body.judgement, true);
+    assert.deepEqual(inside.body.trace.reads.map(read => read.targetRef), [`module:${caller}`],
+      `local loop binding: ${JSON.stringify(inside.body)}`);
+    const outside = query(7, 10);
+    assert.equal(outside.exit, 0, JSON.stringify(outside.body));
+    assert.equal(outside.body.judgement, true);
+    assert.deepEqual(outside.body.trace.reads.map(read => read.targetRef), [`module:${caller}`, `module:${target}`]);
+  }
+});
+
 test("the admitted caller and compiler use the same UTF-8 BOM coordinate basis", {
   skip: !relationPackage && "requires a saved nn-code TS/JS model package",
 }, async t => {

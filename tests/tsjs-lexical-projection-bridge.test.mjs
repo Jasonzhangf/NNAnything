@@ -272,6 +272,32 @@ test("lexical producer keys the inner callee span and reports alias/shadow/refus
   }
 });
 
+test("a var in a loop header keeps the same function binding after the loop", async () => {
+  const root = await fixtureRepo();
+  try {
+    const caller = "sources/entry-loop.ts";
+    await writeFile(join(root, caller), [
+      'import { createStepper } from "./factory";',
+      "export function loop() {",
+      "  for (var createStepper of [(step: number) => step]) {",
+      "    createStepper(2);",
+      "  }",
+      "  return createStepper(3);",
+      "}",
+      "export function imported() { return createStepper(4); }",
+    ].join("\n"));
+    const { producer } = await produce(root, caller, [caller, "sources/factory.ts"]);
+    const matches = producer.result.lexicalCallSiteBindings.filter(o => o.calleeName === "createStepper");
+    assert.deepEqual(matches.map(o => [o.calleeSpan.startLine, o.bindingKind]), [
+      [4, "shadow"], [6, "shadow"], [8, "import"],
+    ]);
+    assert.equal(matches[0].declarationRefs.length, 1);
+    assert.deepEqual(matches[1].declarationRefs, matches[0].declarationRefs);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("unread source module is refused with no edge; read source resolves the declaration", async () => {
   const root = await fixtureRepo();
   try {
