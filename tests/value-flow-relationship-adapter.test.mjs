@@ -952,6 +952,50 @@ three(1, 2);
     "eligible");
 });
 
+test("spread arguments and rest parameters keep their evidence outside fixed positional admission", () => {
+  const observation = observe([
+    "function pair(a: number, b: number) { return b; }",
+    "function pack(a: number, ...rest: number[]) { return rest; }",
+    "const first: [number] = [4];",
+    "pair(...first, 6);",
+    "pack(1, 2);",
+  ].join("\n"));
+  const candidates = enumerateValueFlowCandidates(observation);
+  for (const [arg, param, unsupportedSlot] of [
+    [argSite(observation, "pair", 0), paramSite(observation, "pair", 0), 23],
+    [argSite(observation, "pair", 1), paramSite(observation, "pair", 1), 23],
+    [argSite(observation, "pack", 0), paramSite(observation, "pack", 0), 31],
+    [argSite(observation, "pack", 1), paramSite(observation, "pack", 1), 31],
+  ]) {
+    const candidate = candidates.find(row => row.source.siteRef === arg.siteRef && row.sink.siteRef === param.siteRef);
+    assert.ok(candidate, "the observed candidate must remain visible");
+    assert.deepEqual(projectValueFlowRelationship(candidate, observation).admission, {
+      denominatorEligible: false,
+      status: "unsupported",
+      reasons: ["arity_out_of_slice"],
+    });
+    const student = encodeValueFlowRelationshipStudent(candidate, observation);
+    assert.equal(student.xByOption["judge=unknown"][unsupportedSlot], -1);
+    assert.ok(student.missingMode.some(entry =>
+      entry.slotIndex === unsupportedSlot && entry.reason === "unsupported_pattern" && entry.fill === -1));
+  }
+});
+
+test("an erased TypeScript this parameter does not shift runtime positional arguments", () => {
+  const observation = observe([
+    "function pair(this: unknown, a: number, b: number) { return b; }",
+    "pair(4, 6);",
+  ].join("\n"));
+  const params = observation.sites.filter(site => site.kind === "param");
+  assert.deepEqual(params.map(site => [site.symbolName, site.ordinalIndex, site.positionalArity]), [
+    ["a", 0, 2], ["b", 1, 2],
+  ]);
+  for (const param of params) {
+    const arg = argSite(observation, "pair", param.ordinalIndex);
+    assert.equal(projectValueFlowRelationship(argToParamCandidate(arg, param), observation).admission.status, "eligible");
+  }
+});
+
 test("admission isolates out-of-slice ordinals and loop control flow", () => {
   const threeArgs = observe(THREE_ARGS);
   const arg2 = argSite(threeArgs, "three", 2);

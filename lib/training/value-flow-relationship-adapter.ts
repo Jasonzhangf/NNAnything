@@ -439,7 +439,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
     readonly orderSpan?: ValueFlowSpan;
     readonly calleeName?: string | null;
     readonly ordinalIndex?: number | null;
-    readonly positionalArity?: number;
+    readonly positionalArity?: number | null;
   }): void {
     const siteRef = siteRefFor(
       relPath,
@@ -556,7 +556,8 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
         && !ts.isFunctionDeclaration(node)) {
         declareIn(functionScope, nameNode.text, ownerDeclRef);
       }
-      const parameters = (node as ts.FunctionLikeDeclaration).parameters;
+      const parameters = node.parameters.filter(param => !ts.isIdentifier(param.name) || param.name.text !== "this");
+      const positionalArity = parameters.some(param => param.dotDotDotToken !== undefined) ? null : parameters.length;
       parameters.forEach((param, ordinalIndex) => {
         const identifier = bindingIdentifier(param.name);
         if (identifier === null) return;
@@ -570,7 +571,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
           ownerDeclRef,
           span,
           ordinalIndex,
-          positionalArity: parameters.length,
+          positionalArity,
         });
       });
       ts.forEachChild(node, visit);
@@ -725,6 +726,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
         ordinalIndex: null,
       });
       if (ts.isIdentifier(calleeExpression)) {
+        const positionalArity = node.arguments.some(ts.isSpreadElement) ? null : node.arguments.length;
         node.arguments.forEach((argument, ordinalIndex) => {
           addSite({
             kind: "call_arg",
@@ -734,7 +736,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
             span: spanOf(sf, argument),
             calleeName: calleeExpression.text,
             ordinalIndex,
-            positionalArity: node.arguments.length,
+            positionalArity,
           });
         });
       }
@@ -1164,8 +1166,10 @@ export function projectValueFlowRelationship(
   const sourceOrdinalOutOfSlice = ordinalOutOfSlice(candidate.source);
   const sinkOrdinalOutOfSlice = ordinalOutOfSlice(candidate.sink);
   const maxArity = VALUE_FLOW_PARTIAL_ORDINAL_SLICE + 1;
-  const sourceArityOutOfSlice = (source?.positionalArity ?? 0) > maxArity;
-  const sinkArityOutOfSlice = (sink?.positionalArity ?? 0) > maxArity;
+  const sourceArityOutOfSlice = source?.kind === "call_arg"
+    && (source.positionalArity === null || source.positionalArity > maxArity);
+  const sinkArityOutOfSlice = sink?.kind === "param"
+    && (sink.positionalArity === null || sink.positionalArity > maxArity);
   const reasons: string[] = [];
   let status: ValueFlowAdmissionStatus = "eligible";
   let denominatorEligible = true;
