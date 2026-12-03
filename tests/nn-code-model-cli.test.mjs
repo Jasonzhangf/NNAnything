@@ -443,3 +443,21 @@ test("the search model selects a real rg call and reports matches and no match",
   assert.equal(missing.body.trace.stoppedAt, "model_load");
   assert.deepEqual(missing.body.trace.commands, []);
 });
+
+test("a model search preserves the rg diagnostic when an ignore rule prevents complete coverage", {
+  skip: !searchPackage && "requires a saved cli hybrid search package and NN_HANDWIRED_ROOT",
+}, async t => {
+  const root = await fixture(t, { "src/.ignore": "[\n", "src/entry.ts": "export const needle = true;\n" });
+  const direct = spawnSync("rg", ["--no-config", "--json", "-n", "-F", "--no-follow", "-e", "needle", "--", "."],
+    { cwd: join(root, "src"), encoding: "utf8" });
+  assert.equal(direct.status, 0, direct.stderr);
+  assert.match(direct.stderr, /error parsing glob/);
+  const result = cli(root, "search", "--model-package", searchPackage, "--fixed-strings", "--scope", "src", "--pattern", "needle");
+  assert.equal(result.exit, 2, JSON.stringify(result.body));
+  assert.equal(result.body.status, "incomplete");
+  assert.equal(result.body.coverage, "partial");
+  assert.equal(result.body.trace.steps[0].A.predictedLabel, "SEARCH_LITERAL");
+  assert.deepEqual(result.body.trace.diagnostics, [{
+    operation: "directory.search.content", exitCode: direct.status, signal: null, stderr: direct.stderr,
+  }]);
+});

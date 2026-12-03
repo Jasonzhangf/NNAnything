@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { loadCliHybridSearchModel, runCliCommandSearchGoal } from "../../dist/cli-command-search.js";
+import { COMMAND_SEARCH_EVIDENCE_KIND } from "../../dist/adapters/cli/command-search-contract.js";
 import {
   createReadOnlyCliFilesystemSandbox,
   DEFAULT_READ_ONLY_SESSION_ID,
@@ -25,7 +26,7 @@ export function modelSearchCompletion(domain) {
 }
 
 export async function searchWithModel(root, scopes, args) {
-  const trace = { backend: "cli.hybrid-search", scopes, steps: [], commands: [], stoppedAt: "request" };
+  const trace = { backend: "cli.hybrid-search", scopes, steps: [], commands: [], diagnostics: [], stoppedAt: "request" };
   const report = { schema: "nnanything.nn-code.model-search.v1", matches: [], trace };
   const reject = (reasonCode, message) => ({ ...report, status: "rejected", reasonCode, message });
   const packagePath = args.one("--model-package");
@@ -50,7 +51,7 @@ export async function searchWithModel(root, scopes, args) {
       const session = sandbox.bindSession(DEFAULT_READ_ONLY_SESSION_ID);
       const directory = await sandbox.bindDirectory(session, scopes[0]);
       trace.stoppedAt = "inference";
-      const { domain } = await runCliCommandSearchGoal({
+      const { domain, response } = await runCliCommandSearchGoal({
         requestId: randomUUID(),
         goal: {
           kind: "file.property",
@@ -64,6 +65,18 @@ export async function searchWithModel(root, scopes, args) {
       }, { sandbox, session, l2Model });
       trace.steps = domain.stepTrace;
       trace.commands = domain.spawnLedger;
+      for (const { payload } of response.report?.evidence ?? []) {
+        if (payload.kind !== COMMAND_SEARCH_EVIDENCE_KIND) continue;
+        const { execution, call } = payload.receipt;
+        if (execution.status === "failed") {
+          trace.diagnostics.push(execution.error);
+        } else if (execution.observation.kind === "directory.search.content") {
+          const { exitCode, signal, stderr } = execution.observation;
+          if (stderr !== "" || signal !== null) {
+            trace.diagnostics.push({ operation: call.operation, exitCode, signal, stderr });
+          }
+        }
+      }
       const completed = modelSearchCompletion(domain);
       trace.stoppedAt = completed ? "completed" : "incomplete";
       return {
