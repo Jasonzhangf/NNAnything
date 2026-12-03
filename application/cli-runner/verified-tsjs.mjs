@@ -16,7 +16,6 @@ const SWITCH_OPTIONS = new Set([
 ]);
 const omittedDirectories = new Set([".git", "node_modules", "dist", "target"]);
 const invalidEncoding = new TextDecoder("utf-8", { fatal: true });
-const producerCoordinates = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 class RequestError extends Error {
   constructor(reasonCode, message) {
@@ -63,9 +62,9 @@ function repoPath(root, entry) {
   return abspath;
 }
 
-function readWorktree(file, decoder) {
+function readWorktree(file) {
   try {
-    return decoder.decode(readFileSync(file));
+    return invalidEncoding.decode(readFileSync(file));
   } catch (error) {
     if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
     if (error instanceof TypeError || error.code === "EACCES" || error.code === "EPERM") return undefined;
@@ -73,7 +72,7 @@ function readWorktree(file, decoder) {
   }
 }
 
-function worktreeView(root, decoder = invalidEncoding) {
+function worktreeView(root) {
   const texts = new Map();
   function contained(path) {
     if (!existsSync(path)) return false;
@@ -82,7 +81,7 @@ function worktreeView(root, decoder = invalidEncoding) {
   return {
     fileExists: file => contained(file) && lstatSync(file).isFile(),
     readFile(file) {
-      if (!texts.has(file)) texts.set(file, contained(file) ? readWorktree(file, decoder) : undefined);
+      if (!texts.has(file)) texts.set(file, contained(file) ? readWorktree(file) : undefined);
       return texts.get(file);
     },
     directoryExists: dir => contained(dir) && lstatSync(dir).isDirectory(),
@@ -544,7 +543,7 @@ try {
       process.exitCode = emit(report, report.status === "matches" ? 0 : report.status === "not_found" ? 1 : 2);
     } else if (sub === "query") {
       const { queryTsJsRelation } = await import("./model-tsjs-relation.mjs");
-      const report = await queryTsJsRelation(root, scopes, args, worktreeView(root, producerCoordinates));
+      const report = await queryTsJsRelation(root, scopes, args);
       process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
     } else {
       throw new RequestError("MODEL_OPERATION_UNAVAILABLE", "no approved model execution is connected for this operation");

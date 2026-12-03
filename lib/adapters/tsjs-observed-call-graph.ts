@@ -6,10 +6,12 @@ import type {
 } from "../workflow/recursive-goal/contracts.js";
 import { runRecursiveGoal } from "../workflow/recursive-goal/module.js";
 import type { RelationStepEpisode } from "../training/unified-step-context-builder.js";
+import { successfulProducerFiles } from "../training/unified-student-converter.js";
 import {
   canonicalRepoFileFromModuleRef, isTypeScriptSourceName, type TsJsSymbolRecord,
 } from "../filters/tsjs-symbol-table-policy.js";
 import { runTsJsSymbolTable, verifyTsJsAnchoredCallOwner } from "./cli/tsjs-symbol-table-adapter.js";
+import { confirmTsJsModelRelation } from "./cli/tsjs-code-index.js";
 import {
   closeCallGraphExpansion, createCallGraphCursor, nextCallGraphExpansion, nextCallGraphRelation,
   openCallGraphExpansion, openCallGraphRelation, previousCallGraphExpansion, recordCallGraphOutcome,
@@ -59,6 +61,7 @@ type RelationReceipt = ReturnType<Prepared["dependencies"]["adapter"]["validateA
 type LocalEvidence = RelationReceipt["evidence"][number];
 type ModelPayload = Extract<NonNullable<RelationReceipt["sourceResult"]>, { tag: string }>["value"];
 type ModelEffect = RelationReceipt["effect"]["confirmedEffects"][number];
+type Confirmation = ReturnType<typeof confirmTsJsModelRelation>;
 
 type GraphGoal = { readonly kind: typeof GRAPH_KIND; readonly repo: string; readonly graph: CallGraphRequest } | {
   readonly kind: typeof STEP_KIND;
@@ -74,6 +77,7 @@ interface GraphState {
     readonly payload: ModelPayload;
     readonly decisionEvidenceRef: string;
     readonly actionEvidenceRefs: readonly string[];
+    readonly confirmationReason: Confirmation["reason"];
   } | null;
 }
 
@@ -93,6 +97,9 @@ type GraphEvidence = {
   readonly sourceRef: string;
   readonly sourceStateRef: string;
   readonly source: LocalEvidence["payload"];
+} | {
+  readonly kind: "confirmation";
+  readonly confirmation: Confirmation;
 };
 
 type GraphBindings = Pick<Relations["binding"], "packageRef" | "modelId" | "version">;
@@ -129,6 +136,12 @@ function consumeRelation(
       ...outcome, kind: receipt.action === "submit_read" ? "advance" : "observe",
       evidenceRefs: last.actionEvidenceRefs,
     });
+  }
+  if (last.confirmationReason === "compiler_confirmation_failed") {
+    return recordCallGraphOutcome(cursor, { ...outcome, kind: "coverage", reason: "coverage_incomplete" });
+  }
+  if (last.confirmationReason !== null) {
+    return recordCallGraphOutcome(cursor, { ...outcome, kind: "unknown", reason: "evidence_insufficient" });
   }
   switch (last.completion.queryCompletion) {
     case "complete_true": {
@@ -200,7 +213,7 @@ export async function runTsJsObservedCallGraph(
   }));
 
   const observations = new Map<string, { receiptRef: string; sites: Parameters<typeof recordCallGraphSites>[1]["sites"] }>();
-  const prepared = new Map<string, { relation: Prepared; targetRef: string }>();
+  const prepared = new Map<string, { relation: Prepared; targetRef: string; confirm: (judgement: boolean) => Confirmation }>();
   const relationRequestRefs = new Set<string>();
   for (const observation of request.observations) {
     if (observations.has(observation.declarationRef)) throw new TypeError("duplicate call graph observation");
@@ -211,11 +224,14 @@ export async function runTsJsObservedCallGraph(
       for (const candidate of site.candidates) {
         const episode = candidate.episode;
         const pending = episode.localCandidateCursor?.pendingRelationRef;
-        const targetRef = episode.requestedDeclaration?.declarationRef;
-        const targetFile = canonicalRepoFileFromModuleRef(episode.requestedDeclaration?.moduleRef ?? null);
-        if (!pending || !targetRef || !targetFile || episode.callSiteRef !== site.callSiteRelationRef || prepared.has(pending)
+        const requested = episode.requestedDeclaration;
+        const targetFile = canonicalRepoFileFromModuleRef(requested?.moduleRef ?? null);
+        if (!pending || !requested?.declarationRef || !targetFile || episode.callSiteRef !== site.callSiteRelationRef || prepared.has(pending)
           || relationRequestRefs.has(episode.requestId)) {
           throw new TypeError("call graph candidate lacks its distinct anchored relation");
+        }
+        if (requested.declarationRef !== `decl:${targetFile}#top:${requested.name}`) {
+          throw new TypeError("call graph target declaration does not match the requested file and symbol");
         }
         const sourceReceipt = episode.receipts?.find(receipt =>
           receipt.origin === "source_observation" && receipt.action === "read_source" && receipt.outcome === "success"
@@ -225,6 +241,7 @@ export async function runTsJsObservedCallGraph(
           throw new TypeError("call graph candidate lacks its admitted source receipt");
         }
         const producer = source.producerRequest;
+        const coveredFiles = successfulProducerFiles(producer, source.coverage);
         const files = [...producer.files, source.rawObservation.callerFile, source.rawObservation.sourceModuleFile, targetFile]
           .filter((file): file is string => file !== null);
         if (resolve(producer.repo) !== repo || files.some(file => isAbsolute(file)
@@ -237,8 +254,11 @@ export async function runTsJsObservedCallGraph(
           throw new TypeError("call graph caller declaration does not own the anchored call site");
         }
         relationRequestRefs.add(episode.requestId);
+        const admittedEpisode = episode.coverage == null ? episode : {
+          ...episode, coverage: { ...episode.coverage, coveredModules: coveredFiles },
+        };
         const relation = await model.prepare({
-          requestId: episode.requestId, episodes: [episode],
+          requestId: episode.requestId, episodes: [admittedEpisode],
           grantedEffects: grants,
           executor: createTsJsFileBackedStepExecutor({
             sourceRoot: repo, files: [...new Set([...producer.files, ...enumeratedFiles])],
@@ -259,7 +279,11 @@ export async function runTsJsObservedCallGraph(
             payload: { kind: "source", declarationRef: observation.declarationRef, source: admittedReceipt.payload },
           };
         }
-        prepared.set(pending, { relation, targetRef });
+        prepared.set(pending, { relation, targetRef: requested.declarationRef, confirm: judgement => confirmTsJsModelRelation({
+          root: repo, coveredFiles, callerFile: source.rawObservation.callerFile, callerDeclarationRef: observation.declarationRef,
+          targetFile, symbol: requested.name, observed: source, judgement,
+          allowLocal: requested.role === "local" || requested.role === "shadow",
+        }) });
         candidates.push({ pendingRelationRef: pending, bindingCandidateRef: candidate.bindingCandidateRef });
       }
       sites.push({ callSiteRelationRef: site.callSiteRelationRef, candidates });
@@ -365,7 +389,7 @@ export async function runTsJsObservedCallGraph(
     executeAtomic: async input => {
       if (input.goal.kind !== STEP_KIND) throw new TypeError("call graph expansion is a composite step");
       const pending = input.goal.pendingRelationRef;
-      const { relation } = prepared.get(pending)!;
+      const { relation, confirm } = prepared.get(pending)!;
       const local = relation.dependencies.adapter;
       const receipt = local.validateAtomicReceipt(await local.executeAtomic({
         ...input, goal: relation.rootGoal, bindings: relation.rootBindings, state: relation.initialStateValue,
@@ -391,11 +415,21 @@ export async function runTsJsObservedCallGraph(
         id: decisionEvidenceRef, stateRef, validity: "valid",
         payload: { kind: "decision", receiptRef: decisionReceiptRef },
       });
+      const completionEvidenceRefs = completion.evidenceRefs.map(ref => graphEvidenceRefs.get(ref)!);
+      let confirmationReason: Confirmation["reason"] = null;
+      if (completion.queryCompletion === "complete_true" || completion.queryCompletion === "complete_false") {
+        const confirmation = confirm(completion.queryCompletion === "complete_true");
+        confirmationReason = confirmation.reason;
+        const confirmationRef = JSON.stringify([pending, "confirmation", decisionReceiptRef]);
+        evidence.push({ id: confirmationRef, stateRef, validity: "valid", payload: { kind: "confirmation", confirmation } });
+        completionEvidenceRefs.push(confirmationRef);
+      }
       return {
         ...receipt, evidence, newState: { id: stateRef, value: { last: {
           pendingRelationRef: pending, payload: receipt.sourceResult.value, decisionEvidenceRef, completion: {
-            ...completion, evidenceRefs: completion.evidenceRefs.map(ref => graphEvidenceRefs.get(ref)!),
+            ...completion, evidenceRefs: completionEvidenceRefs,
           },
+          confirmationReason,
           actionEvidenceRefs: receipt.evidence.filter(item => item.validity === "valid")
             .map(item => graphEvidenceRefs.get(item.id)!),
         } } },

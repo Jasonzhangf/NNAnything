@@ -9,7 +9,6 @@ import {
   observeTsJsStepwiseRequestAtPosition,
   readStepwiseEpisodeRecords,
 } from "../../dist/training/unified-student-converter.js";
-import { tsJsCodePointOffsets } from "../../dist/adapters/cli/tsjs-symbol-table-adapter.js";
 import { repoRelative } from "../../dist/adapters/cli/source-path.js";
 
 const relationOptions = new Set([
@@ -20,28 +19,7 @@ const relationOptions = new Set([
 
 const positionOptions = ["--anchor-file", "--anchor-line", "--anchor-column"];
 
-function sourceOffsets(text, span) {
-  return text === undefined || span == null ? null : tsJsCodePointOffsets(text, span);
-}
-
-function matchesSpan(location, file, offsets) {
-  return offsets !== null && location?.file === file
-    && location.offset === offsets.offset && location.endOffset === offsets.endOffset;
-}
-
-function matchesDirectImport(directImport, observation, text) {
-  const ref = /^import:(.+)@([1-9]\d*):([1-9]\d*)-([1-9]\d*):([1-9]\d*)$/.exec(observation.importDeclarationRef ?? "");
-  if (directImport == null || ref === null || ref[1] !== observation.callerFile) return false;
-  const [, file, startLine, startCol, endLine, endCol] = ref;
-  const offsets = sourceOffsets(text, { startLine: Number(startLine), startCol: Number(startCol),
-    endLine: Number(endLine), endCol: Number(endCol) });
-  return matchesSpan(directImport.source, file, offsets)
-    && directImport.moduleFile === observation.sourceModuleFile
-    && directImport.moduleSpecifier === observation.moduleSpecifierRaw
-    && directImport.importedName === observation.sourceName && directImport.localName === observation.targetName;
-}
-
-export async function queryTsJsRelation(root, scopes, args, view) {
+export async function queryTsJsRelation(root, scopes, args) {
   const trace = { backend: "unified_tsjs_model", scopes, reads: [], selections: [], stoppedAt: "request" };
   const reject = (reasonCode, message) => ({
     schema: "nnanything.nn-code.model-relation.v1", status: "rejected", reasonCode, message, trace,
@@ -146,35 +124,11 @@ export async function queryTsJsRelation(root, scopes, args, view) {
       : modelCompletion.queryCompletion === "complete_false" ? false : null;
     if (judgement !== null) {
       trace.stoppedAt = "confirmation";
-      const { indexTsJsCode, tsjsFilePattern } = await import("../../dist/adapters/cli/tsjs-code-index.js");
-      const coveredFiles = episodes[0]?.coverage?.coveredModules ?? [];
-      const observedFiles = new Set(coveredFiles.map(file => resolve(root, file)));
-      const index = indexTsJsCode({
-        root, files: coveredFiles, requireValueEvidenceFor: callerFile,
-        view: {
-          ...view,
-          readFile: file => tsjsFilePattern.test(file) && !observedFiles.has(file) ? undefined : view.readFile(file),
-        },
+      const { confirmTsJsModelRelation } = await import("../../dist/adapters/cli/tsjs-code-index.js");
+      trace.confirmation = confirmTsJsModelRelation({
+        root, coveredFiles: episodes[0]?.coverage?.coveredModules ?? [], callerFile, targetFile, symbol, observed, judgement,
       });
-      const callerText = view.readFile(resolve(root, callerFile));
-      const callOffsets = sourceOffsets(callerText, observed?.rawObservation.calleeSpan);
-      const calls = index.callTargets.filter(({ source }) => matchesSpan(source, callerFile, callOffsets));
-      const call = calls.length === 1 ? calls[0] : undefined;
-      const target = call?.target ?? null;
-      const requested = index.declarations.filter(({ declaration, namedFunctionExport }) => namedFunctionExport
-        && resolve(root, declaration.file) === resolve(root, targetFile) && declaration.name === symbol);
-      const requestedTarget = requested.length === 1 ? requested[0].declaration : null;
-      const observedSymbol = observed?.sourceSymbols.length === 1 ? observed.sourceSymbols[0] : undefined;
-      const verifyImport = observed?.rawObservation.bindingKind === "import";
-      const observedTargetMatches = observedSymbol !== undefined && matchesSpan(target, observedSymbol.file,
-        sourceOffsets(view.readFile(resolve(root, observedSymbol.file)), observedSymbol.nameSpan));
-      const reason = target === null ? "call_span_unconfirmed" : requestedTarget === null ? "requested_declaration_unconfirmed"
-        : verifyImport && !matchesDirectImport(call.directImport, observed.rawObservation, callerText) ? "observed_import_unconfirmed"
-        : verifyImport && !observedTargetMatches ? "observed_declaration_unconfirmed"
-        : (target.symbolId === requestedTarget.symbolId) !== judgement ? "model_disagrees" : null;
-      trace.confirmation = { backend: index.trace.backend, reads: index.trace.reads,
-        source: call?.source ?? null, directImport: call?.directImport ?? null, target, requestedTarget, reason };
-      if (reason !== null) {
+      if (trace.confirmation.reason !== null) {
         judgement = null;
         completion = {
           ...modelCompletion,

@@ -1,15 +1,21 @@
 import { dirname, join, relative, resolve } from "node:path";
 import { isBuiltin } from "node:module";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import ts from "typescript";
+import type { TsJsSpan } from "../../filters/tsjs-symbol-table-policy.js";
+import type { TsJsLexicalProducerSourceBinding } from "../../training/unified-step-context-builder.js";
 import { repoRelative } from "./source-path.js";
+import { tsJsCodePointOffsets } from "./tsjs-symbol-table-adapter.js";
 
 export const tsjsFilePattern = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
 
 export type TsJsSourceView = Pick<ts.ModuleResolutionHost, "fileExists" | "readFile" | "directoryExists" | "getDirectories" | "realpath">;
 
+class CompilerConfigError extends Error {}
+
 function compilerConfig(view: TsJsSourceView, file: string) {
   const config = ts.readConfigFile(file, view.readFile);
-  if (config.error) throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText, "\n"));
+  if (config.error) throw new CompilerConfigError(ts.flattenDiagnosticMessageText(config.error.messageText, "\n"));
   const parsed = ts.parseJsonConfigFileContent(config.config, {
     useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
     fileExists: view.fileExists,
@@ -17,7 +23,7 @@ function compilerConfig(view: TsJsSourceView, file: string) {
     readDirectory: () => [],
   }, dirname(file), undefined, file);
   const errors = parsed.errors.filter(diagnostic => diagnostic.code !== 18003);
-  if (errors.length) throw new Error(errors.map(error => ts.flattenDiagnosticMessageText(error.messageText, "\n")).join("\n"));
+  if (errors.length) throw new CompilerConfigError(errors.map(error => ts.flattenDiagnosticMessageText(error.messageText, "\n")).join("\n"));
   return parsed.options;
 }
 
@@ -361,6 +367,7 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
   }
   const defaultHost = ts.createCompilerHost(options, true);
   const standardLibrary = dirname(defaultHost.getDefaultLibFileName(options));
+  const sourceReadSet = input.requireValueEvidenceFor === undefined ? null : new Set(files.map(file => resolve(root, file)));
   const host: ts.CompilerHost = {
     ...defaultHost, ...view, getCurrentDirectory: () => root,
     getSourceFile(file, language, onError, shouldCreateNewSourceFile) {
@@ -368,6 +375,10 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
         return defaultHost.getSourceFile(file, language, onError, shouldCreateNewSourceFile);
       }
       const relativeFile = repoRelative(root, file);
+      if (sourceReadSet !== null && !sourceReadSet.has(file)) {
+        if (relativeFile !== null) failed.set(file, ["SOURCE_NOT_IN_OBSERVED_SET"]);
+        return undefined;
+      }
       // Module resolution options belong to each source's project. Loading a
       // foreign barrel here would resolve its aliases using our options.
       if (relativeFile !== null && !relativeFile.split("/").includes("node_modules") && !owns(file)) {
@@ -472,11 +483,12 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
     return { ...at, symbolId: `${at.file}:${at.offset}`, name: name?.getText(source) ?? "default",
       kind: kindOf(decl), signature: text.split("\n", 1)[0] ?? "" };
   }
-  const declarations: { declaration: Declaration; symbol: ts.Symbol; namedFunctionExport: boolean }[] = [];
+  const declarations: { declaration: Declaration; symbol: ts.Symbol; topLevelFunction: "named_export" | "local" | null }[] = [];
   const aliasSyntax: ts.Identifier[] = [];
   const references = new Map<string, Reference[]>();
   const calls = new Map<string, CallObservation[]>();
-  const callTargets: { source: Location; target: Declaration; directImport: ReturnType<typeof directImportOf> }[] = [];
+  const callTargets: { source: Location; target: Declaration; caller: Declaration | null;
+    directImport: ReturnType<typeof directImportOf> }[] = [];
   const declarationSyntax = new Set<ts.Node>();
   const declarationsByNode = new Map<ts.Node, Declaration>();
   for (const source of sources) {
@@ -495,19 +507,20 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
         const symbol = symbolOf(name);
         if (observationEntry !== null) {
           declarationsByNode.set(node, observationEntry);
-          if (symbol !== undefined) declarations.push({
-            declaration: observationEntry,
-            symbol,
-            namedFunctionExport: ts.isFunctionDeclaration(node) && node.parent === source && node.body !== undefined
-              && ts.isIdentifier(name) && valueSymbol(exports?.get(name.escapedText))?.declarations?.includes(decl) === true,
-          });
+          if (symbol !== undefined) {
+            const topLevelFunction = ts.isFunctionDeclaration(node) && node.parent === source && node.body !== undefined
+              && ts.isIdentifier(name)
+              ? (valueSymbol(exports?.get(name.escapedText))?.declarations?.includes(decl) ? "named_export" : "local")
+              : null;
+            declarations.push({ declaration: observationEntry, symbol, topLevelFunction });
+          }
         }
       } else if (ts.isFunctionDeclaration(node) && node.name === undefined) {
         const symbol = exports?.get(ts.InternalSymbolName.Default);
         const observationEntry = observation(node);
         if (symbol !== undefined && observationEntry !== null && symbol.declarations?.includes(node)) {
           declarationsByNode.set(node, observationEntry);
-          declarations.push({ declaration: observationEntry, symbol, namedFunctionExport: false });
+          declarations.push({ declaration: observationEntry, symbol, topLevelFunction: null });
         }
       }
       ts.forEachChild(node, declare);
@@ -592,7 +605,10 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
         const at = location(root, node);
         if (target !== null && resolvedCallable !== undefined && hasPositionalParameters(resolvedCallable)
           && ts.isCallExpression(node) && node.arguments.every(arg => !ts.isSpreadElement(arg))) {
-          callTargets.push({ source: at, target, directImport: directImportOf(direct) });
+          const owner = executionScope(node);
+          const caller = ts.isFunctionDeclaration(owner) && owner.parent === source && owner.body !== undefined
+            && at.offset >= owner.body.getStart(source) && at.endOffset <= owner.body.getEnd() ? current : null;
+          callTargets.push({ source: at, target, caller, directImport: directImportOf(direct) });
         }
         if (current !== null) {
           const rows = calls.get(current.symbolId) ?? [];
@@ -627,9 +643,9 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
     return file === null || !owns(source.fileName) ? [] : [[file, source] as const];
   }));
   const dependencies = tsjsDependencies(root, [...parsedSources.keys()], view, { parsedSources, compilerOptions: options }).edges;
-  const symbols = declarations.map(({ declaration, symbol, namedFunctionExport }) => {
+  const symbols = declarations.map(({ declaration, symbol, topLevelFunction }) => {
     const canonical = symbol.valueDeclaration ?? symbol.declarations?.[0];
-    return { declaration, namedFunctionExport, referenceKey: canonical === undefined ? declaration.symbolId
+    return { declaration, topLevelFunction, referenceKey: canonical === undefined ? declaration.symbolId
       : declarationsByNode.get(canonical)?.symbolId ?? declaration.symbolId };
   });
   return { declarations: symbols, aliases, references, calls, callTargets, trace, dependencies, deferred: [...deferred] };
@@ -668,4 +684,131 @@ export function indexTsJsCode(input: TsJsIndexInput) {
       deferredProjectFiles: [...new Set(indexes.flatMap(index => index.deferred))],
     },
   };
+}
+
+const sourceDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function sourceIoDiagnostic(error: unknown): string | null {
+  if (!(error instanceof Error)) return null;
+  const { code, syscall } = error as NodeJS.ErrnoException;
+  return typeof code === "string" && typeof syscall === "string" ? error.message : null;
+}
+
+function relationSourceView(root: string): { view: TsJsSourceView; failures: ReadonlyMap<string, string> } {
+  const canonicalRoot = realpathSync(root);
+  const texts = new Map<string, string | undefined>();
+  const failures = new Map<string, string>();
+  function contained(file: string) {
+    return existsSync(file) && repoRelative(canonicalRoot, realpathSync(file)) !== null;
+  }
+  const view: TsJsSourceView = {
+    fileExists: file => contained(file) && lstatSync(file).isFile(),
+    readFile(file) {
+      if (texts.has(file)) return texts.get(file);
+      let text: string | undefined;
+      const relativeFile = repoRelative(root, file);
+      if (relativeFile !== null) {
+        try {
+          if (contained(file) && realpathSync(file) === resolve(canonicalRoot, relativeFile)) {
+            text = sourceDecoder.decode(readFileSync(file));
+          }
+        } catch (error) {
+          const diagnostic = error instanceof TypeError ? error.message : sourceIoDiagnostic(error);
+          if (diagnostic === null) throw error;
+          failures.set(relativeFile, diagnostic);
+        }
+      }
+      texts.set(file, text);
+      return text;
+    },
+    directoryExists: dir => contained(dir) && lstatSync(dir).isDirectory(),
+    getDirectories: dir => contained(dir) && lstatSync(dir).isDirectory()
+      ? readdirSync(dir, { withFileTypes: true }).filter(child => child.isDirectory()).map(child => child.name) : [],
+    realpath: file => contained(file) ? realpathSync(file) : file,
+  };
+  return { view, failures };
+}
+
+function sourceOffsets(text: string | undefined, span: TsJsSpan | null | undefined) {
+  return text === undefined || span == null ? null : tsJsCodePointOffsets(text, span);
+}
+
+function matchesSpan(location: Location | null, file: string, offsets: ReturnType<typeof sourceOffsets>) {
+  return offsets !== null && location?.file === file
+    && location.offset === offsets.offset && location.endOffset === offsets.endOffset;
+}
+
+function matchesDirectImport(
+  directImport: ReturnType<typeof indexTsJsCode>["callTargets"][number]["directImport"],
+  observation: TsJsLexicalProducerSourceBinding["rawObservation"], text: string | undefined,
+) {
+  const ref = /^import:(.+)@([1-9]\d*):([1-9]\d*)-([1-9]\d*):([1-9]\d*)$/.exec(observation.importDeclarationRef ?? "");
+  if (directImport === null || ref === null || ref[1] !== observation.callerFile) return false;
+  const [, file, startLine, startCol, endLine, endCol] = ref;
+  const offsets = sourceOffsets(text, { startLine: Number(startLine), startCol: Number(startCol),
+    endLine: Number(endLine), endCol: Number(endCol) });
+  return matchesSpan(directImport.source, file!, offsets)
+    && directImport.moduleFile === observation.sourceModuleFile
+    && directImport.moduleSpecifier === observation.moduleSpecifierRaw
+    && directImport.importedName === observation.sourceName && directImport.localName === observation.targetName;
+}
+
+/** Check a model's terminal call decision against independent compiler evidence. */
+export function confirmTsJsModelRelation(input: {
+  root: string;
+  coveredFiles: readonly string[];
+  callerFile: string;
+  targetFile: string;
+  symbol: string;
+  observed?: TsJsLexicalProducerSourceBinding;
+  judgement: boolean;
+  allowLocal?: boolean;
+  callerDeclarationRef?: string;
+}) {
+  const { root, coveredFiles, callerFile, targetFile, symbol, observed, judgement } = input;
+  let sourceView: ReturnType<typeof relationSourceView>;
+  let index: ReturnType<typeof indexTsJsCode>;
+  try {
+    sourceView = relationSourceView(root);
+    index = indexTsJsCode({ root, files: coveredFiles, requireValueEvidenceFor: callerFile, view: sourceView.view });
+  } catch (error) {
+    const diagnostic = error instanceof CompilerConfigError ? error.message : sourceIoDiagnostic(error);
+    if (diagnostic === null) throw error;
+    return { backend: "typescript_compiler", reads: [], source: null, caller: null, directImport: null,
+      target: null, requestedTarget: null, reason: "compiler_confirmation_failed" as const, diagnostic };
+  }
+  const { view, failures } = sourceView;
+  const callerText = index.trace.reads.some(read => read.file === callerFile && read.outcome === "read")
+    ? view.readFile(resolve(root, callerFile)) : undefined;
+  const callOffsets = sourceOffsets(callerText, observed?.rawObservation.calleeSpan);
+  const calls = index.callTargets.filter(({ source }) => matchesSpan(source, callerFile, callOffsets));
+  const call = calls.length === 1 ? calls[0] : undefined;
+  const target = call?.target ?? null;
+  const caller = call?.caller ?? null;
+  const callerMatches = input.callerDeclarationRef === undefined || (caller !== null
+    && input.callerDeclarationRef === `decl:${caller.file}#top:${caller.name}`
+    && index.declarations.some(row => row.topLevelFunction !== null && row.declaration.symbolId === caller.symbolId));
+  const requested = index.declarations.filter(({ declaration, topLevelFunction }) =>
+    (topLevelFunction === "named_export" || (topLevelFunction === "local" && input.allowLocal === true
+      && resolve(root, callerFile) === resolve(root, targetFile)))
+    && resolve(root, declaration.file) === resolve(root, targetFile) && declaration.name === symbol);
+  const requestedTarget = requested.length === 1 ? requested[0]!.declaration : null;
+  const observedSymbol = observed?.sourceSymbols.length === 1 ? observed.sourceSymbols[0] : undefined;
+  const observedTargetMatches = observedSymbol !== undefined && target?.file === observedSymbol.file && matchesSpan(target, observedSymbol.file,
+    sourceOffsets(view.readFile(resolve(root, observedSymbol.file)), observedSymbol.nameSpan));
+  const verifyImport = observed?.rawObservation.bindingKind === "import";
+  const reads = index.trace.reads.map(read => {
+    const failure = read.file === null ? undefined : failures.get(read.file);
+    return failure === undefined ? read : { file: read.file, outcome: "failed", diagnostics: [failure] };
+  });
+  const fileUnreadable = index.trace.reads.some(read => read.outcome === "failed" && "diagnostics" in read
+    && Array.isArray(read.diagnostics) && read.diagnostics.includes("SOURCE_UNREADABLE"));
+  const reason = fileUnreadable ? "compiler_confirmation_failed"
+    : target === null ? "call_span_unconfirmed" : !callerMatches ? "caller_declaration_unconfirmed"
+    : requestedTarget === null ? "requested_declaration_unconfirmed"
+    : verifyImport && !matchesDirectImport(call?.directImport ?? null, observed.rawObservation, callerText) ? "observed_import_unconfirmed"
+    : verifyImport && !observedTargetMatches ? "observed_declaration_unconfirmed"
+    : (target.symbolId === requestedTarget.symbolId) !== judgement ? "model_disagrees" : null;
+  return { backend: index.trace.backend, reads,
+    source: call?.source ?? null, caller, directImport: call?.directImport ?? null, target, requestedTarget, reason };
 }
