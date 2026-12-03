@@ -254,6 +254,59 @@ test("a loop binding shadows the import only in its actual scope", {
   }
 });
 
+test("default parameters cannot see body declarations while switch cases can", {
+  skip: !relationPackage && "requires a saved nn-code TS/JS model package",
+}, async t => {
+  for (const ext of ["ts", "js"]) {
+    const annotation = ext === "ts" ? ": number" : "";
+    const caller = `entry.${ext}`;
+    const target = `primary.${ext}`;
+    const lines = [
+      'import { mapRecord } from "./primary.js";',
+      `function local(n${annotation}) { return n + 10; }`,
+      "export function withDefault(result = mapRecord(5)) {",
+      "  var mapRecord = local;",
+      "  return result + mapRecord(6);",
+      "}",
+      "export function withPattern([result = mapRecord(7)] = []) {",
+      "  var mapRecord = local;",
+      "  return result + mapRecord(8);",
+      "}",
+      `export function withSwitch(mode${annotation}) {`,
+      "  switch (mode) {",
+      "    case 1:",
+      "      const mapRecord = local;",
+      "      return mapRecord(9);",
+      "  }",
+      "  return mapRecord(10);",
+      "}",
+    ];
+    const root = await fixture(t, {
+      [caller]: lines.join("\n"),
+      [target]: `export function mapRecord(n${annotation}) { return n; }\n`,
+    });
+    for (const [line, call, expectedImport] of [
+      [3, "mapRecord(5)", true], [5, "mapRecord(6)", false],
+      [7, "mapRecord(7)", true], [9, "mapRecord(8)", false],
+      [15, "mapRecord(9)", false], [17, "mapRecord(10)", true],
+    ]) {
+      const column = lines[line - 1].indexOf(call) + 1;
+      const { body, exit } = cli(root, "query", "--model-package", relationPackage, "--target-file", target,
+        "--symbol", "mapRecord", "--call-site", `call:${caller}@${line}:${column}-${line}:${column + call.length}`);
+      assert.ok(body.trace.selections.length > 0, `${caller}:${line} ${JSON.stringify(body)}`);
+      const expectedReads = expectedImport ? [`module:${caller}`, `module:${target}`] : [`module:${caller}`];
+      assert.deepEqual(body.trace.reads.map(read => read.targetRef), expectedReads,
+        `${caller}:${line} ${JSON.stringify(body)}`);
+      if (expectedImport) {
+        assert.equal(exit, 0, JSON.stringify(body));
+        assert.equal(body.judgement, true);
+      } else {
+        assert.notEqual(body.judgement, true);
+      }
+    }
+  }
+});
+
 test("the admitted caller and compiler use the same UTF-8 BOM coordinate basis", {
   skip: !relationPackage && "requires a saved nn-code TS/JS model package",
 }, async t => {

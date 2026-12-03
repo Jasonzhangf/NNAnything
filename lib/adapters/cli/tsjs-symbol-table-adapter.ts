@@ -1275,9 +1275,13 @@ function collectLexicalCallDrafts(
     existing.push(declaration);
   };
 
-  // A function body block belongs to the function scope. Track such blocks so
-  // the iterative walk does not create a duplicate block scope for them.
-  const functionBodyBlocks = new Set<ts.Node>();
+  const addHoistedDeclarations = (scope: Map<string, LexicalDeclDraft[]>, owner: ts.Node): void => {
+    const hoisted: LexicalDeclDraft[] = [];
+    collectVarDeclsRecursive(owner, hoisted, sf, spanOf);
+    for (const declaration of hoisted) addDeclaration(scope, declaration);
+  };
+
+  const functionBodyScopes = new Map<ts.Block, "shared" | "separate">();
 
   const scopeDeclarationsFor = (node: ts.Node): Map<string, LexicalDeclDraft[]> | null => {
     if (ts.isSourceFile(node)) {
@@ -1285,9 +1289,7 @@ function collectLexicalCallDrafts(
       for (const declaration of collectBlockScopedDecls(node.statements, node, spanOf)) {
         addDeclaration(scope, declaration);
       }
-      const hoisted: LexicalDeclDraft[] = [];
-      collectVarDeclsRecursive(node, hoisted, node, spanOf);
-      for (const declaration of hoisted) addDeclaration(scope, declaration);
+      addHoistedDeclarations(scope, node);
       return scope;
     }
     if (ts.isFunctionLike(node)) {
@@ -1302,23 +1304,29 @@ function collectLexicalCallDrafts(
       const body = "body" in node ? (node as { body?: ts.ConciseBody }).body : undefined;
       if (body !== undefined) {
         if (ts.isBlock(body)) {
-          functionBodyBlocks.add(body);
+          // Parameter expressions run before the body bindings are in scope.
+          const hasParameterExpressions = node.parameters.some(parameter =>
+            parameter.initializer !== undefined || descendantsOf(parameter.name).some(part =>
+              ts.isComputedPropertyName(part) || (ts.isBindingElement(part) && part.initializer !== undefined)));
+          functionBodyScopes.set(body, hasParameterExpressions ? "separate" : "shared");
+          if (hasParameterExpressions) return scope;
           for (const declaration of collectBlockScopedDecls(body.statements, sf, spanOf)) {
             addDeclaration(scope, declaration);
           }
         }
-        const hoisted: LexicalDeclDraft[] = [];
-        collectVarDeclsRecursive(body, hoisted, sf, spanOf);
-        for (const declaration of hoisted) addDeclaration(scope, declaration);
+        addHoistedDeclarations(scope, body);
       }
       return scope;
     }
-    if (ts.isBlock(node)) {
-      if (functionBodyBlocks.has(node)) return null;
+    if (ts.isBlock(node) || ts.isCaseBlock(node)) {
+      const bodyScope = ts.isBlock(node) ? functionBodyScopes.get(node) : undefined;
+      if (bodyScope === "shared") return null;
+      const statements = ts.isBlock(node) ? node.statements : node.clauses.flatMap(clause => clause.statements);
       const scope = new Map<string, LexicalDeclDraft[]>();
-      for (const declaration of collectBlockScopedDecls(node.statements, sf, spanOf)) {
+      for (const declaration of collectBlockScopedDecls(statements, sf, spanOf)) {
         addDeclaration(scope, declaration);
       }
+      if (bodyScope === "separate") addHoistedDeclarations(scope, node);
       return scope;
     }
     if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
