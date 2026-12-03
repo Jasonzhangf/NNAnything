@@ -635,6 +635,42 @@ test("a normal assignment remains a same-binding intervening write", () => {
   ).projection.orderFlowAndCoverage.value.orderFlowIndex, 1);
 });
 
+test("value-flow observes writes, reads and call effects during if condition evaluation", () => {
+  const observeCondition = condition => observe([
+    "function run(flag, mutate) {",
+    "  let x = 0;",
+    `  if (${condition}) {}`,
+    "  return x;",
+    "}",
+  ].join("\n"));
+  const assignment = observeCondition("(x = x + 3)");
+  const initial = writeSite(assignment, "x", 2);
+  const finalRead = readSite(assignment, "x", 4);
+  assert.equal(projectValueFlowRelationship(
+    reachingDefCandidate(initial, finalRead), assignment,
+  ).projection.orderFlowAndCoverage.value.orderFlowIndex, 2);
+  const stored = writeSite(assignment, "x", 3);
+  const conditionRead = readSite(assignment, "x", 3);
+  assert.equal(stored.declRef, initial.declRef);
+  assert.deepEqual(stored.conditionalKinds, []);
+  assert.equal(projectValueFlowRelationship(
+    reachingDefCandidate(initial, conditionRead), assignment,
+  ).projection.orderFlowAndCoverage.value.orderFlowIndex, 1);
+
+  for (const [condition, reason] of [
+    ["mutate()", "call_effect_out_of_slice"],
+    ["flag && (x = 3)", "assignment_out_of_slice"],
+  ]) {
+    const observation = observeCondition(condition);
+    const candidate = reachingDefCandidate(writeSite(observation, "x", 2), readSite(observation, "x", 4));
+    assert.deepEqual(projectValueFlowRelationship(candidate, observation).admission, {
+      denominatorEligible: false,
+      status: "unsupported",
+      reasons: [reason],
+    });
+  }
+});
+
 test("a repeated initialized var does not connect to its own initializer read", () => {
   const observations = observe(REPEATED_VAR_OWN_RHS);
   const initial = writeSite(observations, "x", 3);

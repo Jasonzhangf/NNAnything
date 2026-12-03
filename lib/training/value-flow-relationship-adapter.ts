@@ -760,6 +760,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
         hasElse: node.elseStatement !== undefined,
         executionRef: currentExecutionRef,
       }));
+      visit(node.expression);
       frameStack.push(Object.freeze({ kinds: Object.freeze(["if_true"]), insideLoop: insideLoop() }));
       visit(node.thenStatement);
       frameStack.pop();
