@@ -230,6 +230,8 @@ export type IncrementalStreamResult = Readonly<{
   unterminatedRemainderBytes: number;
   unterminatedFragmentDiscarded: boolean;
   parseReasons: readonly string[];
+  rgMatchRecords: number;
+  rgSummaryMatchedLines: number | null;
 }>;
 
 /**
@@ -249,6 +251,8 @@ export function createIncrementalStreamParser(input: Readonly<{
   const matchedFileSet = new Set<string>();
   let remainder: Buffer = Buffer.alloc(0);
   let crossChunkRecordSplits = 0;
+  let rgMatchRecords = 0;
+  let rgSummaryMatchedLines: number | null = null;
   const parseReasons = new Set<string>();
 
   function consumeRgJsonLine(lineBuffer: Buffer): void {
@@ -259,16 +263,27 @@ export function createIncrementalStreamParser(input: Readonly<{
       parseReasons.add("malformed_rg_json_record");
       return;
     }
-    if (!isRecord(event) || !isRecord(event.data)) {
+    if (!isRecord(event) || !isRecord(event.data) || rgSummaryMatchedLines !== null) {
       parseReasons.add("malformed_rg_json_record");
       return;
     }
-    if (event.type !== "match") {
-      if (event.type !== "begin" && event.type !== "end" && event.type !== "summary") {
+    if (event.type === "summary") {
+      const stats = event.data.stats;
+      const matchedLines = isRecord(stats) ? stats.matched_lines : undefined;
+      if (typeof matchedLines === "number" && Number.isSafeInteger(matchedLines) && matchedLines >= 0) {
+        rgSummaryMatchedLines = matchedLines;
+      } else {
         parseReasons.add("malformed_rg_json_record");
       }
       return;
     }
+    if (event.type !== "match") {
+      if (event.type !== "begin" && event.type !== "end") {
+        parseReasons.add("malformed_rg_json_record");
+      }
+      return;
+    }
+    rgMatchRecords += 1;
     let rawPath = pathOf(event.data, "path.text");
     if (rawPath === null) {
       const encodedPath = pathOf(event.data, "path.bytes");
@@ -425,6 +440,8 @@ export function createIncrementalStreamParser(input: Readonly<{
       unterminatedRemainderBytes: remainder.length,
       unterminatedFragmentDiscarded: remainder.length > 0,
       parseReasons: [...parseReasons],
+      rgMatchRecords,
+      rgSummaryMatchedLines,
     };
   }
 
@@ -699,6 +716,18 @@ export async function runDirectorySearchCommand(input: Readonly<{
     normalCompleted = false;
     coverage = "partial";
     reasons.push(...parsed.parseReasons);
+  }
+
+  if (normalCompleted && built.toolUsed === "rg") {
+    const { rgSummaryMatchedLines, rgMatchRecords } = parsed;
+    const streamIssue = rgSummaryMatchedLines === null ? "rg_summary_missing"
+      : rgSummaryMatchedLines !== rgMatchRecords ? "rg_match_count_mismatch"
+      : (stream.exitCode === 0) !== (rgSummaryMatchedLines > 0) ? "rg_exit_summary_mismatch" : null;
+    if (streamIssue !== null) {
+      normalCompleted = false;
+      coverage = "partial";
+      reasons.push(streamIssue);
+    }
   }
 
   if (explicitLimits?.maxDepth !== undefined && hasSubdirsBeyondDepth(physicalDirectory, explicitLimits.maxDepth)) {

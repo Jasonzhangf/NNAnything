@@ -628,3 +628,52 @@ test("the model CLI preserves valid rg records without confirming a malformed st
     ] : []);
   }
 });
+
+test("the model CLI keeps partial matches when whole rg records are missing", {
+  skip: !searchPackage && "requires a saved cli hybrid search package and NN_HANDWIRED_ROOT",
+}, async t => {
+  const source = "export const needle = true;\nexport const update = 'needle';\n";
+  const root = await fixture(t, { "src/entry.ts": source });
+  const bin = join(root, "test-bin");
+  await mkdir(bin);
+  const outputOf = pattern => spawnSync("rg", ["--no-config", "--json", "-n", "-F", "--no-follow", "-e", pattern, "--", "."],
+    { cwd: join(root, "src"), encoding: "utf8" });
+  const matches = outputOf("needle");
+  const absent = outputOf("not-present");
+  assert.equal(matches.status, 0, matches.stderr);
+  assert.equal(absent.status, 1, absent.stderr);
+  const records = matches.stdout.trimEnd().split("\n").map(line => JSON.parse(line));
+  const firstMatch = records.findIndex(event => event.type === "match");
+  assert.ok(firstMatch >= 0);
+  assert.equal(records.at(-1)?.data?.stats?.matched_lines, 2);
+  const both = source.trimEnd().split("\n").map((text, index) => ({
+    file: "src/entry.ts", line: index + 1, text: `${text}\n`,
+  }));
+  for (const { stream, status, pattern, reason, expected } of [
+    { stream: records.slice(0, -1), status: matches.status, pattern: "needle",
+      reason: "rg_summary_missing", expected: both },
+    { stream: records.filter((_, index) => index !== firstMatch), status: matches.status, pattern: "needle",
+      reason: "rg_match_count_mismatch", expected: [both[1]] },
+    { stream: [], status: absent.status, pattern: "not-present",
+      reason: "rg_summary_missing", expected: [] },
+    { stream: records, status: absent.status, pattern: "needle",
+      reason: "rg_exit_summary_mismatch", expected: both },
+  ]) {
+    await writeFile(join(bin, "rg.stdout"), stream.map(event => `${JSON.stringify(event)}\n`).join(""));
+    // The shim omits whole records and keeps the real command's exit status.
+    await writeFile(join(bin, "rg"), `#!/bin/sh\n/bin/cat "$0.stdout"\nexit ${status}\n`, { mode: 0o700 });
+    const run = spawnSync(binary, [
+      "search", "--repo", root, "--scope", "src", "--fixed-strings", "--pattern", pattern,
+      "--model-package", searchPackage, "--no-log",
+    ], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+    assert.ifError(run.error);
+    const report = JSON.parse(run.stdout);
+    assert.equal(run.status, 2, `${reason}: ${run.stdout}`);
+    assert.equal(report.status, "incomplete");
+    assert.equal(report.coverage, "partial");
+    assert.ok(report.reasons.includes(reason));
+    assert.equal(report.trace.steps[0].A.predictedLabel, "SEARCH_LITERAL");
+    assert.equal(report.trace.commands.find(command => command.purpose === "search_command").exitCode, status);
+    assert.deepEqual(report.matches, expected);
+  }
+});
