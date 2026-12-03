@@ -15,7 +15,7 @@ export type CommandSearchFileFilter = Readonly<{
   suffix?: string;
 }>;
 
-export type CommandSearchIgnorePolicy = "no_ignore" | "respect_vcs_ignore";
+export type CommandSearchIgnorePolicy = "no_ignore" | "respect_vcs_ignore" | "ripgrep_default";
 
 export type CommandSearchLimits = Readonly<{
   maxStdoutBytes?: number;
@@ -476,7 +476,7 @@ export async function resolveCapabilities(
   const grep = findBinaryOnPathFs("grep");
   const find = findBinaryOnPathFs("find");
   if (respectVcsIgnore && rg === null) {
-    throw new TypeError("respect_vcs_ignore requires ripgrep on PATH");
+    throw new TypeError("the requested ignore policy requires ripgrep on PATH");
   }
   let grepFlavor: "unprobed" | "bsd" | "gnu" = "unprobed";
   if (needGrepFlavor && grep !== null) {
@@ -519,9 +519,11 @@ function buildSearchArgs(input: Readonly<{
   toolUsed: CommandSearchTool;
 }> {
   const { actionKind, rg, grep, grepFlavor, find, queryLiteral, fileFilter, ignorePolicy, explicitLimits } = input;
-  const ignoreArgs = ignorePolicy === "no_ignore"
-    ? ["--no-ignore", "--hidden"]
-    : ["--no-require-git"];
+  const ignoreArgs = {
+    no_ignore: ["--no-ignore", "--hidden"],
+    respect_vcs_ignore: ["--no-require-git"],
+    ripgrep_default: [],
+  }[ignorePolicy];
   const depthArgs = explicitLimits?.maxDepth === undefined
     ? []
     : ["--max-depth", String(explicitLimits.maxDepth + 1)];

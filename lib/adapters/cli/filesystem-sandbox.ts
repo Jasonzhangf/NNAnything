@@ -639,8 +639,8 @@ function readCommandSearchFileFilter(
 }
 
 function readCommandSearchIgnorePolicy(value: unknown, label: string): CliCommandIgnorePolicy {
-  if (value !== "no_ignore" && value !== "respect_vcs_ignore") {
-    throw new TypeError(`${label} must be no_ignore or respect_vcs_ignore`);
+  if (value !== "no_ignore" && value !== "respect_vcs_ignore" && value !== "ripgrep_default") {
+    throw new TypeError(`${label} must be no_ignore, respect_vcs_ignore, or ripgrep_default`);
   }
   return value;
 }
@@ -1624,13 +1624,13 @@ async function executeDirectorySearch(
     if (capabilities === undefined) {
       capabilities = await resolveCapabilities(
         false,
-        call.parameters.ignorePolicy === "respect_vcs_ignore",
+        call.parameters.ignorePolicy !== "no_ignore",
         ledger,
       );
       if (capabilities.rg === null && call.operation === "directory.search.content") {
         capabilities = await resolveCapabilities(
           true,
-          call.parameters.ignorePolicy === "respect_vcs_ignore",
+          call.parameters.ignorePolicy !== "no_ignore",
           ledger,
         );
       }

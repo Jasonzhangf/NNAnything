@@ -1340,6 +1340,13 @@ type LexicalModuleResolution =
   | { readonly kind: "module_not_in_read_set" }
   | { readonly kind: "ambiguous_module" };
 
+const typescriptSourceExtensions: Readonly<Record<string, readonly string[]>> = {
+  ".js": [".ts", ".tsx"],
+  ".jsx": [".ts", ".tsx"],
+  ".mjs": [".mts"],
+  ".cjs": [".cts"],
+};
+
 function resolveLexicalModuleSpecifier(
   callerFile: string,
   specifier: string,
@@ -1360,8 +1367,13 @@ function resolveLexicalModuleSpecifier(
   }
   const base = out.join("/");
   if (base.length === 0) return { kind: "module_not_in_read_set" };
+  const extension = path.posix.extname(base);
+  const sourceExtensions = /\.(?:[cm]?ts|tsx)$/.test(callerFile)
+    ? typescriptSourceExtensions[extension] ?? []
+    : [];
   const candidates = [
     base,
+    ...sourceExtensions.map(sourceExtension => base.slice(0, -extension.length) + sourceExtension),
     `${base}.ts`,
     `${base}.tsx`,
     `${base}.mts`,

@@ -2274,6 +2274,10 @@ export class ValueFlowAnalyzer {
       status = "unknown";
       resolution = "insufficient_evidence";
     }
+    if (status === "achieved" && this.goal.resultMode === "all" && traversal.truncated) {
+      status = "unknown";
+      resolution = "depth_limit";
+    }
     this.clearAnalysisState();
     return this.output(
       anchorMatch.siteId,
@@ -3092,7 +3096,12 @@ export class ValueFlowAnalyzer {
     return 1;
   }
 
-  private traverse(anchorSiteId: string): { sites: ValueFlowSiteFact[]; edges: ValueFlowEdgeSummary[]; relaxations: number } {
+  private traverse(anchorSiteId: string): {
+    sites: ValueFlowSiteFact[];
+    edges: ValueFlowEdgeSummary[];
+    relaxations: number;
+    truncated: boolean;
+  } {
     const edges = [...this.a.edges.values()];
     const incoming = new Map<string, EdgeRecord[]>();
     const outgoing = new Map<string, EdgeRecord[]>();
@@ -3103,6 +3112,7 @@ export class ValueFlowAnalyzer {
     const minDepth = new Map<string, number>();
     const expanded = new Map<string, number>();
     const reachedEdges = new Map<string, { edge: EdgeRecord; cycle: boolean }>();
+    const depthLimitedEdges = new Set<string>();
     let relaxations = 0;
 
     // Explicit DFS work stack with one in-place path set. The recursive
@@ -3132,9 +3142,12 @@ export class ValueFlowAnalyzer {
       if (edge === undefined) continue;
       const next = this.goal.direction === "origin" ? edge.fromSiteId : edge.toSiteId;
       const candidateDepth = frame.depth + this.edgeWeight(edge);
-      if (candidateDepth > this.goal.maxDepth) continue;
-      const cycle = next === frame.siteId || ancestors.has(next);
       const edgeKey = [edge.fromSiteId, edge.toSiteId, edge.edgeKind, edge.accessPath ?? "", spanId(edge.evidenceSpan)].join("\u0000");
+      if (candidateDepth > this.goal.maxDepth) {
+        depthLimitedEdges.add(edgeKey);
+        continue;
+      }
+      const cycle = next === frame.siteId || ancestors.has(next);
       const existing = reachedEdges.get(edgeKey);
       if (existing === undefined) reachedEdges.set(edgeKey, { edge, cycle });
       else if (cycle) existing.cycle = true;
@@ -3184,7 +3197,8 @@ export class ValueFlowAnalyzer {
         evidenceSpan: edge.evidenceSpan,
       }));
     }
-    return { sites, edges: summaries, relaxations };
+    const truncated = [...depthLimitedEdges].some(edge => !reachedEdges.has(edge));
+    return { sites, edges: summaries, relaxations, truncated };
   }
 
   private provenance(

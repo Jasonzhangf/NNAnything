@@ -108,6 +108,23 @@ for (const ext of ["ts", "js"]) {
   });
 }
 
+test("the relation model observes a TS declaration through an explicit JS specifier", {
+  skip: !relationPackage && "requires a saved nn-code TS/JS model package",
+}, async t => {
+  const root = await fixture(t, {
+    "entry.ts": 'import { mapRecord as readRecord } from "./primary.js";\n'
+      + "export function run() { return readRecord(5); }\n",
+    "primary.ts": "export function mapRecord(x: number) { return x; }\n",
+  });
+  const result = cli(root, "query", "--language", "ts", "--model-package", relationPackage,
+    "--symbol", "mapRecord", "--target-file", "primary.ts", "--call-site", "call:entry.ts@2:32-2:45");
+  assert.equal(result.exit, 0, JSON.stringify(result.body));
+  assert.equal(result.body.judgement, true);
+  assert.equal(result.body.trace.selections[0].candidateRef, "c:judge:true");
+  assert.equal(result.body.steps[0].execution.action, "submit_terminal_judgement");
+  assert.equal(result.body.trace.confirmation.target.file, "primary.ts");
+});
+
 test("an observed model choice cannot confirm a private export or a different module resolved outside the read set", {
   skip: !relationPackage && "requires a saved nn-code TS/JS model package",
 }, async t => {
@@ -149,6 +166,51 @@ test("an observed model choice cannot confirm a private export or a different mo
     assert.equal(suppressed.exit, 2, JSON.stringify(suppressed.body));
     assert.ok(suppressed.body.trace.selections.length > 0);
     assert.equal(suppressed.body.trace.confirmation.target, null);
+  }
+});
+
+test("a re-export projection failure retains the first blocked stage", {
+  skip: !relationPackage && "requires a saved nn-code TS/JS model package",
+}, async t => {
+  const root = await fixture(t, {
+    "entry.ts": 'import { exposed as readRecord } from "./barrel";\n'
+      + "export function run() { return readRecord(5); }\n",
+    "barrel.ts": 'export { mapRecord as exposed } from "./origin";\n',
+    "origin.ts": "export function mapRecord(x: number) { return x; }\n",
+  });
+  const result = cli(root, "query", "--model-package", relationPackage, "--symbol", "mapRecord",
+    "--target-file", "origin.ts", "--read-file", "barrel.ts", "--call-site", "call:entry.ts@2:32-2:45");
+  assert.equal(result.exit, 2);
+  assert.equal(result.body.reasonCode, "DATA_INVALID");
+  assert.equal(result.body.trace.stoppedAt, "source_observation");
+  assert.deepEqual(result.body.trace.requestedFiles, ["entry.ts", "origin.ts", "barrel.ts"]);
+  assert.deepEqual(result.body.trace.selections, []);
+});
+
+test("model search follows ripgrep ignore rules inside and outside a Git repository", {
+  skip: !searchPackage && "requires a saved cli hybrid search package and NN_HANDWIRED_ROOT",
+}, async t => {
+  const root = await fixture(t, {
+    "plain/.gitignore": "ignored.ts\n",
+    "plain/src/ignored.ts": "const stamp = 'parity';\n",
+  });
+  const scope = join(root, "plain");
+  const args = ["search", "--model-package", searchPackage, "--fixed-strings", "--scope", "src", "--pattern", "parity"];
+  for (const gitRepository of [false, true]) {
+    if (gitRepository) {
+      const initialized = spawnSync("git", ["init", "--quiet"], { cwd: scope, encoding: "utf8" });
+      assert.equal(initialized.status, 0, initialized.stderr);
+    }
+    const direct = spawnSync("rg", ["--no-config", "--json", "-F", "-e", "parity", "--", "src"],
+      { cwd: scope, encoding: "utf8" });
+    const result = cli(scope, ...args);
+    assert.equal(direct.status, gitRepository ? 1 : 0);
+    assert.equal(result.exit, direct.status, JSON.stringify(result.body));
+    const matches = direct.stdout.trim().split("\n").map(line => JSON.parse(line))
+      .filter(line => line.type === "match").map(({ data }) => ({ file: data.path.text, line: data.line_number, text: data.lines.text }));
+    assert.deepEqual(result.body.matches, matches);
+    assert.equal(result.body.trace.steps[0].A.predictedLabel, "SEARCH_LITERAL");
+    assert.equal(result.body.trace.commands.find(command => command.purpose === "search_command").exitCode, direct.status);
   }
 });
 

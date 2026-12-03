@@ -76,6 +76,22 @@ for (const lang of ["ts", "js"]) {
   });
 }
 
+test("value-flow reports an incomplete origin when the depth bound cuts a path", async t => {
+  const repo = await fixture(t, {
+    "chain.ts": "const initial = 7;\nconst next = initial;\nconst result = next;\n",
+  });
+  const args = ["--anchor-file", "chain.ts", "--anchor-symbol", "result", "--direction", "origin"];
+  const shallow = cli(repo, "value-flow", ...args, "--max-depth", "1");
+  assert.equal(shallow.exit, 2, JSON.stringify(shallow.body));
+  assert.equal(shallow.body.status, "unknown");
+  assert.equal(shallow.body.resolution, "depth_limit");
+  assert.ok(shallow.body.edges.length > 0);
+  const deep = cli(repo, "value-flow", ...args, "--max-depth", "3");
+  assert.equal(deep.exit, 0, JSON.stringify(deep.body));
+  assert.equal(deep.body.resolution, "complete");
+  assert.ok(deep.body.edges.length > shallow.body.edges.length);
+});
+
 test("value-flow preserves block-local declaration identity", async (t) => {
   const repo = await fixture(t, {
     "block.ts": "export function f() {\n  let value = 1;\n  { let value = 2; value += 3; }\n  const result = value;\n  return result;\n}\n",

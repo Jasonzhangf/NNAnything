@@ -57,7 +57,7 @@ export async function searchWithModel(root, scopes, args) {
           property: "file.property.content.bytes",
           target: {
             kind: "cli.command-search-scope", scopeRefs: [directory], fileFilter: null,
-            ignorePolicy: "respect_vcs_ignore",
+            ignorePolicy: "ripgrep_default",
           },
           requirement: { kind: "contains_literal", queryLiteral: patterns[0], cardinality: "all" },
         },

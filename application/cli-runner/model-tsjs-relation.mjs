@@ -61,18 +61,23 @@ export async function queryTsJsRelation(root, scopes, args, view) {
     name: symbol, role: "export", kind: "function", evidenceRefs: [],
   };
   trace.stoppedAt = "source_observation";
-  const bridge = await observeTsJsStepwiseRequest({
-    ...family, sampleId: requestRef, entryFile: callerFile, route: "lexical",
-    request: { requestRef, requestedDeclaration,
-      relationObligation: { requestRef, pendingRelationRef, callSiteRef, calleeName: null } },
-    stepId: "step:0", fromStepId: null, remainingObligations: [],
-    localCandidateCursor: { pendingRelationRef, state: "closed", evidenceRefs: [] },
-    producerRequest: { repo: root, language, scope: scopes, files },
-  });
-  if (bridge.record === null) {
-    return { ...reject("SOURCE_OBSERVATION_UNAVAILABLE", bridge.reasons.join("; ")), status: "incomplete" };
+  let episodes;
+  try {
+    const bridge = await observeTsJsStepwiseRequest({
+      ...family, sampleId: requestRef, entryFile: callerFile, route: "lexical",
+      request: { requestRef, requestedDeclaration,
+        relationObligation: { requestRef, pendingRelationRef, callSiteRef, calleeName: null } },
+      stepId: "step:0", fromStepId: null, remainingObligations: [],
+      localCandidateCursor: { pendingRelationRef, state: "closed", evidenceRefs: [] },
+      producerRequest: { repo: root, language, scope: scopes, files },
+    });
+    if (bridge.record === null) {
+      return { ...reject("SOURCE_OBSERVATION_UNAVAILABLE", bridge.reasons.join("; ")), status: "incomplete" };
+    }
+    episodes = readStepwiseEpisodeRecords(family, [bridge.record]);
+  } catch (error) {
+    return reject(error.code ?? "SOURCE_OBSERVATION_FAILED", error.message ?? String(error));
   }
-  const episodes = readStepwiseEpisodeRecords(family, [bridge.record]);
   trace.reads = episodes.flatMap(episode => (episode.receipts ?? []).map(receipt => ({
     receiptId: receipt.receiptId, action: receipt.action, outcome: receipt.outcome, evidenceRefs: receipt.evidenceRefs,
   })));
