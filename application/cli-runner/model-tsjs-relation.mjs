@@ -94,6 +94,10 @@ export async function queryTsJsRelation(root, scopes, args) {
         ...input, route: "lexical", request: { ...request, relationObligation: { ...relationObligation, callSiteRef } },
       })
       : await observeTsJsStepwiseRequestAtPosition({ ...input, request }, position);
+    trace.sourceCoverage = bridge.sourceCoverage ?? null;
+    trace.reads = (bridge.sourceReads ?? []).map(({ receiptId, action, targetRef, outcome, evidenceRefs }) => ({
+      receiptId, action, targetRef, outcome, evidenceRefs,
+    }));
     if (bridge.record === null) {
       return { ...reject("SOURCE_OBSERVATION_UNAVAILABLE", bridge.reasons.join("; ")), status: "incomplete" };
     }
@@ -102,13 +106,9 @@ export async function queryTsJsRelation(root, scopes, args) {
   } catch (error) {
     return reject(error.code ?? "SOURCE_OBSERVATION_FAILED", error.message ?? String(error));
   }
-  trace.reads = episodes.flatMap(episode => (episode.receipts ?? []).map(receipt => ({
-    receiptId: receipt.receiptId, action: receipt.action, outcome: receipt.outcome, evidenceRefs: receipt.evidenceRefs,
-  })));
   const observed = episodes.flatMap(episode => (episode.receipts ?? []).map(receipt => receipt.producerSource))
     .find(source => source?.kind === "nnanything.tsjs.producer-source.lexical.v1"
       && source.rawObservation.callSiteRef === callSiteRef && source.rawObservation.callerFile === callerFile);
-  trace.sourceCoverage = observed?.coverage ?? null;
   trace.stoppedAt = "inference";
   try {
     const result = await runTsJsUnifiedMultiStepDecision({

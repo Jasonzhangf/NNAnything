@@ -162,6 +162,8 @@ export interface TsJsStepwiseBridgeInput {
 export interface TsJsStepwiseBridgeOutcome {
   readonly record: Record<string, unknown> | null;
   readonly reasons: readonly string[];
+  readonly sourceCoverage?: TsJsCoverageRecord;
+  readonly sourceReads?: readonly TsJsReadReceipt[];
 }
 
 export type TsJsObservationSelection =
@@ -328,8 +330,8 @@ export function convertEpisodeToStudentGroup(
   };
 }
 
-function bridgeFailure(reason: string): TsJsStepwiseBridgeOutcome {
-  return { record: null, reasons: [reason] };
+function bridgeFailure(reason: string, sourceCoverage?: TsJsCoverageRecord): TsJsStepwiseBridgeOutcome {
+  return { record: null, reasons: [reason], ...(sourceCoverage === undefined ? {} : { sourceCoverage }) };
 }
 
 function uniqueStrings(values: readonly string[]): readonly string[] {
@@ -2292,6 +2294,17 @@ options?: TsJsSymbolTableAdapterOptions): Promise<
   return { producerRequest: validation.request, result: producer.result };
 }
 
+function lexicalBridgeOutcome(
+  input: TsJsStepwiseBridgeInput, result: TsJsSymbolTableResult, observation: TsJsLexicalCallSiteBindingObservation,
+): TsJsStepwiseBridgeOutcome {
+  return {
+    record: projectTsJsLexicalBindingToStepwiseRecord(input, result, observation),
+    reasons: [],
+    sourceCoverage: result.coverage,
+    sourceReads: [observation.callerReadReceipt, observation.sourceModuleReadReceipt].filter(receipt => receipt !== null),
+  };
+}
+
 type TsJsPositionBridgeInput = Omit<TsJsStepwiseBridgeInput, "route" | "request"> & {
   readonly request: Omit<TsJsStepwiseBridgeInput["request"], "relationObligation"> & {
     readonly relationObligation: Omit<TsJsStepwiseBridgeInput["request"]["relationObligation"], "callSiteRef">;
@@ -2307,23 +2320,24 @@ export async function observeTsJsStepwiseRequestAtPosition(
     captureSource: { file: input.entryFile, receive: text => { callerText = text; } },
   });
   if ("record" in source) return source;
-  const { scopeFilesFailed, skipped } = source.result.coverage;
+  const sourceCoverage = source.result.coverage;
+  const { scopeFilesFailed, skipped } = sourceCoverage;
   if (skipped.length > 0) {
-    return { record: null, reasons: skipped.map(entry => `${entry.file}: ${entry.reason}`) };
+    return { record: null, reasons: skipped.map(entry => `${entry.file}: ${entry.reason}`), sourceCoverage };
   }
   if (callerText === undefined) {
     const failure = scopeFilesFailed.find(entry => entry.file === input.entryFile);
-    return bridgeFailure(failure?.reason ?? "source was not read by the lexical producer");
+    return bridgeFailure(failure?.reason ?? "source was not read by the lexical producer", sourceCoverage);
   }
   const mapped = tsJsLexicalPosition(callerText, position);
-  if (mapped === null) return bridgeFailure("source position is outside the observed text");
+  if (mapped === null) return bridgeFailure("source position is outside the observed text", sourceCoverage);
   const observed = source.result.lexicalCallSiteBindings.filter(call =>
     call.callerFile === input.entryFile && call.calleeSpan.startLine === mapped.line
     && call.calleeSpan.startCol === mapped.column);
   if (observed.length !== 1) {
     return bridgeFailure(observed.length === 0
       ? "lexical observation has no call starting at the specified position"
-      : "lexical call position is ambiguous");
+      : "lexical call position is ambiguous", sourceCoverage);
   }
   const observation = observed[0]!;
   const canonicalInput: TsJsStepwiseBridgeInput = {
@@ -2335,7 +2349,7 @@ export async function observeTsJsStepwiseRequestAtPosition(
       relationObligation: { ...input.request.relationObligation, callSiteRef: observation.callSiteRef },
     },
   };
-  return { record: projectTsJsLexicalBindingToStepwiseRecord(canonicalInput, source.result, observation), reasons: [] };
+  return lexicalBridgeOutcome(canonicalInput, source.result, observation);
 }
 
 export async function observeTsJsStepwiseRequest(input: TsJsStepwiseBridgeInput): Promise<TsJsStepwiseBridgeOutcome> {
@@ -2350,19 +2364,12 @@ export async function observeTsJsStepwiseRequest(input: TsJsStepwiseBridgeInput)
       callSiteRef: expectedCallSiteRef,
     });
     if (lexicalSelection.kind === "none") {
-      return bridgeFailure("lexical call-site binding observation not found");
+      return bridgeFailure("lexical call-site binding observation not found", result.coverage);
     }
     if (lexicalSelection.kind === "ambiguous") {
-      return bridgeFailure("lexical call-site binding observation is ambiguous");
+      return bridgeFailure("lexical call-site binding observation is ambiguous", result.coverage);
     }
-    return {
-      record: projectTsJsLexicalBindingToStepwiseRecord(
-        canonicalInput,
-        result,
-        lexicalSelection.observation,
-      ),
-      reasons: [],
-    };
+    return lexicalBridgeOutcome(canonicalInput, result, lexicalSelection.observation);
   }
   const selection = selectTsJsObservationForCallSite({
     dynamic: result.runtimeSelectorObservations,

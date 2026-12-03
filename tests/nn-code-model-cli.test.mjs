@@ -370,6 +370,9 @@ test("a re-export projection failure retains the first blocked stage", {
   assert.equal(result.body.reasonCode, "DATA_INVALID");
   assert.equal(result.body.trace.stoppedAt, "source_observation");
   assert.deepEqual(result.body.trace.requestedFiles, ["entry.ts", "origin.ts", "barrel.ts"]);
+  assert.deepEqual(result.body.trace.reads.map(read => [read.outcome, read.targetRef]),
+    [["success", "module:entry.ts"], ["success", "module:barrel.ts"]]);
+  assert.equal(result.body.trace.sourceCoverage.partial, false);
   assert.deepEqual(result.body.trace.selections, []);
 });
 
