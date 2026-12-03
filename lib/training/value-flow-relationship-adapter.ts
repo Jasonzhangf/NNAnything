@@ -54,6 +54,7 @@ export interface ValueFlowRawSite {
   readonly insideLoop: boolean;
   readonly calleeName: string | null;
   readonly ordinalIndex: number | null;
+  readonly positionalArity: number | null;
 }
 
 export interface ValueFlowControlRecord {
@@ -430,6 +431,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
     readonly orderSpan?: ValueFlowSpan;
     readonly calleeName?: string | null;
     readonly ordinalIndex?: number | null;
+    readonly positionalArity?: number;
   }): void {
     const siteRef = siteRefFor(
       relPath,
@@ -457,6 +459,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
       insideLoop: insideLoop(),
       calleeName: input.calleeName ?? null,
       ordinalIndex: input.ordinalIndex ?? null,
+      positionalArity: input.positionalArity ?? null,
     }));
   }
 
@@ -548,6 +551,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
           ownerDeclRef,
           span,
           ordinalIndex,
+          positionalArity: parameters.length,
         });
       });
       ts.forEachChild(node, visit);
@@ -711,6 +715,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
             span: spanOf(sf, argument),
             calleeName: calleeExpression.text,
             ordinalIndex,
+            positionalArity: node.arguments.length,
           });
         });
       }
@@ -1134,6 +1139,11 @@ export function projectValueFlowRelationship(
   const evidenceRefs = Object.freeze([`ev:${candidate.candidateRef}`]);
   const source = siteByRef(observation, candidate.source.siteRef);
   const sink = siteByRef(observation, candidate.sink.siteRef);
+  const sourceOrdinalOutOfSlice = ordinalOutOfSlice(candidate.source);
+  const sinkOrdinalOutOfSlice = ordinalOutOfSlice(candidate.sink);
+  const maxArity = VALUE_FLOW_PARTIAL_ORDINAL_SLICE + 1;
+  const sourceArityOutOfSlice = (source?.positionalArity ?? 0) > maxArity;
+  const sinkArityOutOfSlice = (sink?.positionalArity ?? 0) > maxArity;
   const reasons: string[] = [];
   let status: ValueFlowAdmissionStatus = "eligible";
   let denominatorEligible = true;
@@ -1141,8 +1151,8 @@ export function projectValueFlowRelationship(
   if (observation.parseError !== null) {
     reasons.push("observation_failed");
     status = "not_ready";
-  } else if (ordinalOutOfSlice(candidate.source) || ordinalOutOfSlice(candidate.sink)) {
-    reasons.push("ordinal_out_of_slice");
+  } else if (sourceOrdinalOutOfSlice || sinkOrdinalOutOfSlice || sourceArityOutOfSlice || sinkArityOutOfSlice) {
+    reasons.push(sourceOrdinalOutOfSlice || sinkOrdinalOutOfSlice ? "ordinal_out_of_slice" : "arity_out_of_slice");
     denominatorEligible = false;
     status = "unsupported";
   }
@@ -1182,12 +1192,12 @@ export function projectValueFlowRelationship(
     orderFlow = missing(evidenceRefs);
   }
 
-  const sourceRole = ordinalOutOfSlice(candidate.source)
+  const sourceRole = sourceOrdinalOutOfSlice || sourceArityOutOfSlice
     ? unsupportedNoValue(evidenceRefs)
     : observedSide(candidate.source)
       ? known(roleValue(candidate.source.role, candidate.source.ordinalIndex), evidenceRefs)
       : known(roleValue("unknown", null), evidenceRefs);
-  const sinkRole = ordinalOutOfSlice(candidate.sink)
+  const sinkRole = sinkOrdinalOutOfSlice || sinkArityOutOfSlice
     ? unsupportedNoValue(evidenceRefs)
     : observedSide(candidate.sink)
       ? known(roleValue(candidate.sink.role, candidate.sink.ordinalIndex), evidenceRefs)

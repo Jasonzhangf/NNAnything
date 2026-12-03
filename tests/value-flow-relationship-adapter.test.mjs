@@ -852,6 +852,36 @@ test("missing argument and parameter facts stay unresolved without inventing ord
   });
 });
 
+test("arg-to-param admission excludes the first two slots of a higher-arity group", () => {
+  const observation = observe(`
+function two(a, b) { return a; }
+function three(a, b, c) { return a; }
+two(1, 2, 3);
+three(1, 2);
+`);
+  const highArg = argSite(observation, "two", 0);
+  const highParam = paramSite(observation, "three", 0);
+  const regularArg = argSite(observation, "three", 0);
+  const regularParam = paramSite(observation, "two", 0);
+  for (const [arg, param, unsupportedSlot] of [
+    [highArg, regularParam, 23],
+    [regularArg, highParam, 31],
+  ]) {
+    const candidate = argToParamCandidate(arg, param);
+    assert.deepEqual(projectValueFlowRelationship(candidate, observation).admission, {
+      denominatorEligible: false,
+      status: "unsupported",
+      reasons: ["arity_out_of_slice"],
+    });
+    const row = encodeValueFlowRelationshipStudent(candidate, observation);
+    assert.equal(row.xByOption["judge=unknown"][unsupportedSlot], -1);
+    assert.ok(row.missingMode.some(entry =>
+      entry.slotIndex === unsupportedSlot && entry.reason === "unsupported_pattern" && entry.fill === -1));
+  }
+  assert.equal(projectValueFlowRelationship(argToParamCandidate(regularArg, regularParam), observation).admission.status,
+    "eligible");
+});
+
 test("admission isolates out-of-slice ordinals and loop control flow", () => {
   const threeArgs = observe(THREE_ARGS);
   const arg2 = argSite(threeArgs, "three", 2);
