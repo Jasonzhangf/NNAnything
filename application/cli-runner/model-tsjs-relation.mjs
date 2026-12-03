@@ -85,7 +85,7 @@ export async function queryTsJsRelation(root, scopes, args, view) {
   try {
     const result = await runTsJsUnifiedMultiStepDecision({
       requestId: requestRef, packagePath: resolve(packagePath), episodes, grantedEffects: ["read_only"],
-      executor: createTsJsFileBackedStepExecutor({ sourceRoot: root }),
+      executor: createTsJsFileBackedStepExecutor({ sourceRoot: root, files }),
       onStepSelection(capture) {
         trace.selections.push({ stepId: capture.stepId, ...capture.chosen });
       },

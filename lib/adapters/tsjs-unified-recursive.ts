@@ -1185,10 +1185,18 @@ export interface TsJsUnifiedStepExecutor {
  * are derived from the parsed source, not from the request.
  */
 export function createTsJsFileBackedStepExecutor(
-  options: Readonly<{ readonly sourceRoot: string }>,
+  options: Readonly<{ readonly sourceRoot: string; readonly files?: readonly string[] }>,
 ): TsJsUnifiedStepExecutor {
+  const sourceRoot = resolve(options.sourceRoot);
+  if (options.files?.some(file => !safeReadSetRelativePath(file))) {
+    throw new TypeError("executor files must be repo-relative paths");
+  }
+  const readSet = options.files === undefined
+    ? null
+    : new Set(options.files.map(file => resolve(sourceRoot, file)));
+
   const read = async (input: TsJsUnifiedStepReadInput): Promise<TsJsUnifiedStepExecution> => {
-    const primaryModulePath = resolveMultiStepModulePath(options.sourceRoot, input);
+    const primaryModulePath = resolveMultiStepModulePath(sourceRoot, input);
     if (primaryModulePath === null) {
       return multiStepExecutorFailure(
         "MODULE_UNRESOLVED",
@@ -1196,7 +1204,7 @@ export function createTsJsFileBackedStepExecutor(
         null,
       );
     }
-    const containingModulePath = resolveMultiStepContainingModulePath(options.sourceRoot, input);
+    const containingModulePath = resolveMultiStepContainingModulePath(sourceRoot, input);
     if (input.fromFile !== null && containingModulePath === null) {
       return multiStepExecutorFailure(
         "MODULE_UNRESOLVED",
@@ -1215,10 +1223,34 @@ export function createTsJsFileBackedStepExecutor(
       readonly lines: number;
     }[];
     try {
-      moduleReads = await Promise.all(modulePaths.map(async modulePath => {
-        const text = await readFile(modulePath, "utf8");
+      let physicalModulePaths = modulePaths;
+      if (readSet !== null) {
+        const outsideReadSet = modulePaths.find(file => !readSet.has(file));
+        if (outsideReadSet !== undefined) {
+          return multiStepExecutorFailure(
+            "MODULE_NOT_IN_READ_SET",
+            `module is not in the explicit read set: ${relative(sourceRoot, outsideReadSet)}`,
+            null,
+          );
+        }
+        const physicalRoot = await realpath(sourceRoot);
+        physicalModulePaths = await Promise.all(modulePaths.map(file => realpath(file)));
+        for (const file of physicalModulePaths) {
+          const physicalRelativePath = relative(physicalRoot, file);
+          if (!safeReadSetRelativePath(physicalRelativePath) || !readSet.has(resolve(sourceRoot, physicalRelativePath))) {
+            return multiStepExecutorFailure(
+              "MODULE_NOT_IN_READ_SET",
+              "resolved module is not in the explicit read set",
+              null,
+            );
+          }
+        }
+      }
+      moduleReads = await Promise.all(modulePaths.map(async (modulePath, index) => {
+        const text = await readFile(physicalModulePaths[index]!, "utf8");
+        const moduleRef = relative(sourceRoot, modulePath).split("\\").join("/");
         return {
-          moduleRef: relative(options.sourceRoot, modulePath).split("\\").join("/"),
+          moduleRef,
           facts: collectTsJsModuleFactRecords(
             ts.createSourceFile(
               modulePath,
@@ -1227,9 +1259,9 @@ export function createTsJsFileBackedStepExecutor(
               false,
               scriptKindForPath(modulePath),
             ),
-            relative(options.sourceRoot, modulePath).split("\\").join("/"),
+            moduleRef,
             modulePath,
-            options.sourceRoot,
+            sourceRoot,
           ),
           lines: text.split("\n").length,
         };
@@ -1299,7 +1331,14 @@ export function createTsJsFileBackedStepExecutor(
         null,
       );
     }
-    const readSetFailure = await validateComputedObserveReadSet(request.readSet);
+    if (readSet !== null && resolve(request.readSet.repoRoot) !== sourceRoot) {
+      return multiStepExecutorFailure(
+        "MODULE_NOT_IN_READ_SET",
+        "computed observe repo differs from the executor source root",
+        null,
+      );
+    }
+    const readSetFailure = await validateComputedObserveReadSet(request.readSet, readSet);
     if (readSetFailure !== null) return readSetFailure;
 
     const producerRequest: TsJsSymbolTableRequest = {
@@ -1419,6 +1458,7 @@ function safeReadSetRelativePath(file: string): boolean {
 
 async function validateComputedObserveReadSet(
   readSet: TsJsComputedObserveReadSet,
+  allowedFiles: ReadonlySet<string> | null,
 ): Promise<TsJsUnifiedStepExecution | null> {
   if (readSet.files.length === 0 || !readSet.files.includes(readSet.callerFile)) {
     return multiStepExecutorFailure(
@@ -1448,6 +1488,13 @@ async function validateComputedObserveReadSet(
         null,
       );
     }
+    if (allowedFiles !== null && !allowedFiles.has(resolve(readSet.repoRoot, file))) {
+      return multiStepExecutorFailure(
+        "MODULE_NOT_IN_READ_SET",
+        `computed module is not in the explicit read set: ${file}`,
+        null,
+      );
+    }
     let resolved: string;
     try {
       resolved = await realpath(resolve(root, file));
@@ -1470,6 +1517,13 @@ async function validateComputedObserveReadSet(
       return multiStepExecutorFailure(
         "MODULE_NOT_IN_READ_SET",
         `computed readSet file escapes the repo root: ${file}`,
+        null,
+      );
+    }
+    if (allowedFiles !== null && !allowedFiles.has(resolve(readSet.repoRoot, relativeToRoot))) {
+      return multiStepExecutorFailure(
+        "MODULE_NOT_IN_READ_SET",
+        `resolved computed module is not in the explicit read set: ${file}`,
         null,
       );
     }
@@ -1587,13 +1641,13 @@ function resolveMultiStepModulePath(
 ): string | null {
   const candidates: string[] = [];
   if (input.moduleRef !== null) {
-    const stripped = input.moduleRef.startsWith("mod:") ? input.moduleRef.slice(4) : input.moduleRef;
+    const stripped = stripModuleScheme(input.moduleRef);
     candidates.push(isAbsolute(stripped) ? stripped : join(sourceRoot, stripped));
   }
   if (input.specifier !== null && input.specifier.startsWith(".")) {
     const fromDirectory = input.fromFile === null
       ? sourceRoot
-      : join(sourceRoot, dirname(input.fromFile));
+      : join(sourceRoot, dirname(stripModuleScheme(input.fromFile)));
     candidates.push(resolve(fromDirectory, input.specifier));
   }
   for (const candidate of candidates) {
@@ -1943,9 +1997,13 @@ function targetDeclarationName(condition: RelationTargetCondition): string | nul
   return condition.name ?? symbolPart(condition.declarationRef);
 }
 
+function stripModuleScheme(ref: string): string {
+  return ref.replace(/^(?:mod|module):/, "");
+}
+
 function normalizeModulePath(ref: string | null): string | null {
   if (ref === null) return null;
-  const withoutScheme = ref.startsWith("mod:") ? ref.slice(4) : ref;
+  const withoutScheme = stripModuleScheme(ref);
   const declarationModule = withoutScheme.split("#", 1)[0]!;
   return declarationModule.replace(/^\.\//, "");
 }

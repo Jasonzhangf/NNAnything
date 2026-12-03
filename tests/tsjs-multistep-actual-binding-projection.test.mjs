@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -49,6 +49,38 @@ function sample(episodes, sampleId) {
   assert.ok(selected.length > 0, `missing sample ${sampleId}`);
   return selected;
 }
+
+test("the file-backed executor keeps module variants in the authorized file set", async t => {
+  const root = await mkdtemp(join(tmpdir(), "tsjs-relation-read-set-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "another"));
+  await writeFile(join(root, "entry.ts"), 'import { main } from "./allowed";\n');
+  await writeFile(join(root, "allowed.ts"), "export function main() {}\n");
+  await writeFile(join(root, "another", "index.ts"), "export function other() {}\n");
+  const executor = createTsJsFileBackedStepExecutor({ sourceRoot: root, files: ["entry.ts", "allowed.ts"] });
+  const input = {
+    requestId: "read-set", stepId: "current", action: "advance",
+    candidateRef: "advance-candidate", targetRef: null, edgeRef: null, pendingRelationRef: "pending",
+    fromFile: "entry.ts", fromStepId: null, moduleRef: null,
+  };
+  const observed = await executor.read({ ...input, specifier: "./allowed" });
+  assert.equal(observed.outcome, "success");
+  assert.deepEqual(observed.coverage.modules, ["allowed.ts", "entry.ts"]);
+  const typed = await executor.read({
+    ...input, specifier: "./allowed.js", moduleRef: "module:allowed.ts", fromFile: "module:entry.ts",
+  });
+  assert.equal(typed.outcome, "success", JSON.stringify(typed.failure));
+  assert.deepEqual(typed.coverage.modules, observed.coverage.modules);
+  const unlisted = await executor.read({ ...input, specifier: "./another" });
+  assert.equal(unlisted.outcome, "failed");
+  assert.equal(unlisted.failure.code, "MODULE_NOT_IN_READ_SET");
+  assert.deepEqual(unlisted.evidenceRefs, []);
+  await symlink("another/index.ts", join(root, "alias.ts"));
+  const aliasExecutor = createTsJsFileBackedStepExecutor({ sourceRoot: root, files: ["entry.ts", "alias.ts"] });
+  const alias = await aliasExecutor.read({ ...input, specifier: "./alias" });
+  assert.equal(alias.failure.code, "MODULE_NOT_IN_READ_SET");
+  assert.deepEqual(alias.evidenceRefs, []);
+});
 
 function bindingOf(episode) {
   const value = episode.currentRelation?.binding;
