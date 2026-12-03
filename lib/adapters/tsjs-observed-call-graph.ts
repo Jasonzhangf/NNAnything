@@ -527,16 +527,28 @@ export async function runTsJsObservedCallGraph(
       id: GRAPH_SELECTOR, skillIds: [GRAPH_SKILL],
     }, ...(stepSelector === undefined ? [] : [stepSelector])],
   });
-  if (result.kind !== "run_result" || request.graph.outcome !== "one") return result;
+  if (result.kind !== "run_result") return result;
   const { report, acceptedRoot } = result;
-  if (report.control.outcome !== "completed" || report.control.stopReason !== "root_evaluation"
-    || report.rootEvaluation.state !== "evaluated" || report.rootEvaluation.result !== "satisfied") return result;
   const rootFrame = report.frames.find(frame => frame.frameId === acceptedRoot.rootFrameId);
   const cursor = rootFrame?.cursor;
-  const witness = cursor == null ? null : oneCallGraphWitness(cursor);
-  if (cursor == null || witness === null) return result;
-  const stopped = stopCallGraph(cursor, {
-    reason: "one_satisfied", sourceRef: witness.witnessPathRef, receiptRef: witness.receiptRef, errorRef: null,
-  });
+  if (cursor == null) return result;
+  const { outcome, stopReason } = report.control;
+  let stop: Parameters<typeof stopCallGraph>[1];
+  if (stopReason === "budget" || stopReason === "cancel") {
+    stop = {
+      reason: stopReason === "budget" ? "budget_exhausted" : "cancelled",
+      sourceRef: acceptedRoot.requestId, receiptRef: null, errorRef: report.primaryErrorId,
+    };
+  } else if (request.graph.outcome === "one" && outcome === "completed" && stopReason === "root_evaluation"
+    && report.rootEvaluation.state === "evaluated" && report.rootEvaluation.result === "satisfied") {
+    const witness = oneCallGraphWitness(cursor);
+    if (witness === null) return result;
+    stop = {
+      reason: "one_satisfied", sourceRef: witness.witnessPathRef, receiptRef: witness.receiptRef, errorRef: null,
+    };
+  } else {
+    return result;
+  }
+  const stopped = stopCallGraph(cursor, stop);
   return { ...result, report: { ...report, frames: report.frames.map(frame => frame === rootFrame ? { ...frame, cursor: stopped } : frame) } };
 }

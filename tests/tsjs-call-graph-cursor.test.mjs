@@ -792,7 +792,15 @@ async function verifySavedModelGraph(t, language, entrySignature = "") {
     assert.equal(budgeted.report.control.stopReason, "budget");
     const budgetedCursor = budgeted.report.frames.find(frame => frame.frameId === budgeted.acceptedRoot.rootFrameId).cursor;
     assert.equal(budgetedCursor.ledgers.edgeOccurrences.length, 1);
-    assert.equal(budgetedCursor.stop, null);
+    assert.deepEqual(budgetedCursor.stop, {
+      reason: "budget_exhausted", sourceRef: budgeted.acceptedRoot.requestId,
+      receiptRef: null, errorRef: budgeted.report.primaryErrorId,
+    });
+    assert.equal(budgetedCursor.coverage.status, "partial");
+    const [budgetedEdge] = budgetedCursor.ledgers.edgeOccurrences;
+    assert.equal(budgetedEdge.confirmedEdgeRef, oneEdge.confirmedEdgeRef);
+    assert.equal(budgetedEdge.reachedDepth, oneEdge.reachedDepth);
+    assert.equal(budgetedEdge.receiptRef, budgeted.report.atomicResults[0].sourceResult.value.executionReceipt.receiptId);
     assert.notEqual(budgeted.report.rootEvaluation.result, "satisfied");
 
     const controller = new AbortController();
@@ -812,7 +820,11 @@ async function verifySavedModelGraph(t, language, entrySignature = "") {
     assert.ok(committedWitness);
     assert.deepEqual(cancelledCursor.ledgers.edgeOccurrences, [committedWitness]);
     assert.equal(committedWitness.receiptRef, cancelled.report.atomicResults[0].sourceResult.value.executionReceipt.receiptId);
-    assert.equal(cancelledCursor.stop, null);
+    assert.deepEqual(cancelledCursor.stop, {
+      reason: "cancelled", sourceRef: cancelled.acceptedRoot.requestId,
+      receiptRef: null, errorRef: cancelled.report.primaryErrorId,
+    });
+    assert.equal(cancelledCursor.coverage.status, "cancelled");
     assert.notEqual(cancelled.report.rootEvaluation.result, "satisfied");
     t.diagnostic(JSON.stringify({ cancelled: cancelled.report.control, evaluation: cancelled.report.rootEvaluation,
       committedWitness, stop: cancelledCursor.stop }));
@@ -1178,7 +1190,8 @@ test("a graph model observes the anchored caller and evaluates the same relation
     errors: new Set(checkpoint.errors.map(error => error.errorId)),
     scope: [{ scopeRef, cursorRef: `${accepted.requestId}:scope:0`, status: "closed", enumeratedRefs, nextRef: null }],
   };
-  const saved = JSON.parse(JSON.stringify(stopCallGraph(limitedCursor, stop)));
+  const saved = JSON.parse(JSON.stringify(limitedCursor));
+  assert.deepEqual(saved.stop, stop);
   assert.deepEqual(restoreCallGraphCursor(saved, runtime), saved);
   const activeStage = stages.get(checkpoint.remainingRequirements[0].conditionId);
   assert.equal(activeStage.stateRef, readStateRef);
