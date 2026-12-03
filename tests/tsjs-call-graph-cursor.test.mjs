@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import {
   closeCallGraphExpansion,
@@ -19,6 +19,7 @@ import {
   stopCallGraph,
 } from "../dist/adapters/tsjs-call-graph-cursor.js";
 import {
+  createTsJsUnifiedMultiStepRunner,
   createTsJsFileBackedStepExecutor,
   runTsJsUnifiedMultiStepDecision,
 } from "../dist/adapters/tsjs-unified-recursive.js";
@@ -292,11 +293,20 @@ test("a related unclosed or failed candidate blocks one on the whole requested p
 
 const relationPackage = process.env.NN_CODE_TEST_TSJS_PACKAGE;
 
-test("a single candidate consumer request traverses two confirmed hops using the saved relation model", {
+test("a traversal keeps its saved model binding from the first confirmed hop to the second", {
   skip: !relationPackage && "requires a saved TS/JS model package",
 }, async t => {
   const sourceRoot = await mkdtemp(join(tmpdir(), "nn-model-graph-cursor-"));
   t.after(() => rm(sourceRoot, { recursive: true, force: true }));
+  const packagePath = join(sourceRoot, "candidate-package.json");
+  const manifest = JSON.parse(await readFile(relationPackage, "utf8"));
+  for (const ref of ["thresholdsRef", "missingModeTableRef", "slotMapRef"]) {
+    if (manifest.resources[ref] !== undefined) {
+      manifest.resources[ref] = resolve(dirname(relationPackage), manifest.resources[ref]);
+    }
+  }
+  await writeFile(packagePath, JSON.stringify(manifest));
+  const runRelation = createTsJsUnifiedMultiStepRunner(packagePath);
   const files = {
     "entry.ts": 'import { branch } from "./middle.js";\nexport function root() { return branch(); }\n',
     "middle.ts": 'import { leaf } from "./leaf.js";\nexport function branch() { return leaf(); }\n',
@@ -352,15 +362,27 @@ test("a single candidate consumer request traverses two confirmed hops using the
     cursor = recordCallGraphSites(cursor, {
       stateRef: next.stateRef, receiptRef: sourceRead.receiptId, sites: [occurrence],
     });
-    const result = await runTsJsUnifiedMultiStepDecision({
-      requestId: requestRef, packagePath: relationPackage, episodes, grantedEffects: ["read_only"],
+    const request = {
+      requestId: requestRef, episodes, grantedEffects: ["read_only"],
       executor: createTsJsFileBackedStepExecutor({ sourceRoot, files: Object.keys(files) }),
+    };
+    if (next.reachedDepth === 1) {
+      await rename(packagePath, `${packagePath}.withheld`);
+      await assert.rejects(runTsJsUnifiedMultiStepDecision({ ...request, packagePath }), { code: "MODEL_NOT_FOUND" });
+    }
+    const result = await runRelation({
+      ...request,
       onStepSelection(capture) {
         cursor = openCallGraphRelation(cursor, pendingRelationRef, capture.context.candidateGroup.candidateGroupRef);
-        captures.push(capture.chosen.candidateRef);
+        captures.push(capture.chosen);
       },
     });
+    assert.equal(result.modelBinding.packageRef, packagePath);
+    assert.equal(result.modelBinding.version, manifest.version);
     assert.equal(result.rootCompletion.queryCompletion, "complete_true", JSON.stringify(result.rootCompletion));
+    const chosen = captures.at(-1);
+    assert.equal(result.steps[0].candidateChoice.candidateRef, chosen.candidateRef);
+    assert.equal(result.steps[0].candidateChoice.score, chosen.score);
     const execution = result.steps[0].executionReceipt;
     assert.equal(execution.action, "submit_terminal_judgement");
     assert.equal(execution.terminalJudgement, "judge=true");
@@ -394,7 +416,7 @@ test("a single candidate consumer request traverses two confirmed hops using the
     status: "closed", nextRef: null, enumeratedRefs: observedFiles,
   }));
   assert.deepEqual(cursor.ledgers.depthBoundaries.map(row => [row.declarationRef, row.reachedDepth]), [[leaf, 2]]);
-  assert.deepEqual(captures, ["c:judge:true", "c:judge:true"]);
+  assert.deepEqual(captures.map(choice => choice.candidateRef), ["c:judge:true", "c:judge:true"]);
   assert.deepEqual(cursor.ledgers.edgeOccurrences.map(edge => [
     edge.parentDeclarationRef, edge.calleeDeclarationRef, edge.reachedDepth,
   ]), [[root, branch, 1], [branch, leaf, 2]]);

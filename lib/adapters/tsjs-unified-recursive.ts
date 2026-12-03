@@ -6883,14 +6883,34 @@ function multiStepPayloadOf(result: {
   return value as MultiStepReceiptPayload;
 }
 
-/**
- * Drives every step with a single `runRecursiveGoal` invocation. The engine's
- * controller loop owns the progression: each atomic execution reads the real
- * module, returns the next step derived from that real outcome, and the loop
- * re-evaluates the root until it is satisfied or the request limits are spent.
- */
-export async function runTsJsUnifiedMultiStepDecision(
+async function loadTsJsMultiStepRuntime(packagePath: string) {
+  const loaded = await loadUnifiedModelPackageFromFile(packagePath);
+  const binding = loaded.bind();
+  assertRoute(binding);
+  const thresholds = await loadFeatureThresholdsFromFile(loaded.resolvedResources.thresholdsPath);
+  await loadMissingModeTableFromFile(loaded.resolvedResources.missingModeTablePath);
+  return { binding, thresholds, encoderVersion: loaded.package.encoderVersion };
+}
+
+/** A traversal keeps one saved model and its encoder resources for all admitted relation groups. */
+export function createTsJsUnifiedMultiStepRunner(packagePath: string) {
+  let runtime: ReturnType<typeof loadTsJsMultiStepRuntime> | undefined;
+  return (request: Omit<TsJsUnifiedMultiStepDecisionRequest, "packagePath">) => runTsJsUnifiedMultiStepWithRuntime(
+    { ...request, packagePath },
+    () => (runtime ??= loadTsJsMultiStepRuntime(packagePath)),
+  );
+}
+
+/** Drives a saved-model relation rollout through one recursive goal run. */
+export function runTsJsUnifiedMultiStepDecision(
   request: TsJsUnifiedMultiStepDecisionRequest,
+): Promise<TsJsUnifiedMultiStepDecisionResult> {
+  return runTsJsUnifiedMultiStepWithRuntime(request, () => loadTsJsMultiStepRuntime(request.packagePath));
+}
+
+async function runTsJsUnifiedMultiStepWithRuntime(
+  request: TsJsUnifiedMultiStepDecisionRequest,
+  loadRuntime: () => ReturnType<typeof loadTsJsMultiStepRuntime>,
 ): Promise<TsJsUnifiedMultiStepDecisionResult> {
   const grantedEffects = grantedSet(request.grantedEffects);
   if (!grantedEffects.has("read_only")) {
@@ -6900,11 +6920,7 @@ export async function runTsJsUnifiedMultiStepDecision(
     throw new TypeError("tsjs unified multi-step decision requires at least one episode");
   }
 
-  const loaded = await loadUnifiedModelPackageFromFile(request.packagePath);
-  const binding = loaded.bind();
-  assertRoute(binding);
-  const thresholds = await loadFeatureThresholdsFromFile(loaded.resolvedResources.thresholdsPath);
-  await loadMissingModeTableFromFile(loaded.resolvedResources.missingModeTablePath);
+  const { binding, thresholds, encoderVersion } = await loadRuntime();
 
   const episodes = request.episodes;
   const sampleId = episodes[0]!.sampleId;
@@ -7080,7 +7096,7 @@ export async function runTsJsUnifiedMultiStepDecision(
         request.onStepSelection(stepSelectionCaptureOf(
           request,
           binding,
-          loaded.package.encoderVersion,
+          encoderVersion,
           input.state,
           scored,
           chosen,
@@ -7093,7 +7109,16 @@ export async function runTsJsUnifiedMultiStepDecision(
           reason: `candidate ${chosen.candidate.candidateRef} refers to a disabled skill`,
         };
       }
-      return { kind: "selected", skillId: enabled.id };
+      return {
+        kind: "selected",
+        skillId: enabled.id,
+        decision: {
+          stateRef: input.state.stateRef,
+          candidateGroupRef: input.state.candidateGroupRef,
+          candidateRef: chosen.candidate.candidateRef,
+          score: chosen.score,
+        },
+      };
     },
     derive: async (input: DerivationInput<DecisionGoal, MultiStepState, DecisionBindings, MultiStepDecisionEvidence, null>) => ({
       conditions: [],
@@ -7103,30 +7128,22 @@ export async function runTsJsUnifiedMultiStepDecision(
     executeAtomic: async (input: AtomicInput<DecisionGoal, MultiStepState, DecisionBindings, MultiStepDecisionEvidence>) => {
       const state = input.state;
       const runId = `${request.requestId}:run:${state.context.stepId}`;
-      const scored = scoredCandidates(state.context, thresholds, binding.tensors);
-      if (scored.length === 0) {
-        return multiStepAtomicFailure(
-          runId,
-          null,
-          multiStepDiagnostic(
-            "execution_failed",
-            "execution",
-            "no finite candidates in the current candidate group",
-          ),
-        );
-      }
-      const chosen = chooseCandidate(state.context, scored);
-      if (chosen.candidate.skillRef !== input.skill.id) {
+      const decision = input.decision;
+      const score = decision?.score;
+      const candidate = state.context.candidateGroup.candidates.find(item => item.candidateRef === decision?.candidateRef);
+      if (decision?.stateRef !== state.stateRef || decision?.candidateGroupRef !== state.candidateGroupRef
+        || candidate?.skillRef !== input.skill.id || typeof score !== "number" || !Number.isFinite(score)) {
         return multiStepAtomicFailure(
           runId,
           null,
           multiStepDiagnostic(
             "invalid_binding",
             "selection",
-            `selected skill ${input.skill.id} does not match scored candidate ${chosen.candidate.skillRef}`,
+            "selected candidate does not belong to the current state, candidate group and skill",
           ),
         );
       }
+      const chosen = { candidate, score };
 
       const stepId = state.context.stepId;
       const candidateRef = chosen.candidate.candidateRef;
