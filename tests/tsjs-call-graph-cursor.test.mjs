@@ -873,3 +873,93 @@ test("a traversal preserves the model decision but does not visit an edge with a
   assert.equal(sourceRead?.outcome, "failed");
   assert.deepEqual(sourceRead.diagnostics, ["SOURCE_NOT_IN_OBSERVED_SET"]);
 });
+
+test("a graph model observes the anchored caller with a real read and keeps the relation pending", {
+  skip: !relationPackage && "requires a saved TS/JS model package",
+}, async t => {
+  const { runTsJsObservedCallGraph } = await import("../dist/adapters/tsjs-observed-call-graph.js");
+  const repo = await mkdtemp(join(tmpdir(), "nn-code-call-graph-observe-"));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const entryFile = "entry.ts";
+  const targetFile = "middle.ts";
+  await writeFile(join(repo, entryFile), 'import { branch } from "./middle.js";\nexport function root() { return branch(); }\n');
+  const otherCall = "Math.abs(42)";
+  const otherSource = `export function branch() { return ${otherCall}; }\n`;
+  await writeFile(join(repo, targetFile), otherSource);
+  const requestId = "graph-observe-known";
+  const entry = "decl:entry.ts#top:root";
+  const callSiteRef = "call:entry.ts@2:33-2:41";
+  const pendingRelationRef = "relation:direct-observe";
+  const family = { sourceGroup: requestId, language: "typescript", semanticStratum: "module_export",
+    partition: "LIVE", derivationFamily: requestId };
+  const bridge = await observeTsJsStepwiseRequest({
+    ...family, sampleId: requestId, entryFile, route: "lexical", stepId: "step:0", fromStepId: null,
+    request: { requestRef: requestId,
+      requestedDeclaration: { declarationRef: "decl:middle.ts#top:branch", moduleRef: `module:${targetFile}`,
+        name: "branch", role: "export", kind: "function", evidenceRefs: [] },
+      relationObligation: { requestRef: requestId, pendingRelationRef, callSiteRef, calleeName: null } },
+    producerRequest: { repo, language: "typescript", scope: ["."], files: [entryFile] },
+    remainingObligations: [{ kind: "observe", ref: `module:${targetFile}`, pendingRelationRef,
+      arguments: [{ name: "target", type: "call_site", valueRef: callSiteRef }],
+      informationGain: { state: "known", value: "resolves_target", evidenceRefs: [] } }],
+    localCandidateCursor: { pendingRelationRef, state: "closed", evidenceRefs: [] },
+  });
+  assert.ok(bridge.record, bridge.reasons.join("; "));
+  const [episode] = readStepwiseEpisodeRecords(family, [bridge.record]);
+  const observation = { declarationRef: entry, receiptRef: episode.receipts[0].receiptId, sites: [
+    { callSiteRelationRef: callSiteRef, candidates: [{ episode, bindingCandidateRef: null }] },
+  ] };
+  const graphRequest = {
+    requestId: `${requestId}:root`, repo, entryFile, packagePath: relationPackage, entryWitness: witness(entry),
+    graph: { entryDeclarationRef: entry, maxDepth: 1, outcome: "all", scopeRefs: ["."] },
+    scopeProofs: [{ scopeRef: ".", enumeratedRefs: [entryFile, targetFile] }],
+    observations: [observation],
+  };
+  const result = await runTsJsObservedCallGraph(graphRequest);
+  assert.equal(result.kind, "run_result", JSON.stringify(result));
+  assert.equal(result.report.atomicResults.length, 1);
+  const { candidateChoice, executionReceipt, observedPostState } = result.report.atomicResults[0].sourceResult.value;
+  assert.equal(candidateChoice.optionSemantics, "observe");
+  assert.equal(executionReceipt.action, "submit_observe");
+  assert.equal(executionReceipt.outcome, "success");
+  assert.deepEqual(executionReceipt.evidenceRefs, ["ev:step:0:entry.ts:read"]);
+  assert.ok(observedPostState.observedFacts.includes("import:branch as branch<-./middle.js"));
+  const { cursor } = result.report.frames.find(frame => frame.frameId === result.acceptedRoot.rootFrameId);
+  assert.equal(cursor.active.pendingRelationRef, pendingRelationRef);
+  assert.equal(cursor.active.decisionReceiptRef, executionReceipt.receiptId);
+  assert.deepEqual(cursor.ledgers.edgeOccurrences, []);
+  assert.equal(evaluateCallGraphCursor(cursor), "unknown");
+
+  const variantFile = `${entryFile}.ts`;
+  const entryPath = join(repo, entryFile);
+  const backupPath = `${entryPath}.saved`;
+  await writeFile(join(repo, variantFile), await readFile(entryPath, "utf8"));
+  const missing = await runTsJsObservedCallGraph({
+    ...graphRequest, requestId: `${requestId}:missing-caller`,
+    scopeProofs: [{ scopeRef: ".", enumeratedRefs: [entryFile, targetFile, variantFile] }],
+    onStepSelection: () => renameSync(entryPath, backupPath),
+  }).finally(() => rename(backupPath, entryPath));
+  assert.equal(missing.kind, "run_result");
+  const fileFailure = missing.report.atomicResults[0].sourceResult.value;
+  assert.equal(fileFailure.candidateChoice.optionSemantics, "observe");
+  assert.equal(fileFailure.executionReceipt.outcome, "failed");
+  assert.equal(fileFailure.executionReceipt.failure.nativeCode, "ENOENT");
+  assert.deepEqual(fileFailure.executionReceipt.evidenceRefs, []);
+
+  const column = otherSource.indexOf(otherCall) + 1;
+  const wrongSite = `call:${targetFile}@1:${column}-1:${column + otherCall.length}`;
+  const [site] = observation.sites;
+  const mismatched = await runTsJsObservedCallGraph({
+    ...graphRequest, requestId: `${requestId}:different-call-site`, observations: [{ ...observation, sites: [{
+      ...site, candidates: [{ episode: { ...episode, remainingObligations: [{ ...episode.remainingObligations[0],
+        arguments: [{ name: "target", type: "call_site", valueRef: wrongSite }],
+      }] }, bindingCandidateRef: null }],
+    }] }],
+  });
+  assert.equal(mismatched.kind, "run_result");
+  const siteFailure = mismatched.report.atomicResults[0].sourceResult.value;
+  assert.equal(siteFailure.candidateChoice.optionSemantics, "observe");
+  assert.equal(siteFailure.executionReceipt.outcome, "failed");
+  assert.equal(siteFailure.executionReceipt.terminalJudgement, "none");
+  assert.deepEqual(siteFailure.executionReceipt.evidenceRefs, []);
+});

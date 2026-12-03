@@ -1121,6 +1121,10 @@ export type TsJsUnifiedObserveExecutionRequest =
       targetRef: string;
     }>
   | Readonly<{
+      kind: "call_site";
+      targetRef: string;
+    }>
+  | Readonly<{
       kind: "constant_computed_property_v1";
       sampleId: string;
       targetRef: string;
@@ -1195,8 +1199,8 @@ export function createTsJsFileBackedStepExecutor(
     ? null
     : new Set(options.files.map(file => resolve(sourceRoot, file)));
 
-  const read = async (input: TsJsUnifiedStepReadInput): Promise<TsJsUnifiedStepExecution> => {
-    const primaryModulePath = resolveMultiStepModulePath(sourceRoot, input);
+  const readModule = async (input: TsJsUnifiedStepReadInput, exactCaller: string | null = null): Promise<TsJsUnifiedStepExecution> => {
+    const primaryModulePath = exactCaller === null ? resolveMultiStepModulePath(sourceRoot, input) : resolve(sourceRoot, exactCaller);
     if (primaryModulePath === null) {
       return multiStepExecutorFailure(
         "MODULE_UNRESOLVED",
@@ -1204,8 +1208,8 @@ export function createTsJsFileBackedStepExecutor(
         null,
       );
     }
-    const containingModulePath = resolveMultiStepContainingModulePath(sourceRoot, input);
-    if (input.fromFile !== null && containingModulePath === null) {
+    const containingModulePath = exactCaller === null ? resolveMultiStepContainingModulePath(sourceRoot, input) : null;
+    if (exactCaller === null && input.fromFile !== null && containingModulePath === null) {
       return multiStepExecutorFailure(
         "MODULE_UNRESOLVED",
         `cannot resolve containing module for ${input.fromFile}`,
@@ -1224,8 +1228,8 @@ export function createTsJsFileBackedStepExecutor(
     }[];
     try {
       let physicalModulePaths = modulePaths;
-      if (readSet !== null) {
-        const outsideReadSet = modulePaths.find(file => !readSet.has(file));
+      if (readSet !== null || exactCaller !== null) {
+        const outsideReadSet = readSet === null ? undefined : modulePaths.find(file => !readSet.has(file));
         if (outsideReadSet !== undefined) {
           return multiStepExecutorFailure(
             "MODULE_NOT_IN_READ_SET",
@@ -1237,7 +1241,8 @@ export function createTsJsFileBackedStepExecutor(
         physicalModulePaths = await Promise.all(modulePaths.map(file => realpath(file)));
         for (const file of physicalModulePaths) {
           const physicalRelativePath = relative(physicalRoot, file);
-          if (!safeReadSetRelativePath(physicalRelativePath) || !readSet.has(resolve(sourceRoot, physicalRelativePath))) {
+          if (!safeReadSetRelativePath(physicalRelativePath) || (readSet !== null && !readSet.has(resolve(sourceRoot, physicalRelativePath)))
+            || (exactCaller !== null && file !== resolve(physicalRoot, exactCaller))) {
             return multiStepExecutorFailure(
               "MODULE_NOT_IN_READ_SET",
               "resolved module is not in the explicit read set",
@@ -1303,7 +1308,14 @@ export function createTsJsFileBackedStepExecutor(
   ): Promise<TsJsUnifiedStepExecution> => {
     const request = input.observe;
     if (request === undefined || request.kind === "legacy_observe") {
-      return read(input);
+      return readModule(input);
+    }
+    if (request.kind === "call_site") {
+      const caller = callerFileFromCallSiteRef(request.targetRef);
+      if (input.action !== "observe" || caller === null || !safeReadSetRelativePath(caller) || caller !== input.moduleRef) {
+        return multiStepExecutorFailure("MODULE_UNRESOLVED", "observe requires the exact caller of the selected call site", null);
+      }
+      return readModule(input, caller);
     }
     if (input.action !== "observe") {
       return multiStepExecutorFailure(
@@ -1439,7 +1451,7 @@ export function createTsJsFileBackedStepExecutor(
       failure: null,
     };
   };
-  return { read, observe };
+  return { read: input => readModule(input), observe };
 }
 
 function callerFileFromCallSiteRef(callSiteRef: string): string | null {
@@ -2910,11 +2922,15 @@ function multiStepReadInput(
         obligation.ref === candidate.targetRef);
   const targetArgument = observeObligation?.arguments.find(argument =>
     argument.name === "target");
-  const computedCallSiteRef = targetArgument?.type === "call_site"
+  const selectedCallSiteRef = targetArgument?.type === "call_site"
     && typeof targetArgument.valueRef === "string"
     && targetArgument.valueRef.length > 0
     ? targetArgument.valueRef
     : null;
+  const selectedCaller = action === "observe" && selectedCallSiteRef !== null
+    && selectedCallSiteRef === context.currentRelation?.callSiteRef
+    ? callerFileFromCallSiteRef(selectedCallSiteRef) : null;
+  const observedCaller = selectedCaller !== null && safeReadSetRelativePath(selectedCaller) ? selectedCaller : null;
   const previousExecutionStepId = context.previousExecution?.state === "known"
     ? context.previousExecution.value?.fromStepId ?? null
     : null;
@@ -2926,13 +2942,15 @@ function multiStepReadInput(
     ? {
         kind: "constant_computed_property_v1" as const,
         sampleId: state.sampleId,
-        targetRef: computedCallSiteRef ?? "",
+        targetRef: selectedCallSiteRef ?? "",
         previousExecutionStepId,
         requestedDeclaration,
         readSet: observeRequest.readSet,
         bridge: observeBridge,
       }
-    : undefined;
+    : observedCaller !== null && selectedCallSiteRef !== null
+      ? { kind: "call_site" as const, targetRef: selectedCallSiteRef }
+      : undefined;
   return {
     requestId,
     stepId: context.stepId,
@@ -2945,11 +2963,11 @@ function multiStepReadInput(
     pendingRelationRef: context.localCandidateCursor?.pendingRelationRef ?? context.goal.targetRef,
     moduleRef: observe?.kind === "constant_computed_property_v1"
       ? observe.readSet.callerFile
-      : moduleRef,
+      : moduleRef ?? observedCaller,
     specifier: binding?.moduleSpecifierRaw ?? null,
     fromFile: observe?.kind === "constant_computed_property_v1"
       ? observe.readSet.callerFile
-      : fromFile,
+      : observedCaller ?? fromFile,
     fromStepId: context.stepId,
     ...(observe === undefined ? {} : { observe }),
   };
