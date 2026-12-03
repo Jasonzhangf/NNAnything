@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import {
+  callGraphCoverage,
   closeCallGraphExpansion,
   createCallGraphCursor,
   evaluateCallGraphCursor,
@@ -293,9 +294,112 @@ test("a related unclosed or failed candidate blocks one on the whole requested p
 
 const relationPackage = process.env.NN_CODE_TEST_TSJS_PACKAGE;
 
+test("continuation rejects a candidate group from another pending call", async () => {
+  const { restoreCallGraphCursor } = await import("../dist/adapters/tsjs-call-graph-continuation.js");
+  const root = witness("A");
+  let cursor = reported(openNext(start(2)), "A", [site("A", "B"), site("A", "X")]);
+  const selected = decision("relation:A:B", "observe");
+  cursor = openCallGraphRelation(cursor, selected.pendingRelationRef, selected.candidateGroupRef);
+  const runtime = {
+    acceptedRoot: { requestId: cursor.requestRef, rootFrameId: "frame:root", rootGoal: cursor.request },
+    stopReason: "step_boundary",
+    stop: null,
+    remainingRequirements: [{ frameId: "frame:root", conditionId: selected.pendingRelationRef }],
+    states: new Set([root.stateRef]),
+    evidence: new Set(root.evidenceRefs),
+    receipts: new Map([["read:A", {
+      stateRef: root.stateRef, kind: "source", expansionRef: "request:graph:expansion:0:A",
+      declarationRef: "A", sites: [site("A", "B"), site("A", "X")],
+    }]]),
+    witnesses: new Map([[root.witnessPathRef, { ...root, declarationRef: "A", reachedDepth: 0, edge: null }]]),
+    groups: new Map([
+      [selected.candidateGroupRef, { pendingRelationRef: selected.pendingRelationRef, callSiteRelationRef: "site:A:B" }],
+      ["group:wrong", { pendingRelationRef: "relation:A:X", callSiteRelationRef: "site:A:X" }],
+    ]),
+    errors: new Set(),
+    scope: [{ scopeRef: "src", cursorRef: "request:graph:scope:0", status: "open", enumeratedRefs: [], nextRef: null }],
+  };
+  assert.deepEqual(restoreCallGraphCursor(JSON.parse(JSON.stringify(cursor)), runtime), cursor);
+  assert.throws(() => restoreCallGraphCursor({
+    ...cursor, active: { ...cursor.active, candidateGroupRef: "group:wrong" },
+  }, runtime), /candidate group/);
+  assert.throws(() => restoreCallGraphCursor(cursor, { ...runtime, remainingRequirements: [] }), /remaining requirements/);
+  assert.throws(() => restoreCallGraphCursor(start(2), { ...runtime, remainingRequirements: [] }), /source observation/);
+  const observed = recordCallGraphOutcome(cursor, selected);
+  runtime.states.add(selected.stateRef);
+  for (const ref of selected.evidenceRefs) runtime.evidence.add(ref);
+  runtime.receipts.set(selected.decisionReceiptRef, {
+    kind: "observe", candidateGroupRef: selected.candidateGroupRef, stateRef: selected.stateRef,
+    evidenceRefs: selected.evidenceRefs,
+  });
+  assert.deepEqual(restoreCallGraphCursor(observed, runtime), observed);
+  assert.throws(() => restoreCallGraphCursor(cursor, runtime), /decision receipt/);
+  const falseDecision = { ...selected, kind: "false", decisionReceiptRef: "decision:after-observe", evidenceRefs: [] };
+  const afterObserve = recordCallGraphOutcome(observed, falseDecision);
+  const falseRuntime = { ...runtime, remainingRequirements: [], receipts: new Map(runtime.receipts) };
+  falseRuntime.receipts.set(falseDecision.decisionReceiptRef, {
+    kind: "false", candidateGroupRef: selected.candidateGroupRef, stateRef: selected.stateRef, evidenceRefs: [],
+  });
+  assert.deepEqual(restoreCallGraphCursor(afterObserve, falseRuntime), afterObserve);
+  const unresolved = { ...selected, kind: "unknown", reason: "dynamic_undecidable" };
+  runtime.states.add(unresolved.stateRef);
+  for (const ref of unresolved.evidenceRefs) runtime.evidence.add(ref);
+  runtime.receipts.set(unresolved.decisionReceiptRef, {
+    kind: "unknown", candidateGroupRef: unresolved.candidateGroupRef, stateRef: unresolved.stateRef,
+    evidenceRefs: unresolved.evidenceRefs, reason: unresolved.reason,
+  });
+  runtime.remainingRequirements = [];
+  const partial = recordCallGraphOutcome(cursor, unresolved);
+  assert.deepEqual(restoreCallGraphCursor(JSON.parse(JSON.stringify(partial)), runtime), partial);
+  const withoutGap = structuredClone(partial);
+  withoutGap.ledgers.callSites[0].gapRefs = [];
+  withoutGap.gaps = [];
+  assert.throws(() => restoreCallGraphCursor(withoutGap, runtime), /lacks its original gap/);
+});
+
+test("continuation keeps the original scope failure and budget stop without accepting invented gaps", async () => {
+  const { restoreCallGraphCursor } = await import("../dist/adapters/tsjs-call-graph-continuation.js");
+  const root = witness("A");
+  const initial = start(0);
+  const scopeCursorRef = "request:graph:scope:0";
+  const runtime = {
+    acceptedRoot: { requestId: initial.requestRef, rootFrameId: "frame:root", rootGoal: initial.request },
+    stopReason: "no_remaining_work", stop: { reason: "frontier_exhausted", sourceRef: "frontier",
+      receiptRef: null, errorRef: null },
+    remainingRequirements: [], states: new Set([root.stateRef]), evidence: new Set(root.evidenceRefs),
+    receipts: new Map(), witnesses: new Map([[root.witnessPathRef, {
+      ...root, declarationRef: "A", reachedDepth: 0, edge: null,
+    }]]), groups: new Map(), errors: new Set(["error:scope"]),
+  };
+  const scope = { scopeRef: "src", cursorRef: scopeCursorRef, status: "failed", nextRef: null, enumeratedRefs: [] };
+  const failure = { kind: "scope_failure", scopeCursorRef, stateRef: root.stateRef, errorRef: "error:scope" };
+  const failureRef = "receipt:scope";
+  const failed = exhausted(recordCallGraphScope(initial, "src", { ...scope, ...failure, receiptRef: failureRef }));
+  const failureRuntime = { ...runtime, scope: [scope], receipts: new Map([[failureRef, failure]]) };
+  assert.deepEqual(restoreCallGraphCursor(failed, failureRuntime), failed);
+  const omitted = { ...failed, gaps: [] };
+  assert.throws(() => restoreCallGraphCursor({ ...omitted, coverage: callGraphCoverage(omitted) }, failureRuntime),
+    /scope failure/);
+  const invented = { ...failed, gaps: [...failed.gaps, {
+    ...failed.gaps[0], gapRef: "forged", kind: "coverage_incomplete", terminal: false,
+  }] };
+  assert.throws(() => restoreCallGraphCursor({ ...invented, coverage: callGraphCoverage(invented) }, failureRuntime),
+    /unreferenced gap/);
+  const stop = { reason: "budget_exhausted", sourceRef: initial.requestRef, receiptRef: null, errorRef: null };
+  const budgetRuntime = { ...runtime, stopReason: "budget", stop, scope: [{ ...scope, status: "open" }] };
+  const stopped = stopCallGraph(initial, stop);
+  assert.deepEqual(restoreCallGraphCursor(stopped, budgetRuntime), stopped);
+  const relocated = stopCallGraph(initial, { ...stop, sourceRef: initial.frontier[0].entryRef });
+  assert.throws(() => restoreCallGraphCursor(relocated, budgetRuntime), /runtime stop/);
+  const altered = { ...stopped, gaps: stopped.gaps.map(gap => ({ ...gap, terminal: true, stateRef: root.stateRef })) };
+  assert.throws(() => restoreCallGraphCursor({ ...altered, coverage: callGraphCoverage(altered) }, budgetRuntime),
+    /stopped work lacks its runtime gap/);
+});
+
 test("a traversal keeps its saved model binding from the first confirmed hop to the second", {
   skip: !relationPackage && "requires a saved TS/JS model package",
 }, async t => {
+  const { restoreCallGraphCursor } = await import("../dist/adapters/tsjs-call-graph-continuation.js");
   const sourceRoot = await mkdtemp(join(tmpdir(), "nn-model-graph-cursor-"));
   t.after(() => rm(sourceRoot, { recursive: true, force: true }));
   const packagePath = join(sourceRoot, "candidate-package.json");
@@ -329,7 +433,23 @@ test("a traversal keeps its saved model binding from the first confirmed hop to 
   const captures = [];
   const rootSource = await readFile(join(sourceRoot, "entry.ts"), "utf8");
   assert.match(rootSource, /export function root\(\)/);
-  const pathEvidence = new Map([[cursor.frontier[0].witnessPathRef, { declarationRef: root, depth: 0 }]]);
+  const entryWitness = witness(root);
+  const runtime = {
+    acceptedRoot: { requestId: "request:graph", rootFrameId: "frame:root", rootGoal: cursor.request },
+    stopReason: "step_boundary",
+    stop: null,
+    remainingRequirements: [],
+    states: new Set([entryWitness.stateRef]),
+    evidence: new Set(entryWitness.evidenceRefs),
+    receipts: new Map(),
+    witnesses: new Map([[entryWitness.witnessPathRef, {
+      ...entryWitness, declarationRef: root, reachedDepth: 0, edge: null,
+    }]]),
+    groups: new Map(),
+    errors: new Set(),
+    scope: [{ scopeRef: ".", cursorRef: "request:graph:scope:0", status: "open", enumeratedRefs: [], nextRef: null }],
+  };
+  const checkpoint = join(sourceRoot, "graph-continuation.json");
   while (nextCallGraphExpansion(cursor) !== null) {
     const next = nextCallGraphExpansion(cursor);
     cursor = openNext(cursor);
@@ -359,6 +479,10 @@ test("a traversal keeps its saved model binding from the first confirmed hop to 
     const episodes = readStepwiseEpisodeRecords(family, [bridge.record]);
     const sourceRead = episodes[0].receipts[0];
     assert.equal(sourceRead.outcome, "success");
+    runtime.receipts.set(sourceRead.receiptId, {
+      stateRef: next.stateRef, kind: "source", expansionRef: next.entryRef,
+      declarationRef: next.declarationRef, sites: [occurrence],
+    });
     cursor = recordCallGraphSites(cursor, {
       stateRef: next.stateRef, receiptRef: sourceRead.receiptId, sites: [occurrence],
     });
@@ -373,7 +497,9 @@ test("a traversal keeps its saved model binding from the first confirmed hop to 
     const result = await runRelation({
       ...request,
       onStepSelection(capture) {
-        cursor = openCallGraphRelation(cursor, pendingRelationRef, capture.context.candidateGroup.candidateGroupRef);
+        const groupRef = capture.context.candidateGroup.candidateGroupRef;
+        runtime.groups.set(groupRef, { pendingRelationRef, callSiteRelationRef: callSiteRef });
+        cursor = openCallGraphRelation(cursor, pendingRelationRef, groupRef);
         captures.push(capture.chosen);
       },
     });
@@ -388,22 +514,51 @@ test("a traversal keeps its saved model binding from the first confirmed hop to 
     assert.equal(execution.terminalJudgement, "judge=true");
     const depth = next.reachedDepth + 1;
     const sourceEvidence = result.rootCompletion.evidenceRefs;
-    const parentPath = pathEvidence.get(next.witnessPathRef);
+    for (const state of result.recursiveGoal.report.states) runtime.states.add(state.id);
+    for (const observed of result.recursiveGoal.report.evidence) {
+      if (observed.validity === "valid") runtime.evidence.add(observed.id);
+    }
+    assert.ok(sourceEvidence.every(ref => runtime.evidence.has(ref)), "result evidence must resolve in runtime");
+    const candidateGroupRef = cursor.active.candidateGroupRef;
+    runtime.receipts.set(execution.receiptId, {
+      stateRef: execution.postStateRef, kind: "true", candidateGroupRef, evidenceRefs: sourceEvidence,
+    });
+    const parentPath = runtime.witnesses.get(next.witnessPathRef);
     assert.equal(parentPath.declarationRef, next.declarationRef);
-    assert.equal(parentPath.depth, depth - 1);
+    assert.equal(parentPath.reachedDepth, depth - 1);
     const witnessPathRef = `witness:${next.witnessPathRef}:${callSiteRef}:${depth}`;
-    pathEvidence.set(witnessPathRef, {
-      parentWitnessPathRef: next.witnessPathRef, declarationRef: requestedDeclaration.declarationRef,
-      callSiteRef, depth, receiptRef: execution.receiptId, sourceEvidence,
+    const confirmedEdgeRef = `edge:${callSiteRef}:${requestedDeclaration.declarationRef}`;
+    runtime.witnesses.set(witnessPathRef, {
+      witnessPathRef, stateRef: execution.postStateRef, evidenceRefs: sourceEvidence,
+      declarationRef: requestedDeclaration.declarationRef, reachedDepth: depth,
+      edge: { confirmedEdgeRef, parentWitnessPathRef: next.witnessPathRef, receiptRef: execution.receiptId,
+        callSiteRelationRef: callSiteRef },
     });
     cursor = recordCallGraphOutcome(cursor, {
-      kind: "true", pendingRelationRef, candidateGroupRef: cursor.active.candidateGroupRef,
+      kind: "true", pendingRelationRef, candidateGroupRef,
       decisionReceiptRef: execution.receiptId, stateRef: execution.postStateRef, evidenceRefs: sourceEvidence,
-      edge: edgeWitness(cursor, { confirmedEdgeRef: `edge:${callSiteRef}:${requestedDeclaration.declarationRef}`,
+      edge: edgeWitness(cursor, { confirmedEdgeRef,
         calleeDeclarationRef: requestedDeclaration.declarationRef, stateRef: execution.postStateRef,
         witnessPathRef, evidenceRefs: sourceEvidence }, execution.receiptId),
     });
     cursor = closeCallGraphExpansion(cursor);
+    if (depth === 1) {
+      await writeFile(checkpoint, JSON.stringify(cursor));
+      const saved = JSON.parse(await readFile(checkpoint, "utf8"));
+      const missingReceipt = new Map(runtime.receipts);
+      missingReceipt.delete(execution.receiptId);
+      assert.throws(() => restoreCallGraphCursor(saved, { ...runtime, receipts: missingReceipt }), /execution receipt/);
+      assert.throws(() => restoreCallGraphCursor(saved, { ...runtime, stopReason: "budget" }), /runtime stop reason/);
+      assert.throws(() => restoreCallGraphCursor({
+        ...saved, coverage: { ...saved.coverage, status: "complete" },
+      }, runtime), /coverage differs/);
+      const wrongWitness = new Map(runtime.witnesses);
+      const firstEdge = wrongWitness.get(witnessPathRef);
+      wrongWitness.set(witnessPathRef, { ...firstEdge, edge: { ...firstEdge.edge, parentWitnessPathRef: "witness:other" } });
+      assert.throws(() => restoreCallGraphCursor(saved, { ...runtime, witnesses: wrongWitness }), /edge occurrence/);
+      cursor = restoreCallGraphCursor(saved, runtime);
+      assert.equal(nextCallGraphExpansion(cursor).declarationRef, branch);
+    }
   }
   const observedFiles = (await readdir(sourceRoot)).filter(filename => requestedFiles.includes(filename)).sort();
   assert.deepEqual(observedFiles, requestedFiles);
@@ -415,6 +570,15 @@ test("a traversal keeps its saved model binding from the first confirmed hop to 
   cursor = exhausted(recordCallGraphScope(cursor, ".", {
     status: "closed", nextRef: null, enumeratedRefs: observedFiles,
   }));
+  runtime.scope = [{
+    scopeRef: ".", cursorRef: "request:graph:scope:0", status: "closed", enumeratedRefs: observedFiles, nextRef: null,
+  }];
+  runtime.stopReason = "no_remaining_work";
+  runtime.stop = { reason: "frontier_exhausted", sourceRef: "frontier", receiptRef: null, errorRef: null };
+  const final = JSON.parse(JSON.stringify(cursor));
+  assert.deepEqual(restoreCallGraphCursor(final, runtime), cursor);
+  final.ledgers.depthBoundaries[0].evidenceRefs = entryWitness.evidenceRefs;
+  assert.throws(() => restoreCallGraphCursor(final, runtime), /depth boundary differs/);
   assert.deepEqual(cursor.ledgers.depthBoundaries.map(row => [row.declarationRef, row.reachedDepth]), [[leaf, 2]]);
   assert.deepEqual(captures.map(choice => choice.candidateRef), ["c:judge:true", "c:judge:true"]);
   assert.deepEqual(cursor.ledgers.edgeOccurrences.map(edge => [
@@ -422,10 +586,12 @@ test("a traversal keeps its saved model binding from the first confirmed hop to 
   ]), [[root, branch, 1], [branch, leaf, 2]]);
   assert.ok(cursor.ledgers.edgeOccurrences.every(edge => edge.receiptRef && edge.evidenceRefs.length > 0));
   for (const edge of cursor.ledgers.edgeOccurrences) {
-    const path = pathEvidence.get(edge.witnessPathRef);
-    assert.deepEqual([path.declarationRef, path.depth, path.receiptRef],
+    const path = runtime.witnesses.get(edge.witnessPathRef);
+    assert.deepEqual([path.declarationRef, path.reachedDepth, path.edge.receiptRef],
       [edge.calleeDeclarationRef, edge.reachedDepth, edge.receiptRef]);
   }
   assert.equal(evaluateCallGraphCursor(cursor), "satisfied");
-  t.diagnostic(JSON.stringify({ captures, paths: [...pathEvidence], edgeOccurrences: cursor.ledgers.edgeOccurrences }));
+  t.diagnostic(JSON.stringify({
+    captures, paths: [...runtime.witnesses.values()], edgeOccurrences: cursor.ledgers.edgeOccurrences,
+  }));
 });

@@ -179,7 +179,7 @@ function isCoverageGap(gap: CallGraphGap): boolean {
   return !gap.terminal || gap.kind === "coverage_incomplete" || gap.kind === "out_of_scope";
 }
 
-function withCoverage(state: GraphState): CallGraphCursor {
+export function callGraphCoverage(state: GraphState): CallGraphCoverage {
   const frontierClosed = state.frontier.every(entry => entry.status === "closed");
   const scopeClosed = state.ledgers.scope.every(scope => scope.status === "closed");
   const activeGroup = state.active !== null;
@@ -192,12 +192,13 @@ function withCoverage(state: GraphState): CallGraphCursor {
     && state.stop?.reason !== "budget_exhausted") status = "complete";
   else status = state.stop === null ? "open" : "partial";
   return {
-    ...state,
-    coverage: {
-      status, frontierClosed, scopeClosed, activeGroup, failedCount, openGapRefs,
-      truncatedCount: state.gaps.filter(gap => gap.kind === "coverage_incomplete").length,
-    },
+    status, frontierClosed, scopeClosed, activeGroup, failedCount, openGapRefs,
+    truncatedCount: state.gaps.filter(gap => gap.kind === "coverage_incomplete").length,
   };
+}
+
+function withCoverage(state: GraphState): CallGraphCursor {
+  return { ...state, coverage: callGraphCoverage(state) };
 }
 
 type Update = Partial<Pick<CallGraphCursor, "frontier" | "active" | "visited" | "gaps" | "stop">>
