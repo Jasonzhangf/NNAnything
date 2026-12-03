@@ -113,8 +113,10 @@ type GraphAdapter = RecursiveGoalAdapter<
   GraphGoal, GraphState, GraphBindings, GraphEvidence, ModelEffect, ModelPayload, CallGraphCursor
 >;
 
-function pathWitness(parentPathRef: string, edgeRef: string, reachedDepth: number): string {
-  return JSON.stringify([parentPathRef, edgeRef, reachedDepth]);
+function pathWitness(cursor: CallGraphCursor, edgeRef: string, reachedDepth: number): string {
+  // The frontier retains the parent witness without embedding its path in this ref.
+  const ref = JSON.stringify([cursor.requestRef, edgeRef, reachedDepth]);
+  return ref === cursor.frontier[0]?.witnessPathRef ? `witness:${ref}` : ref;
 }
 
 function within(base: string, file: string): boolean {
@@ -164,7 +166,7 @@ function consumeRelation(
         ...outcome, kind: "true", edge: {
           confirmedEdgeRef, calleeDeclarationRef: declarationRef,
           parentWitnessPathRef: parent.witnessPathRef, reachedDepth,
-          witnessPathRef: pathWitness(parent.witnessPathRef, confirmedEdgeRef, reachedDepth),
+          witnessPathRef: pathWitness(cursor, confirmedEdgeRef, reachedDepth),
           stateRef: outcome.stateRef, evidenceRefs: outcome.evidenceRefs,
           callSiteRelationRef: active.callSiteRelationRef, receiptRef: outcome.decisionReceiptRef,
         },
@@ -420,7 +422,7 @@ export async function runTsJsObservedCallGraph(
               edge.parentDeclarationRef === next.declarationRef && edge.reachedDepth === previous.reachedDepth + 1)
               .map(edge => ({
                 ...edge, reachedDepth: next.reachedDepth + 1, parentWitnessPathRef: next.witnessPathRef,
-                witnessPathRef: pathWitness(next.witnessPathRef, edge.confirmedEdgeRef, next.reachedDepth + 1),
+                witnessPathRef: pathWitness(cursor, edge.confirmedEdgeRef, next.reachedDepth + 1),
                 callSiteRelationRef: cursor.ledgers.relations.find(item => item.confirmedEdgeRef === edge.confirmedEdgeRef)!
                   .callSiteRelationRef,
               }));

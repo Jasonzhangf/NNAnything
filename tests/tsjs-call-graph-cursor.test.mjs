@@ -730,6 +730,8 @@ async function verifySavedModelGraph(t, language, entrySignature = "") {
   assert.deepEqual(rootFrame.cursor.ledgers.depthBoundaries.map(row => [row.declarationRef, row.reachedDepth]), [[leaf, 2]]);
   assert.deepEqual(rootFrame.cursor.ledgers.edgeOccurrences.map(edge => [edge.parentDeclarationRef, edge.calleeDeclarationRef]),
     [[root, branch], [branch, leaf]]);
+  assert.ok(rootFrame.cursor.ledgers.edgeOccurrences.every(edge =>
+    edge.witnessPathRef.length <= edge.confirmedEdgeRef.length + rootRequest.requestId.length + 64));
   assert.ok(rootFrame.cursor.ledgers.edgeOccurrences.every(edge => edge.evidenceRefs.every(ref =>
     report.evidence.some(evidence => evidence.id === ref && evidence.validity === "valid"))));
   for (const [index, edge] of rootFrame.cursor.ledgers.edgeOccurrences.entries()) {
