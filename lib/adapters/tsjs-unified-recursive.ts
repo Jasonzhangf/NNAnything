@@ -6892,6 +6892,16 @@ async function loadTsJsMultiStepRuntime(packagePath: string) {
   return { binding, thresholds, encoderVersion: loaded.package.encoderVersion };
 }
 
+/** Supplies relation callbacks to the graph controller without invoking a relation runner. */
+export async function loadTsJsObservedCallGraphRelations(packagePath: string) {
+  const runtime = await loadTsJsMultiStepRuntime(packagePath);
+  return {
+    binding: runtime.binding,
+    prepare: (request: Omit<TsJsUnifiedMultiStepDecisionRequest, "packagePath">) =>
+      prepareTsJsUnifiedMultiStep({ ...request, packagePath }, () => Promise.resolve(runtime)),
+  };
+}
+
 /** A traversal keeps one saved model and its encoder resources for all admitted relation groups. */
 export function createTsJsUnifiedMultiStepRunner(packagePath: string) {
   let runtime: ReturnType<typeof loadTsJsMultiStepRuntime> | undefined;
@@ -7759,8 +7769,10 @@ async function prepareTsJsUnifiedMultiStep(
     route: binding.route,
   };
   return {
-    envelope, dependencies, modelBinding, sampleId, rootGoal, initialStateValue,
+    envelope, dependencies, modelBinding, sampleId, rootGoal, rootBindings, initialStateValue,
     admittedInitialEvidence, initialEvidenceInvalidReasons,
+    assess: (state: MultiStepState, evidence: readonly EvidenceRecord<MultiStepDecisionEvidence>[]) =>
+      rootCompletionOf(episodes, state, evidence, rootGoal, admittedInitialEvidence),
   };
 }
 
@@ -7769,10 +7781,9 @@ async function runTsJsUnifiedMultiStepWithRuntime(
   loadRuntime: () => ReturnType<typeof loadTsJsMultiStepRuntime>,
 ): Promise<TsJsUnifiedMultiStepDecisionResult> {
   const {
-    envelope, dependencies, modelBinding, sampleId, rootGoal, initialStateValue,
-    admittedInitialEvidence, initialEvidenceInvalidReasons,
+    envelope, dependencies, modelBinding, sampleId, initialStateValue,
+    admittedInitialEvidence, initialEvidenceInvalidReasons, assess,
   } = await prepareTsJsUnifiedMultiStep(request, loadRuntime);
-  const { episodes } = request;
   const recursiveGoal = await runRecursiveGoal(envelope, dependencies);
   if (recursiveGoal.kind !== "run_result") {
     return {
@@ -7785,7 +7796,7 @@ async function runTsJsUnifiedMultiStepWithRuntime(
         reason: "binding_error",
         blockedByErrorId: null,
       },
-      rootCompletion: rootCompletionOf(episodes, initialStateValue, [], rootGoal, admittedInitialEvidence),
+      rootCompletion: assess(initialStateValue, []),
       admittedInitialEvidence,
       initialEvidenceInvalidReasons,
     };
@@ -7832,7 +7843,7 @@ async function runTsJsUnifiedMultiStepWithRuntime(
     sampleReceipt: { sampleId, steps },
     steps: stepResults,
     rootEvaluation: recursiveGoal.report.rootEvaluation,
-    rootCompletion: rootCompletionOf(episodes, finalState, finalEvidence, rootGoal, admittedInitialEvidence),
+    rootCompletion: assess(finalState, finalEvidence),
     admittedInitialEvidence,
     initialEvidenceInvalidReasons,
   };

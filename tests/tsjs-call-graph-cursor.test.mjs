@@ -28,6 +28,7 @@ import {
   observeTsJsStepwiseRequest,
   readStepwiseEpisodeRecords,
 } from "../dist/training/unified-student-converter.js";
+import { relationStepContext } from "../dist/training/unified-step-context-builder.js";
 
 function witness(name) {
   return {
@@ -396,9 +397,7 @@ test("continuation keeps the original scope failure and budget stop without acce
     /stopped work lacks its runtime gap/);
 });
 
-test("a traversal keeps its saved model binding from the first confirmed hop to the second", {
-  skip: !relationPackage && "requires a saved TS/JS model package",
-}, async t => {
+async function verifySavedModelGraph(t, language) {
   const { restoreCallGraphCursor } = await import("../dist/adapters/tsjs-call-graph-continuation.js");
   const sourceRoot = await mkdtemp(join(tmpdir(), "nn-model-graph-cursor-"));
   t.after(() => rm(sourceRoot, { recursive: true, force: true }));
@@ -411,27 +410,31 @@ test("a traversal keeps its saved model binding from the first confirmed hop to 
   }
   await writeFile(packagePath, JSON.stringify(manifest));
   const runRelation = createTsJsUnifiedMultiStepRunner(packagePath);
+  const extension = language === "typescript" ? "ts" : "js";
+  const entryFile = `entry.${extension}`;
+  const middleFile = `middle.${extension}`;
+  const leafFile = `leaf.${extension}`;
   const files = {
-    "entry.ts": 'import { branch } from "./middle.js";\nexport function root() { return branch(); }\n',
-    "middle.ts": 'import { leaf } from "./leaf.js";\nexport function branch() { return leaf(); }\n',
-    "leaf.ts": "export function leaf() { return 42; }\n",
+    [entryFile]: 'import { branch } from "./middle.js";\nexport function root() { return branch(); }\nexport function sibling() { return 2; }\n',
+    [middleFile]: 'import { leaf } from "./leaf.js";\nexport function branch() { return leaf(); }\n',
+    [leafFile]: "export function leaf() { return 42; }\n",
   };
   for (const [filename, source] of Object.entries(files)) await writeFile(join(sourceRoot, filename), source);
   // Raw locator and target candidates for the approved anchored relation
   // consumer. No actual relation verdict is provided to the model.
-  const root = "decl:entry.ts#top:root";
-  const branch = "decl:middle.ts#top:branch";
-  const leaf = "decl:leaf.ts#top:leaf";
+  const root = `decl:${entryFile}#top:root`;
+  const branch = `decl:${middleFile}#top:branch`;
+  const leaf = `decl:${leafFile}#top:leaf`;
   const observedSites = {
-    [root]: { callerFile: "entry.ts", targetFile: "middle.ts", candidate: "branch" },
-    [branch]: { callerFile: "middle.ts", targetFile: "leaf.ts", candidate: "leaf" },
+    [root]: { callerFile: entryFile, targetFile: middleFile, candidate: "branch" },
+    [branch]: { callerFile: middleFile, targetFile: leafFile, candidate: "leaf" },
   };
   const requestedFiles = Object.keys(files).sort();
   let cursor = createCallGraphCursor("request:graph", {
     entryDeclarationRef: root, scopeRefs: ["."], maxDepth: 2, outcome: "all",
   }, witness(root));
   const captures = [];
-  const rootSource = await readFile(join(sourceRoot, "entry.ts"), "utf8");
+  const rootSource = await readFile(join(sourceRoot, entryFile), "utf8");
   assert.match(rootSource, /export function root\(\)/);
   const entryWitness = witness(root);
   const runtime = {
@@ -450,6 +453,7 @@ test("a traversal keeps its saved model binding from the first confirmed hop to 
     scope: [{ scopeRef: ".", cursorRef: "request:graph:scope:0", status: "open", enumeratedRefs: [], nextRef: null }],
   };
   const checkpoint = join(sourceRoot, "graph-continuation.json");
+  const observations = [];
   while (nextCallGraphExpansion(cursor) !== null) {
     const next = nextCallGraphExpansion(cursor);
     cursor = openNext(cursor);
@@ -465,7 +469,7 @@ test("a traversal keeps its saved model binding from the first confirmed hop to 
       declarationRef: `decl:${targetFile}#top:${candidate}`, moduleRef: `module:${targetFile}`,
       name: candidate, role: "export", kind: "function", evidenceRefs: [],
     };
-    const family = { sourceGroup: "graph-known-source", language: "typescript", semanticStratum: "module_export",
+    const family = { sourceGroup: "graph-known-source", language, semanticStratum: "module_export",
       partition: "LIVE", derivationFamily: "graph-known-source" };
     const requestRef = `request:graph:${next.declarationRef}`;
     const bridge = await observeTsJsStepwiseRequest({
@@ -473,12 +477,20 @@ test("a traversal keeps its saved model binding from the first confirmed hop to 
       request: { requestRef, requestedDeclaration, relationObligation: { requestRef, pendingRelationRef, callSiteRef, calleeName: null } },
       stepId: "step:0", fromStepId: null, remainingObligations: [],
       localCandidateCursor: { pendingRelationRef, state: "closed", evidenceRefs: [] },
-      producerRequest: { repo: sourceRoot, language: "typescript", scope: ["."], files: Object.keys(files) },
+      producerRequest: { repo: sourceRoot, language, scope: ["."], files: Object.keys(files) },
     });
     assert.ok(bridge.record, bridge.reasons.join("; "));
     const episodes = readStepwiseEpisodeRecords(family, [bridge.record]);
     const sourceRead = episodes[0].receipts[0];
     assert.equal(sourceRead.outcome, "success");
+    observations.push({
+      declarationRef: next.declarationRef, receiptRef: sourceRead.receiptId,
+      sites: [{ callSiteRelationRef: callSiteRef, candidates: [{
+        bindingCandidateRef: relationStepContext(episodes[0]).candidateGroup.candidates
+          .find(item => item.optionSemantics === "judge=true").bindingProjection?.symbolRef ?? null,
+        episode: episodes[0],
+      }] }],
+    });
     runtime.receipts.set(sourceRead.receiptId, {
       stateRef: next.stateRef, kind: "source", expansionRef: next.entryRef,
       declarationRef: next.declarationRef, sites: [occurrence],
@@ -563,7 +575,7 @@ test("a traversal keeps its saved model binding from the first confirmed hop to 
   const observedFiles = (await readdir(sourceRoot)).filter(filename => requestedFiles.includes(filename)).sort();
   assert.deepEqual(observedFiles, requestedFiles);
   const incomplete = exhausted(recordCallGraphScope(cursor, ".", {
-    status: "open", nextRef: "middle.ts", enumeratedRefs: observedFiles.filter(file => file !== "middle.ts"),
+    status: "open", nextRef: middleFile, enumeratedRefs: observedFiles.filter(file => file !== middleFile),
   }));
   assert.equal(incomplete.ledgers.edgeOccurrences.length, 2);
   assert.equal(evaluateCallGraphCursor(incomplete), "unknown");
@@ -594,4 +606,114 @@ test("a traversal keeps its saved model binding from the first confirmed hop to 
   t.diagnostic(JSON.stringify({
     captures, paths: [...runtime.witnesses.values()], edgeOccurrences: cursor.ledgers.edgeOccurrences,
   }));
-});
+
+  const { runTsJsObservedCallGraph } = await import("../dist/adapters/tsjs-observed-call-graph.js");
+  const rootRequest = {
+    requestId: "request:graph:single-root", graph: cursor.request, repo: sourceRoot, entryFile, packagePath, entryWitness,
+    scopeProofs: [{ scopeRef: ".", enumeratedRefs: observedFiles }],
+    observations,
+  };
+  const choices = [];
+  const runQuery = { ...rootRequest, onStepSelection: capture => choices.push(capture.chosen) };
+  await assert.rejects(runTsJsObservedCallGraph(runQuery), { code: "MODEL_NOT_FOUND" });
+  assert.equal(choices.length, 0);
+  await rename(`${packagePath}.withheld`, packagePath);
+  const [firstObservation, ...otherObservations] = observations;
+  const [firstSite] = firstObservation.sites;
+  const [firstCandidate] = firstSite.candidates;
+  const withFirst = (observation) => [observation, ...otherObservations];
+  for (const wrongCaller of [`decl:${entryFile}#top:absent`, `decl:${entryFile}#top:sibling`]) {
+    await assert.rejects(runTsJsObservedCallGraph({
+      ...runQuery, graph: { ...rootRequest.graph, entryDeclarationRef: wrongCaller },
+      observations: withFirst({ ...firstObservation, declarationRef: wrongCaller }),
+    }), /caller declaration/);
+  }
+  await assert.rejects(runTsJsObservedCallGraph({
+    ...runQuery, observations: withFirst({ ...firstObservation, sites: [{
+      ...firstSite, candidates: [{ ...firstCandidate, bindingCandidateRef: null }],
+    }] }),
+  }), /binding candidate/);
+  await assert.rejects(runTsJsObservedCallGraph({
+    ...runQuery, observations: withFirst({ ...firstObservation, receiptRef: "fake-terminal", sites: [{
+      ...firstSite, candidates: [{ ...firstCandidate, episode: {
+        ...firstCandidate.episode, receipts: [...firstCandidate.episode.receipts, {
+          receiptId: "fake-terminal", action: "submit_terminal_judgement", origin: "model_execution",
+          outcome: "success", result: null, evidenceRefs: [],
+        }],
+      } }],
+    }] }),
+  }), /source receipt/);
+  await assert.rejects(runTsJsObservedCallGraph({
+    ...runQuery, graph: { ...rootRequest.graph, scopeRefs: ["outside"] },
+    scopeProofs: [{ scopeRef: "outside", enumeratedRefs: ["outside/only.ts"] }],
+  }), /SOURCE_OUTSIDE_SCOPE/);
+  await assert.rejects(runTsJsObservedCallGraph({
+    ...runQuery, graph: { ...rootRequest.graph, maxDepth: 0, scopeRefs: ["outside"] }, observations: [],
+    scopeProofs: [{ scopeRef: "outside", enumeratedRefs: ["outside/only.ts"] }],
+  }), /SOURCE_OUTSIDE_SCOPE/);
+  assert.equal(choices.length, 0);
+
+  const result = await runTsJsObservedCallGraph(runQuery);
+  assert.equal(result.kind, "run_result", JSON.stringify(result));
+  const { report, acceptedRoot } = result;
+  assert.equal(acceptedRoot.requestId, rootRequest.requestId);
+  const rootFrame = report.frames.find(frame => frame.frameId === acceptedRoot.rootFrameId);
+  const calls = report.atomicResults;
+  assert.equal(calls.length, 2, JSON.stringify({ control: report.control, errors: report.errors }));
+  assert.ok(report.frames.filter(frame => calls.some(call => call.frameId === frame.frameId))
+    .every(frame => frame.parentFrameId === rootFrame.frameId));
+  assert.ok(observations.every(observation => report.evidence.some(item =>
+    item.id === observation.receiptRef && item.payload.kind === "source"
+    && item.payload.declarationRef === observation.declarationRef)));
+  assert.ok(rootFrame.cursor.visited.filter(expansion => expansion.receiptRef !== null).every(expansion =>
+    report.evidence.some(item => item.id === expansion.receiptRef && item.stateRef === expansion.stateRef)));
+  assert.deepEqual(calls.map(call => call.sourceResult.value.candidateChoice.candidateRef),
+    choices.map(choice => choice.candidateRef));
+  assert.deepEqual(calls.map(call => call.sourceResult.value.candidateChoice.score), choices.map(choice => choice.score));
+  assert.deepEqual(choices.map(choice => choice.candidateRef), ["c:judge:true", "c:judge:true"]);
+  const child = report.frames.find(frame => frame.frameId === calls[1].frameId);
+  assert.equal(child.goal.parentStateRef, calls[0].observedStateRef);
+  const firstWitness = rootFrame.cursor.ledgers.edgeOccurrences[0];
+  assert.equal(child.goal.parentWitnessPathRef, firstWitness.witnessPathRef);
+  assert.equal(firstWitness.receiptRef, calls[0].sourceResult.value.executionReceipt.receiptId);
+  assert.deepEqual(rootFrame.cursor.ledgers.depthBoundaries.map(row => [row.declarationRef, row.reachedDepth]), [[leaf, 2]]);
+  assert.deepEqual(rootFrame.cursor.ledgers.edgeOccurrences.map(edge => [edge.parentDeclarationRef, edge.calleeDeclarationRef]),
+    [[root, branch], [branch, leaf]]);
+  assert.ok(rootFrame.cursor.ledgers.edgeOccurrences.every(edge => edge.evidenceRefs.every(ref =>
+    report.evidence.some(evidence => evidence.id === ref && evidence.validity === "valid"))));
+  assert.equal(evaluateCallGraphCursor(rootFrame.cursor), "unknown");
+  assert.equal(report.control.stopReason, "fatal_error");
+  assert.ok(report.errors.some(error => error.source.category === "derivation_closed"));
+  t.diagnostic(JSON.stringify({ root: acceptedRoot.requestId, control: report.control,
+    receipts: calls.map(call => call.sourceResult.value.executionReceipt),
+    coverage: rootFrame.cursor.coverage, boundaries: rootFrame.cursor.ledgers.depthBoundaries }));
+
+  const partial = await runTsJsObservedCallGraph({
+    ...rootRequest, requestId: "request:graph:partial", observations: observations.slice(0, 1),
+  });
+  assert.equal(partial.kind, "run_result", JSON.stringify(partial));
+  const partialCursor = partial.report.frames.find(frame => frame.frameId === partial.acceptedRoot.rootFrameId).cursor;
+  assert.equal(partial.report.atomicResults.length, 1);
+  assert.equal(partialCursor.ledgers.edgeOccurrences.length, 1);
+  assert.equal(nextCallGraphExpansion(partialCursor).declarationRef, branch);
+  assert.deepEqual(partialCursor.frontier.filter(entry => entry.status === "pending").map(entry => entry.declarationRef),
+    [branch]);
+  assert.equal(evaluateCallGraphCursor(partialCursor), "unknown");
+
+  const entryOnly = await runTsJsObservedCallGraph({
+    ...rootRequest, requestId: "request:graph:entry-only", observations: [],
+    graph: { ...rootRequest.graph, maxDepth: 0 },
+  });
+  assert.equal(entryOnly.kind, "run_result", JSON.stringify(entryOnly));
+  assert.equal(entryOnly.report.atomicResults.length, 0);
+  const entryFrame = entryOnly.report.frames.find(frame => frame.frameId === entryOnly.acceptedRoot.rootFrameId);
+  assert.deepEqual(entryFrame.cursor.ledgers.depthBoundaries.map(row => [row.declarationRef, row.reachedDepth]), [[root, 0]]);
+  assert.ok(entryOnly.report.evidence.some(item => item.payload.kind === "entry"
+    && item.payload.declaration.file === entryFile && item.payload.declaration.name === "root"));
+}
+
+for (const language of ["typescript", "javascript"]) {
+  test(`a ${language} traversal keeps its saved model binding from the first confirmed hop to the second`, {
+    skip: !relationPackage && "requires a saved TS/JS model package",
+  }, t => verifySavedModelGraph(t, language));
+}

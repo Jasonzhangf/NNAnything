@@ -46,6 +46,7 @@ import {
   type TsJsSymbolKind,
   type TsJsSymbolRecord,
   type TsJsSymbolTableOutcome,
+  type TsJsSymbolTableRequest,
   type TsJsVisibility,
 } from "../../filters/tsjs-symbol-table-policy.js";
 
@@ -1058,6 +1059,7 @@ type LexicalCallDraft = Readonly<{
   calleeName: string;
   calleeSpan: TsJsSpan;
   outerSpan: TsJsSpan | null;
+  topLevelCallerRef: string | null;
   nearestScopeDeclarations: readonly LexicalDeclDraft[];
 }>;
 
@@ -1196,6 +1198,12 @@ function collectLexicalCallDrafts(
 
   const scopeStack: Map<string, LexicalDeclDraft[]>[] = [];
   const calls: LexicalCallDraft[] = [];
+  const topLevelFunctions = new Map<string, ts.FunctionDeclaration | null>();
+  for (const statement of sf.statements) {
+    if (!ts.isFunctionDeclaration(statement) || statement.name === undefined || statement.body === undefined) continue;
+    const name = statement.name.text;
+    topLevelFunctions.set(name, topLevelFunctions.has(name) ? null : statement);
+  }
 
   const resolveNearest = (name: string): readonly LexicalDeclDraft[] => {
     for (let index = scopeStack.length - 1; index >= 0; index -= 1) {
@@ -1286,8 +1294,9 @@ function collectLexicalCallDrafts(
     return null;
   };
 
-  type WalkItem = { readonly phase: "enter"; readonly node: ts.Node } | { readonly phase: "leave" };
-  const stack: WalkItem[] = [{ phase: "enter", node: sf }];
+  type WalkItem = { readonly phase: "enter"; readonly node: ts.Node; readonly topLevelCallerRef: string | null }
+    | { readonly phase: "leave" };
+  const stack: WalkItem[] = [{ phase: "enter", node: sf, topLevelCallerRef: null }];
   while (stack.length > 0) {
     const item = stack.pop();
     if (item === undefined) continue;
@@ -1309,13 +1318,22 @@ function collectLexicalCallDrafts(
         calleeName,
         calleeSpan,
         outerSpan: outer === undefined ? null : spanOf(outer.getStart(sf), outer.getEnd()),
+        topLevelCallerRef: item.topLevelCallerRef,
         nearestScopeDeclarations: resolveNearest(calleeName),
       }));
     }
     const children = childNodesOf(node);
+    const topLevelFunction = ts.isFunctionDeclaration(node) && node.name !== undefined
+      && topLevelFunctions.get(node.name.text) === node ? node : null;
+    const nestedFunction = ts.isFunctionLike(node) || ts.isClassLike(node);
     for (let index = children.length - 1; index >= 0; index -= 1) {
       const child = children[index];
-      if (child !== undefined) stack.push({ phase: "enter", node: child });
+      if (child !== undefined) stack.push({
+        phase: "enter", node: child,
+        topLevelCallerRef: topLevelFunction?.body === child
+          ? `decl:${sf.fileName}#top:${topLevelFunction.name!.text}`
+          : nestedFunction ? null : item.topLevelCallerRef,
+      });
     }
   }
   return Object.freeze(calls);
@@ -2646,6 +2664,19 @@ async function processOneFile(repoAbs: string, relFile: string): Promise<FileOut
   const sourceFile = ts.createSourceFile(relFile, sourceText, ts.ScriptTarget.Latest, false, scriptKind);
   const extracted = extractSourceFileSymbols(sourceFile, relFile, sourceText, lineStarts, scriptKind);
   return { kind: "parsed", extracted, invocations: 1 };
+}
+
+/** Verify an explicit caller and call-site pair without supplying candidates to the model. */
+export async function verifyTsJsAnchoredCallOwner(
+  rawRequest: TsJsSymbolTableRequest, callerFile: string, callSiteRef: string, callerDeclarationRef: string,
+): Promise<boolean> {
+  const { repo, language, scope } = rawRequest;
+  const validation = validateTsJsSymbolRequest({ repo, language, scope, files: [callerFile] });
+  if (!validation.ok) return false;
+  const result = await processOneFile(path.resolve(validation.request.repo), callerFile);
+  if (result.kind !== "parsed" || result.extracted.parseErrors.length > 0) return false;
+  const calls = result.extracted.lexicalIndex.calls.filter(call => runtimeRef("call", callerFile, call.calleeSpan) === callSiteRef);
+  return calls.length === 1 && calls[0]?.topLevelCallerRef === callerDeclarationRef;
 }
 
 type RuntimeFileStatus = "ok" | "failed" | "skipped" | "parse_error";
