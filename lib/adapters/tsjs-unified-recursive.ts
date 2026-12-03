@@ -6908,10 +6908,10 @@ export function runTsJsUnifiedMultiStepDecision(
   return runTsJsUnifiedMultiStepWithRuntime(request, () => loadTsJsMultiStepRuntime(request.packagePath));
 }
 
-async function runTsJsUnifiedMultiStepWithRuntime(
+async function prepareTsJsUnifiedMultiStep(
   request: TsJsUnifiedMultiStepDecisionRequest,
   loadRuntime: () => ReturnType<typeof loadTsJsMultiStepRuntime>,
-): Promise<TsJsUnifiedMultiStepDecisionResult> {
+) {
   const grantedEffects = grantedSet(request.grantedEffects);
   if (!grantedEffects.has("read_only")) {
     throw new TypeError("tsjs unified multi-step decision requires the read_only effect");
@@ -7752,14 +7752,28 @@ async function runTsJsUnifiedMultiStepWithRuntime(
     },
   };
 
-  const recursiveGoal = await runRecursiveGoal(envelope, dependencies);
-
   const modelBinding = {
     packageRef: binding.packageRef,
     modelId: binding.modelId,
     version: binding.version,
     route: binding.route,
   };
+  return {
+    envelope, dependencies, modelBinding, sampleId, rootGoal, initialStateValue,
+    admittedInitialEvidence, initialEvidenceInvalidReasons,
+  };
+}
+
+async function runTsJsUnifiedMultiStepWithRuntime(
+  request: TsJsUnifiedMultiStepDecisionRequest,
+  loadRuntime: () => ReturnType<typeof loadTsJsMultiStepRuntime>,
+): Promise<TsJsUnifiedMultiStepDecisionResult> {
+  const {
+    envelope, dependencies, modelBinding, sampleId, rootGoal, initialStateValue,
+    admittedInitialEvidence, initialEvidenceInvalidReasons,
+  } = await prepareTsJsUnifiedMultiStep(request, loadRuntime);
+  const { episodes } = request;
+  const recursiveGoal = await runRecursiveGoal(envelope, dependencies);
   if (recursiveGoal.kind !== "run_result") {
     return {
       modelBinding,
