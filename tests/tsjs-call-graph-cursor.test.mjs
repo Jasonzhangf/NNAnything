@@ -12,6 +12,7 @@ import {
   evaluateCallGraphCursor,
   nextCallGraphExpansion,
   nextCallGraphRelation,
+  oneCallGraphWitness,
   openCallGraphExpansion,
   openCallGraphRelation,
   previousCallGraphExpansion,
@@ -281,10 +282,12 @@ test("a related unclosed or failed candidate blocks one on the whole requested p
     cursor = confirmed(cursor, "A", "B", 1);
     const early = { reason: "one_satisfied", sourceRef: "witness:A-B-1",
       receiptRef: "decision:relation:A:B", errorRef: null };
+    assert.equal(oneCallGraphWitness(cursor), null);
     assert.throws(() => stopCallGraph(cursor, early), /requested witness/);
     const choice = decision("relation:A:decoy", kind);
     cursor = recordCallGraphOutcome(openCallGraphRelation(cursor, choice.pendingRelationRef, choice.candidateGroupRef),
       { ...choice, reason, errorRef: "error:read-decoy" });
+    assert.equal(oneCallGraphWitness(cursor), null);
     assert.throws(() => stopCallGraph(cursor, early), /requested witness/);
     cursor = reported(openNext(closeCallGraphExpansion(cursor)), "B", [site("B", "Y")]);
     cursor = confirmed(cursor, "B", "Y", 2);
@@ -756,7 +759,133 @@ async function verifySavedModelGraph(t, language) {
     [branch]);
   assert.equal(evaluateCallGraphCursor(partialCursor), "unknown");
 
+  const oneRequest = {
+    ...rootRequest, requestId: "request:graph:one", observations,
+    graph: { ...rootRequest.graph, outcome: "one" }, scopeProofs: [],
+  };
+  const one = await runTsJsObservedCallGraph(oneRequest);
+  assert.equal(one.kind, "run_result", JSON.stringify(one));
+  assert.equal(one.report.control.stopReason, "root_evaluation", JSON.stringify(one.report.errors));
+  assert.equal(one.report.rootEvaluation.result, "satisfied");
+  assert.equal(one.report.atomicResults.length, 1);
+  assert.equal(one.report.continuation, null);
+  const oneCursor = one.report.frames.find(frame => frame.frameId === one.acceptedRoot.rootFrameId).cursor;
+  assert.equal(oneCursor.stop.reason, "one_satisfied");
+  assert.equal(oneCursor.coverage.status, "partial");
+  assert.ok(oneCursor.frontier.some(work => work.declarationRef === branch && work.status === "pending"));
+  assert.equal(oneCursor.active, null);
+  const [oneEdge] = oneCursor.ledgers.edgeOccurrences;
+  assert.equal(oneCursor.stop.sourceRef, oneEdge.witnessPathRef);
+  assert.equal(oneCursor.stop.receiptRef, one.report.atomicResults[0].sourceResult.value.executionReceipt.receiptId);
+  assert.ok(oneEdge.evidenceRefs.every(ref => one.report.rootEvaluation.evidenceRefs.includes(ref)));
+  assert.equal(evaluateCallGraphCursor(oneCursor), "satisfied");
+  t.diagnostic(JSON.stringify({ one: one.report.control, rootEvaluation: one.report.rootEvaluation,
+    stop: oneCursor.stop, witness: oneEdge, coverage: oneCursor.coverage }));
+
   if (language === "typescript") {
+    const budgeted = await runTsJsObservedCallGraph({ ...oneRequest, requestId: "request:graph:one-budget",
+      limits: { maxTransitions: one.report.rootEvaluation.evaluatedAtTransition - 1 },
+    });
+    assert.equal(budgeted.kind, "run_result");
+    assert.equal(budgeted.report.control.stopReason, "budget");
+    const budgetedCursor = budgeted.report.frames.find(frame => frame.frameId === budgeted.acceptedRoot.rootFrameId).cursor;
+    assert.equal(budgetedCursor.ledgers.edgeOccurrences.length, 1);
+    assert.equal(budgetedCursor.stop, null);
+    assert.notEqual(budgeted.report.rootEvaluation.result, "satisfied");
+
+    const controller = new AbortController();
+    let committedWitness;
+    const cancelled = await runTsJsObservedCallGraph({ ...oneRequest, requestId: "request:graph:one-cancel",
+      signal: controller.signal,
+      trace: { segmentId: "one-cancel-after-witness", emit({ payload }) {
+        if (payload.kind === "conditions_derived" && payload.details.expansion === "closed") {
+          committedWitness = payload.details.cursor.ledgers.edgeOccurrences[0];
+          controller.abort();
+        }
+      } },
+    });
+    assert.equal(cancelled.kind, "run_result");
+    assert.equal(cancelled.report.control.stopReason, "cancel");
+    const cancelledCursor = cancelled.report.frames.find(frame => frame.frameId === cancelled.acceptedRoot.rootFrameId).cursor;
+    assert.ok(committedWitness);
+    assert.deepEqual(cancelledCursor.ledgers.edgeOccurrences, [committedWitness]);
+    assert.equal(committedWitness.receiptRef, cancelled.report.atomicResults[0].sourceResult.value.executionReceipt.receiptId);
+    assert.equal(cancelledCursor.stop, null);
+    assert.notEqual(cancelled.report.rootEvaluation.result, "satisfied");
+    t.diagnostic(JSON.stringify({ cancelled: cancelled.report.control, evaluation: cancelled.report.rootEvaluation,
+      committedWitness, stop: cancelledCursor.stop }));
+
+    // Each candidate is produced from a real, explicitly covered module variant.
+    const variantFile = "middle.tsx";
+    const otherFile = "other.ts";
+    for (const file of [variantFile, otherFile]) {
+      await writeFile(join(sourceRoot, file), "export function branch() { return -1; }\n");
+    }
+    const requestRef = "request:graph:other-candidate";
+    const candidateFamily = { sourceGroup: "graph-known-source", language, semanticStratum: "module_export",
+      partition: "LIVE", derivationFamily: "graph-known-source" };
+    const alternate = await observeTsJsStepwiseRequest({
+      ...candidateFamily, sampleId: requestRef, entryFile, route: "lexical", stepId: "step:0", fromStepId: null,
+      request: { requestRef,
+        requestedDeclaration: { ...firstCandidate.episode.requestedDeclaration,
+          declarationRef: `decl:${otherFile}#top:branch`, moduleRef: `module:${otherFile}` },
+        relationObligation: { requestRef, pendingRelationRef: requestRef, callSiteRef: firstSite.callSiteRelationRef, calleeName: null },
+      },
+      producerRequest: { repo: sourceRoot, language, scope: ["."], files: [entryFile, variantFile, otherFile] },
+      remainingObligations: [], localCandidateCursor: { pendingRelationRef: requestRef, state: "closed", evidenceRefs: [] },
+    });
+    assert.ok(alternate.record, alternate.reasons.join("; "));
+    const [episode] = readStepwiseEpisodeRecords(candidateFamily, [alternate.record]);
+    const bindingCandidateRef = relationStepContext(episode).candidateGroup.candidates
+      .find(candidate => candidate.optionSemantics === "judge=true").bindingProjection.symbolRef;
+    assert.notEqual(bindingCandidateRef, firstCandidate.bindingCandidateRef);
+    const oneWithAlternative = { ...oneRequest, observations: withFirst({ ...firstObservation, sites: [{
+      ...firstSite, candidates: [...firstSite.candidates, { bindingCandidateRef, episode }],
+    }] }) };
+    const multiple = await runTsJsObservedCallGraph({ ...oneWithAlternative, requestId: "request:graph:one-two-candidates" });
+    assert.equal(multiple.kind, "run_result");
+    assert.equal(multiple.report.control.stopReason, "root_evaluation", JSON.stringify(multiple.report.errors));
+    const multipleReceipts = multiple.report.atomicResults.map(step => step.sourceResult.value.executionReceipt);
+    assert.deepEqual(multipleReceipts.map(receipt => receipt.terminalJudgement), ["judge=true", "judge=false"]);
+    const multipleCursor = multiple.report.frames.find(frame => frame.frameId === multiple.acceptedRoot.rootFrameId).cursor;
+    assert.equal(multipleCursor.stop.receiptRef, multipleReceipts[0].receiptId);
+    assert.equal(multipleCursor.ledgers.callSites[0].status, "closed");
+    assert.deepEqual(multipleCursor.ledgers.relations.map(relation => relation.status), ["true", "unknown"]);
+    const relatedChecks = multiple.report.evidence.filter(item => item.payload.kind === "confirmation")
+      .map(item => item.payload.confirmation.reason);
+    assert.equal(relatedChecks[0], null);
+    assert.ok(relatedChecks[1]);
+    t.diagnostic(JSON.stringify({ relatedCandidates: multipleReceipts, confirmations: relatedChecks,
+      root: multiple.report.rootEvaluation, stop: multipleCursor.stop }));
+
+    const otherPath = join(sourceRoot, otherFile);
+    const otherBackup = `${otherPath}.saved`;
+    let selections = 0;
+    const incomplete = await runTsJsObservedCallGraph({ ...oneWithAlternative, requestId: "request:graph:one-related-gap",
+      onStepSelection: () => {
+        if (++selections === 2) {
+          renameSync(otherPath, otherBackup);
+          mkdirSync(otherPath);
+        }
+      },
+    }).finally(async () => {
+      if (selections === 2) {
+        await rm(otherPath, { recursive: true });
+        await rename(otherBackup, otherPath);
+      }
+    });
+    assert.equal(incomplete.kind, "run_result");
+    assert.notEqual(incomplete.report.control.stopReason, "root_evaluation");
+    const incompleteCursor = incomplete.report.frames.find(frame => frame.frameId === incomplete.acceptedRoot.rootFrameId).cursor;
+    const settledReceipts = incomplete.report.atomicResults.map(step => step.sourceResult.value.executionReceipt);
+    assert.deepEqual(settledReceipts.map(receipt => receipt.terminalJudgement), ["judge=true", "judge=false", "judge=true"]);
+    assert.ok(incompleteCursor.ledgers.edgeOccurrences.some(edge => edge.receiptRef === settledReceipts[0].receiptId));
+    assert.equal(incompleteCursor.ledgers.callSites[0].status, "incomplete");
+    assert.equal(incompleteCursor.gaps.find(gap => gap.receiptRef === settledReceipts[1].receiptId)?.kind, "coverage_incomplete");
+    assert.equal(incompleteCursor.stop, null);
+    t.diagnostic(JSON.stringify({ incompleteCandidates: settledReceipts, root: incomplete.report.rootEvaluation,
+      gaps: incompleteCursor.gaps, stop: incompleteCursor.stop }));
+
     const [importLine, callerLine] = files[entryFile].split("\n");
     const parameterPrefix = "export function root(x = ";
     const paddedParameter = parameterPrefix.padEnd(callerLine.indexOf("branch()")) + "branch()) {}";
@@ -785,6 +914,7 @@ async function verifySavedModelGraph(t, language) {
     const backupPath = `${sourcePath}.saved`;
     const noSource = await runTsJsObservedCallGraph({
       ...rootRequest, requestId: "request:graph:unreadable-caller", observations: [firstObservation],
+      graph: { ...rootRequest.graph, outcome: "one" },
       onStepSelection: () => {
         renameSync(sourcePath, backupPath);
         mkdirSync(sourcePath);
@@ -797,6 +927,8 @@ async function verifySavedModelGraph(t, language) {
     assert.equal(noSource.report.atomicResults[0]?.sourceResult?.value?.candidateChoice?.candidateRef, "c:judge:true");
     const noSourceCursor = noSource.report.frames.find(frame => frame.frameId === noSource.acceptedRoot.rootFrameId).cursor;
     assert.deepEqual(noSourceCursor.ledgers.edgeOccurrences, []);
+    assert.equal(noSourceCursor.stop, null);
+    assert.notEqual(noSource.report.rootEvaluation.result, "satisfied");
     assert.equal(noSourceCursor.gaps[0].kind, "coverage_incomplete");
     const noSourceProof = noSource.report.evidence.find(item => item.payload.kind === "confirmation").payload.confirmation;
     assert.equal(noSourceProof.reason, "compiler_confirmation_failed");

@@ -620,6 +620,11 @@ function hasCompleteCallPath(cursor: CallGraphCursor, edge: EdgeOccurrenceRecord
   }
 }
 
+export function oneCallGraphWitness(cursor: CallGraphCursor): EdgeOccurrenceRecord | null {
+  if (cursor.request.outcome !== "one" || cursor.active !== null) return null;
+  return cursor.ledgers.edgeOccurrences.find(edge => hasCompleteCallPath(cursor, edge)) ?? null;
+}
+
 export function stopCallGraph(cursor: CallGraphCursor, stop: CallGraphStop): CallGraphCursor {
   ensureRunning(cursor);
   if (stop.reason === "frontier_exhausted" && (!cursor.coverage.frontierClosed || cursor.active !== null)) {
@@ -655,8 +660,7 @@ export function stopCallGraph(cursor: CallGraphCursor, stop: CallGraphStop): Cal
 export function evaluateCallGraphCursor(cursor: CallGraphCursor): "satisfied" | "unmet" | "unknown" {
   if (cursor.stop?.reason === "one_satisfied") return "satisfied";
   if (cursor.stop?.reason !== "frontier_exhausted") return "unknown";
-  if (cursor.request.outcome === "one"
-    && cursor.ledgers.edgeOccurrences.some(edge => hasCompleteCallPath(cursor, edge))) return "satisfied";
+  if (oneCallGraphWitness(cursor) !== null) return "satisfied";
   if (cursor.coverage.status !== "complete"
     || cursor.ledgers.relations.some(relation => relation.status === "unknown")) return "unknown";
   return cursor.request.outcome === "all" ? "satisfied" : "unmet";

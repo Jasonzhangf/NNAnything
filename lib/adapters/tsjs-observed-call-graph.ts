@@ -5,6 +5,7 @@ import type {
   RecursiveGoalResponse,
 } from "../workflow/recursive-goal/contracts.js";
 import { runRecursiveGoal } from "../workflow/recursive-goal/module.js";
+import type { RecursiveGoalTraceOptions } from "../workflow/recursive-goal/trace.js";
 import type { RelationStepEpisode } from "../training/unified-step-context-builder.js";
 import { successfulProducerFiles } from "../training/unified-student-converter.js";
 import {
@@ -14,8 +15,8 @@ import { runTsJsSymbolTable, verifyTsJsAnchoredCallOwner } from "./cli/tsjs-symb
 import { confirmTsJsModelRelation } from "./cli/tsjs-code-index.js";
 import {
   callGraphStepCondition, closeCallGraphExpansion, createCallGraphCursor, nextCallGraphExpansion, nextCallGraphRelation,
-  openCallGraphExpansion, openCallGraphRelation, previousCallGraphExpansion, recordCallGraphOutcome,
-  recordCallGraphScope, recordCallGraphSites, reuseCallGraphExpansion,
+  oneCallGraphWitness, openCallGraphExpansion, openCallGraphRelation, previousCallGraphExpansion, recordCallGraphOutcome,
+  recordCallGraphScope, recordCallGraphSites, reuseCallGraphExpansion, stopCallGraph,
   type CallGraphCursor, type CallGraphRequest, type CallGraphWitness,
 } from "./tsjs-call-graph-cursor.js";
 import {
@@ -52,6 +53,8 @@ export interface TsJsObservedCallGraphRequest {
   readonly observations: readonly ObservedExpansion[];
   readonly scopeProofs: readonly { readonly scopeRef: string; readonly enumeratedRefs: readonly string[] }[];
   readonly limits?: RecursiveGoalLimits;
+  readonly signal?: AbortSignal;
+  readonly trace?: RecursiveGoalTraceOptions<GraphGoal, GraphState, GraphBindings, GraphEvidence, ModelEffect, ModelPayload, CallGraphCursor>;
   readonly onStepSelection?: TsJsStepSelectionObserver;
 }
 
@@ -305,6 +308,12 @@ export async function runTsJsObservedCallGraph(
   const relationDependencies = prepared.values().next().value?.relation.dependencies;
   const stepEvaluator = relationDependencies?.enabledEvaluators[0];
   const stepSelector = relationDependencies?.selectors[0];
+  // Derivation owns the cursor. The evaluator only receives the committed state and evidence.
+  let oneProof: {
+    readonly witness: NonNullable<ReturnType<typeof oneCallGraphWitness>>;
+    readonly conditionId: string;
+    readonly stateRef: string;
+  } | null = null;
 
   function localStep(goal: Extract<GraphGoal, { kind: typeof STEP_KIND }>, state: GraphState, relation: Prepared) {
     if (goal.candidateGroupRef === relation.initialStateValue.candidateGroupRef) {
@@ -345,13 +354,27 @@ export async function runTsJsObservedCallGraph(
     }),
     supports: ({ goal, skill }) => goal.kind === GRAPH_KIND
       ? skill.id === GRAPH_SKILL : skill.evaluatorId === stepEvaluator?.id,
-    evaluate: async ({ goal, state }) => {
+    evaluate: async ({ goal, state, conditions, evidence }) => {
       if (goal.kind === STEP_KIND && state.last?.pendingRelationRef === goal.pendingRelationRef
         && state.last.payload.observedPostState.candidateGroupRef === goal.candidateGroupRef) {
         return {
           evaluatorId: stepEvaluator!.id, result: "satisfied", satisfaction: 100,
           necessaryConditionsMet: true, evidenceRefs: [state.last.decisionEvidenceRef],
         };
+      }
+      const proof = oneProof;
+      if (goal.kind === GRAPH_KIND && proof !== null && state.last?.localState.stateRef === proof.stateRef
+        && conditions.some(condition => condition.conditionId === proof.conditionId && condition.fact === "satisfied")) {
+        const { witness } = proof;
+        const valid = evidence.filter(item => item.validity === "valid");
+        const decision = valid.find(item => item.stateRef === witness.stateRef && item.payload.kind === "decision"
+          && item.payload.receiptRef === witness.receiptRef);
+        const checkedBinding = valid.some(item => item.stateRef === witness.stateRef && witness.evidenceRefs.includes(item.id)
+          && item.payload.kind === "confirmation" && item.payload.confirmation.reason === null);
+        if (decision !== undefined && checkedBinding && witness.evidenceRefs.every(ref => valid.some(item => item.id === ref))) {
+          return { evaluatorId: GRAPH_EVALUATOR, result: "satisfied", satisfaction: 100,
+            necessaryConditionsMet: true, evidenceRefs: [decision.id, ...witness.evidenceRefs] };
+        }
       }
       return {
         evaluatorId: goal.kind === GRAPH_KIND ? GRAPH_EVALUATOR : stepEvaluator!.id,
@@ -371,13 +394,17 @@ export async function runTsJsObservedCallGraph(
       if (cursor.active !== null) {
         const { pendingRelationRef, candidateGroupRef } = cursor.active;
         const last = input.state.last;
-        const groupSettled = input.conditions.some(condition =>
-          condition.conditionId === callGraphStepCondition(pendingRelationRef, candidateGroupRef)
-          && condition.fact === "satisfied");
+        const conditionId = callGraphStepCondition(pendingRelationRef, candidateGroupRef);
+        const groupSettled = input.conditions.some(condition => condition.conditionId === conditionId && condition.fact === "satisfied");
         if (last === null || !groupSettled) return { conditions: [], nextCursor: cursor, expansion: "closed" };
         cursor = consumeRelation(cursor, last, prepared.get(last.pendingRelationRef)!.targetRef);
         if (cursor.active !== null) {
           return dispatchRelation(cursor, last.localState.stateRef);
+        }
+        const witness = oneCallGraphWitness(cursor);
+        if (witness !== null) {
+          oneProof = { witness, conditionId, stateRef: last.localState.stateRef };
+          return { conditions: [], nextCursor: cursor, expansion: "closed" };
         }
       }
       for (;;) {
@@ -486,8 +513,10 @@ export async function runTsJsObservedCallGraph(
     initialObservation,
     ...(request.limits === undefined ? {} : { limits: request.limits }),
   };
-  return runRecursiveGoal<GraphGoal, GraphState, GraphBindings, GraphEvidence, ModelEffect, ModelPayload, CallGraphCursor>(envelope, {
+  const result = await runRecursiveGoal<GraphGoal, GraphState, GraphBindings, GraphEvidence, ModelEffect, ModelPayload, CallGraphCursor>(envelope, {
     adapter, grantedEffects: grants,
+    ...(request.signal === undefined ? {} : { signal: request.signal }),
+    ...(request.trace === undefined ? {} : { trace: request.trace }),
     comparators: { sameGoal: isDeepStrictEqual, sameBindings: isDeepStrictEqual, sameFacts: isDeepStrictEqual },
     enabledSkills: [{
       id: GRAPH_SKILL, version: "1", mode: "composite", capability: GRAPH_KIND, evaluatorId: GRAPH_EVALUATOR,
@@ -500,4 +529,16 @@ export async function runTsJsObservedCallGraph(
       id: GRAPH_SELECTOR, skillIds: [GRAPH_SKILL],
     }, ...(stepSelector === undefined ? [] : [stepSelector])],
   });
+  if (result.kind !== "run_result" || request.graph.outcome !== "one") return result;
+  const { report, acceptedRoot } = result;
+  if (report.control.outcome !== "completed" || report.control.stopReason !== "root_evaluation"
+    || report.rootEvaluation.state !== "evaluated" || report.rootEvaluation.result !== "satisfied") return result;
+  const rootFrame = report.frames.find(frame => frame.frameId === acceptedRoot.rootFrameId);
+  const cursor = rootFrame?.cursor;
+  const witness = cursor == null ? null : oneCallGraphWitness(cursor);
+  if (cursor == null || witness === null) return result;
+  const stopped = stopCallGraph(cursor, {
+    reason: "one_satisfied", sourceRef: witness.witnessPathRef, receiptRef: witness.receiptRef, errorRef: null,
+  });
+  return { ...result, report: { ...report, frames: report.frames.map(frame => frame === rootFrame ? { ...frame, cursor: stopped } : frame) } };
 }
