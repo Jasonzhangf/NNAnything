@@ -417,15 +417,32 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
     if (symbol !== undefined && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
     return symbol;
   }
-  function callValueSymbol(node: ts.Node) {
+  function valueSymbol(symbol: ts.Symbol | undefined) {
     const visited = new Set<ts.Symbol>();
-    let symbol = directSymbol(node);
     while (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias)) {
       if (visited.has(symbol) || symbol.declarations?.some(ts.isTypeOnlyImportOrExportDeclaration)) return undefined;
       visited.add(symbol);
       symbol = checker.getImmediateAliasedSymbol(symbol);
     }
     return symbol;
+  }
+  function directImportOf(symbol: ts.Symbol | undefined) {
+    const declaration = symbol?.declarations?.length === 1 ? symbol.declarations[0] : undefined;
+    const named = declaration !== undefined && ts.isImportSpecifier(declaration) ? declaration : undefined;
+    const clause = named?.parent.parent ?? declaration;
+    if (clause === undefined || !ts.isImportClause(clause)) return null;
+    const statement = clause.parent;
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) return null;
+    const modules = checker.getSymbolAtLocation(statement.moduleSpecifier)?.declarations?.filter(ts.isSourceFile);
+    const module = modules?.length === 1 ? modules[0] : undefined;
+    if (module === undefined || !scanned.has(module.fileName) || failed.has(module.fileName)) return null;
+    return {
+      source: location(root, statement),
+      moduleFile: repoRelative(root, module.fileName) ?? module.fileName,
+      moduleSpecifier: statement.moduleSpecifier.text,
+      importedName: named === undefined ? "default" : (named.propertyName ?? named.name).text,
+      localName: (named?.name ?? clause.name)?.text ?? null,
+    };
   }
   const aliasPaths = new Map<ts.Symbol, readonly Location[]>();
   function aliasPath(node: ts.Node) {
@@ -455,15 +472,16 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
     return { ...at, symbolId: `${at.file}:${at.offset}`, name: name?.getText(source) ?? "default",
       kind: kindOf(decl), signature: text.split("\n", 1)[0] ?? "" };
   }
-  const declarations: { declaration: Declaration; symbol: ts.Symbol }[] = [];
+  const declarations: { declaration: Declaration; symbol: ts.Symbol; namedFunctionExport: boolean }[] = [];
   const aliasSyntax: ts.Identifier[] = [];
   const references = new Map<string, Reference[]>();
   const calls = new Map<string, CallObservation[]>();
-  const callTargets: { source: Location; target: Declaration }[] = [];
+  const callTargets: { source: Location; target: Declaration; directImport: ReturnType<typeof directImportOf> }[] = [];
   const declarationSyntax = new Set<ts.Node>();
   const declarationsByNode = new Map<ts.Node, Declaration>();
   for (const source of sources) {
     if (failed.has(source.fileName)) continue;
+    const exports = checker.getSymbolAtLocation(source)?.exports;
     function declare(node: ts.Node) {
       if ((ts.isImportClause(node) || ts.isImportSpecifier(node) || ts.isImportEqualsDeclaration(node)
         || ts.isNamespaceImport(node) || ts.isExportSpecifier(node)) && node.name !== undefined && ts.isIdentifier(node.name)) {
@@ -477,14 +495,19 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
         const symbol = symbolOf(name);
         if (observationEntry !== null) {
           declarationsByNode.set(node, observationEntry);
-          if (symbol !== undefined) declarations.push({ declaration: observationEntry, symbol });
+          if (symbol !== undefined) declarations.push({
+            declaration: observationEntry,
+            symbol,
+            namedFunctionExport: ts.isFunctionDeclaration(node) && node.parent === source && node.body !== undefined
+              && ts.isIdentifier(name) && valueSymbol(exports?.get(name.escapedText))?.declarations?.includes(decl) === true,
+          });
         }
       } else if (ts.isFunctionDeclaration(node) && node.name === undefined) {
-        const symbol = checker.getSymbolAtLocation(source)?.exports?.get(ts.InternalSymbolName.Default);
+        const symbol = exports?.get(ts.InternalSymbolName.Default);
         const observationEntry = observation(node);
         if (symbol !== undefined && observationEntry !== null && symbol.declarations?.includes(node)) {
           declarationsByNode.set(node, observationEntry);
-          declarations.push({ declaration: observationEntry, symbol });
+          declarations.push({ declaration: observationEntry, symbol, namedFunctionExport: false });
         }
       }
       ts.forEachChild(node, declare);
@@ -559,7 +582,8 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
         if (ts.isCallExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(expr) && !expr.questionDotToken
           && ts.isIdentifier(expr.expression)
           && checker.getSymbolAtLocation(expr.expression)?.declarations?.some(ts.isNamespaceImport)) selected = expr.name;
-        const bound = selected === undefined ? undefined : callValueSymbol(selected);
+        const direct = selected === undefined ? undefined : directSymbol(selected);
+        const bound = valueSymbol(direct);
         const resolvedCallable = bound === undefined || reassigned.has(bound) || dynamicSources.has(source.fileName)
           ? undefined : staticCallableDeclaration(bound);
         const verified = resolvedCallable !== undefined && owns(resolvedCallable.getSourceFile().fileName)
@@ -568,7 +592,7 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
         const at = location(root, node);
         if (target !== null && resolvedCallable !== undefined && hasPositionalParameters(resolvedCallable)
           && ts.isCallExpression(node) && node.arguments.every(arg => !ts.isSpreadElement(arg))) {
-          callTargets.push({ source: at, target });
+          callTargets.push({ source: at, target, directImport: directImportOf(direct) });
         }
         if (current !== null) {
           const rows = calls.get(current.symbolId) ?? [];
@@ -603,9 +627,9 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
     return file === null || !owns(source.fileName) ? [] : [[file, source] as const];
   }));
   const dependencies = tsjsDependencies(root, [...parsedSources.keys()], view, { parsedSources, compilerOptions: options }).edges;
-  const symbols = declarations.map(({ declaration, symbol }) => {
+  const symbols = declarations.map(({ declaration, symbol, namedFunctionExport }) => {
     const canonical = symbol.valueDeclaration ?? symbol.declarations?.[0];
-    return { declaration, referenceKey: canonical === undefined ? declaration.symbolId
+    return { declaration, namedFunctionExport, referenceKey: canonical === undefined ? declaration.symbolId
       : declarationsByNode.get(canonical)?.symbolId ?? declaration.symbolId };
   });
   return { declarations: symbols, aliases, references, calls, callTargets, trace, dependencies, deferred: [...deferred] };

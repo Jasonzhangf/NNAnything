@@ -6,13 +6,40 @@ import {
 } from "../../dist/adapters/tsjs-unified-recursive.js";
 import {
   observeTsJsStepwiseRequest,
+  observeTsJsStepwiseRequestAtPosition,
   readStepwiseEpisodeRecords,
 } from "../../dist/training/unified-student-converter.js";
+import { tsJsCodePointOffsets } from "../../dist/adapters/cli/tsjs-symbol-table-adapter.js";
+import { repoRelative } from "../../dist/adapters/cli/source-path.js";
 
 const relationOptions = new Set([
   "--repo", "--scope", "--language", "--model-package", "--call-site", "--target-file",
-  "--read-file", "--symbol", "--compact", "--no-log", "--no-model",
+  "--read-file", "--symbol", "--anchor-file", "--anchor-line", "--anchor-column",
+  "--compact", "--no-log", "--no-model",
 ]);
+
+const positionOptions = ["--anchor-file", "--anchor-line", "--anchor-column"];
+
+function sourceOffsets(text, span) {
+  return text === undefined || span == null ? null : tsJsCodePointOffsets(text, span);
+}
+
+function matchesSpan(location, file, offsets) {
+  return offsets !== null && location?.file === file
+    && location.offset === offsets.offset && location.endOffset === offsets.endOffset;
+}
+
+function matchesDirectImport(directImport, observation, text) {
+  const ref = /^import:(.+)@([1-9]\d*):([1-9]\d*)-([1-9]\d*):([1-9]\d*)$/.exec(observation.importDeclarationRef ?? "");
+  if (directImport == null || ref === null || ref[1] !== observation.callerFile) return false;
+  const [, file, startLine, startCol, endLine, endCol] = ref;
+  const offsets = sourceOffsets(text, { startLine: Number(startLine), startCol: Number(startCol),
+    endLine: Number(endLine), endCol: Number(endCol) });
+  return matchesSpan(directImport.source, file, offsets)
+    && directImport.moduleFile === observation.sourceModuleFile
+    && directImport.moduleSpecifier === observation.moduleSpecifierRaw
+    && directImport.importedName === observation.sourceName && directImport.localName === observation.targetName;
+}
 
 export async function queryTsJsRelation(root, scopes, args, view) {
   const trace = { backend: "unified_tsjs_model", scopes, reads: [], selections: [], stoppedAt: "request" };
@@ -27,9 +54,21 @@ export async function queryTsJsRelation(root, scopes, args, view) {
   if (unsupported !== undefined) {
     return reject("MODEL_RELATION_OPTION_UNSUPPORTED", `unsupported model relation option ${unsupported}`);
   }
-  const callSiteRef = args.one("--call-site");
-  const callLocation = /^call:(.+)@([1-9]\d*):([1-9]\d*)-[1-9]\d*:[1-9]\d*$/.exec(callSiteRef ?? "");
-  const callerFile = callLocation?.[1];
+  let callSiteRef = args.one("--call-site");
+  const callLocation = /^call:(.+)@[1-9]\d*:[1-9]\d*-[1-9]\d*:[1-9]\d*$/.exec(callSiteRef ?? "");
+  const hasPosition = positionOptions.some(option => args.has(option));
+  if (hasPosition && args.has("--call-site")) {
+    return reject("MODEL_RELATION_REQUEST_AMBIGUOUS", "provide either --call-site or the three --anchor options");
+  }
+  const [file, line, column] = positionOptions.map(option => args.one(option));
+  const positiveInteger = value => /^[1-9]\d*$/.test(value ?? "") && Number.isSafeInteger(Number(value));
+  const position = hasPosition && file && positiveInteger(line) && positiveInteger(column)
+    && positionOptions.every(option => args.many(option).length === 1)
+    ? { line: Number(line), column: Number(column) } : null;
+  if (hasPosition && position === null) {
+    return reject("MODEL_RELATION_REQUEST_REQUIRED", "provide --anchor-file, --anchor-line and --anchor-column exactly once");
+  }
+  const callerFile = position === null ? callLocation?.[1] : (repoRelative(root, resolve(root, file)) ?? undefined);
   const targetFile = args.one("--target-file");
   const symbol = args.one("--symbol");
   const requestedLanguage = args.one("--language")?.toLowerCase();
@@ -37,7 +76,7 @@ export async function queryTsJsRelation(root, scopes, args, view) {
   const type = requestedLanguage === undefined || requestedLanguage === "tsjs" ? inferredLanguage : requestedLanguage;
   const language = ({ ts: "typescript", js: "javascript", typescript: "typescript", javascript: "javascript" })[type];
   if (!callerFile || !targetFile || !symbol || args.many("--symbol").length !== 1 || symbol.includes(",") || !language) {
-    return reject("MODEL_RELATION_REQUEST_REQUIRED", "provide one call-site reference, --target-file and --symbol for a top-level exported function");
+    return reject("MODEL_RELATION_REQUEST_REQUIRED", "provide a call site or position and one --target-file and --symbol");
   }
   if (resolve(root, callerFile) === resolve(root, targetFile)) {
     return reject("MODEL_RELATION_REQUEST_UNSUPPORTED", "the model relation entry requires a target in a different module");
@@ -61,26 +100,37 @@ export async function queryTsJsRelation(root, scopes, args, view) {
     name: symbol, role: "export", kind: "function", evidenceRefs: [],
   };
   trace.stoppedAt = "source_observation";
+  if (position !== null) trace.anchor = { file: callerFile, ...position, columnUnit: "unicode_code_point" };
   let episodes;
   try {
-    const bridge = await observeTsJsStepwiseRequest({
-      ...family, sampleId: requestRef, entryFile: callerFile, route: "lexical",
-      request: { requestRef, requestedDeclaration,
-        relationObligation: { requestRef, pendingRelationRef, callSiteRef, calleeName: null } },
+    const relationObligation = { requestRef, pendingRelationRef, calleeName: null };
+    const request = { requestRef, requestedDeclaration, relationObligation };
+    const input = {
+      ...family, sampleId: requestRef, entryFile: callerFile,
       stepId: "step:0", fromStepId: null, remainingObligations: [],
       localCandidateCursor: { pendingRelationRef, state: "closed", evidenceRefs: [] },
       producerRequest: { repo: root, language, scope: scopes, files },
-    });
+    };
+    const bridge = position === null
+      ? await observeTsJsStepwiseRequest({
+        ...input, route: "lexical", request: { ...request, relationObligation: { ...relationObligation, callSiteRef } },
+      })
+      : await observeTsJsStepwiseRequestAtPosition({ ...input, request }, position);
     if (bridge.record === null) {
       return { ...reject("SOURCE_OBSERVATION_UNAVAILABLE", bridge.reasons.join("; ")), status: "incomplete" };
     }
     episodes = readStepwiseEpisodeRecords(family, [bridge.record]);
+    callSiteRef = episodes[0]?.callSiteRef;
   } catch (error) {
     return reject(error.code ?? "SOURCE_OBSERVATION_FAILED", error.message ?? String(error));
   }
   trace.reads = episodes.flatMap(episode => (episode.receipts ?? []).map(receipt => ({
     receiptId: receipt.receiptId, action: receipt.action, outcome: receipt.outcome, evidenceRefs: receipt.evidenceRefs,
   })));
+  const observed = episodes.flatMap(episode => (episode.receipts ?? []).map(receipt => receipt.producerSource))
+    .find(source => source?.kind === "nnanything.tsjs.producer-source.lexical.v1"
+      && source.rawObservation.callSiteRef === callSiteRef && source.rawObservation.callerFile === callerFile);
+  trace.sourceCoverage = observed?.coverage ?? null;
   trace.stoppedAt = "inference";
   try {
     const result = await runTsJsUnifiedMultiStepDecision({
@@ -97,21 +147,34 @@ export async function queryTsJsRelation(root, scopes, args, view) {
     if (judgement !== null) {
       trace.stoppedAt = "confirmation";
       const { indexTsJsCode, tsjsFilePattern } = await import("../../dist/adapters/cli/tsjs-code-index.js");
-      const observedFiles = new Set(files.map(file => resolve(root, file)));
+      const coveredFiles = episodes[0]?.coverage?.coveredModules ?? [];
+      const observedFiles = new Set(coveredFiles.map(file => resolve(root, file)));
       const index = indexTsJsCode({
-        root, files, requireValueEvidenceFor: callerFile,
+        root, files: coveredFiles, requireValueEvidenceFor: callerFile,
         view: {
           ...view,
           readFile: file => tsjsFilePattern.test(file) && !observedFiles.has(file) ? undefined : view.readFile(file),
         },
       });
-      const call = index.callTargets.find(({ source }) => source.file === callerFile
-        && source.line === Number(callLocation[2]) && source.col === Number(callLocation[3]));
+      const callerText = view.readFile(resolve(root, callerFile));
+      const callOffsets = sourceOffsets(callerText, observed?.rawObservation.calleeSpan);
+      const calls = index.callTargets.filter(({ source }) => matchesSpan(source, callerFile, callOffsets));
+      const call = calls.length === 1 ? calls[0] : undefined;
       const target = call?.target ?? null;
-      trace.confirmation = { backend: index.trace.backend, reads: index.trace.reads, target };
-      const agrees = target !== null
-        && (resolve(root, target.file) === resolve(root, targetFile) && target.name === symbol) === judgement;
-      if (!agrees) {
+      const requested = index.declarations.filter(({ declaration, namedFunctionExport }) => namedFunctionExport
+        && resolve(root, declaration.file) === resolve(root, targetFile) && declaration.name === symbol);
+      const requestedTarget = requested.length === 1 ? requested[0].declaration : null;
+      const observedSymbol = observed?.sourceSymbols.length === 1 ? observed.sourceSymbols[0] : undefined;
+      const verifyImport = observed?.rawObservation.bindingKind === "import";
+      const observedTargetMatches = observedSymbol !== undefined && matchesSpan(target, observedSymbol.file,
+        sourceOffsets(view.readFile(resolve(root, observedSymbol.file)), observedSymbol.nameSpan));
+      const reason = target === null ? "call_span_unconfirmed" : requestedTarget === null ? "requested_declaration_unconfirmed"
+        : verifyImport && !matchesDirectImport(call.directImport, observed.rawObservation, callerText) ? "observed_import_unconfirmed"
+        : verifyImport && !observedTargetMatches ? "observed_declaration_unconfirmed"
+        : (target.symbolId === requestedTarget.symbolId) !== judgement ? "model_disagrees" : null;
+      trace.confirmation = { backend: index.trace.backend, reads: index.trace.reads,
+        source: call?.source ?? null, directImport: call?.directImport ?? null, target, requestedTarget, reason };
+      if (reason !== null) {
         judgement = null;
         completion = {
           ...modelCompletion,

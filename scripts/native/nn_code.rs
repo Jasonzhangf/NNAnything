@@ -2079,7 +2079,7 @@ fn print_help() {
            nn-code search --repo <path> --pattern <text> [--fixed-strings] [--scope <path>]\n\
            nn-code audit --repo <path> --staged --rules <repo-relative-json-path>\n\n\
          TS/JS is the default for query, calls and value-flow.\n\
-         TS/JS model query requires --model-package, --call-site, --target-file, and --symbol.\n\
+         TS/JS model query requires --model-package, --target-file, --symbol, and a call site or exact source position.\n\
          The compiler and direct rg path require --evidence-only.\n\n\
          Options:\n\
            --symbol <name[,name2]> Exact symbol filter (supports comma-separated batch or repeated flag)\n\
@@ -2091,6 +2091,9 @@ fn print_help() {
            --no-model              Disable model scoring\n\
            --model-package <file>  Saved TS/JS unified model package\n\
            --call-site <ref>       Source call reference, e.g. call:entry.ts@2:32-2:45\n\
+           --anchor-file <file>   Source file for a model query by position\n\
+           --anchor-line <n>      One-based line at the start of the call\n\
+           --anchor-column <n>    One-based Unicode code-point column at the start of the call\n\
            --target-file <path>   File containing the requested exported function\n\
            --read-file <path>     Add an observed source file to the call-site request\n\
            --evidence-only        Run compiler or rg comparison without a model\n\

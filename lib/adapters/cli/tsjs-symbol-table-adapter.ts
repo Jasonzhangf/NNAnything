@@ -444,6 +444,48 @@ function makeSpanFn(sourceText: string, lineStarts: readonly number[]) {
   };
 }
 
+function codePointOffset(text: string, start: number, end: number, column: number): number | null {
+  if (!Number.isSafeInteger(column) || column < 1) return null;
+  const characters = Array.from(text.slice(start, end));
+  return column <= characters.length + 1 ? start + characters.slice(0, column - 1).join("").length : null;
+}
+
+/** Translate an editor position without changing the producer's LF-based references. */
+export function tsJsLexicalPosition(text: string, position: { line: number; column: number }):
+  { line: number; column: number } | null {
+  let line = 1;
+  let start = 0;
+  let end = text.length;
+  for (const boundary of text.matchAll(/\r\n|[\r\n\u2028\u2029]/gu)) {
+    if (line === position.line) {
+      end = boundary.index;
+      break;
+    }
+    start = boundary.index + boundary[0].length;
+    line += 1;
+  }
+  if (line !== position.line) return null;
+  const offset = codePointOffset(text, start, end, position.column);
+  if (offset === null) return null;
+  const span = makeSpanFn(text, computeLineStarts(text))(offset, offset);
+  return { line: span.startLine, column: span.startCol };
+}
+
+/** Resolve a producer span against the exact text read by an evidence consumer. */
+export function tsJsCodePointOffsets(text: string, span: TsJsSpan): { offset: number; endOffset: number } | null {
+  const lines = computeLineStarts(text);
+  function offsetAt(line: number, column: number): number | null {
+    if (!Number.isSafeInteger(line) || line < 1) return null;
+    const start = lines[line - 1];
+    if (start === undefined) return null;
+    const next = lines[line];
+    return codePointOffset(text, start, next === undefined ? text.length : next - 1, column);
+  }
+  const offset = offsetAt(span.startLine, span.startCol);
+  const endOffset = offsetAt(span.endLine, span.endCol);
+  return offset === null || endOffset === null || offset >= endOffset ? null : { offset, endOffset };
+}
+
 // ---------------------------------------------------------------------------
 // Small AST helpers.
 // ---------------------------------------------------------------------------
@@ -2586,6 +2628,8 @@ function extractSourceFileSymbols(
 export type TsJsSymbolTableAdapterOptions = Readonly<{
   /** Optional override of the recorded compiler version label (tests). */
   compilerVersionLabel?: string;
+  /** Give a position consumer the same admitted text used for lexical observation. */
+  captureSource?: Readonly<{ file: string; receive: (text: string) => void }>;
 }>;
 
 type FileOutcome =
@@ -2636,7 +2680,7 @@ async function checkPathBoundary(
   return { ok: true };
 }
 
-async function processOneFile(repoAbs: string, relFile: string): Promise<FileOutcome> {
+async function processOneFile(repoAbs: string, relFile: string, receiveSource?: (text: string) => void): Promise<FileOutcome> {
   const absFile = resolveInRepo(repoAbs, relFile);
   if (!isContained(repoAbs, absFile)) return { kind: "failed", reason: "path_escape" };
   let repoReal: string;
@@ -2658,6 +2702,7 @@ async function processOneFile(repoAbs: string, relFile: string): Promise<FileOut
   } catch (error) {
     return { kind: "failed", reason: `read_failed: ${(error as Error).message}` };
   }
+  receiveSource?.(sourceText);
 
   const scriptKind = scriptKindFor(relFile);
   const lineStarts = computeLineStarts(sourceText);
@@ -3504,7 +3549,8 @@ export async function runTsJsSymbolTable(
   let invocations = 0;
 
   for (const relFile of uniqueFiles) {
-    const outcome = await processOneFile(repoAbs, relFile);
+    const capture = options.captureSource;
+    const outcome = await processOneFile(repoAbs, relFile, capture?.file === relFile ? capture.receive : undefined);
     if (outcome.kind === "failed") {
       runtimeSelectorStatus.set(relFile, "failed");
       failed.push({ file: relFile, reason: outcome.reason });

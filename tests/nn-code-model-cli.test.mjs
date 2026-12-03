@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -125,6 +125,160 @@ test("the relation model observes a TS declaration through an explicit JS specif
   assert.equal(result.body.trace.confirmation.target.file, "primary.ts");
 });
 
+for (const ext of ["ts", "js"]) {
+  test(`${ext} confirms model relations at source spans containing non-BMP characters`, {
+    skip: !relationPackage && "requires a saved nn-code TS/JS model package",
+  }, async t => {
+    const caller = `entry.${ext}`;
+    const target = `primary.${ext}`;
+    const other = `secondary.${ext}`;
+    const prefix = 'import { mapRecord as readRecord } from "./primary.js";\r\n';
+    const firstLine = 'export function run() { /* 🚦𐐷 */ return readRecord(\r\n';
+    const rest = "  5); }\r\n";
+    const offsetInLine = firstLine.indexOf("readRecord");
+    const observedCol = Array.from(firstLine.slice(0, offsetInLine)).length + 1;
+    const callSiteRef = `call:${caller}@2:${observedCol}-3:5`;
+    const repo = await fixture(t, {
+      [caller]: prefix + firstLine + rest,
+      [target]: "export function mapRecord(x) { return x; }\n",
+      [other]: "export function mapRecord(x) { return x + 1; }\n",
+    });
+    const flags = ["query", "--model-package", relationPackage, "--language", ext, "--read-file", target, "--symbol", "mapRecord"];
+    const anchor = ["--anchor-file", `./${caller}`, "--anchor-line", "2", "--anchor-column", String(observedCol)];
+    for (const [candidate, expected] of [[target, true], [other, false]]) {
+      for (const position of [["--call-site", callSiteRef], anchor]) {
+        const result = cli(repo, ...flags, ...position, "--target-file", candidate);
+        assert.equal(result.exit, 0, JSON.stringify(result.body));
+        assert.equal(result.body.callSiteRef, callSiteRef);
+        assert.equal(result.body.trace.selections[0]?.candidateRef, `c:judge:${expected}`);
+        assert.equal(result.body.judgement, expected);
+        assert.equal(result.body.trace.confirmation.target.file, target);
+        assert.equal(result.body.trace.confirmation.source.file, caller);
+        assert.equal(result.body.trace.confirmation.source.offset, prefix.length + offsetInLine);
+        assert.equal(result.body.trace.confirmation.source.endOffset, prefix.length + firstLine.length + 4);
+        assert.equal(result.body.trace.confirmation.source.col, offsetInLine + 1);
+      }
+    }
+    const conflict = cli(repo, ...flags, ...anchor, "--call-site", callSiteRef, "--target-file", target);
+    assert.equal(conflict.exit, 2);
+    assert.equal(conflict.body.reasonCode, "MODEL_RELATION_REQUEST_AMBIGUOUS");
+    assert.deepEqual(conflict.body.trace.selections, []);
+    const wrongAnchor = cli(repo, ...flags, "--anchor-file", caller, "--anchor-line", "2",
+      "--anchor-column", String(observedCol + 1), "--target-file", target);
+    assert.equal(wrongAnchor.exit, 2);
+    assert.equal(wrongAnchor.body.reasonCode, "SOURCE_OBSERVATION_UNAVAILABLE");
+    assert.equal(wrongAnchor.body.trace.stoppedAt, "source_observation");
+    assert.deepEqual(wrongAnchor.body.trace.selections, []);
+  });
+}
+
+test("a model query position honors TS/JS line terminators while legacy call references retain their spans", {
+  skip: !relationPackage && "requires a saved nn-code TS/JS model package",
+}, async t => {
+  const imports = 'import { mapRecord as readRecord } from "./primary";';
+  const body = "export function run() { return readRecord(5); }";
+  const root = await fixture(t, { "primary.ts": "export function mapRecord(x: number) { return x; }\n" });
+  const flags = ["query", "--model-package", relationPackage, "--symbol", "mapRecord", "--target-file", "primary.ts"];
+  const legacyCol = imports.length + 1 + body.indexOf("readRecord") + 1;
+  const legacyRef = `call:entry.ts@1:${legacyCol}-1:${legacyCol + "readRecord(5)".length}`;
+  for (const terminator of ["\r", "\u2028", "\u2029"]) {
+    await writeFile(join(root, "entry.ts"), imports + terminator + body);
+    for (const position of [["--call-site", legacyRef],
+      ["--anchor-file", "entry.ts", "--anchor-line", "2", "--anchor-column", "32"]]) {
+      const result = cli(root, ...flags, ...position);
+      assert.equal(result.exit, 0, JSON.stringify(result.body));
+      assert.equal(result.body.callSiteRef, legacyRef);
+      assert.equal(result.body.judgement, true);
+      assert.equal(result.body.trace.selections[0]?.candidateRef, "c:judge:true");
+      assert.equal(result.body.trace.confirmation.source.line, 2);
+    }
+  }
+});
+
+test("matching an export endpoint cannot confirm a different directly imported module", {
+  skip: !relationPackage && "requires a saved nn-code TS/JS model package",
+}, async t => {
+  const root = await fixture(t, {
+    "entry.ts": 'import { mapRecord as readRecord } from "./primary";\n'
+      + "export function run() { return readRecord(5); }\n",
+    "primary/index.ts": "export function mapRecord(x: number) { return x; }\n",
+    "primary.native.ts": 'export { mapRecord } from "./primary/index.js";\n',
+    "tsconfig.json": '{"compilerOptions":{"module":"NodeNext","moduleSuffixes":[".native", ""]}}',
+  });
+  const flags = ["query", "--model-package", relationPackage, "--symbol", "mapRecord",
+    "--target-file", "primary/index.ts", "--read-file", "primary.native.ts"];
+  for (const position of [["--call-site", "call:entry.ts@2:32-2:45"],
+    ["--anchor-file", "entry.ts", "--anchor-line", "2", "--anchor-column", "32"]]) {
+    const result = cli(root, ...flags, ...position);
+    assert.equal(result.body.trace.selections[0]?.candidateRef, "c:judge:true");
+    assert.equal(result.exit, 2, JSON.stringify(result.body));
+    assert.equal(result.body.judgement, null);
+    assert.equal(result.body.trace.confirmation.target.file, "primary/index.ts");
+    assert.equal(result.body.trace.confirmation.directImport.moduleFile, "primary.native.ts");
+    assert.equal(result.body.trace.confirmation.reason, "observed_import_unconfirmed");
+  }
+});
+
+test("the admitted caller and compiler use the same UTF-8 BOM coordinate basis", {
+  skip: !relationPackage && "requires a saved nn-code TS/JS model package",
+}, async t => {
+  const root = await fixture(t, {
+    "entry.ts": '\uFEFFimport { mapRecord as readRecord } from "./primary";\n'
+      + "export function run() { return readRecord(5); }\n",
+    "primary.ts": "\uFEFFexport function mapRecord(x: number) { return x; }\n",
+  });
+  const flags = ["query", "--model-package", relationPackage, "--symbol", "mapRecord", "--target-file", "primary.ts"];
+  for (const position of [["--call-site", "call:entry.ts@2:32-2:45"],
+    ["--anchor-file", "entry.ts", "--anchor-line", "2", "--anchor-column", "32"]]) {
+    const result = cli(root, ...flags, ...position);
+    assert.equal(result.exit, 0, JSON.stringify(result.body));
+    assert.equal(result.body.judgement, true);
+    assert.equal(result.body.trace.selections[0]?.candidateRef, "c:judge:true");
+    assert.equal(result.body.trace.confirmation.directImport.source.offset, 1);
+    assert.equal(result.body.trace.confirmation.target.offset, 17);
+  }
+});
+
+test("the source producer refuses a symlink before choosing an anchored relation", {
+  skip: !relationPackage && "requires a saved nn-code TS/JS model package",
+}, async t => {
+  const root = await fixture(t, {
+    "outside/entry.ts": 'import { mapRecord as readRecord } from "./primary";\n'
+      + "export function run() { return readRecord(5); }\n",
+    "src/direct.ts": 'import { mapRecord as readRecord } from "./primary";\n'
+      + "export function run() { return readRecord(5); }\n",
+    "src/primary.ts": "export function mapRecord(x: number) { return x; }\n",
+    "outside/target.ts": "export function mapRecord(x: number) { return -x; }\n",
+  });
+  await symlink("../outside/entry.ts", join(root, "src/entry.ts"));
+  await symlink("../outside/target.ts", join(root, "src/target.ts"));
+  const result = cli(root, "query", "--model-package", relationPackage, "--scope", "src", "--symbol", "mapRecord",
+    "--target-file", "src/primary.ts", "--anchor-file", "src/entry.ts", "--anchor-line", "2", "--anchor-column", "32");
+  assert.equal(result.exit, 2, JSON.stringify(result.body));
+  assert.equal(result.body.reasonCode, "SOURCE_OBSERVATION_UNAVAILABLE");
+  assert.equal(result.body.trace.stoppedAt, "source_observation");
+  assert.match(result.body.message, /SYMLINK_PATH_COMPONENT/);
+  assert.deepEqual(result.body.trace.selections, []);
+
+  const skippedRead = cli(root, "query", "--model-package", relationPackage, "--scope", "src", "--symbol", "mapRecord",
+    "--target-file", "src/primary.ts", "--read-file", "src/target.ts",
+    "--anchor-file", "src/direct.ts", "--anchor-line", "2", "--anchor-column", "32");
+  assert.equal(skippedRead.exit, 2, JSON.stringify(skippedRead.body));
+  assert.equal(skippedRead.body.trace.stoppedAt, "source_observation");
+  assert.match(skippedRead.body.message, /src\/target\.ts: SYMLINK_PATH_COMPONENT/);
+  assert.deepEqual(skippedRead.body.trace.selections, []);
+
+  const skippedTarget = cli(root, "query", "--model-package", relationPackage, "--scope", "src", "--symbol", "mapRecord",
+    "--target-file", "src/target.ts", "--read-file", "src/primary.ts", "--call-site", "call:src/direct.ts@2:32-2:45");
+  assert.equal(skippedTarget.body.trace.selections[0]?.candidateRef, "c:judge:false");
+  assert.equal(skippedTarget.exit, 2, JSON.stringify(skippedTarget.body));
+  assert.equal(skippedTarget.body.judgement, null);
+  assert.equal(skippedTarget.body.trace.confirmation.requestedTarget, null);
+  assert.ok(!skippedTarget.body.trace.confirmation.reads.some(read => read.file === "src/target.ts"));
+  assert.deepEqual(skippedTarget.body.trace.sourceCoverage.skipped,
+    [{ file: "src/target.ts", reason: "SYMLINK_PATH_COMPONENT" }]);
+});
+
 test("an observed model choice cannot confirm a private export or a different module resolved outside the read set", {
   skip: !relationPackage && "requires a saved nn-code TS/JS model package",
 }, async t => {
@@ -167,6 +321,38 @@ test("an observed model choice cannot confirm a private export or a different mo
     assert.ok(suppressed.body.trace.selections.length > 0);
     assert.equal(suppressed.body.trace.confirmation.target, null);
   }
+});
+
+test("a model mismatch needs the requested declaration identity before confirmation", {
+  skip: !relationPackage && "requires a saved nn-code TS/JS model package",
+}, async t => {
+  const root = await fixture(t, {
+    "entry.ts": 'import { mapRecord as readRecord } from "./primary";\n'
+      + "export function run() { return readRecord(5); }\n",
+    "primary.ts": "export function mapRecord(x: number) { return x; }\n",
+    "nested.ts": "export function outer() { function mapRecord(x: number) { return x + 1; } return mapRecord(2); }\n",
+    "other.ts": "function mapRecord(x: number) { return x + 1; }\n",
+  });
+  const query = target => cli(root, "query", "--model-package", relationPackage, "--symbol", "mapRecord",
+    "--target-file", target, "--read-file", "primary.ts", "--call-site", "call:entry.ts@2:32-2:45");
+  function unconfirmed(result) {
+    assert.equal(result.body.trace.selections[0]?.candidateRef, "c:judge:false");
+    assert.equal(result.exit, 2, JSON.stringify(result.body));
+    assert.equal(result.body.judgement, null);
+    assert.equal(result.body.trace.confirmation.target.file, "primary.ts");
+    assert.equal(result.body.trace.confirmation.requestedTarget, null);
+  }
+  unconfirmed(query("nested.ts"));
+  const privateFunction = "function mapRecord(x: number) { return x + 1; }\n";
+  for (const exports of ["export const marker = 1;", "export type { mapRecord };", "export { mapRecord as renamed };"]) {
+    await writeFile(join(root, "other.ts"), `${privateFunction}${exports}\n`);
+    unconfirmed(query("other.ts"));
+  }
+  await writeFile(join(root, "other.ts"), `${privateFunction}export { mapRecord };\n`);
+  const namedExport = query("other.ts");
+  assert.equal(namedExport.exit, 0, JSON.stringify(namedExport.body));
+  assert.equal(namedExport.body.judgement, false);
+  assert.equal(namedExport.body.trace.confirmation.requestedTarget.file, "other.ts");
 });
 
 test("a re-export projection failure retains the first blocked stage", {

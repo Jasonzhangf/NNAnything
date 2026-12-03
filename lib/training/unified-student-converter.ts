@@ -43,7 +43,7 @@ import {
   type TsJsTargetMismatchProducerSourceBinding,
   type TsJsUnifiedObserveProjection,
 } from "./unified-step-context-builder.js";
-import { runTsJsSymbolTable } from "../adapters/cli/tsjs-symbol-table-adapter.js";
+import { runTsJsSymbolTable, tsJsLexicalPosition, type TsJsSymbolTableAdapterOptions } from "../adapters/cli/tsjs-symbol-table-adapter.js";
 import {
   canonicalRepoFileFromModuleRef,
   isSafeRepoRelative,
@@ -2259,9 +2259,12 @@ export function projectTsJsConstantComputedPropertyStepwiseRequest(
   return { record: projected.record, projection: projected.projection, reasons: [] };
 }
 
-export async function observeTsJsStepwiseRequest(
-  input: TsJsStepwiseBridgeInput,
-): Promise<TsJsStepwiseBridgeOutcome> {
+async function readTsJsBridgeSource(input: Pick<TsJsStepwiseBridgeInput,
+  "producerRequest" | "remainingObligations" | "localCandidateCursor"
+> & { readonly request: Pick<TsJsStepwiseBridgeInput["request"], "requestedDeclaration"> },
+options?: TsJsSymbolTableAdapterOptions): Promise<
+  TsJsStepwiseBridgeOutcome | { producerRequest: TsJsSymbolTableRequest; result: TsJsSymbolTableResult }
+> {
   if (!Array.isArray(input.remainingObligations)) {
     return bridgeFailure("bridge requires explicit remainingObligations");
   }
@@ -2273,11 +2276,6 @@ export async function observeTsJsStepwiseRequest(
   if (!validation.ok) {
     return bridgeFailure(`producer rejected request: ${validation.error.reasonCode}`);
   }
-  const canonicalInput: TsJsStepwiseBridgeInput = {
-    ...input,
-    producerRequest: validation.request,
-  };
-  const expectedCallSiteRef = input.request.relationObligation.callSiteRef;
   const requestedModuleFile = moduleFileFromRef(
     input.request.requestedDeclaration.moduleRef ?? null,
   );
@@ -2287,11 +2285,65 @@ export async function observeTsJsStepwiseRequest(
   // The producer already owns the one request validator/normalizer. Re-run it
   // with the raw request so it remains the single execution path; canonicalInput
   // carries the same validator's normalized request for provenance/accounting.
-  const producer = await runTsJsSymbolTable(rawProducerRequest);
+  const producer = await runTsJsSymbolTable(rawProducerRequest, options);
   if (producer.status !== "ok") {
     return bridgeFailure(`producer rejected request: ${producer.reasonCode}`);
   }
-  const result = producer.result;
+  return { producerRequest: validation.request, result: producer.result };
+}
+
+type TsJsPositionBridgeInput = Omit<TsJsStepwiseBridgeInput, "route" | "request"> & {
+  readonly request: Omit<TsJsStepwiseBridgeInput["request"], "relationObligation"> & {
+    readonly relationObligation: Omit<TsJsStepwiseBridgeInput["request"]["relationObligation"], "callSiteRef">;
+  };
+};
+
+/** Adapt an exact observed lexical call start to the existing one-relation bridge. */
+export async function observeTsJsStepwiseRequestAtPosition(
+  input: TsJsPositionBridgeInput, position: { readonly line: number; readonly column: number },
+): Promise<TsJsStepwiseBridgeOutcome> {
+  let callerText: string | undefined;
+  const source = await readTsJsBridgeSource(input, {
+    captureSource: { file: input.entryFile, receive: text => { callerText = text; } },
+  });
+  if ("record" in source) return source;
+  const { scopeFilesFailed, skipped } = source.result.coverage;
+  if (skipped.length > 0) {
+    return { record: null, reasons: skipped.map(entry => `${entry.file}: ${entry.reason}`) };
+  }
+  if (callerText === undefined) {
+    const failure = scopeFilesFailed.find(entry => entry.file === input.entryFile);
+    return bridgeFailure(failure?.reason ?? "source was not read by the lexical producer");
+  }
+  const mapped = tsJsLexicalPosition(callerText, position);
+  if (mapped === null) return bridgeFailure("source position is outside the observed text");
+  const observed = source.result.lexicalCallSiteBindings.filter(call =>
+    call.callerFile === input.entryFile && call.calleeSpan.startLine === mapped.line
+    && call.calleeSpan.startCol === mapped.column);
+  if (observed.length !== 1) {
+    return bridgeFailure(observed.length === 0
+      ? "lexical observation has no call starting at the specified position"
+      : "lexical call position is ambiguous");
+  }
+  const observation = observed[0]!;
+  const canonicalInput: TsJsStepwiseBridgeInput = {
+    ...input,
+    route: "lexical",
+    producerRequest: source.producerRequest,
+    request: {
+      ...input.request,
+      relationObligation: { ...input.request.relationObligation, callSiteRef: observation.callSiteRef },
+    },
+  };
+  return { record: projectTsJsLexicalBindingToStepwiseRecord(canonicalInput, source.result, observation), reasons: [] };
+}
+
+export async function observeTsJsStepwiseRequest(input: TsJsStepwiseBridgeInput): Promise<TsJsStepwiseBridgeOutcome> {
+  const source = await readTsJsBridgeSource(input);
+  if ("record" in source) return source;
+  const { producerRequest, result } = source;
+  const canonicalInput = { ...input, producerRequest };
+  const expectedCallSiteRef = input.request.relationObligation.callSiteRef;
   if (input.route === "lexical") {
     const lexicalSelection = selectTsJsLexicalBindingForCallSite({
       lexical: result.lexicalCallSiteBindings,
