@@ -464,3 +464,44 @@ test("a model search preserves the rg diagnostic when an ignore rule prevents co
     operation: "directory.search.content", exitCode: direct.status, signal: null, stderr: direct.stderr,
   }]);
 });
+
+test("the model CLI preserves valid rg records without confirming a malformed stream", {
+  skip: !searchPackage && "requires a saved cli hybrid search package and NN_HANDWIRED_ROOT",
+}, async t => {
+  const root = await fixture(t, { "src/entry.ts": "export const needle = true;\n" });
+  const bin = join(root, "test-bin");
+  await mkdir(bin);
+  const match = JSON.stringify({
+    type: "match",
+    data: { path: { text: "./entry.ts" }, lines: { text: "export const needle = true;\n" }, line_number: 1 },
+  });
+  const invalidMatches = [
+    '{"type":"match"',
+    '{"type":"match","data":null}',
+    '{"type":"match","data":{"path":{"text":"./other.js"},"lines":{"text":"needle"}}}',
+  ];
+  for (const [fault, validLines] of [
+    [invalidMatches[0], []],
+    ...invalidMatches.map(invalid => [invalid, [match]]),
+  ]) {
+    // Inject a line-protocol failure only at the child-process boundary.
+    await writeFile(join(bin, "rg"), `#!/bin/sh\nprintf '%s\\n' '${fault}'${validLines.map(line => ` '${line}'`).join("")}\n`, {
+      mode: 0o700,
+    });
+    const run = spawnSync(binary, [
+      "search", "--repo", root, "--scope", "src", "--fixed-strings", "--pattern", "needle",
+      "--model-package", searchPackage, "--no-log",
+    ], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+    assert.ifError(run.error);
+    const report = JSON.parse(run.stdout);
+    assert.equal(run.status, 2, `${fault}: ${run.stdout}`);
+    assert.equal(report.status, "incomplete");
+    assert.equal(report.coverage, "partial");
+    assert.ok(report.reasons.includes("malformed_rg_json_record"));
+    assert.equal(report.trace.steps[0].A.predictedLabel, "SEARCH_LITERAL");
+    assert.equal(report.trace.commands.find(command => command.purpose === "search_command").exitCode, 0);
+    assert.deepEqual(report.matches, validLines.length ? [
+      { file: "src/entry.ts", line: 1, text: "export const needle = true;\n" },
+    ] : []);
+  }
+});

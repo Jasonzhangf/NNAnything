@@ -229,7 +229,7 @@ export type IncrementalStreamResult = Readonly<{
   crossChunkRecordSplits: number;
   unterminatedRemainderBytes: number;
   unterminatedFragmentDiscarded: boolean;
-  parseIncomplete: boolean;
+  parseReasons: readonly string[];
 }>;
 
 /**
@@ -249,34 +249,52 @@ export function createIncrementalStreamParser(input: Readonly<{
   const matchedFileSet = new Set<string>();
   let remainder: Buffer = Buffer.alloc(0);
   let crossChunkRecordSplits = 0;
-  let parseIncomplete = false;
+  const parseReasons = new Set<string>();
 
   function consumeRgJsonLine(lineBuffer: Buffer): void {
-    const line = lineBuffer.toString("utf8").trim();
-    if (line.length === 0) return;
     let event: unknown;
     try {
-      event = JSON.parse(line);
+      event = JSON.parse(lineBuffer.toString("utf8"));
     } catch {
+      parseReasons.add("malformed_rg_json_record");
       return;
     }
-    if (!isRecord(event) || event.type !== "match" || !isRecord(event.data)) return;
+    if (!isRecord(event) || !isRecord(event.data)) {
+      parseReasons.add("malformed_rg_json_record");
+      return;
+    }
+    if (event.type !== "match") {
+      if (event.type !== "begin" && event.type !== "end" && event.type !== "summary") {
+        parseReasons.add("malformed_rg_json_record");
+      }
+      return;
+    }
     let rawPath = pathOf(event.data, "path.text");
     if (rawPath === null) {
       const encodedPath = pathOf(event.data, "path.bytes");
       if (encodedPath === null) {
-        parseIncomplete = true;
+        parseReasons.add("malformed_rg_json_record");
         return;
       }
       const decodedPath = decodeUtf8Base64(encodedPath);
       if (decodedPath === null) {
-        parseIncomplete = true;
+        parseReasons.add("unrepresentable_byte_record");
         return;
       }
       rawPath = decodedPath.text;
     }
+    if (rawPath === "") {
+      parseReasons.add("malformed_rg_json_record");
+      return;
+    }
     const relPath = normalizeRelPath(scopeRoot, rawPath);
     if (!matchesFileFilter(relPath, fileFilter)) return;
+    matchedFileSet.add(relPath);
+    const lineNumber = event.data.line_number;
+    if (typeof lineNumber !== "number" || !Number.isSafeInteger(lineNumber) || lineNumber < 1) {
+      parseReasons.add("malformed_rg_json_record");
+      return;
+    }
     const rawLineText = pathOf(event.data, "lines.text");
     const encodedLine = pathOf(event.data, "lines.bytes");
     let lineText: string;
@@ -289,8 +307,7 @@ export function createIncrementalStreamParser(input: Readonly<{
     } else if (encodedLine !== null) {
       const decodedLine = decodeUtf8Base64(encodedLine);
       if (decodedLine === null) {
-        matchedFileSet.add(relPath);
-        parseIncomplete = true;
+        parseReasons.add("unrepresentable_byte_record");
         return;
       }
       hasLF = decodedLine.bytes.length > 0
@@ -298,11 +315,9 @@ export function createIncrementalStreamParser(input: Readonly<{
       lineText = hasLF ? decodedLine.text.slice(0, -1) : decodedLine.text;
       lineByteLength = hasLF ? decodedLine.bytes.length - 1 : decodedLine.bytes.length;
     } else {
-      matchedFileSet.add(relPath);
-      parseIncomplete = true;
+      parseReasons.add("malformed_rg_json_record");
       return;
     }
-    const lineNumber = numberOr(event.data, "line_number", -1);
     filteredMatches.push({
       relPath,
       lineNumber,
@@ -310,7 +325,6 @@ export function createIncrementalStreamParser(input: Readonly<{
       lineText,
       matchedLineHasTrailingLF: hasLF,
     });
-    matchedFileSet.add(relPath);
   }
 
   function consumeGrepNullRecord(recordBuffer: Buffer): void {
@@ -410,7 +424,7 @@ export function createIncrementalStreamParser(input: Readonly<{
       crossChunkRecordSplits,
       unterminatedRemainderBytes: remainder.length,
       unterminatedFragmentDiscarded: remainder.length > 0,
-      parseIncomplete,
+      parseReasons: [...parseReasons],
     };
   }
 
@@ -442,11 +456,6 @@ function pathOf(record: Record<string, unknown>, dotted: string): string | null 
     current = current[part];
   }
   return typeof current === "string" ? current : null;
-}
-
-function numberOr(record: Record<string, unknown>, key: string, fallback: number): number {
-  const value = record[key];
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
 export function resolveCommands(input: Readonly<{
@@ -686,12 +695,10 @@ export async function runDirectorySearchCommand(input: Readonly<{
     }
   }
 
-  if (parsed.parseIncomplete) {
+  if (parsed.parseReasons.length > 0) {
     normalCompleted = false;
     coverage = "partial";
-    if (!reasons.includes("unrepresentable_byte_record")) {
-      reasons.push("unrepresentable_byte_record");
-    }
+    reasons.push(...parsed.parseReasons);
   }
 
   if (explicitLimits?.maxDepth !== undefined && hasSubdirsBeyondDepth(physicalDirectory, explicitLimits.maxDepth)) {

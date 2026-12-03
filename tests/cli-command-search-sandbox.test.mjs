@@ -491,7 +491,7 @@ test("RED F5 ripgrep byte-form records preserve bytes or mark evidence incomplet
   assert.equal(valid.matchedLines[0].lineText, "quarryMark");
   assert.equal(valid.matchedLines[0].lineByteLength, Buffer.byteLength("quarryMark", "utf8"));
   assert.equal(valid.matchedLines[0].matchedLineHasTrailingLF, true);
-  assert.equal(valid.parseIncomplete, false);
+  assert.deepEqual(valid.parseReasons, []);
 
   const invalidPath = Buffer.from([0xff, 0x2e, 0x74, 0x78, 0x74]).toString("base64");
   const pathOnly = parse(
@@ -506,7 +506,7 @@ test("RED F5 ripgrep byte-form records preserve bytes or mark evidence incomplet
     })}\n`],
   );
   assert.deepEqual(pathOnly.matchedEntries, []);
-  assert.equal(pathOnly.parseIncomplete, true);
+  assert.deepEqual(pathOnly.parseReasons, ["unrepresentable_byte_record"]);
 
   const invalidLine = Buffer.from([0xff, 0x0a]).toString("base64");
   const lineOnly = parse(
@@ -522,5 +522,5 @@ test("RED F5 ripgrep byte-form records preserve bytes or mark evidence incomplet
   );
   assert.deepEqual(lineOnly.matchedEntries, ["amber.txt"]);
   assert.deepEqual(lineOnly.matchedLines, []);
-  assert.equal(lineOnly.parseIncomplete, true);
+  assert.deepEqual(lineOnly.parseReasons, ["unrepresentable_byte_record"]);
 });
