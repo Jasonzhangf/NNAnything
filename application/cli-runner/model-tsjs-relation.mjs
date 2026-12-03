@@ -19,6 +19,10 @@ const relationOptions = new Set([
 
 const positionOptions = ["--anchor-file", "--anchor-line", "--anchor-column"];
 
+function removeCurrentDirectoryPrefix(file) {
+  return file?.replace(/^(?:\.\/)+(?=[^/]|$)/, "");
+}
+
 export async function queryTsJsRelation(root, scopes, args) {
   const trace = { backend: "unified_tsjs_model", scopes, reads: [], selections: [], stoppedAt: "request" };
   const reject = (reasonCode, message) => ({
@@ -33,7 +37,7 @@ export async function queryTsJsRelation(root, scopes, args) {
     return reject("MODEL_RELATION_OPTION_UNSUPPORTED", `unsupported model relation option ${unsupported}`);
   }
   let callSiteRef = args.one("--call-site");
-  const callLocation = /^call:(.+)@[1-9]\d*:[1-9]\d*-[1-9]\d*:[1-9]\d*$/.exec(callSiteRef ?? "");
+  const callLocation = /^call:(.+)(@[1-9]\d*:[1-9]\d*-[1-9]\d*:[1-9]\d*)$/.exec(callSiteRef ?? "");
   const hasPosition = positionOptions.some(option => args.has(option));
   if (hasPosition && args.has("--call-site")) {
     return reject("MODEL_RELATION_REQUEST_AMBIGUOUS", "provide either --call-site or the three --anchor options");
@@ -46,8 +50,10 @@ export async function queryTsJsRelation(root, scopes, args) {
   if (hasPosition && position === null) {
     return reject("MODEL_RELATION_REQUEST_REQUIRED", "provide --anchor-file, --anchor-line and --anchor-column exactly once");
   }
-  const callerFile = position === null ? callLocation?.[1] : (repoRelative(root, resolve(root, file)) ?? undefined);
-  const targetFile = args.one("--target-file");
+  const callerFile = position === null
+    ? removeCurrentDirectoryPrefix(callLocation?.[1])
+    : (repoRelative(root, resolve(root, file)) ?? undefined);
+  const targetFile = removeCurrentDirectoryPrefix(args.one("--target-file"));
   const symbol = args.one("--symbol");
   const requestedLanguage = args.one("--language")?.toLowerCase();
   const inferredLanguage = callerFile !== undefined && /\.[cm]?jsx?$/.test(callerFile) ? "js" : "ts";
@@ -59,7 +65,8 @@ export async function queryTsJsRelation(root, scopes, args) {
   if (resolve(root, callerFile) === resolve(root, targetFile)) {
     return reject("MODEL_RELATION_REQUEST_UNSUPPORTED", "the model relation entry requires a target in a different module");
   }
-  const files = [...new Set([callerFile, targetFile, ...args.many("--read-file")])];
+  if (callLocation !== null) callSiteRef = `call:${callerFile}${callLocation[2]}`;
+  const files = [...new Set([callerFile, targetFile, ...args.many("--read-file").map(removeCurrentDirectoryPrefix)])];
   trace.requestedFiles = files;
   const outsideScope = files.find(file => !scopes.some(scope => {
     const fromScope = relative(resolve(root, scope), resolve(root, file));

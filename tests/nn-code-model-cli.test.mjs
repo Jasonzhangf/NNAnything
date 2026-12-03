@@ -97,6 +97,23 @@ for (const ext of ["ts", "js"]) {
       assert.equal(result.body.steps[0].execution.action, "submit_terminal_judgement");
       assert.ok(result.body.completion.evidenceRefs.length > 0);
     }
+    const aliasedPaths = cli(root, "query", "--language", ext, "--model-package", relationPackage,
+      "--symbol", "mapRecord", "--call-site", `call:./${caller}@2:32-2:45`,
+      "--target-file", `./${target}`, "--read-file", `././${target}`, "--read-file", target);
+    assert.equal(aliasedPaths.exit, 0, JSON.stringify(aliasedPaths.body));
+    assert.deepEqual(aliasedPaths.body.trace.requestedFiles, [caller, target]);
+    assert.equal(aliasedPaths.body.callSiteRef, `call:${caller}@2:32-2:45`);
+    assert.equal(aliasedPaths.body.requestedDeclaration.moduleRef, `module:${target}`);
+    assert.equal(aliasedPaths.body.trace.selections[0].candidateRef, "c:judge:true");
+    assert.equal(aliasedPaths.body.judgement, true);
+    assert.equal(aliasedPaths.body.trace.confirmation.target.file, target);
+
+    const aliasedEscape = cli(root, ...args, "--target-file", `./../${target}`, "--model-package", relationPackage);
+    assert.equal(aliasedEscape.exit, 2);
+    assert.equal(aliasedEscape.body.reasonCode, "SOURCE_OUTSIDE_SCOPE");
+    assert.deepEqual(aliasedEscape.body.trace.reads, []);
+    assert.deepEqual(aliasedEscape.body.trace.selections, []);
+
     const missing = cli(root, ...args, "--target-file", target, "--model-package", join(root, "missing.json"));
     assert.equal(missing.exit, 2);
     assert.equal(missing.body.reasonCode, "MODEL_NOT_FOUND");
