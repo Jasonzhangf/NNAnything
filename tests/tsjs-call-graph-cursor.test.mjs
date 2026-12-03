@@ -429,7 +429,7 @@ test("continuation keeps the original scope failure and budget stop without acce
     /stopped work lacks its runtime gap/);
 });
 
-async function verifySavedModelGraph(t, language) {
+async function verifySavedModelGraph(t, language, entrySignature = "") {
   const { restoreCallGraphCursor } = await import("../dist/adapters/tsjs-call-graph-continuation.js");
   const sourceRoot = await mkdtemp(join(tmpdir(), "nn-model-graph-cursor-"));
   t.after(() => rm(sourceRoot, { recursive: true, force: true }));
@@ -447,7 +447,7 @@ async function verifySavedModelGraph(t, language) {
   const middleFile = `middle.${extension}`;
   const leafFile = `leaf.${extension}`;
   const files = {
-    [entryFile]: 'import { branch } from "./middle.js";\nexport function root() { return branch(); }\nexport function sibling() { return 2; }\n',
+    [entryFile]: `import { branch } from "./middle.js";${entrySignature}\nexport function root() { return branch(); }\nexport function sibling() { return 2; }\n`,
     [middleFile]: 'import { leaf } from "./leaf.js";\nexport function branch() { return leaf(); }\n',
     [leafFile]: "export function leaf() { return 42; }\n",
   };
@@ -886,11 +886,12 @@ async function verifySavedModelGraph(t, language) {
     t.diagnostic(JSON.stringify({ incompleteCandidates: settledReceipts, root: incomplete.report.rootEvaluation,
       gaps: incompleteCursor.gaps, stop: incompleteCursor.stop }));
 
-    const [importLine, callerLine] = files[entryFile].split("\n");
+    const callerSource = files[entryFile].replace(entrySignature, "");
+    const [importLine, callerLine] = callerSource.split("\n");
     const parameterPrefix = "export function root(x = ";
     const paddedParameter = parameterPrefix.padEnd(callerLine.indexOf("branch()")) + "branch()) {}";
     for (const [name, source, caller] of [
-      ["renamed", files[entryFile].replace("function root()", "function rout()"), "rout"],
+      ["renamed", callerSource.replace("function root()", "function rout()"), "rout"],
       ["parameter", `${importLine}\n${paddedParameter}\n`, null],
     ]) {
       const changedSources = [];
@@ -937,16 +938,29 @@ async function verifySavedModelGraph(t, language) {
     assert.ok(failedRead.diagnostics.some(diagnostic => diagnostic.includes("EISDIR")));
   }
 
-  const entryOnly = await runTsJsObservedCallGraph({
+  const entryOnlyRequest = {
     ...rootRequest, requestId: "request:graph:entry-only", observations: [],
     graph: { ...rootRequest.graph, maxDepth: 0 },
-  });
+  };
+  const entryOnly = await runTsJsObservedCallGraph(entryOnlyRequest);
   assert.equal(entryOnly.kind, "run_result", JSON.stringify(entryOnly));
   assert.equal(entryOnly.report.atomicResults.length, 0);
   const entryFrame = entryOnly.report.frames.find(frame => frame.frameId === entryOnly.acceptedRoot.rootFrameId);
   assert.deepEqual(entryFrame.cursor.ledgers.depthBoundaries.map(row => [row.declarationRef, row.reachedDepth]), [[root, 0]]);
-  assert.ok(entryOnly.report.evidence.some(item => item.payload.kind === "entry"
-    && item.payload.declaration.file === entryFile && item.payload.declaration.name === "root"));
+  const entryDeclaration = entryOnly.report.evidence.find(item => item.payload.kind === "entry")?.payload.declaration;
+  assert.equal(entryDeclaration?.file, entryFile);
+  assert.equal(entryDeclaration?.name, "root");
+  assert.equal(entryDeclaration?.declSpan.startLine, 2);
+  if (entrySignature) {
+    for (const source of [
+      "export declare function root(): number;\n",
+      "export function root() { return 1; }\nexport function root() { return 2; }\n",
+      "export declare function root() { return 1; }\n",
+    ]) {
+      await writeFile(join(sourceRoot, entryFile), source);
+      await assert.rejects(runTsJsObservedCallGraph(entryOnlyRequest), /entry caller declaration is not observed/);
+    }
+  }
 }
 
 for (const language of ["typescript", "javascript"]) {
@@ -954,6 +968,10 @@ for (const language of ["typescript", "javascript"]) {
     skip: !relationPackage && "requires a saved TS/JS model package",
   }, t => verifySavedModelGraph(t, language));
 }
+
+test("a TypeScript traversal admits the unique runtime body behind an overload", {
+  skip: !relationPackage && "requires a saved TS/JS model package",
+}, t => verifySavedModelGraph(t, "typescript", " export function root(): number;"));
 
 test("a traversal preserves the model decision but does not visit an edge with a different direct import", {
   skip: !relationPackage && "requires a saved TS/JS model package",

@@ -11,7 +11,7 @@ import { successfulProducerFiles } from "../training/unified-student-converter.j
 import {
   canonicalRepoFileFromModuleRef, isTypeScriptSourceName, type TsJsSymbolRecord,
 } from "../filters/tsjs-symbol-table-policy.js";
-import { runTsJsSymbolTable, verifyTsJsAnchoredCallOwner } from "./cli/tsjs-symbol-table-adapter.js";
+import { observeTsJsCallGraphEntry, verifyTsJsAnchoredCallOwner } from "./cli/tsjs-symbol-table-adapter.js";
 import { confirmTsJsModelRelation } from "./cli/tsjs-code-index.js";
 import {
   callGraphStepCondition, closeCallGraphExpansion, createCallGraphCursor, nextCallGraphExpansion, nextCallGraphRelation,
@@ -198,15 +198,11 @@ export async function runTsJsObservedCallGraph(
   if (isAbsolute(request.entryFile) || !scopePaths.some(scope => within(scope, resolve(repo, request.entryFile)))) {
     throw new TypeError("SOURCE_OUTSIDE_SCOPE: graph entry is outside the accepted scope");
   }
-  const entry = await runTsJsSymbolTable({
-    repo, files: [request.entryFile], scope: request.graph.scopeRefs,
+  const declaration = await observeTsJsCallGraphEntry({
+    repo, file: request.entryFile, scope: request.graph.scopeRefs, declarationRef: request.graph.entryDeclarationRef,
     language: isTypeScriptSourceName(request.entryFile) ? "typescript" : "javascript",
   });
-  const declarations = entry.status === "ok" ? entry.result.symbols.filter(symbol =>
-    symbol.kind === "function" && symbol.declaredIn === "file" && symbol.parseStatus === "complete"
-    && `decl:${symbol.file}#top:${symbol.name}` === request.graph.entryDeclarationRef) : [];
-  if (declarations.length !== 1) throw new TypeError("call graph entry caller declaration is not observed");
-  const declaration = declarations[0]!;
+  if (declaration === null) throw new TypeError("call graph entry caller declaration is not observed");
   const rootGoal: GraphGoal = { kind: GRAPH_KIND, repo, graph: request.graph };
   const grants = new Set(["read_only"]);
   const initialCursor = request.scopeProofs.reduce((cursor, proof) => {

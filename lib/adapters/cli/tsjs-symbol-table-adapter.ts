@@ -54,6 +54,7 @@ type SymbolDraft = Omit<TsJsSymbolRecord, "symbolId" | "parseStatus">;
 
 type ExtractedFile = Readonly<{
   symbols: readonly SymbolDraft[];
+  callGraphEntryDeclarations: readonly SymbolDraft[];
   boundaries: readonly TsJsDynamicMemberBoundary[];
   parseErrors: readonly TsJsParseError[];
   moduleSystem: TsJsModuleSystem;
@@ -1227,9 +1228,23 @@ function collectVarDeclsRecursive(
   }
 }
 
+function topLevelFunctionImplementations(sf: ts.SourceFile) {
+  const implementations = new Map<string, ts.FunctionDeclaration | null>();
+  if (!sf.isDeclarationFile) {
+    for (const statement of sf.statements) {
+      if (!ts.isFunctionDeclaration(statement) || statement.name === undefined || statement.body === undefined
+        || (ts.getCombinedModifierFlags(statement) & ts.ModifierFlags.Ambient) !== 0) continue;
+      const name = statement.name.text;
+      implementations.set(name, implementations.has(name) ? null : statement);
+    }
+  }
+  return implementations;
+}
+
 function collectLexicalCallDrafts(
   sf: ts.SourceFile,
   spanOf: (s: number, e: number) => TsJsSpan,
+  topLevelFunctions: ReadonlyMap<string, ts.FunctionDeclaration | null>,
 ): readonly LexicalCallDraft[] {
   const outerByInner = new Map<ts.Node, ts.CallExpression>();
   for (const descendant of descendantsOf(sf)) {
@@ -1240,12 +1255,6 @@ function collectLexicalCallDrafts(
 
   const scopeStack: Map<string, LexicalDeclDraft[]>[] = [];
   const calls: LexicalCallDraft[] = [];
-  const topLevelFunctions = new Map<string, ts.FunctionDeclaration | null>();
-  for (const statement of sf.statements) {
-    if (!ts.isFunctionDeclaration(statement) || statement.name === undefined || statement.body === undefined) continue;
-    const name = statement.name.text;
-    topLevelFunctions.set(name, topLevelFunctions.has(name) ? null : statement);
-  }
 
   const resolveNearest = (name: string): readonly LexicalDeclDraft[] => {
     for (let index = scopeStack.length - 1; index >= 0; index -= 1) {
@@ -1385,13 +1394,14 @@ function buildLexicalFileIndex(
   sf: ts.SourceFile,
   sourceText: string,
   spanOf: (s: number, e: number) => TsJsSpan,
+  topLevelFunctions: ReadonlyMap<string, ts.FunctionDeclaration | null>,
 ): LexicalFileIndex {
   return Object.freeze({
     file: sf.fileName,
     textLength: sourceText.length,
     lineCount: computeLineStarts(sourceText).length,
     imports: collectLexicalImportsOf(sf, spanOf),
-    calls: collectLexicalCallDrafts(sf, spanOf),
+    calls: collectLexicalCallDrafts(sf, spanOf, topLevelFunctions),
   });
 }
 
@@ -1788,6 +1798,8 @@ function extractSourceFileSymbols(
   const spanOf = makeSpanFn(sourceText, lineStarts);
   const moduleSystem = classifyModuleSystem(relFile, sf);
   const symbols: SymbolDraft[] = [];
+  const callGraphEntryDeclarations: SymbolDraft[] = [];
+  const topLevelFunctions = topLevelFunctionImplementations(sf);
   const boundaries: TsJsDynamicMemberBoundary[] = [];
   const consumed = new Set<ts.Node>();
   const emit: EmitFn = record => {
@@ -1977,22 +1989,22 @@ function extractSourceFileSymbols(
     const nameSpan = named && node.name !== undefined
       ? spanOfNode(node.name)
       : scanDefaultKeywordSpan(node);
-    emit(
-      draft({
-        ctx,
-        name,
-        kind: "function",
-        declSpan: spanOfNode(node),
-        nameSpan,
-        nameSpanSource: named ? "identifier" : "default_keyword",
-        modifiers: orderedModifiers(node),
-        visibility: declarationVisibility(node),
-        declaredIn: ctx.container,
-        ownerType: ctx.ownerType,
-        ownerKind: ctx.ownerKind,
-        labels: ctx.labels,
-      }),
-    );
+    const declaration = draft({
+      ctx,
+      name,
+      kind: "function",
+      declSpan: spanOfNode(node),
+      nameSpan,
+      nameSpanSource: named ? "identifier" : "default_keyword",
+      modifiers: orderedModifiers(node),
+      visibility: declarationVisibility(node),
+      declaredIn: ctx.container,
+      ownerType: ctx.ownerType,
+      ownerKind: ctx.ownerKind,
+      labels: ctx.labels,
+    });
+    emit(declaration);
+    if (topLevelFunctions.get(name) === node) callGraphEntryDeclarations.push(declaration);
   };
 
   const emitClassLike = (node: ts.ClassDeclaration | ts.ClassExpression, ctx: Ctx): void => {
@@ -2618,11 +2630,12 @@ function extractSourceFileSymbols(
 
   return Object.freeze({
     symbols: Object.freeze(symbols),
+    callGraphEntryDeclarations: Object.freeze(callGraphEntryDeclarations),
     boundaries: Object.freeze(boundaries),
     parseErrors: Object.freeze(parseErrors),
     moduleSystem,
     runtimeSelectorIndex: buildRuntimeSelectorFileIndex(sf, sourceText, spanOf),
-    lexicalIndex: buildLexicalFileIndex(sf, sourceText, spanOf),
+    lexicalIndex: buildLexicalFileIndex(sf, sourceText, spanOf, topLevelFunctions),
   });
 }
 
@@ -2723,6 +2736,25 @@ export async function verifyTsJsAnchoredCallOwner(
   if (result.kind !== "parsed" || result.extracted.parseErrors.length > 0) return false;
   const calls = result.extracted.lexicalIndex.calls.filter(call => runtimeRef("call", callerFile, call.calleeSpan) === callSiteRef);
   return calls.length === 1 && calls[0]?.topLevelCallerRef === callerDeclarationRef;
+}
+
+/** Read the declared graph entry and return its unique runtime implementation. */
+export async function observeTsJsCallGraphEntry(
+  input: Pick<TsJsSymbolTableRequest, "repo" | "language" | "scope"> & { file: string; declarationRef: string },
+): Promise<TsJsSymbolRecord | null> {
+  const { repo, language, scope, file, declarationRef } = input;
+  const validation = validateTsJsSymbolRequest({ repo, language, scope, files: [file] });
+  if (!validation.ok) return null;
+  const result = await processOneFile(path.resolve(validation.request.repo), validation.request.files[0]!);
+  if (result.kind !== "parsed" || result.extracted.parseErrors.length > 0) return null;
+  const declaration = result.extracted.callGraphEntryDeclarations.find(symbol =>
+    declarationRef === `decl:${symbol.file}#top:${symbol.name}`);
+  if (declaration === undefined) return null;
+  return Object.freeze({
+    ...declaration,
+    symbolId: symbolIdFor(declaration.file, declaration.name, declaration.declSpan),
+    parseStatus: "complete",
+  });
 }
 
 type RuntimeFileStatus = "ok" | "failed" | "skipped" | "parse_error";
