@@ -11,6 +11,40 @@ import {
   encodeValueFlowRelationshipStudent,
 } from "../dist/training/value-flow-relationship-adapter.js";
 
+test("value-flow observations exclude erased TypeScript syntax and keep runtime expressions", () => {
+  const observation = observeValueFlowSource({ relPath: "types.ts", sourceText: [
+    "let x = 1;",
+    "type X = typeof x;",
+    "declare const erased: typeof x;",
+    "declare function onlyTypes(a: typeof x): void;",
+    "function withOverload(a: typeof x): number;",
+    "function withOverload(a: number) { return a; }",
+    "const runtime = x as typeof x;",
+    "class RuntimeBase extends mixin(x) {}",
+    "withOverload(x);",
+    'import { type x as Imported } from "./types";',
+    "export { type x as Exported };",
+    "type x = number;",
+    "let z = 0;",
+    "interface z { present: number; }",
+    "function generic<x>() {}",
+  ].join("\n") });
+  assert.equal(observation.parseError, null);
+  const xReads = observation.sites.filter(site => site.kind === "read" && site.symbolName === "x");
+  assert.deepEqual(xReads.map(site => site.span.startLine), [7, 8, 9]);
+  assert.equal(observation.sites.some(site => site.symbolName === "erased"), false);
+  assert.equal(observation.sites.some(site => site.kind === "read" && site.symbolName === "z"), false);
+  const params = observation.sites.filter(site => site.kind === "param");
+  assert.deepEqual(params.map(site => site.span.startLine), [6]);
+  const overloadCall = observation.sites.find(site => site.kind === "call_arg" && site.calleeName === "withOverload");
+  assert.equal(overloadCall.calleeDeclRef, params[0].ownerDeclRef);
+  const runtimeReads = enumerateValueFlowCandidates(observation).filter(candidate =>
+    candidate.relationKind === "reaching_def" && xReads.some(read => read.siteRef === candidate.sink.siteRef));
+  assert.equal(runtimeReads.length, xReads.length);
+  const declarations = observeValueFlowSource({ relPath: "types.d.ts", sourceText: "export function signature(a: number): number;" });
+  assert.deepEqual(declarations.sites, []);
+});
+
 const KILL_AND_ORDER = `
 function killOrder() {
   let x = 0;

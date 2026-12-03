@@ -350,6 +350,14 @@ function textOf(sf: ts.SourceFile, node: ts.Node, limit = 80): string {
   return text.length > limit ? `${text.slice(0, limit - 3)}...` : text;
 }
 
+function erasedValueDeclaration(node: ts.Node): boolean {
+  return ((ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) || ts.isConstructorDeclaration(node))
+      && node.body === undefined)
+    || (ts.canHaveModifiers(node) && ts.getModifiers(node)?.some(
+      modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword,
+    ) === true);
+}
+
 function walkSource(sourceText: string, relPath: string): ValueFlowRawObservation {
   const sf = ts.createSourceFile(relPath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const sites: ValueFlowRawSite[] = [];
@@ -469,6 +477,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
 
   function predeclareDirectDeclarations(container: ts.SourceFile | ts.Block): void {
     for (const statement of container.statements) {
+      if (erasedValueDeclaration(statement)) continue;
       if (ts.isFunctionDeclaration(statement) && statement.name !== undefined
         && ts.isIdentifier(statement.name)) {
         const nameSpan = spanOf(sf, statement.name);
@@ -493,7 +502,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
   }
 
   function predeclareHoistedVarDeclarations(node: ts.Node, scope: LexicalScope): void {
-    if (ts.isFunctionLike(node)) return;
+    if (ts.isFunctionLike(node) || erasedValueDeclaration(node)) return;
     if (ts.isVariableDeclarationList(node)
       && (node.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0) {
       for (const declaration of node.declarations) {
@@ -507,6 +516,16 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
   }
 
   function visit(node: ts.Node): void {
+    if (erasedValueDeclaration(node) || ts.isTypeOnlyImportOrExportDeclaration(node)
+      || ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isTypeParameterDeclaration(node)) return;
+    if (ts.isTypeNode(node)) {
+      // A class's base expression executes. Its type arguments and implements clauses do not.
+      if (ts.isExpressionWithTypeArguments(node) && ts.isHeritageClause(node.parent)
+        && node.parent.token === ts.SyntaxKind.ExtendsKeyword && ts.isClassLike(node.parent.parent)) {
+        visit(node.expression);
+      }
+      return;
+    }
     if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)
       || ts.isMethodDeclaration(node) || ts.isArrowFunction(node) || ts.isConstructorDeclaration(node)) {
       const nameNode = (node as ts.FunctionLikeDeclaration).name;
@@ -794,8 +813,10 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
     ts.forEachChild(node, visit);
   }
 
-  predeclareDirectDeclarations(sf);
-  visit(sf);
+  if (!sf.isDeclarationFile) {
+    predeclareDirectDeclarations(sf);
+    visit(sf);
+  }
   const unique = [...new Map(sites.map(site => [site.siteRef, site] as const)).values()];
   return Object.freeze({
     relPath,
