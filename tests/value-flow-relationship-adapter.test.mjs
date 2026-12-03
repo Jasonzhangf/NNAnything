@@ -671,6 +671,50 @@ test("value-flow observes writes, reads and call effects during if condition eva
   }
 });
 
+test("a return or throw before a read prevents assuming straight-line value flow", () => {
+  for (const exit of ["return x;", "throw x;"]) {
+    const observation = observe([
+      "function run(flag) {",
+      "  let x = 0;",
+      "  if (flag) {",
+      "    x = 1;",
+      `    ${exit}`,
+      "  }",
+      "  return x;",
+      "}",
+    ].join("\n"));
+    const assigned = writeSite(observation, "x", 4);
+    const readDuringExit = readSite(observation, "x", 5);
+    const readAfterExit = readSite(observation, "x", 7);
+    const inside = projectValueFlowRelationship(reachingDefCandidate(assigned, readDuringExit), observation);
+    assert.equal(inside.admission.status, "eligible");
+    assert.equal(inside.projection.orderFlowAndCoverage.value.orderFlowIndex, 1);
+    for (const write of [writeSite(observation, "x", 2), assigned]) {
+      const later = projectValueFlowRelationship(reachingDefCandidate(write, readAfterExit), observation);
+      assert.deepEqual(later.admission, {
+        denominatorEligible: false,
+        status: "unsupported",
+        reasons: ["control_flow_out_of_slice"],
+      });
+      assert.equal(later.projection.orderFlowAndCoverage.value.orderFlowIndex, 0);
+    }
+  }
+});
+
+test("a return in an uncalled nested function does not limit the enclosing value flow", () => {
+  const observation = observe([
+    "function outer() {",
+    "  let x = 0;",
+    "  function nested() { return 1; }",
+    "  return x;",
+    "}",
+  ].join("\n"));
+  const candidate = reachingDefCandidate(writeSite(observation, "x", 2), readSite(observation, "x", 4));
+  const projected = projectValueFlowRelationship(candidate, observation);
+  assert.equal(projected.admission.status, "eligible");
+  assert.equal(projected.projection.orderFlowAndCoverage.value.orderFlowIndex, 1);
+});
+
 test("a repeated initialized var does not connect to its own initializer read", () => {
   const observations = observe(REPEATED_VAR_OWN_RHS);
   const initial = writeSite(observations, "x", 3);

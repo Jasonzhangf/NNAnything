@@ -73,6 +73,7 @@ export interface ValueFlowUnsupportedSyntaxRecord {
     | "try"
     | "switch"
     | "with"
+    | "abrupt_completion"
     | "compound_assignment"
     | "nested_assignment"
     | "complex_assignment"
@@ -621,6 +622,13 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
         span: spanOf(sf, node),
         executionRef: currentExecutionRef,
       }));
+    } else if (ts.isReturnStatement(node) || ts.isThrowStatement(node)) {
+      unsupportedSyntaxRecords.push(Object.freeze({
+        kind: "abrupt_completion",
+        reason: "control_flow_out_of_slice",
+        span: spanOf(sf, node),
+        executionRef: currentExecutionRef,
+      }));
     }
 
     if (ts.isVariableDeclaration(node)) {
@@ -1132,9 +1140,14 @@ function unsupportedFlowReason(
     && callEffectUncovered(observation, source.span, sink.span, source.executionRef)) {
     return "call_effect_out_of_slice";
   }
-  const syntaxRecord = observation.unsupportedSyntaxRecords.find(record =>
-    record.executionRef === source.executionRef
-    && before(record.span, sink.span) && spanEndsAfter(record.span, source.span));
+  const syntaxRecord = observation.unsupportedSyntaxRecords.find(record => {
+    if (record.executionRef !== source.executionRef) return false;
+    if (record.kind === "abrupt_completion") {
+      // The return or throw expression is evaluated before control can leave.
+      return candidate.relationKind === "reaching_def" && spanEndsBefore(record.span, sink.span);
+    }
+    return before(record.span, sink.span) && spanEndsAfter(record.span, source.span);
+  });
   if (syntaxRecord !== undefined) return syntaxRecord.reason;
   if (candidate.relationKind === "reaching_def"
     && loopFlowUnsupported(observation, source.span, sink.span, source.executionRef)) {
