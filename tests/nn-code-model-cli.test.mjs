@@ -307,6 +307,41 @@ test("default parameters cannot see body declarations while switch cases can", {
   }
 });
 
+test("a named function expression shadows an import only within its own body", {
+  skip: !relationPackage && "requires a saved nn-code TS/JS model package",
+}, async t => {
+  for (const ext of ["ts", "js"]) {
+    const annotation = ext === "ts" ? ": number" : "";
+    const caller = `entry.${ext}`;
+    const target = `primary.${ext}`;
+    const lines = [
+      'import { mapRecord } from "./primary.js";',
+      `export const recurse = function mapRecord(n${annotation})${annotation} {`,
+      "  return n > 0 ? mapRecord(n - 1) : 41;",
+      "};",
+      "export function imported() { return mapRecord(5); }",
+    ];
+    const root = await fixture(t, {
+      [caller]: lines.join("\n"),
+      [target]: `export function mapRecord(n${annotation}) { return n; }\n`,
+    });
+    const query = (line, call) => {
+      const column = lines[line - 1].indexOf(call) + 1;
+      return cli(root, "query", "--model-package", relationPackage, "--target-file", target,
+        "--symbol", "mapRecord", "--call-site", `call:${caller}@${line}:${column}-${line}:${column + call.length}`);
+    };
+    const recursive = query(3, "mapRecord(n - 1)");
+    assert.ok(recursive.body.trace.selections.length > 0, JSON.stringify(recursive.body));
+    assert.deepEqual(recursive.body.trace.reads.map(read => read.targetRef), [`module:${caller}`],
+      JSON.stringify(recursive.body));
+    assert.notEqual(recursive.body.judgement, true);
+    const imported = query(5, "mapRecord(5)");
+    assert.equal(imported.exit, 0, JSON.stringify(imported.body));
+    assert.equal(imported.body.judgement, true);
+    assert.equal(imported.body.trace.confirmation.target.file, target);
+  }
+});
+
 test("the admitted caller and compiler use the same UTF-8 BOM coordinate basis", {
   skip: !relationPackage && "requires a saved nn-code TS/JS model package",
 }, async t => {

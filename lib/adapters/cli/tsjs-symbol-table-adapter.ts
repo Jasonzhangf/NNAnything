@@ -1303,18 +1303,23 @@ function collectLexicalCallDrafts(
       }
       const body = "body" in node ? (node as { body?: ts.ConciseBody }).body : undefined;
       if (body !== undefined) {
+        // Parameter expressions run before the body bindings are in scope.
+        const separateBody = ts.isBlock(body) && node.parameters.some(parameter =>
+          parameter.initializer !== undefined || descendantsOf(parameter.name).some(part =>
+            ts.isComputedPropertyName(part) || (ts.isBindingElement(part) && part.initializer !== undefined)));
         if (ts.isBlock(body)) {
-          // Parameter expressions run before the body bindings are in scope.
-          const hasParameterExpressions = node.parameters.some(parameter =>
-            parameter.initializer !== undefined || descendantsOf(parameter.name).some(part =>
-              ts.isComputedPropertyName(part) || (ts.isBindingElement(part) && part.initializer !== undefined)));
-          functionBodyScopes.set(body, hasParameterExpressions ? "separate" : "shared");
-          if (hasParameterExpressions) return scope;
-          for (const declaration of collectBlockScopedDecls(body.statements, sf, spanOf)) {
-            addDeclaration(scope, declaration);
+          functionBodyScopes.set(body, separateBody ? "separate" : "shared");
+          if (!separateBody) {
+            for (const declaration of collectBlockScopedDecls(body.statements, sf, spanOf)) {
+              addDeclaration(scope, declaration);
+            }
           }
         }
-        addHoistedDeclarations(scope, body);
+        if (!separateBody) addHoistedDeclarations(scope, body);
+      }
+      // A named expression's self-binding sits outside its parameters and body.
+      if (ts.isFunctionExpression(node) && node.name !== undefined && !scope.has(node.name.text)) {
+        addDeclaration(scope, lexicalDeclDraft(node.name.text, node, sf, spanOf));
       }
       return scope;
     }
