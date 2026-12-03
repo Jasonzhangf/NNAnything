@@ -545,6 +545,7 @@ function stepSelectionCaptureOf(
     optionSemantics: entry.candidate.optionSemantics,
     targetRef: entry.candidate.targetRef,
     edgeRef: entry.candidate.edgeRef,
+    score: entry.score,
     vector: entry.encoded.vector,
     missingMode: entry.encoded.missingMode,
   }));
@@ -2783,6 +2784,7 @@ export interface TsJsStepSelectionCandidateVector {
   readonly optionSemantics: string;
   readonly targetRef: string | null;
   readonly edgeRef: string | null;
+  readonly score: number;
   readonly vector: readonly number[];
   readonly missingMode: EncoderResult["missingMode"];
 }

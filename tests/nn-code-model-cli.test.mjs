@@ -93,7 +93,13 @@ for (const ext of ["ts", "js"]) {
       assert.equal(result.body.judgement, expected);
       assert.equal(result.body.model.modelId, "nn-code.tsjs.symbols.r");
       assert.ok(result.body.trace.reads.length > 0);
-      assert.equal(result.body.trace.selections[0].candidateRef, `c:judge:${expected}`);
+      const selection = result.body.trace.selections[0];
+      assert.equal(selection.candidateRef, `c:judge:${expected}`);
+      const judged = selection.candidateScores.filter(row => row.candidateRef.startsWith("c:judge:"));
+      assert.deepEqual(judged.map(row => row.candidateRef).sort(),
+        ["c:judge:false", "c:judge:true", "c:judge:unknown"]);
+      assert.ok(judged.every(row => Number.isFinite(row.score)));
+      assert.equal(judged.find(row => row.candidateRef === selection.candidateRef).score, selection.score);
       assert.equal(result.body.steps[0].execution.action, "submit_terminal_judgement");
       assert.ok(result.body.completion.evidenceRefs.length > 0);
     }

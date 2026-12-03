@@ -122,7 +122,11 @@ export async function queryTsJsRelation(root, scopes, args) {
       requestId: requestRef, packagePath: resolve(packagePath), episodes, grantedEffects: ["read_only"],
       executor: createTsJsFileBackedStepExecutor({ sourceRoot: root, files }),
       onStepSelection(capture) {
-        trace.selections.push({ stepId: capture.stepId, ...capture.chosen });
+        trace.selections.push({
+          stepId: capture.stepId,
+          ...capture.chosen,
+          candidateScores: capture.candidates.map(({ candidateRef, score }) => ({ candidateRef, score })),
+        });
       },
     });
     const modelCompletion = result.rootCompletion;
