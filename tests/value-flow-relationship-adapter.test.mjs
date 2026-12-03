@@ -740,6 +740,82 @@ test("a repeated initialized var does not connect to its own initializer read", 
       && candidate.sink.siteRef === initializerRead.siteRef), undefined);
 });
 
+test("destructured declarations and parameters do not borrow a shadowed value binding", () => {
+  const block = observe([
+    "function run(input) {",
+    "  let x = 1;",
+    '  const key = "part";',
+    "  {",
+    "    const { [key]: [x] } = input;",
+    "    const copy = x;",
+    "  }",
+    "  return x;",
+    "}",
+  ].join("\n"));
+  const outerWrite = writeSite(block, "x", 2);
+  const innerRead = readSite(block, "x", 6);
+  assert.notEqual(innerRead.declRef, outerWrite.declRef);
+  assert.match(innerRead.declRef, /#x@decl\(5:/);
+  assert.equal(readSite(block, "x", 8).declRef, outerWrite.declRef);
+  assert.equal(readSite(block, "key", 5).declRef, writeSite(block, "key", 3).declRef);
+  assert.equal(block.sites.some(site => site.kind === "read" && site.symbolName === "x" && site.span.startLine === 5), false);
+  assert.equal(enumerateValueFlowCandidates(block).some(row =>
+    row.source.siteRef === outerWrite.siteRef && row.sink.siteRef === innerRead.siteRef), false);
+
+  const parameter = observe("const x = 1;\nfunction run({ x }) { return x; }");
+  const inside = parameter.sites.filter(site => site.kind === "read" && site.symbolName === "x");
+  assert.equal(inside.length, 1);
+  assert.match(inside[0].declRef, /#x@decl\(2:/);
+  assert.notEqual(inside[0].declRef, writeSite(parameter, "x", 1).declRef);
+});
+
+test("a destructured var overwrite retains the original binding and blocks a simple value-flow claim", () => {
+  const observation = observe([
+    "function run() {",
+    "  var x = 1;",
+    "  var { field: x } = { field: 2 };",
+    "  return x;",
+    "}",
+  ].join("\n"));
+  const initial = writeSite(observation, "x", 2);
+  const final = readSite(observation, "x", 4);
+  assert.equal(final.declRef, initial.declRef);
+  assert.deepEqual(projectValueFlowRelationship(reachingDefCandidate(initial, final), observation).admission, {
+    denominatorEligible: false,
+    status: "unsupported",
+    reasons: ["assignment_out_of_slice"],
+  });
+});
+
+test("destructured catch bindings shadow the outer declaration only inside the catch", () => {
+  const observation = observe([
+    "function run() {",
+    "  const x = 1;",
+    "  try { throw { x: 9 }; }",
+    "  catch ({ x }) {",
+    "    const copy = x;",
+    "  }",
+    "  return x;",
+    "}",
+  ].join("\n"));
+  assert.match(readSite(observation, "x", 5).declRef, /#x@decl\(4:/);
+  assert.equal(readSite(observation, "x", 7).declRef, writeSite(observation, "x", 2).declRef);
+});
+
+test("destructured lexical loop bindings shadow the outer declaration only inside the loop", () => {
+  const observation = observe([
+    "function run() {",
+    "  const x = 1;",
+    "  for (const { x } of [{ x: 9 }]) {",
+    "    const copy = x;",
+    "  }",
+    "  return x;",
+    "}",
+  ].join("\n"));
+  assert.match(readSite(observation, "x", 4).declRef, /#x@decl\(3:/);
+  assert.equal(readSite(observation, "x", 6).declRef, writeSite(observation, "x", 2).declRef);
+});
+
 test("another declaration write completes before a later read but not inside its own initializer", () => {
   const observations = observe(OTHER_DECL_INITIALIZER_READ);
   const initial = writeSite(observations, "x", 2);

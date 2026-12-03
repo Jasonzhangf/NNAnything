@@ -202,8 +202,15 @@ function contains(outer: ValueFlowSpan | null, inner: ValueFlowSpan): boolean {
   return false;
 }
 
-function bindingIdentifier(name: ts.BindingName): ts.Identifier | null {
-  return ts.isIdentifier(name) ? name : null;
+function bindingIdentifiers(name: ts.BindingName): readonly ts.Identifier[] {
+  if (ts.isIdentifier(name)) return [name];
+  return name.elements.flatMap(element =>
+    ts.isBindingElement(element) ? bindingIdentifiers(element.name) : []);
+}
+
+function isLexicalDeclarationList(node: ts.Node | undefined): node is ts.VariableDeclarationList {
+  return node !== undefined && ts.isVariableDeclarationList(node)
+    && (node.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0;
 }
 
 function parseErrorOf(sf: ts.SourceFile): string | null {
@@ -217,10 +224,10 @@ function parseErrorOf(sf: ts.SourceFile): string | null {
   }).join("; ");
 }
 
-function isPropertyAccessName(node: ts.Node): boolean {
+function isStaticPropertyName(node: ts.Node): boolean {
   const parent = node.parent;
   return parent !== undefined
-    && (ts.isPropertyAccessExpression(parent) || ts.isPropertyAccessChain(parent))
+    && (ts.isPropertyAccessExpression(parent) || ts.isPropertyAssignment(parent))
     && parent.name === node;
 }
 
@@ -327,16 +334,12 @@ function parenthesizedParent(node: ts.Node | undefined): ts.Node | undefined {
   return current;
 }
 
-function isVariableDeclarationName(node: ts.Node): boolean {
-  return node.parent !== undefined
-    && ts.isVariableDeclaration(node.parent)
-    && bindingIdentifier(node.parent.name) === node;
-}
-
-function isParameterName(node: ts.Node): boolean {
-  return node.parent !== undefined
-    && ts.isParameter(node.parent)
-    && bindingIdentifier(node.parent.name) === node;
+function isBindingDeclarationName(node: ts.Node): boolean {
+  const parent = node.parent;
+  return parent !== undefined && (
+    ((ts.isVariableDeclaration(parent) || ts.isParameter(parent)) && parent.name === node)
+    || (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node))
+  );
 }
 
 function isFunctionName(node: ts.Node): boolean {
@@ -476,6 +479,13 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
     return `${relPath}#${name}@decl(${spanKey(span)})`;
   }
 
+  function declareLexicalBindings(name: ts.BindingName): void {
+    const scope = currentLexicalScope();
+    for (const identifier of bindingIdentifiers(name)) {
+      declareIn(scope, identifier.text, declarationRefFor(identifier.text, spanOf(sf, identifier)));
+    }
+  }
+
   function predeclareDirectDeclarations(container: ts.SourceFile | ts.Block): void {
     for (const statement of container.statements) {
       if (erasedValueDeclaration(statement)) continue;
@@ -484,18 +494,15 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
         const nameSpan = spanOf(sf, statement.name);
         declareIn(currentLexicalScope(), statement.name.text, declarationRefFor(statement.name.text, nameSpan));
       } else if (ts.isVariableStatement(statement)) {
-        const blockScoped = (statement.declarationList.flags
-          & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0;
+        const blockScoped = isLexicalDeclarationList(statement.declarationList);
+        const scope = nearestFunctionScope();
         for (const declaration of statement.declarationList.declarations) {
-          const identifier = bindingIdentifier(declaration.name);
-          if (identifier === null) continue;
-          const declSpan = spanOf(sf, identifier);
-          const scope = blockScoped ? currentLexicalScope() : nearestFunctionScope();
-          const declRef = declarationRefFor(identifier.text, declSpan);
           if (blockScoped) {
-            declareIn(scope, identifier.text, declRef);
+            declareLexicalBindings(declaration.name);
           } else {
-            declareVarIn(scope, identifier.text, declRef);
+            for (const identifier of bindingIdentifiers(declaration.name)) {
+              declareVarIn(scope, identifier.text, declarationRefFor(identifier.text, spanOf(sf, identifier)));
+            }
           }
         }
       }
@@ -507,10 +514,9 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
     if (ts.isVariableDeclarationList(node)
       && (node.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0) {
       for (const declaration of node.declarations) {
-        const identifier = bindingIdentifier(declaration.name);
-        if (identifier === null) continue;
-        const declSpan = spanOf(sf, identifier);
-        declareVarIn(scope, identifier.text, declarationRefFor(identifier.text, declSpan));
+        for (const identifier of bindingIdentifiers(declaration.name)) {
+          declareVarIn(scope, identifier.text, declarationRefFor(identifier.text, spanOf(sf, identifier)));
+        }
       }
     }
     ts.forEachChild(node, child => predeclareHoistedVarDeclarations(child, scope));
@@ -560,20 +566,22 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
       const parameters = node.parameters.filter(param => !ts.isIdentifier(param.name) || param.name.text !== "this");
       const positionalArity = parameters.some(param => param.dotDotDotToken !== undefined) ? null : parameters.length;
       parameters.forEach((param, ordinalIndex) => {
-        const identifier = bindingIdentifier(param.name);
-        if (identifier === null) return;
-        const span = spanOf(sf, identifier);
-        const declRef = declarationRefFor(identifier.text, span);
-        declareIn(functionScope, identifier.text, declRef);
-        addSite({
-          kind: "param",
-          symbolName: identifier.text,
-          declRef,
-          ownerDeclRef,
-          span,
-          ordinalIndex,
-          positionalArity,
-        });
+        for (const identifier of bindingIdentifiers(param.name)) {
+          const span = spanOf(sf, identifier);
+          const declRef = declarationRefFor(identifier.text, span);
+          declareIn(functionScope, identifier.text, declRef);
+          if (identifier === param.name) {
+            addSite({
+              kind: "param",
+              symbolName: identifier.text,
+              declRef,
+              ownerDeclRef,
+              span,
+              ordinalIndex,
+              positionalArity,
+            });
+          }
+        }
       });
       ts.forEachChild(node, visit);
       currentExecutionRef = previousExecutionRef;
@@ -585,6 +593,16 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
     if (ts.isBlock(node)) {
       pushBlockScope();
       predeclareDirectDeclarations(node);
+      ts.forEachChild(node, visit);
+      popBlockScope();
+      return;
+    }
+
+    if (ts.isCatchClause(node)) {
+      pushBlockScope();
+      if (node.variableDeclaration !== undefined) {
+        declareLexicalBindings(node.variableDeclaration.name);
+      }
       ts.forEachChild(node, visit);
       popBlockScope();
       return;
@@ -631,14 +649,11 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
       }));
     }
 
-    if (ts.isVariableDeclaration(node)) {
-      const identifier = bindingIdentifier(node.name);
-      if (identifier !== null) {
+    if (ts.isVariableDeclaration(node) && ts.isVariableDeclarationList(node.parent)) {
+      const blockScoped = isLexicalDeclarationList(node.parent);
+      const scope = blockScoped ? currentLexicalScope() : nearestFunctionScope();
+      for (const identifier of bindingIdentifiers(node.name)) {
         const declSpan = spanOf(sf, identifier);
-        const declarationList = node.parent;
-        const blockScoped = ts.isVariableDeclarationList(declarationList)
-          && (declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0;
-        const scope = blockScoped ? currentLexicalScope() : nearestFunctionScope();
         let declRef: Ref;
         if (blockScoped) {
           declRef = declarationRefFor(identifier.text, declSpan);
@@ -650,7 +665,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
         }
         // An uninitialized `var x;` only establishes the hoisted binding; it
         // performs no assignment and must not be recorded as a write.
-        if (blockScoped || node.initializer !== undefined) {
+        if (identifier === node.name && (blockScoped || node.initializer !== undefined)) {
           addSite({
             kind: "write",
             writeKind: "declaration",
@@ -660,6 +675,14 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
             orderSpan: spanOf(sf, node),
           });
         }
+      }
+      if (!ts.isIdentifier(node.name) && node.initializer !== undefined) {
+        unsupportedSyntaxRecords.push(Object.freeze({
+          kind: "complex_assignment",
+          reason: "assignment_out_of_slice",
+          span: spanOf(sf, node),
+          executionRef: currentExecutionRef,
+        }));
       }
     } else if (ts.isBinaryExpression(node) && isAssignmentBinary(node)) {
       if (isComplexAssignment(node)) {
@@ -786,6 +809,14 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
       || ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node)) {
       const body = node.statement;
       const bodySpan = spanOf(sf, body);
+      const initializer = "initializer" in node ? node.initializer : undefined;
+      const bindings = isLexicalDeclarationList(initializer) ? initializer.declarations : undefined;
+      if (bindings !== undefined) {
+        pushBlockScope();
+        for (const declaration of bindings) {
+          declareLexicalBindings(declaration.name);
+        }
+      }
       controlRecords.push(Object.freeze({
         kind: "loop",
         conditionSpan: spanOf(sf, node),
@@ -797,6 +828,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
       frameStack.push(Object.freeze({ kinds: Object.freeze(["loop_body"]), insideLoop: true }));
       visit(body);
       frameStack.pop();
+      if (bindings !== undefined) popBlockScope();
       return;
     }
 
@@ -804,12 +836,11 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
       const declRef = resolveDecl(node.text);
       const isRead =
         declRef !== null
-        && !isPropertyAccessName(node)
+        && !isStaticPropertyName(node)
         && !isImportSpecifierName(node)
         && !isExportSpecifierName(node)
         && !isAssignmentTarget(node)
-        && !isVariableDeclarationName(node)
-        && !isParameterName(node)
+        && !isBindingDeclarationName(node)
         && !isFunctionName(node);
       if (isRead) {
         addSite({
