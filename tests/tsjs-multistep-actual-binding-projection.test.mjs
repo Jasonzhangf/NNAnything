@@ -288,6 +288,67 @@ test("re-export transition preserves the existing supported relation projection"
   }
 });
 
+test("actual multi-step reads cannot confirm a value call through type-only bindings", async t => {
+  const episodes = sample(await loadStepwiseEpisodeFamily(ALIAS_STAGED_ROOT), "a-module-positive-alias");
+  const entry = 'import { forwarded as helper } from "./util";\nexport const result = helper(1);\n';
+  for (const [label, file, content] of [
+    ["import clause", "entry-pos.ts", entry.replace("import {", "import type {")],
+    ["import specifier", "entry-pos.ts", entry.replace("{ forwarded", "{ type forwarded")],
+    ["re-export clause", "util.ts", 'export type { helper as forwarded } from "./impl";\n'],
+    ["re-export specifier", "util.ts", 'export { type helper as forwarded } from "./impl";\n'],
+    ["type declaration", "impl.ts", 'export type helper = (n: number) => number;\n'],
+    ["local export of a type", "impl.ts", 'type helper = (n: number) => number;\nexport { helper };\n'],
+    ["ambient declaration", "impl.ts", 'export declare function helper(n: number): number;\n'],
+  ]) {
+    await t.test(label, async tc => {
+      const work = await mkdtemp(join(tmpdir(), "tsjs-multistep-type-only-"));
+      tc.after(() => rm(work, { recursive: true, force: true }));
+      await cp(join(ALIAS_SOURCE_ROOT, "sources"), join(work, "sources"), { recursive: true });
+      await writeFile(join(work, "sources/src", file), content);
+      const { result, captures } = await run(work, episodes, `type-only-${label}`);
+      const actual = result.recursiveGoal.report.states.at(-1).value;
+      tc.diagnostic(JSON.stringify({ decisions: captures.map(capture => capture.chosen),
+        receipts: result.steps.map(step => step.executionReceipt), verifications: actual.bindingVerifications }));
+      assert.equal(captures[0]?.chosen.candidateRef.startsWith("c:advance:"), true);
+      assert.equal(result.rootCompletion.queryCompletion, "incomplete");
+      assert.ok(actual.bindingVerifications.some(verification => !verification.verified));
+      assert.equal(actual.terminalJudgement.startsWith("judge="), false);
+    });
+  }
+});
+
+test("actual multi-step reads require the declaring module at the end of a re-export path", async t => {
+  const episodes = sample(await loadStepwiseEpisodeFamily(ALIAS_STAGED_ROOT), "a-module-positive-alias");
+  for (const [label, body, expected] of [
+    ["local hoisted value", "if (true) { var helper = (n: number) => n; } export { helper };", "complete_true"],
+    ["local hoisted destructured value", "if (true) { var { fns: [, helper] } = { fns: [0, (n: number) => n] }; } export { helper };", "complete_true"],
+    ["direct forwarding", 'export { helper } from "./actual-owner";', "incomplete"],
+    ["imported value forwarding", 'import { helper } from "./actual-owner"; export { helper };', "incomplete"],
+    ["implicitly type-only import", 'import { helper } from "./types"; export { helper };', "incomplete"],
+    ["only a default export", "export default function helper(n: number) { return n; }", "incomplete"],
+    ["default and explicit named export", "export default function helper(n: number) { return n; } export { helper };", "complete_true"],
+    ["block-scoped binding", "if (true) { let helper = (n: number) => n; } export { helper };", "incomplete"],
+    ["function-scoped binding", "function inner() { var helper = (n: number) => n; } export { helper };", "incomplete"],
+  ]) {
+    await t.test(label, async tc => {
+      const work = await mkdtemp(join(tmpdir(), "tsjs-multistep-terminal-owner-"));
+      tc.after(() => rm(work, { recursive: true, force: true }));
+      await cp(join(ALIAS_SOURCE_ROOT, "sources"), join(work, "sources"), { recursive: true });
+      const src = join(work, "sources/src");
+      await writeFile(join(src, "impl.ts"), `${body}\n`);
+      await writeFile(join(src, "actual-owner.ts"), "export function helper(n: number) { return n; }\n");
+      await writeFile(join(src, "types.ts"), "export type helper = (n: number) => number;\n");
+      const { result, captures } = await run(work, episodes, `terminal-owner-${label}`);
+      const actual = result.recursiveGoal.report.states.at(-1).value;
+      tc.diagnostic(JSON.stringify({ completion: result.rootCompletion.queryCompletion,
+        decisions: captures.map(capture => capture.chosen), receipts: result.steps.map(step => step.executionReceipt),
+        terminalFacts: actual.realModuleFacts.filter(fact => fact.moduleRef === "sources/src/impl.ts") }));
+      assert.equal(captures.filter(capture => capture.chosen.candidateRef.startsWith("c:advance:")).length, 2);
+      assert.equal(result.rootCompletion.queryCompletion, expected);
+    });
+  }
+});
+
 test("unrelated previous execution cannot enter the next judge projection", async () => {
   const built = await buildFamily();
   try {

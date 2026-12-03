@@ -88,7 +88,7 @@ import {
   loadFeatureThresholdsFromFile,
   loadMissingModeTableFromFile,
 } from "../training/unified-thresholds.js";
-import { resolveLexicalModuleSpecifier, runTsJsSymbolTable } from "./cli/tsjs-symbol-table-adapter.js";
+import { collectBindingNames, resolveLexicalModuleSpecifier, runTsJsSymbolTable } from "./cli/tsjs-symbol-table-adapter.js";
 
 const EVALUATOR_ID = "tsjs.unified.relation.root" as const;
 const SELECTOR_ID = "tsjs.unified.relation.selector" as const;
@@ -1724,12 +1724,18 @@ function collectTsJsModuleFactRecords(
   engineRelativePath: string,
   resolveSpecifier: (specifier: string) => string | null,
 ): readonly TsJsModuleFact[] {
+  if (sourceFile.isDeclarationFile) return [];
   const facts: TsJsModuleFact[] = [];
-  const hasExportModifier = (node: ts.Node): boolean =>
-    ts.canHaveModifiers(node)
-      && (ts.getModifiers(node) ?? []).some(
-        modifier => modifier.kind === ts.SyntaxKind.ExportKeyword,
-      );
+  const nestedStatements: ts.Node[] = [];
+  const hasNamedExportModifier = (node: ts.Node): boolean => {
+    const modifiers = ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : [];
+    return modifiers.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword)
+      && !modifiers.some(modifier => modifier.kind === ts.SyntaxKind.DefaultKeyword);
+  };
+  const hasDeclareModifier = (node: ts.Node): boolean =>
+    ts.canHaveModifiers(node) && ts.getModifiers(node)?.some(
+      modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword,
+    ) === true;
   const pushDeclaration = (name: string, exported: boolean): void => {
     facts.push({
       kind: "declaration",
@@ -1758,28 +1764,30 @@ function collectTsJsModuleFactRecords(
       });
     }
   };
+  const pushVariableDeclarations = (list: ts.VariableDeclarationList, exported: boolean): void => {
+    const names = new Set<string>();
+    for (const declaration of list.declarations) {
+      collectBindingNames(declaration.name, names);
+    }
+    for (const name of names) pushDeclaration(name, exported);
+  };
   for (const statement of sourceFile.statements) {
+    if (hasDeclareModifier(statement)) continue;
     if (
-      (ts.isFunctionDeclaration(statement)
+      ((ts.isFunctionDeclaration(statement) && statement.body !== undefined)
         || ts.isClassDeclaration(statement)
-        || ts.isInterfaceDeclaration(statement)
-        || ts.isTypeAliasDeclaration(statement)
         || ts.isEnumDeclaration(statement))
       && statement.name !== undefined
     ) {
-      pushDeclaration(statement.name.text, hasExportModifier(statement));
+      pushDeclaration(statement.name.text, hasNamedExportModifier(statement));
     } else if (ts.isVariableStatement(statement)) {
-      const exported = hasExportModifier(statement);
-      for (const declaration of statement.declarationList.declarations) {
-        if (ts.isIdentifier(declaration.name)) {
-          pushDeclaration(declaration.name.text, exported);
-        }
-      }
+      pushVariableDeclarations(statement.declarationList, hasNamedExportModifier(statement));
     } else if (ts.isImportDeclaration(statement)
       && ts.isStringLiteral(statement.moduleSpecifier)) {
+      const importClause = statement.importClause;
+      if (importClause?.isTypeOnly) continue;
       const specifier = statement.moduleSpecifier.text;
       const resolvedModuleRef = resolveSpecifier(specifier);
-      const importClause = statement.importClause;
       if (importClause === undefined) {
         facts.push({
           kind: "import",
@@ -1824,6 +1832,7 @@ function collectTsJsModuleFactRecords(
           });
         } else if (namedBindings !== undefined && ts.isNamedImports(namedBindings)) {
           for (const element of namedBindings.elements) {
+            if (element.isTypeOnly) continue;
             const sourceName = element.propertyName?.text ?? element.name.text;
             const localName = element.name.text;
             facts.push({
@@ -1844,6 +1853,7 @@ function collectTsJsModuleFactRecords(
         }
       }
     } else if (ts.isExportDeclaration(statement)) {
+      if (statement.isTypeOnly) continue;
       const specifier = statement.moduleSpecifier !== undefined
         && ts.isStringLiteral(statement.moduleSpecifier)
         ? statement.moduleSpecifier.text
@@ -1854,6 +1864,7 @@ function collectTsJsModuleFactRecords(
       if (specifier !== null && statement.exportClause !== undefined
         && ts.isNamedExports(statement.exportClause)) {
         for (const element of statement.exportClause.elements) {
+          if (element.isTypeOnly) continue;
           const sourceName = element.propertyName?.text ?? element.name.text;
           const exportedName = element.name.text;
           facts.push({
@@ -1893,6 +1904,7 @@ function collectTsJsModuleFactRecords(
       } else if (specifier === null && statement.exportClause !== undefined
         && ts.isNamedExports(statement.exportClause)) {
         for (const element of statement.exportClause.elements) {
+          if (element.isTypeOnly) continue;
           const sourceName = element.propertyName?.text ?? element.name.text;
           const exportedName = element.name.text;
           facts.push({
@@ -1909,9 +1921,24 @@ function collectTsJsModuleFactRecords(
           });
         }
       }
+    } else {
+      nestedStatements.push(statement);
     }
   }
-  return facts;
+  // Module-level var declarations can be nested in statements such as if or for.
+  for (let index = 0; index < nestedStatements.length; index += 1) {
+    const node = nestedStatements[index]!;
+    if (hasDeclareModifier(node) || ts.isFunctionLike(node) || ts.isClassLike(node)
+      || ts.isModuleDeclaration(node) || ts.isTypeNode(node)) continue;
+    if (ts.isVariableDeclarationList(node)) {
+      if ((node.flags & ts.NodeFlags.BlockScoped) === 0) pushVariableDeclarations(node, false);
+      continue;
+    }
+    ts.forEachChild(node, child => { nestedStatements.push(child); });
+  }
+  // A local export specifier does not prove that a named import is a runtime value.
+  const localValues = new Set(facts.filter(fact => fact.kind === "declaration").map(fact => fact.name));
+  return facts.filter(fact => fact.kind !== "export" || (fact.sourceName !== null && localValues.has(fact.sourceName)));
 }
 
 /**
@@ -2290,20 +2317,16 @@ function bindingVerificationForExecution(
 function targetDeclarationReached(
   condition: RelationTargetCondition,
   observations: readonly MultiStepReadObservation[],
-  moduleFacts: readonly TsJsModuleFact[],
   verifications: readonly MultiStepBindingVerification[],
 ): boolean {
   const name = targetDeclarationName(condition);
   const modulePath = targetDeclarationModule(condition);
   if (name === null || modulePath === null) return false;
-  const targetRead = observations.find(observation =>
-    observation.moduleRefs.some(moduleRef => sameModulePath(moduleRef, modulePath))
-    && moduleFactsForModule(observation.moduleFacts ?? [], modulePath)
-      .some(fact => moduleFactExportsName(fact, name)),
-  );
-  if (targetRead === undefined) return false;
-  if (!moduleFactsForModule(moduleFacts, modulePath)
-    .some(fact => moduleFactExportsName(fact, name))) {
+  const targetRead = observations.filter(observation =>
+    observation.moduleRefs.some(moduleRef => sameModulePath(moduleRef, modulePath))).at(-1);
+  const facts = moduleFactsForModule(targetRead?.moduleFacts ?? [], modulePath);
+  if (!facts.some(fact => fact.kind === "declaration" && fact.name === name)
+    || !facts.some(fact => fact.kind === "export" && fact.name === name && fact.sourceName === name)) {
     return false;
   }
   return verifications.some(verification =>
@@ -2379,7 +2402,7 @@ function currentRelationFromRealFacts(
     ? verification
     : null;
   if (currentVerification === null) {
-    const reached = targetDeclarationReached(condition, observations, moduleFacts, verifications);
+    const reached = targetDeclarationReached(condition, observations, verifications);
     if (reached && condition.declarationRef !== null) {
       const declaration: DeclarationIdentity = {
         declarationRef: condition.declarationRef,
@@ -2577,7 +2600,6 @@ function deriveEpisodeFromRealFacts(
   const targetReached = targetDeclarationReached(
     condition,
     observations,
-    moduleFacts,
     verifications,
   );
   return {
@@ -6874,7 +6896,6 @@ function evaluateMultiStepRoot(
   const targetReached = targetDeclarationReached(
     goal.relation,
     state.readObservations,
-    state.realModuleFacts,
     state.bindingVerifications,
   );
   const expansionComplete =

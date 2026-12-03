@@ -216,7 +216,7 @@ function isScopeCreatingNode(node: ts.Node): boolean {
   );
 }
 
-function collectBindingNames(rootName: ts.BindingName, out: Set<string>): void {
+export function collectBindingNames(rootName: ts.BindingName, out: Set<string>): void {
   const stack: ts.BindingName[] = [rootName];
   while (stack.length > 0) {
     const current = stack.pop();
