@@ -66,17 +66,37 @@ test("the file-backed executor keeps module variants in the authorized file set"
   const observed = await executor.read({ ...input, specifier: "./allowed" });
   assert.equal(observed.outcome, "success");
   assert.deepEqual(observed.coverage.modules, ["allowed.ts", "entry.ts"]);
+  await writeFile(join(root, "entry.ts"),
+    'import { main } from "./allowed.js";\nimport { other } from "./another";\nimport { main as outside } from "../allowed.js";\n');
   const typed = await executor.read({
     ...input, specifier: "./allowed.js", moduleRef: "module:allowed.ts", fromFile: "module:entry.ts",
   });
   assert.equal(typed.outcome, "success", JSON.stringify(typed.failure));
   assert.deepEqual(typed.coverage.modules, observed.coverage.modules);
+  const observedImports = typed.moduleFacts.filter(fact => fact.kind === "import");
+  assert.deepEqual(observedImports.map(fact => [fact.moduleSpecifierRaw, fact.resolvedModuleRef]),
+    [["./allowed.js", "allowed.ts"], ["./another", null], ["../allowed.js", null]]);
+  await writeFile(join(root, "allowed.js"), "export function main() {}\n");
+  const ambiguousExecutor = createTsJsFileBackedStepExecutor({ sourceRoot: root, files: ["entry.ts", "allowed.ts", "allowed.js"] });
+  const ambiguous = await ambiguousExecutor.read({
+    ...input, specifier: "./allowed.js", moduleRef: "module:allowed.ts", fromFile: "module:entry.ts",
+  });
+  assert.equal(ambiguous.outcome, "success");
+  assert.equal(ambiguous.moduleFacts.find(fact => fact.moduleSpecifierRaw === "./allowed.js").resolvedModuleRef, null);
   const unlisted = await executor.read({ ...input, specifier: "./another" });
   assert.equal(unlisted.outcome, "failed");
   assert.equal(unlisted.failure.code, "MODULE_NOT_IN_READ_SET");
   assert.deepEqual(unlisted.evidenceRefs, []);
   await symlink("another/index.ts", join(root, "alias.ts"));
-  const aliasExecutor = createTsJsFileBackedStepExecutor({ sourceRoot: root, files: ["entry.ts", "alias.ts"] });
+  await writeFile(join(root, "entry.ts"), 'import { main } from "./allowed.js";\nimport { other } from "./alias.js";\n');
+  const aliasExecutor = createTsJsFileBackedStepExecutor({ sourceRoot: root, files: ["entry.ts", "allowed.ts", "alias.ts"] });
+  const alongsideAlias = await aliasExecutor.read({
+    ...input, specifier: "./allowed.js", moduleRef: "module:allowed.ts", fromFile: "module:entry.ts",
+  });
+  assert.equal(alongsideAlias.outcome, "success");
+  assert.deepEqual(alongsideAlias.coverage.modules, ["allowed.ts", "entry.ts"]);
+  assert.deepEqual(alongsideAlias.moduleFacts.filter(fact => fact.kind === "import").map(fact => fact.resolvedModuleRef),
+    ["allowed.ts", null]);
   const alias = await aliasExecutor.read({ ...input, specifier: "./alias" });
   assert.equal(alias.failure.code, "MODULE_NOT_IN_READ_SET");
   assert.deepEqual(alias.evidenceRefs, []);

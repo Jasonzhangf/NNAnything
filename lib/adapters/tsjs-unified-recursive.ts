@@ -30,6 +30,7 @@ import type {
 } from "../workflow/recursive-goal/contracts.js";
 import { readAtomicReceipt } from "../workflow/recursive-goal/contracts.js";
 import { runRecursiveGoal } from "../workflow/recursive-goal/module.js";
+import { realpathSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -87,7 +88,7 @@ import {
   loadFeatureThresholdsFromFile,
   loadMissingModeTableFromFile,
 } from "../training/unified-thresholds.js";
-import { runTsJsSymbolTable } from "./cli/tsjs-symbol-table-adapter.js";
+import { resolveLexicalModuleSpecifier, runTsJsSymbolTable } from "./cli/tsjs-symbol-table-adapter.js";
 
 const EVALUATOR_ID = "tsjs.unified.relation.root" as const;
 const SELECTOR_ID = "tsjs.unified.relation.selector" as const;
@@ -1198,6 +1199,11 @@ export function createTsJsFileBackedStepExecutor(
   const readSet = options.files === undefined
     ? null
     : new Set(options.files.map(file => resolve(sourceRoot, file)));
+  const repoFile = (file: string) => relative(sourceRoot, file).split("\\").join("/");
+  const isAuthorizedPhysicalPath = (physicalRoot: string, file: string): boolean => {
+    const pathInRepo = relative(physicalRoot, file);
+    return safeReadSetRelativePath(pathInRepo) && (readSet === null || readSet.has(resolve(sourceRoot, pathInRepo)));
+  };
 
   const readModule = async (input: TsJsUnifiedStepReadInput, exactCaller: string | null = null): Promise<TsJsUnifiedStepExecution> => {
     const primaryModulePath = exactCaller === null ? resolveMultiStepModulePath(sourceRoot, input) : resolve(sourceRoot, exactCaller);
@@ -1228,7 +1234,8 @@ export function createTsJsFileBackedStepExecutor(
     }[];
     try {
       let physicalModulePaths = modulePaths;
-      if (readSet !== null || exactCaller !== null) {
+      const physicalRoot = readSet !== null || exactCaller !== null ? await realpath(sourceRoot) : null;
+      if (physicalRoot !== null) {
         const outsideReadSet = readSet === null ? undefined : modulePaths.find(file => !readSet.has(file));
         if (outsideReadSet !== undefined) {
           return multiStepExecutorFailure(
@@ -1237,11 +1244,9 @@ export function createTsJsFileBackedStepExecutor(
             null,
           );
         }
-        const physicalRoot = await realpath(sourceRoot);
         physicalModulePaths = await Promise.all(modulePaths.map(file => realpath(file)));
         for (const file of physicalModulePaths) {
-          const physicalRelativePath = relative(physicalRoot, file);
-          if (!safeReadSetRelativePath(physicalRelativePath) || (readSet !== null && !readSet.has(resolve(sourceRoot, physicalRelativePath)))
+          if (!isAuthorizedPhysicalPath(physicalRoot, file)
             || (exactCaller !== null && file !== resolve(physicalRoot, exactCaller))) {
             return multiStepExecutorFailure(
               "MODULE_NOT_IN_READ_SET",
@@ -1251,9 +1256,21 @@ export function createTsJsFileBackedStepExecutor(
           }
         }
       }
+      const scopedModuleRefs = readSet === null || physicalRoot === null ? null : {
+        has(file: string) {
+          const candidate = resolve(sourceRoot, file);
+          if (!readSet.has(candidate)) return false;
+          try {
+            const physical = realpathSync(candidate);
+            return isAuthorizedPhysicalPath(physicalRoot, physical) && ts.sys.fileExists(physical);
+          } catch {
+            return false;
+          }
+        },
+      };
       moduleReads = await Promise.all(modulePaths.map(async (modulePath, index) => {
         const text = await readFile(physicalModulePaths[index]!, "utf8");
-        const moduleRef = relative(sourceRoot, modulePath).split("\\").join("/");
+        const moduleRef = repoFile(modulePath);
         return {
           moduleRef,
           facts: collectTsJsModuleFactRecords(
@@ -1265,8 +1282,11 @@ export function createTsJsFileBackedStepExecutor(
               scriptKindForPath(modulePath),
             ),
             moduleRef,
-            modulePath,
-            sourceRoot,
+            specifier => {
+              if (scopedModuleRefs === null) return resolveModuleSpecifierRef(sourceRoot, modulePath, specifier);
+              const resolution = resolveLexicalModuleSpecifier(moduleRef, specifier, scopedModuleRefs);
+              return resolution.kind === "resolved" ? resolution.file : null;
+            },
           ),
           lines: text.split("\n").length,
         };
@@ -1702,8 +1722,7 @@ function resolveModuleSpecifierRef(
 function collectTsJsModuleFactRecords(
   sourceFile: ts.SourceFile,
   engineRelativePath: string,
-  absoluteModulePath: string,
-  sourceRoot: string,
+  resolveSpecifier: (specifier: string) => string | null,
 ): readonly TsJsModuleFact[] {
   const facts: TsJsModuleFact[] = [];
   const hasExportModifier = (node: ts.Node): boolean =>
@@ -1759,11 +1778,7 @@ function collectTsJsModuleFactRecords(
     } else if (ts.isImportDeclaration(statement)
       && ts.isStringLiteral(statement.moduleSpecifier)) {
       const specifier = statement.moduleSpecifier.text;
-      const resolvedModuleRef = resolveModuleSpecifierRef(
-        sourceRoot,
-        absoluteModulePath,
-        specifier,
-      );
+      const resolvedModuleRef = resolveSpecifier(specifier);
       const importClause = statement.importClause;
       if (importClause === undefined) {
         facts.push({
@@ -1835,7 +1850,7 @@ function collectTsJsModuleFactRecords(
         : null;
       const resolvedModuleRef = specifier === null
         ? null
-        : resolveModuleSpecifierRef(sourceRoot, absoluteModulePath, specifier);
+        : resolveSpecifier(specifier);
       if (specifier !== null && statement.exportClause !== undefined
         && ts.isNamedExports(statement.exportClause)) {
         for (const element of statement.exportClause.elements) {

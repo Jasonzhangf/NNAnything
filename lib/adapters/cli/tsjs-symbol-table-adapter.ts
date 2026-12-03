@@ -1407,10 +1407,10 @@ const typescriptSourceExtensions: Readonly<Record<string, readonly string[]>> = 
   ".cjs": [".cts"],
 };
 
-function resolveLexicalModuleSpecifier(
+export function resolveLexicalModuleSpecifier(
   callerFile: string,
   specifier: string,
-  readSet: ReadonlySet<string>,
+  readSet: Pick<ReadonlySet<string>, "has">,
 ): LexicalModuleResolution {
   if (!specifier.startsWith(".")) return { kind: "module_not_in_read_set" };
   const slashIndex = callerFile.lastIndexOf("/");
@@ -1420,6 +1420,7 @@ function resolveLexicalModuleSpecifier(
   for (const part of parts) {
     if (part === "" || part === ".") continue;
     if (part === "..") {
+      if (out.length === 0) return { kind: "module_not_in_read_set" };
       out.pop();
       continue;
     }
