@@ -16,7 +16,7 @@ import { isValueFlowBranchEncoder } from "./value-flow-branch-encoder.js";
 import { isLiteralSearchEncoder } from "./literal-search-encoder.js";
 import { literalSearchResources } from "./literal-search-package.js";
 import { NAMED_DECLARATION_ENCODER_VERSION, NAMED_REEXPORT_ENCODER_VERSION,
-  SYMBOL_SELECTOR_ENCODER_VERSION } from "./unified-model-package.js";
+  PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_ENCODER_VERSION, SYMBOL_SELECTOR_ENCODER_VERSION } from "./unified-model-package.js";
 import { validateMissingModeConsistency } from "./unified-missing-mode.js";
 
 export const UNIFIED_DATA_GATE_SCHEMA = "nnanything.unified.data-gate.v1" as const;
@@ -246,11 +246,12 @@ export async function validateUnified64SlotTrainingData(
   const violations: UnifiedDataGateViolation[] = [];
   const version = config.encoderVersion;
   const literalSearch = isLiteralSearchEncoder(version);
+  const pythonSymbols = version === PYTHON_SYMBOL_ENCODER_VERSION || version === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION;
   if (config.schema !== UNIFIED_DATA_GATE_SCHEMA) {
     violations.push(violation("ROW_SCHEMA_INVALID", null, "config schema mismatch"));
   }
   const symbolSelector = version === SYMBOL_SELECTOR_ENCODER_VERSION || version === NAMED_DECLARATION_ENCODER_VERSION
-    || version === NAMED_REEXPORT_ENCODER_VERSION;
+    || version === NAMED_REEXPORT_ENCODER_VERSION || pythonSymbols;
   if (version !== UNIFIED_ENCODER_VERSION && !isValueFlowBranchEncoder(version) && !literalSearch && !symbolSelector) {
     violations.push(
       violation("ROW_SCHEMA_INVALID", null, `encoder version ${config.encoderVersion} is incompatible`),
@@ -268,6 +269,9 @@ export async function validateUnified64SlotTrainingData(
     } else {
       const thresholds = await loadFeatureThresholdsFromFile(resolve(config.thresholdsPath));
       thresholdsRoute = thresholds.route;
+      if (pythonSymbols && thresholdsRoute !== "python/R") {
+        throw new TypeError("Python symbol thresholds use another route");
+      }
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

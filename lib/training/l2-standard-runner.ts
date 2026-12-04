@@ -22,7 +22,7 @@ import { execFile } from "node:child_process";
 import { mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { L2_HEADS } from "../adapters/l2/contracts.js";
 import type {
   L2ComputeBackend,
@@ -111,12 +111,22 @@ import {
   NAMED_DECLARATION_MODEL_ID,
   NAMED_REEXPORT_ENCODER_VERSION,
   NAMED_REEXPORT_MODEL_ID,
+  PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION,
+  PYTHON_SYMBOL_CONTEXT_FROZEN_VERSION,
+  PYTHON_SYMBOL_CONTEXT_MODEL_ID,
+  PYTHON_SYMBOL_CONTEXT_ORDER_REPLAY_VERSION,
+  PYTHON_SYMBOL_CONTEXT_TRAINED_VERSION,
+  PYTHON_SYMBOL_ENCODER_VERSION,
+  PYTHON_SYMBOL_FROZEN_VERSION,
+  PYTHON_SYMBOL_MODEL_ID,
+  PYTHON_SYMBOL_TRAINED_VERSION,
   SYMBOL_SELECTOR_ENCODER_VERSION,
   SYMBOL_SELECTOR_MODEL_ID,
   type UnifiedModelPackage,
   type UnifiedModelPackageResource,
 } from "./unified-model-package.js";
 import { namedDeclarationActionSlots, type NamedDeclarationActionKind } from "./tsjs-named-declaration-encoder.js";
+import { loadMissingModeTableFromFile } from "./unified-thresholds.js";
 import {
   addCheckpointIoTiming,
   addPackageReloadSeconds,
@@ -200,6 +210,7 @@ export interface UnifiedRunnerCorpusConfig {
   readonly packagePath: string;
   readonly missingModeTablePath: string;
   readonly slotMapPath?: string;
+  readonly parentFitConfigPath?: string;
 }
 
 export interface UnifiedRunnerTrainingConfig {
@@ -738,14 +749,119 @@ function isNamedReexportAction(candidate: StudentGroup["candidates"][number], fi
     && (input[27] === 1 || [29, 30, 34].every(slot => input[slot] === 0));
 }
 
+function isPythonBindingAction(candidate: StudentGroup["candidates"][number], first: readonly number[], contextual: boolean): boolean {
+  const { input, optionSemantics, missingMode } = candidate;
+  const abstains = optionSemantics === "insufficient_evidence";
+  const booleans = input.slice(40, 54).filter((_, index) => index !== 12);
+  if ((!abstains && optionSemantics !== "verify_binding") || input[0] !== 0
+    || input[1] !== Number(!abstains) || input[2] !== Number(abstains)
+    || input.slice(3, 40).some(value => value !== 0) || input.slice(contextual ? 56 : 54).some(value => value !== 0)
+    || booleans.some(value => value !== 0 && value !== 1)
+    || input[50] !== 1 || [48, 49, 50, 51].some(slot => input[slot] !== first[slot])) return false;
+  if (contextual && ([54, 55].some(slot => (input[slot] !== 0 && input[slot] !== 1) || input[slot] !== first[slot])
+    || (input[54] === 1 && input[49] !== 1))) return false;
+  if (abstains) {
+    return input.slice(40, 48).every(value => value === 0) && input[52] === 0 && input[53] === 0 && missingMode.length === 0;
+  }
+  if (input[40]! + input[41]! !== 1 || [43, 44, 45, 46].reduce((sum, slot) => sum + input[slot]!, 0) > 1) return false;
+  if (input[43] === 0) return input[52] === 0 && input[53] === 0 && missingMode.length === 0;
+  if (input[52] === 1) return missingMode.length === 0;
+  return input[52] === -1 && missingMode.length === 1 && missingMode[0]?.slotIndex === 52
+    && missingMode[0].fieldRef === "importSource";
+}
+
+async function requirePythonParentReplay(
+  config: UnifiedRunnerConfig,
+  student: readonly StudentGroup[],
+  supervision: readonly SupervisionRow[],
+  admissions: ReadonlyMap<string, UnifiedFamilyAdmission>,
+) {
+  const path = requireUnifiedCorpus(config).parentFitConfigPath;
+  if (!path) throw new UnifiedTrainDataError("Python symbol training requires the approved parent fit config");
+  const parent = JSON.parse(await readFile(resolve(path), "utf8")) as UnifiedRunnerConfig;
+  if (parent.schema !== "nnanything.unified.runner-config.v1" || parent.route?.domain !== "tsjs"
+    || parent.route.decisionKind !== "R" || parent.encoderVersion !== NAMED_DECLARATION_ENCODER_VERSION
+    || parent.training?.modelId !== NAMED_DECLARATION_MODEL_ID || parent.training.version !== "0.2.0-named-declaration-candidate") {
+    throw new UnifiedTrainDataError("Python symbol training requires the approved TS/JS named-declaration parent");
+  }
+  const parentCorpus = requireUnifiedCorpus(parent);
+  const [parentStudent, parentSupervision, parentAdmissions, parentReport] = await Promise.all([
+    loadStudentRowsFile(resolve(parentCorpus.studentRowsPath), { checkGroupMetadata: true }),
+    loadSupervisionRowsFile(resolve(parentCorpus.supervisionRowsPath)),
+    loadUnifiedFamilyAdmissions(parentCorpus.admissionsPath),
+    readFile(resolve(parent.outputDir, "run-report.json"), "utf8").then(text => JSON.parse(text) as UnifiedRunnerReport),
+  ]);
+  if (parentReport.status !== "completed" || parentReport.counts?.studentGroups !== parentStudent.length
+    || parentReport.counts.supervisionRows !== parentSupervision.length) {
+    throw new UnifiedTrainDataError("Python symbol parent replay differs from the completed parent fit");
+  }
+  const actualStudent = new Map(student.map(group => [group.group_id, group]));
+  const actualSupervision = new Map(supervision.map(row => [row.group_id, row]));
+  for (const group of parentStudent) {
+    if (!isDeepStrictEqual(actualStudent.get(group.group_id), { ...group, encoderVersion: config.encoderVersion })) {
+      throw new UnifiedTrainDataError(`Python symbol parent student replay missing or altered: ${group.group_id}`);
+    }
+  }
+  for (const row of parentSupervision) {
+    if (!isDeepStrictEqual(actualSupervision.get(row.group_id), row)) {
+      throw new UnifiedTrainDataError(`Python symbol parent supervision missing or altered: ${row.group_id}`);
+    }
+  }
+  for (const [source, admission] of parentAdmissions) {
+    if (!isDeepStrictEqual(admissions.get(source), admission)) {
+      throw new UnifiedTrainDataError(`Python symbol parent source admission missing or altered: ${source}`);
+    }
+  }
+}
+
+function requireConsistentPythonRankings(student: readonly StudentGroup[], labels: ReadonlyMap<string, SupervisionRow>) {
+  const edges = new Map<string, Map<string, string>>();
+  const incoming = new Map<string, number>();
+  for (const group of student) {
+    const allowed = labels.get(group.group_id)?.goldAllowedCandidateRefs;
+    if (allowed?.length !== 1) continue;
+    const winner = group.candidates.find(candidate => candidate.candidateRef === allowed[0]);
+    if (!winner) continue;
+    const upper = JSON.stringify(winner.input);
+    const lower = edges.get(upper) ?? new Map<string, string>();
+    edges.set(upper, lower);
+    if (!incoming.has(upper)) incoming.set(upper, 0);
+    for (const candidate of group.candidates) {
+      if (candidate === winner) continue;
+      const key = JSON.stringify(candidate.input);
+      if (lower.has(key)) continue;
+      lower.set(key, group.group_id);
+      incoming.set(key, (incoming.get(key) ?? 0) + 1);
+    }
+  }
+  const ordered = [...incoming].filter(([, count]) => count === 0).map(([input]) => input);
+  for (const input of ordered) {
+    for (const lower of edges.get(input)?.keys() ?? []) {
+      const count = incoming.get(lower)! - 1;
+      incoming.set(lower, count);
+      if (count === 0) ordered.push(lower);
+    }
+  }
+  if (ordered.length !== incoming.size) {
+    const implicated = new Set<string>();
+    for (const [upper, lower] of edges) {
+      if (!incoming.get(upper)) continue;
+      for (const [target, group] of lower) if (incoming.get(target)) implicated.add(group);
+    }
+    throw new UnifiedTrainDataError(`Python symbol pairwise rankings contain a cycle: ${[...implicated].join(", ")}`);
+  }
+}
+
 async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?: LiteralSearchEncoderVersion) {
   const corpus = requireUnifiedCorpus(config);
   const literalSearch = searchVersion !== undefined;
   const namedReexports = config.encoderVersion === NAMED_REEXPORT_ENCODER_VERSION;
-  const namedDeclarations = config.encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || namedReexports;
+  const pythonContext = config.encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION;
+  const pythonSymbols = config.encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || pythonContext;
+  const namedDeclarations = config.encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || namedReexports || pythonSymbols;
   const symbolSelector = config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION || namedDeclarations;
   const route = `${config.route.domain}/${config.route.decisionKind}`;
-  const expectedRoute = literalSearch ? "cli/A" : "tsjs/R";
+  const expectedRoute = literalSearch ? "cli/A" : pythonSymbols ? "python/R" : "tsjs/R";
   if (config.dataGate.encoderVersion !== config.encoderVersion || route !== expectedRoute) {
     throw new UnifiedTrainDataError(`training requires the matching ${expectedRoute} data gate`);
   }
@@ -767,12 +883,21 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
     && config.command !== "validate-data" && config.command !== "warmstart") {
     throw new UnifiedTrainDataError("this value-flow fitting requires a saved initializer and posttraining");
   }
-  const symbolModelId = namedReexports ? NAMED_REEXPORT_MODEL_ID
+  const symbolModelId = pythonContext ? PYTHON_SYMBOL_CONTEXT_MODEL_ID
+    : pythonSymbols ? PYTHON_SYMBOL_MODEL_ID : namedReexports ? NAMED_REEXPORT_MODEL_ID
     : namedDeclarations ? NAMED_DECLARATION_MODEL_ID : SYMBOL_SELECTOR_MODEL_ID;
   if (config.training !== undefined && ((config.training.modelId === symbolModelId) !== symbolSelector
-    || (!symbolSelector && [NAMED_DECLARATION_MODEL_ID, NAMED_REEXPORT_MODEL_ID].includes(config.training.modelId)))) {
+    || (!symbolSelector && [NAMED_DECLARATION_MODEL_ID, NAMED_REEXPORT_MODEL_ID, PYTHON_SYMBOL_MODEL_ID,
+      PYTHON_SYMBOL_CONTEXT_MODEL_ID].includes(config.training.modelId)))) {
     throw new UnifiedTrainDataError("symbol-selector training requires the matching model identity and encoder version");
   }
+  const pythonTrainingVersion = pythonContext
+    ? [PYTHON_SYMBOL_CONTEXT_TRAINED_VERSION, PYTHON_SYMBOL_CONTEXT_ORDER_REPLAY_VERSION]
+    : [PYTHON_SYMBOL_TRAINED_VERSION];
+  if (pythonSymbols && !pythonTrainingVersion.some(version => version === config.training?.version)) {
+    throw new UnifiedTrainDataError("Python symbol training requires the dedicated binding candidate version");
+  }
+  if (pythonSymbols) await loadMissingModeTableFromFile(resolve(corpus.missingModeTablePath));
   if (namedDeclarations && config.command !== "validate-data" && config.command !== "warmstart") {
     throw new UnifiedTrainDataError("named declaration fitting requires a saved initializer and posttraining");
   }
@@ -794,6 +919,7 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
   if (student.length !== supervision.length || labels.size !== supervision.length) {
     throw new UnifiedTrainDataError("student and supervision groups differ");
   }
+  if (pythonSymbols) await requirePythonParentReplay(config, student, supervision, admissions);
   const gateStudent: StudentGroup[] = [];
   const gateSupervision: SupervisionRow[] = [];
   for (const group of student) {
@@ -815,6 +941,7 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
         candidate.optionSemantics === "verify_alias_binding" || candidate.input[25] === 1 || candidate.input[26] === 1);
       const named = namedDeclarations && !aliasGroup
         && group.candidates.every(candidate => candidate.input.slice(0, 16).every(value => value === 0));
+      const pythonPosition = pythonSymbols && !named && group.candidates.some(candidate => candidate.input[50] !== 0);
       const namedKinds = new Set(Object.keys(namedDeclarationActionSlots));
       const allowedRefs = new Set(label.goldAllowedCandidateRefs);
       const labelsByVector = new Map<string, boolean>();
@@ -828,7 +955,8 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
         const allowed = allowedRefs.delete(candidate.candidateRef);
         const positionalAction = positionalActions.indexOf(candidate.optionSemantics);
         const namedSlot = namedDeclarationActionSlots[candidate.optionSemantics as NamedDeclarationActionKind];
-        const valid = aliasGroup ? isNamedReexportAction(candidate, group.candidates[0]!.input)
+        const valid = pythonPosition ? isPythonBindingAction(candidate, group.candidates[0]!.input, pythonContext)
+          : aliasGroup ? isNamedReexportAction(candidate, group.candidates[0]!.input)
           : named ? namedKinds.has(candidate.optionSemantics)
           && input.slice(16, 20).every((value, offset) => value === Number(offset + 16 === namedSlot))
           && input.slice(20, 25).every((value, offset) => (value === 0 || value === 1)
@@ -858,7 +986,7 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
         : named ? group.candidates.length === new Set(group.candidates.map(candidate => candidate.optionSemantics)).size
         && (group.candidates.length === 1 || !group.candidates.some(candidate => candidate.optionSemantics === "insufficient_evidence"))
         && label.goldAllowedCandidateRefs.length === 1
-        : stopCount === 1;
+        : stopCount === 1 && (!pythonPosition || label.goldAllowedCandidateRefs.length === 1);
       if (allowedRefs.size !== 0 || !shape) {
         throw new UnifiedTrainDataError(`invalid allowed actions or stop action count for ${group.group_id}`);
       }
@@ -881,6 +1009,7 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
     gateStudent.push({ ...group, candidates: group.candidates.map(candidate => ({ ...candidate, candidateRef: candidate.optionSemantics })) });
     gateSupervision.push({ ...label, goldAllowedCandidateRefs: [answer] });
   }
+  if (pythonSymbols) requireConsistentPythonRankings(student, labels);
   const rows = dataGateRowsForRunner(gateStudent, gateSupervision, config.route);
   const groups = buildEncodedGroups(student, supervision);
   try {
@@ -1087,6 +1216,14 @@ function assertWarmStartCompatible(
   }
   if (config.encoderVersion === NAMED_REEXPORT_ENCODER_VERSION && source.package.modelId !== NAMED_REEXPORT_MODEL_ID) {
     mismatches.push("named re-export fitting requires a matching initializer model identity");
+  }
+  if (config.encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION
+    && (source.package.modelId !== PYTHON_SYMBOL_MODEL_ID || source.package.version !== PYTHON_SYMBOL_FROZEN_VERSION)) {
+    mismatches.push("Python symbol fitting requires the dedicated frozen initializer");
+  }
+  if (config.encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION
+    && (source.package.modelId !== PYTHON_SYMBOL_CONTEXT_MODEL_ID || source.package.version !== PYTHON_SYMBOL_CONTEXT_FROZEN_VERSION)) {
+    mismatches.push("Python contextual symbol fitting requires the dedicated frozen initializer");
   }
   if (
     source.package.route.domain !== config.route.domain
@@ -2802,6 +2939,8 @@ export async function executeUnifiedRunnerRoute(
   await mkdir(outputDir, { recursive: true });
   const searchVersion = isLiteralSearchEncoder(config.encoderVersion) ? config.encoderVersion : undefined;
   const verifiedInputs = searchVersion !== undefined || config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION
+    || config.encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || config.training?.modelId === PYTHON_SYMBOL_MODEL_ID
+    || config.encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION || config.training?.modelId === PYTHON_SYMBOL_CONTEXT_MODEL_ID
     || config.encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || config.training?.modelId === NAMED_DECLARATION_MODEL_ID
     || config.encoderVersion === NAMED_REEXPORT_ENCODER_VERSION || config.training?.modelId === NAMED_REEXPORT_MODEL_ID
     || config.training?.modelId === SYMBOL_SELECTOR_MODEL_ID || config.training?.modelId === VALUE_FLOW_EXPERIMENT_ID

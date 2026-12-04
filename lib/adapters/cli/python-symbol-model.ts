@@ -1,9 +1,13 @@
 import { encodeNamedDeclarationAction, type NamedDeclarationActionKind } from "../../training/tsjs-named-declaration-encoder.js";
 import {
   loadUnifiedModelPackageFromFile, MODEL_INCOMPATIBLE, PYTHON_SYMBOL_ENCODER_VERSION, PYTHON_SYMBOL_MODEL_ID,
+  PYTHON_SYMBOL_FROZEN_VERSION, PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_CONTEXT_FROZEN_VERSION,
+  PYTHON_SYMBOL_CONTEXT_MODEL_ID, PYTHON_SYMBOL_CONTEXT_ORDER_REPLAY_VERSION, PYTHON_SYMBOL_CONTEXT_TRAINED_VERSION,
   UnifiedModelPackageError,
 } from "../../training/unified-model-package.js";
-import { loadFeatureThresholdsFromFile, loadMissingModeTableFromFile } from "../../training/unified-thresholds.js";
+import {
+  loadFeatureThresholdsFromFile, loadMissingModeTableFromFile, UNIFIED_FEATURE_THRESHOLDS_SCHEMA, UNIFIED_MISSING_MODE_SCHEMA,
+} from "../../training/unified-thresholds.js";
 import { scoreTsJsSymbolGroup } from "./tsjs-symbol-candidate-evidence.js";
 import {
   createPythonSourceSession, projectPythonSymbols, pythonCoordinates,
@@ -26,11 +30,16 @@ type Candidate = {
 
 async function loadPythonSymbolModel(path: string) {
   const loaded = await loadUnifiedModelPackageFromFile(path);
-  const { modelId, version, encoderVersion, route, calibration, adoption } = loaded.package;
-  if (modelId !== PYTHON_SYMBOL_MODEL_ID || version !== "0.1.0-frozen-candidate"
-    || encoderVersion !== PYTHON_SYMBOL_ENCODER_VERSION || route.domain !== "python"
-    || route.decisionKind !== "R" || calibration !== "uncalibrated" || adoption !== "not_applied") {
-    throw new UnifiedModelPackageError(MODEL_INCOMPATIBLE, "expected the dedicated Python symbols frozen candidate");
+  const { modelId, version, encoderVersion, route, calibration, adoption, resources } = loaded.package;
+  const legacy = modelId === PYTHON_SYMBOL_MODEL_ID && encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION
+    && version === PYTHON_SYMBOL_FROZEN_VERSION;
+  const contextual = modelId === PYTHON_SYMBOL_CONTEXT_MODEL_ID && encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION
+    && (version === PYTHON_SYMBOL_CONTEXT_FROZEN_VERSION || version === PYTHON_SYMBOL_CONTEXT_TRAINED_VERSION
+      || version === PYTHON_SYMBOL_CONTEXT_ORDER_REPLAY_VERSION);
+  if ((!legacy && !contextual) || route.domain !== "python" || route.decisionKind !== "R"
+    || calibration !== "uncalibrated" || adoption !== "not_applied"
+    || resources.thresholdsSchema !== UNIFIED_FEATURE_THRESHOLDS_SCHEMA || resources.missingModeSchema !== UNIFIED_MISSING_MODE_SCHEMA) {
+    throw new UnifiedModelPackageError(MODEL_INCOMPATIBLE, "expected a compatible dedicated Python symbols candidate");
   }
   const { thresholdsPath, missingModeTablePath } = loaded.resolvedResources;
   try {
@@ -175,10 +184,21 @@ export async function runPythonSymbolModel(request: PythonSymbolRequest, package
     const scope = anchor.occurrence.scope;
     const common = new Array<number>(64).fill(0);
     common[48] = Number(facts.scopes[scope]?.kind === "function");
-    common[49] = Number(facts.occurrences.some(row => row.scope === scope && row.name === name
-      && row.kind !== "read" && row.kind !== "delete"));
+    const binders = facts.occurrences.filter(row => row.name === name && row.kind !== "read" && row.kind !== "delete");
+    const ownCount = binders.filter(row => row.scope === scope).length;
+    common[49] = Number(ownCount > 0);
     common[50] = 1;
     common[51] = Number(projected.lexicalGaps.length > 0);
+    if (model.encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION) {
+      const binderScopes = new Set(binders.map(row => row.scope));
+      common[54] = Number(ownCount > 1);
+      for (let parent = facts.scopes[scope]?.parent; parent !== null && parent !== undefined; parent = facts.scopes[parent]?.parent) {
+        if (facts.scopes[parent]?.kind === "function" && binderScopes.has(parent)) {
+          common[55] = 1;
+          break;
+        }
+      }
+    }
     const candidates = projected.localCandidates.map(({ declaration }) => {
       const { occurrence } = declaration;
       const vector = common.slice();
