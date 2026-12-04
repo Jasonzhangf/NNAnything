@@ -9,11 +9,12 @@ const WORD_OPTIONS = new Set([
   "--anchor-column", "--direction", "--tsconfig", "--rules", "--pattern", "--glob", "--limit",
   "--tool", "--result-mode", "--log-dir", "--model", "--model-server", "--models-dir",
   "--model-package", "--calls-model-package", "--handwired-root", "--call-site", "--target-file", "--read-file", "--stdout-byte-grant", "--verify-declarations",
+  "--module-root", "--alias-model-package",
 ]);
 const SWITCH_OPTIONS = new Set([
   "--compact", "--no-model", "--no-log", "--no-debug", "--full", "--staged",
   "--fixed-strings", "--regex", "--ignore-case", "--case-sensitive", "--hidden", "--no-ignore", "--evidence-only", "--include-references",
-  "--property-observation", "--property-origin",
+  "--property-observation", "--property-origin", "--follow-static-import",
 ]);
 const omittedDirectories = new Set([".git", "node_modules", "dist", "target"]);
 const invalidEncoding = new TextDecoder("utf-8", { fatal: true });
@@ -604,9 +605,11 @@ try {
     || (args.has("--read-file") && !(namedEvidence || sub === "symbols" && args.has("--anchor-file"))))) {
     throw new RequestError("CONFLICTING_QUERY_MODE", "model options cannot be used with --evidence-only");
   } else if (sub === "symbols" && ["python", "py"].includes(args.one("--language")?.toLowerCase())) {
+    const followAlias = args.has("--follow-static-import");
     const allowed = new Set(["--repo", "--scope", "--language", "--symbol", "--anchor-file", "--anchor-line",
       "--anchor-column", "--result-mode", "--compact", "--no-log", "--full",
-      ...(evidenceOnly ? ["--read-file", "--evidence-only"] : ["--model-package"])]);
+      ...(evidenceOnly ? ["--read-file", "--evidence-only"] : ["--model-package"]),
+      ...(!evidenceOnly && followAlias ? ["--follow-static-import", "--module-root", "--alias-model-package"] : [])]);
     const name = args.one("--symbol");
     const file = args.one("--anchor-file");
     const line = checkedNumber(args.one("--anchor-line"), 0);
@@ -614,6 +617,7 @@ try {
     const mode = args.one("--result-mode") ?? "all";
     const invalidCode = evidenceOnly ? "PYTHON_OBSERVATION_REQUEST_INVALID" : "PYTHON_SYMBOL_REQUEST_INVALID";
     if ((mode !== "one" && mode !== "all")
+      || (followAlias && (name !== undefined || !args.has("--repo") || args.one("--module-root") !== "."))
       || (name !== undefined ? file !== undefined || args.has("--anchor-line") || args.has("--anchor-column")
         : file === undefined || line === 0 || column === 0)
       || args.keys().some(flag => !allowed.has(flag)
@@ -632,6 +636,15 @@ try {
       const packagePath = args.one("--model-package");
       if (!packagePath) {
         process.exitCode = emit({ status: "rejected", reasonCode: "MODEL_PACKAGE_REQUIRED", modelSelections: [], trace }, 2);
+      } else if (followAlias) {
+        const aliasPackage = args.one("--alias-model-package");
+        if (!aliasPackage) {
+          process.exitCode = emit({ status: "rejected", reasonCode: "ALIAS_MODEL_PACKAGE_REQUIRED", modelSelections: [], trace }, 2);
+        } else {
+          const { runPythonStaticAlias } = await import("../../dist/adapters/cli/python-static-alias-model.js");
+          const report = await runPythonStaticAlias(request, resolve(packagePath), resolve(aliasPackage));
+          process.exitCode = emit(report, report.status === "achieved" ? 0 : report.status === "incomplete" ? 2 : 4);
+        }
       } else {
         const { runPythonSymbolModel } = await import("../../dist/adapters/cli/python-symbol-model.js");
         const result = await runPythonSymbolModel(request, resolve(packagePath));

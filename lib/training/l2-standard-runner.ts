@@ -111,6 +111,10 @@ import {
   NAMED_DECLARATION_MODEL_ID,
   NAMED_REEXPORT_ENCODER_VERSION,
   NAMED_REEXPORT_MODEL_ID,
+  PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION,
+  PYTHON_STATIC_ALIAS_CONTEXT_FROZEN_VERSION,
+  PYTHON_STATIC_ALIAS_CONTEXT_MODEL_ID,
+  PYTHON_STATIC_ALIAS_TRAINED_VERSION,
   PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION,
   PYTHON_SYMBOL_CONTEXT_FROZEN_VERSION,
   PYTHON_SYMBOL_CONTEXT_MODEL_ID,
@@ -770,6 +774,24 @@ function isPythonBindingAction(candidate: StudentGroup["candidates"][number], fi
     && missingMode[0].fieldRef === "importSource";
 }
 
+function isPythonAliasAction(candidate: StudentGroup["candidates"][number], first: readonly number[]): boolean {
+  const { input, optionSemantics, missingMode } = candidate;
+  const stage = input[23];
+  const read = optionSemantics === "read_module";
+  const check = optionSemantics === "verify_target";
+  const abstain = optionSemantics === "insufficient_evidence";
+  const proposalSlots = [40, 41, 42, 43, 44, 46];
+  const occupied = new Set([16, 17, 19, 20, 22, 23, 45, ...proposalSlots]);
+  if ((!read && !check && !abstain) || (stage !== 0 && stage !== 1)
+    || input[16] !== Number(read) || input[17] !== Number(check) || input[19] !== Number(abstain)
+    || input[20] !== 1 - stage || input[22] !== 1 || [20, 22, 23, 45].some(slot => input[slot] !== first[slot])
+    || input.some((value, index) => !occupied.has(index) && value !== 0) || missingMode.length !== 0
+    || (input[45] !== 0 && input[45] !== 1) || (stage === 0 && input[45] !== 0)
+    || (read && stage !== 0) || (check && stage !== 1)) return false;
+  if (!check) return proposalSlots.every(slot => input[slot] === 0);
+  return proposalSlots.every(slot => input[slot] === 0 || input[slot] === 1) && input[41]! + input[42]! === 1;
+}
+
 async function requirePythonParentReplay(
   config: UnifiedRunnerConfig,
   student: readonly StudentGroup[],
@@ -779,10 +801,15 @@ async function requirePythonParentReplay(
   const path = requireUnifiedCorpus(config).parentFitConfigPath;
   if (!path) throw new UnifiedTrainDataError("Python symbol training requires the approved parent fit config");
   const parent = JSON.parse(await readFile(resolve(path), "utf8")) as UnifiedRunnerConfig;
-  if (parent.schema !== "nnanything.unified.runner-config.v1" || parent.route?.domain !== "tsjs"
-    || parent.route.decisionKind !== "R" || parent.encoderVersion !== NAMED_DECLARATION_ENCODER_VERSION
-    || parent.training?.modelId !== NAMED_DECLARATION_MODEL_ID || parent.training.version !== "0.2.0-named-declaration-candidate") {
-    throw new UnifiedTrainDataError("Python symbol training requires the approved TS/JS named-declaration parent");
+  const expected = config.encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION
+    ? { domain: "python", encoder: PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION, id: PYTHON_SYMBOL_CONTEXT_MODEL_ID,
+      version: PYTHON_SYMBOL_CONTEXT_ORDER_REPLAY_VERSION }
+    : { domain: "tsjs", encoder: NAMED_DECLARATION_ENCODER_VERSION, id: NAMED_DECLARATION_MODEL_ID,
+      version: "0.2.0-named-declaration-candidate" };
+  if (parent.schema !== "nnanything.unified.runner-config.v1" || parent.route?.domain !== expected.domain
+    || parent.route.decisionKind !== "R" || parent.encoderVersion !== expected.encoder
+    || parent.training?.modelId !== expected.id || parent.training.version !== expected.version) {
+    throw new UnifiedTrainDataError("Python symbol training requires the approved parent fit identity");
   }
   const parentCorpus = requireUnifiedCorpus(parent);
   const [parentStudent, parentSupervision, parentAdmissions, parentReport] = await Promise.all([
@@ -856,7 +883,8 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
   const corpus = requireUnifiedCorpus(config);
   const literalSearch = searchVersion !== undefined;
   const namedReexports = config.encoderVersion === NAMED_REEXPORT_ENCODER_VERSION;
-  const pythonContext = config.encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION;
+  const pythonAlias = config.encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION;
+  const pythonContext = config.encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION || pythonAlias;
   const pythonSymbols = config.encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || pythonContext;
   const namedDeclarations = config.encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || namedReexports || pythonSymbols;
   const symbolSelector = config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION || namedDeclarations;
@@ -883,15 +911,15 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
     && config.command !== "validate-data" && config.command !== "warmstart") {
     throw new UnifiedTrainDataError("this value-flow fitting requires a saved initializer and posttraining");
   }
-  const symbolModelId = pythonContext ? PYTHON_SYMBOL_CONTEXT_MODEL_ID
+  const symbolModelId = pythonAlias ? PYTHON_STATIC_ALIAS_CONTEXT_MODEL_ID : pythonContext ? PYTHON_SYMBOL_CONTEXT_MODEL_ID
     : pythonSymbols ? PYTHON_SYMBOL_MODEL_ID : namedReexports ? NAMED_REEXPORT_MODEL_ID
     : namedDeclarations ? NAMED_DECLARATION_MODEL_ID : SYMBOL_SELECTOR_MODEL_ID;
   if (config.training !== undefined && ((config.training.modelId === symbolModelId) !== symbolSelector
     || (!symbolSelector && [NAMED_DECLARATION_MODEL_ID, NAMED_REEXPORT_MODEL_ID, PYTHON_SYMBOL_MODEL_ID,
-      PYTHON_SYMBOL_CONTEXT_MODEL_ID].includes(config.training.modelId)))) {
+      PYTHON_SYMBOL_CONTEXT_MODEL_ID, PYTHON_STATIC_ALIAS_CONTEXT_MODEL_ID].includes(config.training.modelId)))) {
     throw new UnifiedTrainDataError("symbol-selector training requires the matching model identity and encoder version");
   }
-  const pythonTrainingVersion = pythonContext
+  const pythonTrainingVersion = pythonAlias ? [PYTHON_STATIC_ALIAS_TRAINED_VERSION] : pythonContext
     ? [PYTHON_SYMBOL_CONTEXT_TRAINED_VERSION, PYTHON_SYMBOL_CONTEXT_ORDER_REPLAY_VERSION]
     : [PYTHON_SYMBOL_TRAINED_VERSION];
   if (pythonSymbols && !pythonTrainingVersion.some(version => version === config.training?.version)) {
@@ -939,9 +967,13 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
       const positionalActions = ["read_file", "verify_binding", "insufficient_evidence"];
       const aliasGroup = namedReexports && group.candidates.some(candidate =>
         candidate.optionSemantics === "verify_alias_binding" || candidate.input[25] === 1 || candidate.input[26] === 1);
-      const named = namedDeclarations && !aliasGroup
+      const pyAliasGroup = pythonAlias && (group.candidates.some(candidate =>
+        candidate.optionSemantics === "read_module" || candidate.optionSemantics === "verify_target")
+        || (group.candidates.length === 1 && group.candidates[0]?.optionSemantics === "insufficient_evidence"
+          && group.candidates[0].input[22] === 1 && group.candidates[0].input[23] === 1));
+      const named = namedDeclarations && !aliasGroup && !pyAliasGroup
         && group.candidates.every(candidate => candidate.input.slice(0, 16).every(value => value === 0));
-      const pythonPosition = pythonSymbols && !named && group.candidates.some(candidate => candidate.input[50] !== 0);
+      const pythonPosition = pythonSymbols && !named && !pyAliasGroup && group.candidates.some(candidate => candidate.input[50] !== 0);
       const namedKinds = new Set(Object.keys(namedDeclarationActionSlots));
       const allowedRefs = new Set(label.goldAllowedCandidateRefs);
       const labelsByVector = new Map<string, boolean>();
@@ -955,7 +987,8 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
         const allowed = allowedRefs.delete(candidate.candidateRef);
         const positionalAction = positionalActions.indexOf(candidate.optionSemantics);
         const namedSlot = namedDeclarationActionSlots[candidate.optionSemantics as NamedDeclarationActionKind];
-        const valid = pythonPosition ? isPythonBindingAction(candidate, group.candidates[0]!.input, pythonContext)
+        const valid = pyAliasGroup ? isPythonAliasAction(candidate, group.candidates[0]!.input)
+          : pythonPosition ? isPythonBindingAction(candidate, group.candidates[0]!.input, pythonContext)
           : aliasGroup ? isNamedReexportAction(candidate, group.candidates[0]!.input)
           : named ? namedKinds.has(candidate.optionSemantics)
           && input.slice(16, 20).every((value, offset) => value === Number(offset + 16 === namedSlot))
@@ -982,7 +1015,9 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
         return { ...candidate, candidateRef };
       });
       const stopCount = group.candidates.filter(candidate => candidate.optionSemantics === "insufficient_evidence").length;
-      const shape = aliasGroup ? stopCount === 1 && group.candidates.length > 1 && label.goldAllowedCandidateRefs.length === 1
+      const shape = pyAliasGroup ? stopCount === 1 && label.goldAllowedCandidateRefs.length === 1
+        && (group.candidates[0]?.input[23] === 1 || group.candidates.length === 2)
+        : aliasGroup ? stopCount === 1 && group.candidates.length > 1 && label.goldAllowedCandidateRefs.length === 1
         : named ? group.candidates.length === new Set(group.candidates.map(candidate => candidate.optionSemantics)).size
         && (group.candidates.length === 1 || !group.candidates.some(candidate => candidate.optionSemantics === "insufficient_evidence"))
         && label.goldAllowedCandidateRefs.length === 1
@@ -1224,6 +1259,10 @@ function assertWarmStartCompatible(
   if (config.encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION
     && (source.package.modelId !== PYTHON_SYMBOL_CONTEXT_MODEL_ID || source.package.version !== PYTHON_SYMBOL_CONTEXT_FROZEN_VERSION)) {
     mismatches.push("Python contextual symbol fitting requires the dedicated frozen initializer");
+  }
+  if (config.encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION
+    && (source.package.modelId !== PYTHON_STATIC_ALIAS_CONTEXT_MODEL_ID || source.package.version !== PYTHON_STATIC_ALIAS_CONTEXT_FROZEN_VERSION)) {
+    mismatches.push("Python static alias fitting requires the dedicated frozen initializer");
   }
   if (
     source.package.route.domain !== config.route.domain
@@ -2941,6 +2980,7 @@ export async function executeUnifiedRunnerRoute(
   const verifiedInputs = searchVersion !== undefined || config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION
     || config.encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || config.training?.modelId === PYTHON_SYMBOL_MODEL_ID
     || config.encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION || config.training?.modelId === PYTHON_SYMBOL_CONTEXT_MODEL_ID
+    || config.encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION || config.training?.modelId === PYTHON_STATIC_ALIAS_CONTEXT_MODEL_ID
     || config.encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || config.training?.modelId === NAMED_DECLARATION_MODEL_ID
     || config.encoderVersion === NAMED_REEXPORT_ENCODER_VERSION || config.training?.modelId === NAMED_REEXPORT_MODEL_ID
     || config.training?.modelId === SYMBOL_SELECTOR_MODEL_ID || config.training?.modelId === VALUE_FLOW_EXPERIMENT_ID

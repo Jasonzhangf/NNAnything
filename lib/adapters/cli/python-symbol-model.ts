@@ -11,7 +11,7 @@ import {
 import { scoreTsJsSymbolGroup } from "./tsjs-symbol-candidate-evidence.js";
 import {
   createPythonSourceSession, projectPythonSymbols, pythonCoordinates,
-  type ObservedPythonSource, type PythonSymbolRequest, type PythonOccurrenceRef,
+  type ObservedPythonSource, type PythonSymbolRequest, type PythonOccurrenceRef, type PythonSourceSession,
 } from "./python-symbol-observation.js";
 import { normalizePythonQueryName, verifyPythonSymbols } from "./python-symbol-verifier.js";
 
@@ -61,15 +61,19 @@ function observedCensusGap(source: ObservedPythonSource, name: string) {
       && !["module", "function"].includes(facts.scopes[occurrence.scope]!.kind));
 }
 
-export async function runPythonSymbolModel(request: PythonSymbolRequest, packagePath: string) {
+export async function runPythonSymbolModel(request: PythonSymbolRequest, packagePath: string,
+  options?: { session: PythonSourceSession; requiredVersion: string }) {
   const { query, mode } = request;
-  const session = await createPythonSourceSession(request);
+  const session = options?.session ?? await createPythonSourceSession(request);
   const schema = "nnanything.nn-code.python-symbol-model.v1";
   const traceBase = { backend: "python.symbol_selector.unified-64", coordinateSystem: pythonCoordinates };
   if (!session) return { schema, status: "rejected", reasonCode: "PYTHON_SYMBOL_REQUEST_INVALID",
     query, mode, trace: { ...traceBase, stoppedAt: "request" }, modelSelections: [] };
 
   const { model, tensors } = await loadPythonSymbolModel(packagePath);
+  if (options !== undefined && model.version !== options.requiredVersion) {
+    throw new UnifiedModelPackageError(MODEL_INCOMPATIBLE, "Python alias queries require the qualified local binder package");
+  }
   const { requestRef, receipts, retained } = session;
   const reads: { file: string; origin: "model" | "bound_anchor" }[] = [];
   const groups: Candidate[][] = [];

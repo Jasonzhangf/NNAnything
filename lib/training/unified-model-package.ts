@@ -30,6 +30,13 @@ export const PYTHON_SYMBOL_CONTEXT_MODEL_ID = "python.symbol-selector.v2";
 export const PYTHON_SYMBOL_CONTEXT_FROZEN_VERSION = "0.1.0-lexical-context-frozen-candidate";
 export const PYTHON_SYMBOL_CONTEXT_TRAINED_VERSION = "0.2.0-lexical-context-candidate";
 export const PYTHON_SYMBOL_CONTEXT_ORDER_REPLAY_VERSION = "0.2.1-lexical-context-candidate";
+export const PYTHON_STATIC_ALIAS_ENCODER_VERSION = "nnanything.python.static-alias-selector.encoder.v1";
+export const PYTHON_STATIC_ALIAS_MODEL_ID = "python.static-alias-selector.v1";
+export const PYTHON_STATIC_ALIAS_FROZEN_VERSION = "0.1.0-static-alias-frozen-candidate";
+export const PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION = "nnanything.python.static-alias-selector.encoder.v2";
+export const PYTHON_STATIC_ALIAS_CONTEXT_MODEL_ID = "python.static-alias-selector.v2";
+export const PYTHON_STATIC_ALIAS_CONTEXT_FROZEN_VERSION = "0.1.0-header-static-alias-frozen-candidate";
+export const PYTHON_STATIC_ALIAS_TRAINED_VERSION = "0.2.0-static-alias-candidate";
 
 export const BR_ENCODER_VERSION = "nnanything.browser.b-r-basic-kind.encoder.v1";
 export const L2_SEARCH_LINKS_ENCODER_VERSION = "nnanything.browser.l2-search-result-links.encoder.v1";
@@ -215,7 +222,8 @@ function validateRoute(raw: unknown): ModelRoute {
 
 function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): void {
   if (encoderVersion === UNIFIED_ENCODER_VERSION) return;
-  if ((encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION)
+  if ((encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION
+    || encoderVersion === PYTHON_STATIC_ALIAS_ENCODER_VERSION || encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION)
     && route.domain === "python" && route.decisionKind === "R") return;
   if ((isValueFlowBranchEncoder(encoderVersion) || encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION
     || encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || encoderVersion === NAMED_REEXPORT_ENCODER_VERSION)
@@ -352,6 +360,12 @@ export function validateUnifiedModelPackage(raw: unknown): UnifiedModelPackage {
   }
   if ((encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION) !== (modelId === PYTHON_SYMBOL_CONTEXT_MODEL_ID)) {
     throw incompatible("Python contextual symbol model ID requires its paired encoder");
+  }
+  if ((encoderVersion === PYTHON_STATIC_ALIAS_ENCODER_VERSION) !== (modelId === PYTHON_STATIC_ALIAS_MODEL_ID)) {
+    throw incompatible("Python static alias model ID requires its paired encoder");
+  }
+  if ((encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION) !== (modelId === PYTHON_STATIC_ALIAS_CONTEXT_MODEL_ID)) {
+    throw incompatible("Python contextual static alias model ID requires its paired encoder");
   }
   if ((encoderVersion === VALUE_FLOW_PROPERTY_ORIGIN_ENCODER_VERSION) !== (modelId === VALUE_FLOW_PROPERTY_ORIGIN_EXPERIMENT_ID)) {
     throw incompatible("property origin model ID requires its paired encoder");

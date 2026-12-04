@@ -2186,7 +2186,7 @@ fn main() -> ExitCode {
             "--property-origin" => property_origin = true,
             "--compact" | "--no-log" | "--no-debug" | "--debug" | "--full" | "--staged"
             | "--fixed-strings" | "--regex" | "--ignore-case" | "--case-sensitive" | "--hidden"
-            | "--no-ignore" | "--unresolved" | "--follow-up-read" | "--include-references" => {}
+            | "--no-ignore" | "--unresolved" | "--follow-up-read" | "--include-references" | "--follow-static-import" => {}
             _ => { flags.next(); }
         }
     }

@@ -10,6 +10,32 @@ def observe(source, lines, tree):
     occurrences = []
     imports = []
     gaps = []
+    module_body = set(tree.body)
+
+    def ordinary_declaration(node):
+        if not isinstance(node, (ast.FunctionDef, ast.ClassDef)) or node.decorator_list or getattr(node, "type_params", []):
+            return False
+        if isinstance(node, ast.FunctionDef):
+            args = node.args
+            return not (args.defaults or any(args.kw_defaults) or node.returns
+                        or any(arg.annotation for arg in ast.walk(args) if isinstance(arg, ast.arg)))
+        return not node.bases and not node.keywords and all(
+            isinstance(item, ast.Pass)
+            or isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant)
+            or isinstance(item, ast.FunctionDef) and ordinary_declaration(item)
+            for item in node.body
+        )
+
+    def ordinary_module_syntax(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return ordinary_declaration(node)
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return all(item.name != "*" for item in node.names)
+        if isinstance(node, ast.Assign):
+            return isinstance(node.value, ast.Constant) and all(isinstance(target, ast.Name) for target in node.targets)
+        if isinstance(node, ast.Delete):
+            return all(isinstance(target, ast.Name) for target in node.targets)
+        return isinstance(node, ast.Pass) or isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
 
     def point(line, column):
         prefix = lines[line - 1][:column]
@@ -87,7 +113,8 @@ def observe(source, lines, tree):
             header = tokens_for(node)
             name = next(item for idx, item in enumerate(header)
                         if item.type == token.NAME and idx > 0 and header[idx - 1].string == "def")
-            self.name("function", node.name, name)
+            ref = self.name("function", node.name, name)
+            occurrences[ref]["ordinaryDeclarationShape"] = ordinary_declaration(node)
             self.visit_header(node.decorator_list)
             type_params = getattr(node, "type_params", [])
             generic = bool(type_params)
@@ -119,7 +146,8 @@ def observe(source, lines, tree):
             header = tokens_for(node)
             name = next(item for idx, item in enumerate(header)
                         if item.type == token.NAME and idx > 0 and header[idx - 1].string == "class")
-            self.name("class", node.name, name)
+            ref = self.name("class", node.name, name)
+            occurrences[ref]["ordinaryDeclarationShape"] = ordinary_declaration(node)
             self.visit_header(node.decorator_list)
             self.gap("class_scope_unadmitted", node)
             type_params = getattr(node, "type_params", [])
@@ -181,8 +209,10 @@ def observe(source, lines, tree):
                     "moduleSpelling": from_spelling if from_import else imported_spelling,
                     "moduleSpan": from_span if from_import else imported_span,
                     "importedSpelling": imported_spelling,
+                    "importedSpan": imported_span,
                     "localSpelling": local_token.string, "occurrence": occurrence,
                     "span": node_span(alias), "fromImport": from_import,
+                    "directModule": node in module_body, "aliasCount": len(node.names),
                 })
 
         visit_Import = visit_import
@@ -216,7 +246,8 @@ def observe(source, lines, tree):
         "span": {"start": point(1, 0), "end": point(len(lines), len(lines[-1]))},
     })
     Visitor().visit(tree)
-    return {"scopes": scopes, "occurrences": occurrences, "imports": imports, "gaps": gaps}
+    return {"scopes": scopes, "occurrences": occurrences, "imports": imports, "gaps": gaps,
+            "ordinaryModuleShape": all(ordinary_module_syntax(node) for node in tree.body)}
 `;
 
 export type PythonPoint = {
@@ -233,8 +264,10 @@ export type PythonOccurrence = {
   readonly name: string;
   readonly spelling: string;
   readonly span: PythonSourceSpan;
+  readonly ordinaryDeclarationShape?: boolean;
 };
 export type PythonSyntaxFacts = {
+  readonly ordinaryModuleShape: boolean;
   readonly scopes: readonly {
     readonly id: number;
     readonly parent: number | null;
@@ -251,12 +284,15 @@ export type PythonSyntaxFacts = {
     readonly localName: string;
     readonly alias: string | null;
     readonly importedSpelling: string;
+    readonly importedSpan: PythonSourceSpan;
     readonly moduleSpelling: string;
     readonly moduleSpan: PythonSourceSpan;
     readonly localSpelling: string;
     readonly occurrence: number | null;
     readonly span: PythonSourceSpan;
     readonly fromImport: boolean;
+    readonly directModule: boolean;
+    readonly aliasCount: number;
   }[];
   readonly gaps: readonly {
     readonly kind: string; readonly scope: number; readonly span: PythonSourceSpan; readonly names?: readonly string[];

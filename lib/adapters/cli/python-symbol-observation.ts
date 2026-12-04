@@ -71,10 +71,12 @@ async function readScopedSource(root: string, file: string) {
   }
 }
 
-async function observeFile(root: string, file: string, ref: string, retain: (source: Buffer) => void): Promise<SourceReceipt> {
+async function observeFile(
+  reader: (file: string) => ReturnType<typeof readScopedSource>, file: string, ref: string, retain: (source: Buffer) => void,
+): Promise<SourceReceipt> {
   let read;
   try {
-    read = await readScopedSource(root, file);
+    read = await reader(file);
   } catch (error) {
     const reason = error instanceof SourceFailure ? error.message : (error as NodeJS.ErrnoException).code ?? "source_read_failed";
     return { file, ref, status: "read_failed", reason };
@@ -111,7 +113,7 @@ function observedOccurrence(receipt: ObservedPythonSource, occurrence: PythonOcc
   return { file: receipt.file, receiptRef: receipt.ref, occurrence };
 }
 
-export async function createPythonSourceSession(request: PythonSymbolRequest) {
+export async function createPythonSourceSession(request: PythonSymbolRequest, sourceReader?: (file: string) => ReturnType<typeof readScopedSource>) {
   const { files, query } = request;
   const root = await realpath(request.repo);
   const explicitPythonFile = (file: string) =>
@@ -125,20 +127,21 @@ export async function createPythonSourceSession(request: PythonSymbolRequest) {
   const requestRef = randomUUID();
   const retained = new Map<string, Buffer>();
   const receipts: SourceReceipt[] = files.map(file => ({ file, status: "unread" }));
+  const reader = sourceReader ?? ((file: string) => readScopedSource(root, file));
   return {
     requestRef, receipts, retained,
     async read(file: string) {
       const index = receipts.findIndex(receipt => receipt.file === file && receipt.status === "unread");
       if (index === -1) throw new TypeError("Python read needs an unused explicit file grant");
       const ref = JSON.stringify([requestRef, file]);
-      const receipt = await observeFile(root, file, ref, source => retained.set(ref, source));
+      const receipt = await observeFile(reader, file, ref, source => retained.set(ref, source));
       receipts[index] = receipt;
       return receipt;
     },
     async freshness(receipt: ObservedPythonSource) {
       const result = { receiptRef: receipt.ref, file: receipt.file };
       try {
-        const current = await readScopedSource(root, receipt.file);
+        const current = await reader(receipt.file);
         const { device, inode } = receipt.physical;
         const matches = current.physical.device === device && current.physical.inode === inode
           && current.source.equals(retained.get(receipt.ref)!);
@@ -149,6 +152,8 @@ export async function createPythonSourceSession(request: PythonSymbolRequest) {
     },
   };
 }
+
+export type PythonSourceSession = NonNullable<Awaited<ReturnType<typeof createPythonSourceSession>>>;
 
 export const pythonCoordinates = {
   line: "one-based", utf8ByteColumn: "zero-based", codePointColumn: "one-based", utf16Column: "one-based",

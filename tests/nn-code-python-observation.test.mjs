@@ -171,3 +171,21 @@ test("Python symbols requires an explicit model outside evidence-only mode", asy
   assert.deepEqual(report.modelSelections, []);
   assert.equal(report.trace.stoppedAt, "model_load");
 });
+
+test("Python static-import queries require a dedicated alias package in either option order", async t => {
+  const repo = await fixture(t, {
+    "entry.py": "from target import item as selected\nprint(selected())\n",
+    "target.py": "def item(): return 1\n",
+  });
+  const options = ["--repo", repo, "--scope", "entry.py,target.py", "--language", "python",
+    "--module-root", ".", "--anchor-file", "entry.py", "--anchor-line", "2", "--anchor-column", "7",
+    "--model-package", "explicit-local-candidate.json", "--no-log"];
+  for (const flags of [["--follow-static-import", ...options], [...options, "--follow-static-import"]]) {
+    const result = spawnSync(binary, ["symbols", ...flags], { encoding: "utf8", timeout: 20000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 2);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.reasonCode, "ALIAS_MODEL_PACKAGE_REQUIRED");
+    assert.deepEqual(report.modelSelections, []);
+  }
+});
