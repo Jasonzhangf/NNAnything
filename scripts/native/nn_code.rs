@@ -2154,14 +2154,16 @@ fn main() -> ExitCode {
         println!("{{\"status\":\"rejected\",\"reasonCode\":\"UNSUPPORTED_SUBCOMMAND\",\"message\":{}}}", json_escape(&format!("unsupported subcommand: {sub}")));
         return ExitCode::from(4);
     }
+    let explicit_rust = argv[1..].windows(2)
+        .any(|pair| pair[0] == "--language" && normalize_lang(&pair[1]) == Some("rust"));
+    let rust_evidence = sub == "value-flow" && argv[1..].iter().any(|arg| arg == "--evidence-only");
+    let rust_references = sub == "symbols" && argv[1..].iter().any(|arg| arg == "--include-references");
+    if explicit_rust && (matches!(sub, "calls" | "call-depth") || rust_evidence || rust_references) {
+        return run_compiler_backend(&argv);
+    }
     if argv.get(1).is_some_and(|arg| arg == "--help" || arg == "-h") {
         print_help();
         return ExitCode::from(0);
-    }
-    if sub == "calls" && argv[1..].iter().any(|arg| arg == "--evidence-only")
-        && argv[1..].windows(2).any(|pair| pair[0] == "--language" && normalize_lang(&pair[1]) == Some("rust"))
-    {
-        return run_compiler_backend(&argv);
     }
     let mut typed_language = None;
     let mut candidate_view = false;

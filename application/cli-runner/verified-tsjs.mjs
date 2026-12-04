@@ -45,7 +45,7 @@ function isRust2021Identifier(spelling) {
     && !(raw ? forbiddenRawRustNames : rust2021Keywords).has(name.normalize("NFC")));
 }
 
-function argumentsOf(argv, rustCallEvidence) {
+function argumentsOf(argv, rustProfile) {
   const result = new Map();
   let invalid;
   for (let i = 0; i < argv.length; i += 1) {
@@ -55,9 +55,9 @@ function argumentsOf(argv, rustCallEvidence) {
       continue;
     }
     const next = argv[i + 1];
-    const dashedSourcePath = (flag === "--scope" || flag === "--entry-file") && next?.endsWith(".rs");
+    const dashedSourcePath = ["--scope", "--entry-file", "--anchor-file"].includes(flag) && next?.endsWith(".rs");
     if (!WORD_OPTIONS.has(flag) || next === undefined
-      || (rustCallEvidence && next.startsWith("--") && !dashedSourcePath)) {
+      || (rustProfile && next.startsWith("--") && !dashedSourcePath)) {
       invalid ??= flag;
       continue;
     }
@@ -83,6 +83,10 @@ function checkedNumber(value, fallback, maximum = Number.MAX_SAFE_INTEGER) {
   if (value === undefined) return fallback;
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > maximum) throw new Error(`invalid numeric bound ${value}`);
   return Number(value);
+}
+
+function positivePosition(value) {
+  return /^\d+$/.test(value ?? "") && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
 }
 
 function repoPath(root, entry) {
@@ -552,16 +556,19 @@ function audit(root, args, compiler) {
 
 const sub = process.argv[2];
 const argv = process.argv.slice(3);
-const rustCallEvidence = sub === "calls" && argv.includes("--evidence-only")
-  && argv.some((flag, index) => flag === "--language" && isRustLanguage(argv[index + 1]));
+const explicitRust = argv.some((flag, index) => flag === "--language" && isRustLanguage(argv[index + 1]));
+const rustEvidence = explicitRust && ["calls", "value-flow"].includes(sub) && argv.includes("--evidence-only");
+const rustRelation = explicitRust && !rustEvidence && (sub === "calls" || sub === "call-depth"
+  || sub === "symbols" && argv.includes("--include-references"));
+const rustProfile = rustEvidence || rustRelation;
 const trace = { command: sub, scopes: [], backend: sub === "search" ? "rg" : "typescript_compiler", stoppedAt: "arguments" };
 try {
-  const args = argumentsOf(argv, rustCallEvidence);
+  const args = argumentsOf(argv, rustProfile);
   const evidenceOnly = args.has("--evidence-only");
-  if (args.invalid !== undefined && !rustCallEvidence) throw new Error(`invalid argument ${args.invalid}`);
+  if (args.invalid !== undefined && !rustProfile) throw new Error(`invalid argument ${args.invalid}`);
   const scopeValues = args.many("--scope");
   const invalidScope = scopeValues.some(value => value.split(",").includes(""));
-  if (invalidScope && !rustCallEvidence) {
+  if (invalidScope && !rustProfile) {
     throw new RequestError("INVALID_SCOPE", "explicit scope components must be nonempty");
   }
   const requested = setOf(scopeValues);
@@ -571,13 +578,45 @@ try {
   const pythonLanguage = ["python", "py"].includes(args.one("--language")?.toLowerCase());
   const rustLanguage = isRustLanguage(args.one("--language"));
   const repo = args.one("--repo") ?? process.cwd();
-  const root = rustCallEvidence ? resolve(repo) : realpathSync(repo);
+  const root = rustProfile ? resolve(repo) : realpathSync(repo);
   const namedRequest = sub === "symbols" && args.has("--symbol") && !args.has("--anchor-file");
   const namedEvidence = evidenceOnly && namedRequest;
-  if (!namedEvidence && !rustCallEvidence && args.has("--verify-declarations")) {
+  if (!namedEvidence && !rustProfile && args.has("--verify-declarations")) {
     throw new RequestError("NAMED_DECLARATION_EVIDENCE_REQUEST_INVALID", "--verify-declarations requires named declaration evidence mode");
   }
-  if (!rustCallEvidence && (args.has("--property-observation") || args.has("--property-origin"))) {
+  if (rustRelation) {
+    const { runRustCallRelation, rejectRustCallRelation } = await import("../../dist/adapters/cli/rust-call-relation.js");
+    const references = sub === "symbols";
+    const file = scopeValues[0];
+    const hasNamed = args.has("--entry-file") || args.has("--entry-symbol");
+    const hasPosition = ["--anchor-file", "--anchor-line", "--anchor-column"].some(key => args.has(key));
+    const name = args.one(references ? "--symbol" : "--entry-symbol");
+    const depth = args.one("--max-depth") ?? "2";
+    const line = positivePosition(args.one("--anchor-line"));
+    const column = positivePosition(args.one("--anchor-column"));
+    const allowed = new Set(["--repo", "--scope", "--language", "--compact", "--no-log", "--result-mode", "--model-package",
+      ...(references ? ["--include-references", "--symbol"] : ["--entry-file", "--entry-symbol", "--anchor-file", "--anchor-line", "--anchor-column", "--max-depth"])]);
+    const request = references ? { kind: "references", file: file ?? null, name: name ?? null } : {
+      kind: "calls", file: file ?? null, maxDepth: Number(depth),
+      entry: hasPosition ? { position: { line, column } } : { name: name ?? null },
+    };
+    if (sub === "call-depth") {
+      process.exitCode = emit(rejectRustCallRelation(request, "MODEL_OPERATION_UNAVAILABLE", "request"), 4);
+    } else if (args.invalid !== undefined || invalidScope || !args.one("--repo") || !rustLanguage
+      || scopeValues.length !== 1 || requested.length !== 1 || requested[0] !== file || !file?.endsWith(".rs")
+      || isAbsolute(file) || repoRelative(root, resolve(root, file)) !== file
+      || (args.one("--result-mode") ?? "all") !== "all"
+      || args.keys().some(key => !allowed.has(key) || args.many(key).length !== 1)
+      || (references ? !isRust2021Identifier(name) : hasNamed === hasPosition || !["1", "2"].includes(depth)
+        || (hasNamed ? args.one("--entry-file") !== file || !isRust2021Identifier(name)
+          : args.one("--anchor-file") !== file || line === null || column === null))) {
+      process.exitCode = emit(rejectRustCallRelation(request, "RUST_CALL_RELATION_REQUEST_INVALID", "request"), 4);
+    } else {
+      const packagePath = args.one("--model-package");
+      const report = await runRustCallRelation(root, request, packagePath ? resolve(packagePath) : null);
+      process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+    }
+  } else if (!rustEvidence && (args.has("--property-observation") || args.has("--property-origin"))) {
     const modeling = args.has("--property-origin");
     const allowed = new Set(["--repo", "--scope", "--language", "--anchor-file", "--anchor-symbol", "--anchor-line",
       "--anchor-column", "--direction", "--max-depth", "--full", "--no-log",
@@ -613,7 +652,7 @@ try {
       const report = await observeTsJsPropertyRead(request);
       process.exitCode = emit(report, report.status === "observed" ? 0 : 2);
     }
-  } else if (!rustCallEvidence && ((!evidenceOnly && sub !== "symbols")
+  } else if (!rustEvidence && ((!evidenceOnly && sub !== "symbols")
     || (["value-flow", "calls", "call-depth"].includes(sub) && pythonLanguage))) {
     trace.backend = "model";
     trace.stoppedAt = "request";
@@ -688,7 +727,30 @@ try {
     } else {
       throw new RequestError("MODEL_OPERATION_UNAVAILABLE", "no approved model execution is connected for this operation");
     }
-  } else if (rustCallEvidence) {
+  } else if (rustEvidence && sub === "value-flow") {
+    const commands = new Set(["--repo", "--scope", "--language", "--anchor-file", "--anchor-symbol", "--anchor-line",
+      "--anchor-column", "--direction", "--evidence-only", "--compact", "--no-log"]);
+    const file = args.one("--anchor-file") ?? null;
+    const name = args.one("--anchor-symbol") ?? null;
+    const line = positivePosition(args.one("--anchor-line"));
+    const column = positivePosition(args.one("--anchor-column"));
+    const direction = args.one("--direction") ?? null;
+    const request = { file, name, line, column, direction };
+    if (args.invalid !== undefined || invalidScope || !args.one("--repo") || !evidenceOnly || !rustLanguage
+      || scopeValues.length !== 1 || requested.length !== 1 || requested[0] !== file || !file?.endsWith(".rs")
+      || isAbsolute(file) || repoRelative(root, resolve(root, file)) !== file
+      || !isRust2021Identifier(name) || line === null || column === null || direction !== "origin"
+      || args.keys().some(key => !commands.has(key) || args.many(key).length !== 1)) {
+      process.exitCode = emit({ schema: "nnanything.nn-code.rust-value-observation.v1", status: "rejected",
+        reasonCode: "RUST_VALUE_OBSERVATION_REQUEST_INVALID", request,
+        caller: null, anchor: null, events: [], boundary: null, bodyCoverage: "unassessed",
+        trace: { edition: "2021", semanticBinding: false, sourceReceipt: null, freshnessReceipt: null, reads: [], stoppedAt: "request" } }, 4);
+    } else {
+      const { observeRustValues } = await import("../../dist/adapters/cli/rust-value-observation.js");
+      const report = await observeRustValues(root, request);
+      process.exitCode = emit(report, report.status === "observed" ? 0 : 2);
+    }
+  } else if (rustEvidence) {
     const commands = new Set(["--repo", "--scope", "--language", "--entry-file", "--entry-symbol", "--evidence-only", "--compact", "--no-log"]);
     const file = args.one("--entry-file");
     const callerName = args.one("--entry-symbol");
