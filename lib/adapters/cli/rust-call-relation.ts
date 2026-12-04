@@ -3,7 +3,7 @@ import type { RustSymbolRecord } from "../../filters/rust-symbol-table-policy.js
 import { encodeUnifiedCandidateGroup, type Candidate, type DeclarationRequest, type EncoderMissingMode, type FeatureThresholds,
   type StepContext } from "../../training/unified-encoder.js";
 import { loadUnifiedModelPackageFromFile, MODEL_INCOMPATIBLE, MODEL_NOT_FOUND, RUST_CALL_RELATION_DIAGNOSTIC_VERSION,
-  RUST_CALL_RELATION_ENCODER_VERSION, RUST_CALL_RELATION_FROZEN_VERSION, RUST_CALL_RELATION_MODEL_ID,
+  RUST_CALL_RELATION_ENCODER_VERSION, RUST_CALL_RELATION_FROZEN_VERSION, RUST_CALL_RELATION_MODEL_ID, RUST_CALL_RELATION_TRAINED_VERSION,
   UnifiedModelPackageError } from "../../training/unified-model-package.js";
 import { loadFeatureThresholdsFromFile, loadMissingModeTableFromFile, UNIFIED_FEATURE_THRESHOLDS_SCHEMA,
   UNIFIED_MISSING_MODE_SCHEMA } from "../../training/unified-thresholds.js";
@@ -35,12 +35,16 @@ const route = { domain: "rust", decisionKind: "R" } as const;
 const readBudget = 64;
 const groupBudget = 256;
 const skillRef = "rust:observe-call-body";
+const unboundSlots = [
+  [44, "G5", "x[44].visibleBinding"], [45, "G5", "x[45].matchingName"], [46, "G5", "x[46].matchingKind"],
+  [61, "G7", "x[61].matchingModule"], [62, "G7", "x[62].matchingDeclaration"],
+] as const;
 
 async function loadModel(packagePath: string) {
   const loaded = await loadUnifiedModelPackageFromFile(packagePath);
   const { modelId, encoderVersion, version, calibration, adoption, resources } = loaded.package;
   if (modelId !== RUST_CALL_RELATION_MODEL_ID || encoderVersion !== RUST_CALL_RELATION_ENCODER_VERSION
-    || (version !== RUST_CALL_RELATION_FROZEN_VERSION && version !== RUST_CALL_RELATION_DIAGNOSTIC_VERSION)
+    || ![RUST_CALL_RELATION_FROZEN_VERSION, RUST_CALL_RELATION_DIAGNOSTIC_VERSION, RUST_CALL_RELATION_TRAINED_VERSION].includes(version)
     || loaded.package.route.domain !== route.domain || loaded.package.route.decisionKind !== route.decisionKind
     || calibration !== "uncalibrated" || adoption !== "not_applied"
     || resources.thresholdsSchema !== UNIFIED_FEATURE_THRESHOLDS_SCHEMA || resources.missingModeSchema !== UNIFIED_MISSING_MODE_SCHEMA) {
@@ -65,26 +69,26 @@ export function rejectRustCallRelation(request: unknown, reasonCode: string, sto
 
 export function encodeRustCallRelationStep(context: Scope, thresholds: FeatureThresholds, relation: Relation | null) {
   const plainVectors = encodeUnifiedCandidateGroup(context, thresholds);
-  if (!relation) return plainVectors;
-  const name = rustIdentifierName(relation.call.calleeSpelling);
-  const matching = relation.call.bindings.filter(binding => rustIdentifierName(binding.spelling) === name);
+  const name = relation ? rustIdentifierName(relation.call.calleeSpelling) : null;
+  const matching = relation?.call.bindings.filter(binding => rustIdentifierName(binding.spelling) === name) ?? [];
   const patternCount = Math.min(matching.filter(binding => binding.kind === "pattern").length, 2) / 2;
   const parameterCount = Math.min(matching.filter(binding => binding.kind === "parameter").length, 2) / 2;
-  const nameAgreement = Number(name === rustIdentifierName(relation.target.symbol.name));
   return plainVectors.map(row => {
     const vector = [...row.vector];
-    vector[23] = patternCount;
-    vector[31] = parameterCount;
-    vector[45] = nameAgreement;
-    const missingMode: EncoderMissingMode[] = [...row.missingMode,
-      { slotIndex: 46, block: "G5", fieldRef: "x[46].matchingKind", reason: "not_requested", fill: -1 },
-      { slotIndex: 61, block: "G7", fieldRef: "x[61].matchingModule", reason: "not_requested", fill: -1 },
-      { slotIndex: 62, block: "G7", fieldRef: "x[62].matchingDeclaration", reason: "not_requested", fill: -1 }];
+    if (relation) {
+      vector[23] = patternCount;
+      vector[31] = parameterCount;
+      vector[45] = Number(name === rustIdentifierName(relation.target.symbol.name));
+    }
+    const missingMode: EncoderMissingMode[] = [...row.missingMode];
+    for (const [slotIndex, block, fieldRef] of unboundSlots) {
+      if (vector[slotIndex] === -1) missingMode.push({ slotIndex, block, fieldRef, reason: "not_requested", fill: -1 });
+    }
     return { ...row, vector, missingMode };
   });
 }
 
-export async function runRustCallRelation(repo: string, request: Request, packagePath: string | null) {
+export async function runRustCallRelation(repo: string, request: Request, packagePath: string | null, includeSource = false) {
   if (!packagePath) return rejectRustCallRelation(request, "MODEL_PACKAGE_REQUIRED", "model_load");
   const loaded = await loadModel(packagePath).catch((error: unknown) => {
     if (error instanceof UnifiedModelPackageError && (error.code === MODEL_NOT_FOUND || error.code === MODEL_INCOMPATIBLE)) return error;
@@ -105,6 +109,7 @@ export async function runRustCallRelation(repo: string, request: Request, packag
   const observations: Observation[] = [];
   const verifications: { verification: string; occurrence: string; selection: Choice | null; accepted: boolean; reasonCode: string | null }[] = [];
   const cachedBodies = new Map<string, Observation>();
+  let retainedSource: { receipt: string; repo: string; file: string; text: string } | null = null;
   let finalState: StepState | null = null;
 
   function choose(options: readonly Choice[], subject: string, state: StepState | null, relation: Relation | null = null) {
@@ -146,6 +151,7 @@ export async function runRustCallRelation(repo: string, request: Request, packag
   const first = choose(["observe", "DEFER"], request.file, null);
   let source: Awaited<ReturnType<typeof observeRustBodySyntax>> | null = null;
   if (first.selected === "observe") source = await observeRustBodySyntax(repo, request.file, (syntax, receipt, bytes, lines) => {
+    if (includeSource) retainedSource = { receipt, repo, file: request.file, text: bytes.toString("utf8") };
     const { rootSymbols, ordinaryRootScope } = rustRootInventory(syntax);
     const targets: RustTarget[] = rootSymbols.map(symbol => ({ ref: JSON.stringify([symbol.file, symbol.declSpan]),
       symbol, sourceReceipt: receipt }));
@@ -298,5 +304,6 @@ export async function runRustCallRelation(repo: string, request: Request, packag
       transitiveCoverage: !fresh || !complete ? "unassessed" : depthLimits.length ? "unassessed_limit" : "complete" },
     modelSelections,
     trace: { ...source?.trace, stoppedAt: stop ?? "verified_completion", reads: source?.trace.reads ?? [],
+      ...(fresh && retainedSource ? { retainedSource } : {}),
       validSource: fresh, observations, verifications, admissions, terminal: terminal.selected } };
 }

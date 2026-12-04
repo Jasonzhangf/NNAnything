@@ -50,7 +50,7 @@ function argumentsOf(argv, rustProfile) {
   let invalid;
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
-    if (SWITCH_OPTIONS.has(flag)) {
+    if (SWITCH_OPTIONS.has(flag) || rustProfile && flag === "--capture-source") {
       result.set(flag, [...(result.get(flag) ?? []), true]);
       continue;
     }
@@ -594,7 +594,7 @@ try {
     const depth = args.one("--max-depth") ?? "2";
     const line = positivePosition(args.one("--anchor-line"));
     const column = positivePosition(args.one("--anchor-column"));
-    const allowed = new Set(["--repo", "--scope", "--language", "--compact", "--no-log", "--result-mode", "--model-package",
+    const allowed = new Set(["--repo", "--scope", "--language", "--compact", "--capture-source", "--no-log", "--result-mode", "--model-package",
       ...(references ? ["--include-references", "--symbol"] : ["--entry-file", "--entry-symbol", "--anchor-file", "--anchor-line", "--anchor-column", "--max-depth"])]);
     const request = references ? { kind: "references", file: file ?? null, name: name ?? null } : {
       kind: "calls", file: file ?? null, maxDepth: Number(depth),
@@ -613,7 +613,7 @@ try {
       process.exitCode = emit(rejectRustCallRelation(request, "RUST_CALL_RELATION_REQUEST_INVALID", "request"), 4);
     } else {
       const packagePath = args.one("--model-package");
-      const report = await runRustCallRelation(root, request, packagePath ? resolve(packagePath) : null);
+      const report = await runRustCallRelation(root, request, packagePath ? resolve(packagePath) : null, args.has("--capture-source"));
       process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
     }
   } else if (!rustEvidence && (args.has("--property-observation") || args.has("--property-origin"))) {

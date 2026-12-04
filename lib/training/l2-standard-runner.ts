@@ -128,6 +128,10 @@ import {
   PYTHON_SYMBOL_FROZEN_VERSION,
   PYTHON_SYMBOL_MODEL_ID,
   PYTHON_SYMBOL_TRAINED_VERSION,
+  RUST_CALL_RELATION_ENCODER_VERSION,
+  RUST_CALL_RELATION_FROZEN_VERSION,
+  RUST_CALL_RELATION_MODEL_ID,
+  RUST_CALL_RELATION_TRAINED_VERSION,
   RUST_DECLARATION_ENCODER_VERSION,
   RUST_DECLARATION_MODEL_ID,
   RUST_DECLARATION_FROZEN_VERSION,
@@ -140,7 +144,8 @@ import {
   type UnifiedModelPackageResource,
 } from "./unified-model-package.js";
 import { namedDeclarationActionSlots, type NamedDeclarationActionKind } from "./tsjs-named-declaration-encoder.js";
-import { loadMissingModeTableFromFile } from "./unified-thresholds.js";
+import { loadFeatureThresholdsFromFile, loadMissingModeTableFromFile } from "./unified-thresholds.js";
+import { requireRustCallFitReceipts } from "./rust-call-fit-receipts.js";
 import { UNIFIED_ENCODER_VERSION } from "./unified-encoder.js";
 import {
   addCheckpointIoTiming,
@@ -227,6 +232,7 @@ export interface UnifiedRunnerCorpusConfig {
   readonly slotMapPath?: string;
   readonly parentFitConfigPath?: string;
   readonly rustObservationRowsPath?: string;
+  readonly rustCallObservationRowsPath?: string;
 }
 
 export interface UnifiedRunnerTrainingConfig {
@@ -833,13 +839,17 @@ async function requireParentReplay(
   admissions: ReadonlyMap<string, UnifiedFamilyAdmission>,
 ) {
   const rust = config.encoderVersion === RUST_DECLARATION_ENCODER_VERSION;
-  const scope = rust ? "Rust declaration" : "Python symbol";
+  const rustCall = config.encoderVersion === RUST_CALL_RELATION_ENCODER_VERSION;
+  const scope = rust ? "Rust declaration" : rustCall ? "Rust call relation" : "Python symbol";
   const path = requireUnifiedCorpus(config).parentFitConfigPath;
   if (!path) throw new UnifiedTrainDataError(`${scope} training requires the approved parent fit config`);
   const parent = JSON.parse(await readFile(resolve(path), "utf8")) as UnifiedRunnerConfig;
   const analysis = pythonAnalysisModel(config.encoderVersion);
   const expected = rust
     ? { domain: "tsjs", encoder: UNIFIED_ENCODER_VERSION, id: "nn-code.tsjs.symbols.r", version: "0.1.4-tsjs-unknown-warmstart-r1" }
+    : rustCall
+    ? { domain: "rust", encoder: RUST_DECLARATION_ENCODER_VERSION, id: RUST_DECLARATION_MODEL_ID,
+      version: RUST_DECLARATION_HEADER_CONTRAST_VERSION }
     : config.encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION || analysis !== undefined
     ? { domain: "python", encoder: PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION, id: PYTHON_SYMBOL_CONTEXT_MODEL_ID,
       version: PYTHON_SYMBOL_CONTEXT_ORDER_REPLAY_VERSION }
@@ -861,7 +871,9 @@ async function requireParentReplay(
     || parentReport.counts.supervisionRows !== parentSupervision.length) {
     throw new UnifiedTrainDataError(`${scope} parent replay differs from the completed parent fit`);
   }
-  const expectedInitializer = rust ? { id: RUST_DECLARATION_MODEL_ID, initial: RUST_DECLARATION_FROZEN_VERSION } : analysis;
+  const expectedInitializer = rust ? { id: RUST_DECLARATION_MODEL_ID, initial: RUST_DECLARATION_FROZEN_VERSION }
+    : rustCall ? { id: RUST_CALL_RELATION_MODEL_ID, initial: RUST_CALL_RELATION_FROZEN_VERSION } : analysis;
+  let initializerTensors: UnifiedModelPackage["tensors"] | undefined;
   if (expectedInitializer) {
     if (!config.warmStart?.sourcePackagePath) throw new UnifiedTrainDataError(`${scope} training requires the frozen initializer`);
     const [original, initializer] = await Promise.all([
@@ -880,6 +892,23 @@ async function requireParentReplay(
       || parentStudent.length !== 20 || parentReport.counts?.studentRows !== 87 || parentAdmissions.size !== 5)) {
       throw new UnifiedTrainDataError("Rust declaration requires the complete qualified parent fit and matching frozen encoder");
     }
+    if (rustCall) {
+      const priorFit = parent.rustDeclarationBalanceParentConfigPath;
+      if (!priorFit) throw new UnifiedTrainDataError("Rust call fitting requires the original weighted parent recipe");
+      const weighted = JSON.parse(await readFile(resolve(priorFit), "utf8")) as UnifiedRunnerConfig;
+      if (initializer.package.encoderVersion !== RUST_CALL_RELATION_ENCODER_VERSION
+        || resolve(parentReport.paths.packagePath ?? "") !== resolve(parentCorpus.packagePath)
+        || resolve(parentReport.paths.studentRowsPath ?? "") !== resolve(parentCorpus.studentRowsPath)
+        || resolve(parentReport.paths.supervisionRowsPath ?? "") !== resolve(parentCorpus.supervisionRowsPath)
+        || parentStudent.length !== 60 || parentReport.counts?.studentRows !== 172 || parentAdmissions.size !== 16
+        || parentReport.counts.optimizationWeight !== 55 || weighted.training?.version !== RUST_DECLARATION_BALANCED_VERSION
+        || !Array.isArray(parent.rustDeclarationPositiveGroupIds) || parent.rustDeclarationPositiveGroupIds.length !== 2
+        || new Set(parent.rustDeclarationPositiveGroupIds).size !== 2
+        || !isDeepStrictEqual([...parent.rustDeclarationPositiveGroupIds].sort(), [...weighted.rustDeclarationPositiveGroupIds ?? []].sort())) {
+        throw new UnifiedTrainDataError("Rust call fitting requires the complete approved .23 parent fit and original weights");
+      }
+    }
+    initializerTensors = initializer.package.tensors;
   }
   const actualStudent = new Map(student.map(group => [group.group_id, group]));
   const actualSupervision = new Map(supervision.map(row => [row.group_id, row]));
@@ -898,7 +927,8 @@ async function requireParentReplay(
       throw new UnifiedTrainDataError(`${scope} parent source admission missing or altered: ${source}`);
     }
   }
-  return new Set(parentStudent.map(group => group.group_id));
+  return { parentGroups: new Set(parentStudent.map(group => group.group_id)),
+    inheritedWeights: rustCall ? parent.rustDeclarationPositiveGroupIds : undefined, initializerTensors };
 }
 
 function requireConsistentRankings(student: readonly StudentGroup[], labels: ReadonlyMap<string, SupervisionRow>, scope: string) {
@@ -1047,8 +1077,12 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
   const pythonContext = config.encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION || pythonAlias || pythonAnalysis !== undefined;
   const pythonSymbols = config.encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || pythonContext;
   const rust = config.encoderVersion === RUST_DECLARATION_ENCODER_VERSION;
+  const rustCall = config.encoderVersion === RUST_CALL_RELATION_ENCODER_VERSION;
   if ((config.training?.modelId === RUST_DECLARATION_MODEL_ID) !== rust) {
     throw new UnifiedTrainDataError("Rust declaration encoder and model identity must be paired");
+  }
+  if ((config.training?.modelId === RUST_CALL_RELATION_MODEL_ID) !== rustCall) {
+    throw new UnifiedTrainDataError("Rust call relation encoder and model identity must be paired");
   }
   const headerContrast = rust && config.training?.version === RUST_DECLARATION_HEADER_CONTRAST_VERSION;
   const balanced = headerContrast || rust && config.training?.version === RUST_DECLARATION_BALANCED_VERSION;
@@ -1061,7 +1095,7 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
   const namedDeclarations = config.encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || namedReexports || pythonSymbols;
   const symbolSelector = config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION || namedDeclarations;
   const route = `${config.route.domain}/${config.route.decisionKind}`;
-  const expectedRoute = literalSearch ? "cli/A" : pythonSymbols ? "python/R" : rust ? "rust/R" : "tsjs/R";
+  const expectedRoute = literalSearch ? "cli/A" : pythonSymbols ? "python/R" : rust || rustCall ? "rust/R" : "tsjs/R";
   if (config.dataGate.encoderVersion !== config.encoderVersion || route !== expectedRoute) {
     throw new UnifiedTrainDataError(`training requires the matching ${expectedRoute} data gate`);
   }
@@ -1106,6 +1140,13 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
     }
     await loadMissingModeTableFromFile(resolve(corpus.missingModeTablePath));
   }
+  if (rustCall) {
+    if ((config.command !== "validate-data" && config.command !== "warmstart") || config.phase !== "posttraining"
+      || config.training?.version !== RUST_CALL_RELATION_TRAINED_VERSION) {
+      throw new UnifiedTrainDataError("Rust call relation fitting requires the dedicated warmstart candidate identity");
+    }
+    await loadMissingModeTableFromFile(resolve(corpus.missingModeTablePath));
+  }
   if (namedDeclarations && config.command !== "validate-data" && config.command !== "warmstart") {
     throw new UnifiedTrainDataError("named declaration fitting requires a saved initializer and posttraining");
   }
@@ -1127,7 +1168,8 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
   if (student.length !== supervision.length || labels.size !== supervision.length) {
     throw new UnifiedTrainDataError("student and supervision groups differ");
   }
-  const parentGroups = pythonSymbols || rust ? await requireParentReplay(config, student, supervision, admissions) : undefined;
+  const replay = pythonSymbols || rust || rustCall ? await requireParentReplay(config, student, supervision, admissions) : undefined;
+  const parentGroups = replay?.parentGroups;
   const gateStudent: StudentGroup[] = [];
   const gateSupervision: SupervisionRow[] = [];
   for (const group of student) {
@@ -1143,8 +1185,8 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
       gateSupervision.push(label);
       continue;
     }
-    if (rust) {
-      if (!parentGroups?.has(group.group_id)) validateRustDeclarationGroup(group, label);
+    if (rust || rustCall) {
+      if (rust && !parentGroups?.has(group.group_id)) validateRustDeclarationGroup(group, label);
       gateStudent.push(group);
       gateSupervision.push(label);
       continue;
@@ -1235,10 +1277,21 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
     gateSupervision.push({ ...label, goldAllowedCandidateRefs: [answer] });
   }
   if (rust && parentGroups) await requireRustObservationChains(student, parentGroups, corpus.rustObservationRowsPath);
-  if (pythonSymbols || rust) requireConsistentRankings(student, labels, rust ? "Rust declaration" : "Python symbol");
+  if (rustCall) {
+    if (!parentGroups || !replay?.initializerTensors || !config.warmStart) {
+      throw new UnifiedTrainDataError("Rust call fitting requires the frozen initializer and complete parent replay");
+    }
+    const thresholds = await loadFeatureThresholdsFromFile(resolve(config.dataGate.thresholdsPath), config.encoderVersion);
+    await requireRustCallFitReceipts(corpus.rustCallObservationRowsPath,
+      student.filter(group => !parentGroups.has(group.group_id)), labels, thresholds,
+      config.warmStart.sourcePackagePath, replay.initializerTensors);
+  }
+  if (pythonSymbols || rust || rustCall) {
+    requireConsistentRankings(student, labels, rust ? "Rust declaration" : rustCall ? "Rust call relation" : "Python symbol");
+  }
   const rows = dataGateRowsForRunner(gateStudent, gateSupervision, config.route);
   const observedGroups = buildEncodedGroups(student, supervision);
-  const competing = pythonAnalysis || rust ? observedGroups.filter(group => group.candidates.length > 1) : observedGroups;
+  const competing = pythonAnalysis || rust || rustCall ? observedGroups.filter(group => group.candidates.length > 1) : observedGroups;
   let groups = competing;
   let optimizationWeight: number | undefined;
   if (balanced) {
@@ -1280,6 +1333,15 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
     groups = competing.map(group => weightedIds.includes(group.groupRef) ? { ...group, weight: 2 } : group);
     optimizationWeight = groups.reduce((sum, group) => sum + (group.weight ?? 1), 0);
   }
+  if (rustCall && replay?.inheritedWeights) {
+    const weighted = new Set(replay.inheritedWeights);
+    if (!competing.every(group => !weighted.has(group.groupRef) || parentGroups?.has(group.groupRef))
+      || competing.filter(group => weighted.has(group.groupRef)).length !== weighted.size) {
+      throw new UnifiedTrainDataError("Rust call fitting requires all inherited weighted competition groups");
+    }
+    groups = competing.map(group => weighted.has(group.groupRef) ? { ...group, weight: 2 } : group);
+    optimizationWeight = groups.reduce((sum, group) => sum + (group.weight ?? 1), 0);
+  }
   try {
     if (literalSearch) validateLiteralSearchTrainGroups(groups, searchVersion);
   } catch (error) {
@@ -1287,7 +1349,7 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
   }
   return { student, supervision, rows, groups,
     optimizationWeight,
-    singletonGroupsExcluded: pythonAnalysis || rust ? observedGroups.length - groups.length : undefined };
+    singletonGroupsExcluded: pythonAnalysis || rust || rustCall ? observedGroups.length - groups.length : undefined };
 }
 
 async function writeJsonlAtomic(targetPath: string, rows: readonly unknown[]): Promise<string> {
@@ -3220,6 +3282,7 @@ export async function executeUnifiedRunnerRoute(
   const searchVersion = isLiteralSearchEncoder(config.encoderVersion) ? config.encoderVersion : undefined;
   const verifiedInputs = searchVersion !== undefined || config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION
     || config.encoderVersion === RUST_DECLARATION_ENCODER_VERSION || config.training?.modelId === RUST_DECLARATION_MODEL_ID
+    || config.encoderVersion === RUST_CALL_RELATION_ENCODER_VERSION || config.training?.modelId === RUST_CALL_RELATION_MODEL_ID
     || config.rustDeclarationPositiveGroupIds !== undefined
     || config.rustDeclarationBalanceParentConfigPath !== undefined
     || config.encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || config.training?.modelId === PYTHON_SYMBOL_MODEL_ID

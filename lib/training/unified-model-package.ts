@@ -27,6 +27,7 @@ export const RUST_CALL_RELATION_ENCODER_VERSION = "nnanything.rust.call-relation
 export const RUST_CALL_RELATION_MODEL_ID = "nn-code.rust.call-relation.r";
 export const RUST_CALL_RELATION_FROZEN_VERSION = "0.1.0-rust-call-relation-frozen-candidate";
 export const RUST_CALL_RELATION_DIAGNOSTIC_VERSION = "0.1.0-rust-call-relation-diagnostic";
+export const RUST_CALL_RELATION_TRAINED_VERSION = "0.2.0-rust-call-relation-candidate";
 export const RUST_DECLARATION_FROZEN_VERSION = "0.1.0-rust-declarations-r6-frozen-candidate";
 export const RUST_DECLARATION_BALANCED_VERSION = "0.2.2-rust-declarations-candidate";
 export const RUST_DECLARATION_HEADER_CONTRAST_VERSION = "0.2.3-rust-declarations-candidate";
