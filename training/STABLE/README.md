@@ -113,6 +113,8 @@
 
 TS/JS 四向本地里程碑的用法和固定模型包见 [本地入口](/Volumes/extension/playground/nnanything-runs/tsjs-evidence-first-20261201/tsjs-final-replay-20261204/local-usage.md)。原始搜索、符号、引用、调用和值流回放见 [独立验收索引](/Volumes/extension/playground/nnanything-runs/tsjs-evidence-first-20261201/tsjs-final-replay-20261204/acceptance-replay-summary.json)。
 
+Python 两跳调用与局部值流各有 4 个支持场景、4 个预期未决场景和 3 个工程控制。固定 GCM 独立入口全部通过。调用冻结包确认 0 个支持场景，已训包确认 4 个。值流冻结包确认 3 个，已训包确认 4 个。确认的路径与独立跨度逐条一致。 [调用原始回执](/Volumes/extension/playground/nnanything-runs/tsjs-evidence-first-20261201/python-model-query-20261204/composition-design/analysis-training/calls/independent-pressure/gcm/consumer.jsonl) · [值流原始回执](/Volumes/extension/playground/nnanything-runs/tsjs-evidence-first-20261201/python-model-query-20261204/composition-design/analysis-training/value/independent-pressure/gcm/consumer.jsonl) · [Python 本地入口](/Volumes/extension/playground/nnanything-runs/tsjs-evidence-first-20261201/python-model-query-20261204/local-usage.md)
+
 上表指实验候选。具体配置、版本、分区、评价和采用状态以各候选所在运行报告为准。已证实方法可以复用，试验参数只用于其对应配方。较新的状态沿本页证据入口取得。
 
 ## 继续写入 STABLE
