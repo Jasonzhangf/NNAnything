@@ -102,6 +102,8 @@
 | 明确文件搜索与递归目录加同名过滤给出不同结果 | 在同一个 Git 树放置一个被忽略的明确文件和一个同名子目录文件。逐个观察直接 rg 对明确操作数、递归范围和 basename glob 的匹配集合。模型后验必须来自已授权的同一范围。检查明确文件失败是否发生在推理前。 | [实际 rg 与 nn-code 对照](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/exact-file-rg-contrast.json) |
 | AST 保留源码中的 cfg 声明，编译后可见集合会变化 | 将 rustc 的语法观测和编译语义分别留证。实际 AST 显示被禁用的声明，HIR 只含实际启用的声明并能出现由宏生成的符号。保留 cfg 和宏边界，语法中的名字不得直接确认当前编译范围或全覆盖。 | [rustc AST 和 HIR 对照](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/rustc-cfg-and-macro-contrast.json) |
 | 解析器可以读取原始授权字节，避免再次打开路径 | 核对同一源码经 rustc stdin 和经文件解析时实际标识与跨度。请求内保留同一份已授权字节，再复核源文件身份。适用范围须按实际 rustc 版本和用例验证。 | [保留字节对照](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/retained-stdin-source.json) |
+| 授权操作数变为绝对文件路径时，目录输出的解析约束不能照搬 | 在目录模式继续要求相对路径。明确文件模式只接受原始 rg 回执中与已授权绝对路径逐字节相同的匹配记录。输出的仓库相对位置从该路径推出，直接 rg 的原始行和字节偏移完整保留。比较相同观测输入和已有模型评分，验证修复范围绑定无需另训搜索。 | [解析失败原回执](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/explicit-first-probe.json) · [单文件独立压力](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/exact-file-pressure/gcm/consumer.jsonl) · [实际评分一致](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/direct-file-score-parity.json) |
+| 同一拼写在不同位置的声明与真实未解析条件，会产生不同决策输入 | 在实际 AST 读收据上构造身份同一、同名异位置、已观察的条件声明和只知名称。明确表示 x62 的相同、不同及缺测，公开原始编码对照。候选本次只是已见语法；拟合与验证分别保留来源、授权和真实候选组。 | [四组真实语法投影](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/declaration-encoding-study.json) |
 
 ## 已完成的本地训练实例
 
