@@ -95,6 +95,14 @@
 
 本节包含已见的开发对照与独立审查回执。已拟合候选及其固定独立压力见下表。
 
+## Rust 迁移起点的已验证方法
+
+| 现象 | 可复用处理方式 | 证据 |
+| --- | --- | --- |
+| 明确文件搜索与递归目录加同名过滤给出不同结果 | 在同一个 Git 树放置一个被忽略的明确文件和一个同名子目录文件。逐个观察直接 rg 对明确操作数、递归范围和 basename glob 的匹配集合。模型后验必须来自已授权的同一范围。检查明确文件失败是否发生在推理前。 | [实际 rg 与 nn-code 对照](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/exact-file-rg-contrast.json) |
+| AST 保留源码中的 cfg 声明，编译后可见集合会变化 | 将 rustc 的语法观测和编译语义分别留证。实际 AST 显示被禁用的声明，HIR 只含实际启用的声明并能出现由宏生成的符号。保留 cfg 和宏边界，语法中的名字不得直接确认当前编译范围或全覆盖。 | [rustc AST 和 HIR 对照](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/rustc-cfg-and-macro-contrast.json) |
+| 解析器可以读取原始授权字节，避免再次打开路径 | 核对同一源码经 rustc stdin 和经文件解析时实际标识与跨度。请求内保留同一份已授权字节，再复核源文件身份。适用范围须按实际 rustc 版本和用例验证。 | [保留字节对照](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/retained-stdin-source.json) |
+
 ## 已完成的本地训练实例
 
 | 能力 | 保存和回载的实例 | 运行目的 |
