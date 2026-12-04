@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm, realpath, rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
@@ -63,6 +63,82 @@ test("public runner consumes one real receipt and all three terminal scores for 
     }
     if (status === "matches") assert.deepEqual(result.matches.map(m => m.text), ["needle\r\n", "needle"]);
   }
+});
+
+test("native literal search passes the one authorized file to ripgrep", async t => {
+  const f = await fixture(t);
+  await mkdir(join(f.root, "scope", "nested"));
+  await writeFile(join(f.root, "scope", "nested", "a.ts"), "needle\n");
+  await writeFile(join(f.root, "scope", ".ignore"), "/a.ts\n");
+  const run = promisify(execFile);
+  const file = join(f.root, "scope", "a.ts");
+  const argv = ["search", "--repo", f.root, "--scope", "scope/a.ts", "--pattern", "needle",
+    "--fixed-strings", "--model-package", f.path, "--no-log", "--compact"];
+  const receipt = JSON.parse((await run("./dist/bin/nn-code", argv)).stdout);
+  const rg = ["--no-config", "--json", "-n", "-F", "--no-follow", "-e", "needle", "--", file];
+  const direct = await run("rg", rg);
+  const expected = direct.stdout.trim().split("\n").map(JSON.parse).filter(row => row.type === "match").map(row => row.data);
+  assert.equal(receipt.status, "matches");
+  assert.equal(expected.length, 2);
+  assert.deepEqual(receipt.rgMatches, expected);
+  assert.deepEqual(receipt.trace.commands[0].args, rg);
+  assert.ok(receipt.matches.every(match => match.file === "scope/a.ts"));
+  const [pre, post] = receipt.trace.steps;
+  assert.deepEqual(post.receipt.execution.observation.exactFile, pre.call.parameters.exactFile);
+});
+
+test("exact-file results stay unresolved when the file changes during the read", async t => {
+  const f = await fixture(t);
+  const sandbox = await createReadOnlyCliFilesystemSandbox({ root: f.root, allowReadOnlySearch: true, ripgrepOnly: true });
+  t.after(() => sandbox.cleanup());
+  const session = sandbox.bindSession(DEFAULT_READ_ONLY_SESSION_ID);
+  const directory = await sandbox.bindDirectory(session, "scope");
+  const exactFile = await sandbox.bindFile(session, "scope/a.ts");
+  const actual = await runUnifiedLiteralSearch({ model: await loadLiteralSearchModel(f.path), session, directory, exactFile,
+    queryLiteral: "needle", sandbox: {
+      ...sandbox,
+      async execute(call) {
+        const receipt = await sandbox.execute(call);
+        await writeFile(join(f.root, "scope", "a.ts"), "changed after the rg read\n");
+        return receipt;
+      },
+    } });
+  assert.equal(actual.status, "incomplete");
+  assert.equal(actual.rootFact, "unknown");
+  assert.deepEqual(actual.matchedLines, []);
+  assert.ok(actual.reasons.includes("SEARCH_OBSERVED_SCOPE_CHANGED"));
+  assert.equal(actual.receipt.execution.observation.rgMatches.length, 2);
+});
+
+test("a stale file recheck keeps the capped receipt but withdraws its public matches", async t => {
+  const f = await fixture(t, 28, LITERAL_SEARCH_RECHECK_ENCODER_VERSION);
+  const file = join(f.root, "scope", "a.ts");
+  await writeFile(file, "needle\n".repeat(102));
+  const sandbox = await createReadOnlyCliFilesystemSandbox({ root: f.root, allowReadOnlySearch: true, ripgrepOnly: true });
+  t.after(() => sandbox.cleanup());
+  const session = sandbox.bindSession(DEFAULT_READ_ONLY_SESSION_ID);
+  const directory = await sandbox.bindDirectory(session, "scope");
+  const exactFile = await sandbox.bindFile(session, "scope/a.ts");
+  let attempt = 0;
+  const actual = await runUnifiedLiteralSearch({ model: await loadLiteralSearchModel(f.path), session, directory, exactFile,
+    queryLiteral: "needle", stdoutByteGrant: [2048, 131072], sandbox: {
+      ...sandbox,
+      async execute(call) {
+        attempt++;
+        if (attempt === 2) {
+          await writeFile(file + ".replacement", "fresh unrelated content\n");
+          await rename(file + ".replacement", file);
+        }
+        return sandbox.execute(call);
+      },
+    } });
+  assert.equal(attempt, 2);
+  assert.equal(actual.status, "incomplete");
+  assert.equal(actual.rootFact, "unknown");
+  assert.deepEqual(actual.matchedLines, []);
+  assert.equal(actual.rgMatches, undefined);
+  assert.equal(actual.receipt.execution.error.code, "STALE_REFERENCE");
+  assert.ok(actual.steps[1].receipt.execution.observation.rgMatches.length > 0);
 });
 
 test("real invalid-byte line is retained losslessly and scores every terminal", async t => {

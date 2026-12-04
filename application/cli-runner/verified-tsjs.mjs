@@ -657,6 +657,17 @@ try {
     "--call-site", "--target-file", "--stdout-byte-grant"].some(flag => args.has(flag))
     || (args.has("--read-file") && !(namedEvidence || sub === "symbols" && args.has("--anchor-file"))))) {
     throw new RequestError("CONFLICTING_QUERY_MODE", "model options cannot be used with --evidence-only");
+  } else if (evidenceOnly && sub === "symbols" && ["rust", "rs"].includes(args.one("--language")?.toLowerCase())) {
+    const allowed = new Set(["--repo", "--scope", "--language", "--evidence-only", "--compact", "--full", "--no-log"]);
+    const file = scopeValues[0];
+    if (!args.has("--repo") || scopeValues.length !== 1 || !file?.endsWith(".rs") || isAbsolute(file)
+      || repoRelative(root, resolve(root, file)) !== file
+      || args.keys().some(key => !allowed.has(key) || args.many(key).length !== 1)) {
+      throw new RequestError("RUST_OBSERVATION_REQUEST_INVALID", "provide one explicit repository-relative Rust source file");
+    }
+    const { observeRustSource } = await import("../../dist/adapters/cli/rust-source-observation.js");
+    const report = await observeRustSource(root, file);
+    process.exitCode = emit(report, report.status === "observed" ? 0 : 2);
   } else if (sub === "symbols" && pythonLanguage) {
     const followAlias = args.has("--follow-static-import");
     const allowed = new Set(["--repo", "--scope", "--language", "--symbol", "--anchor-file", "--anchor-line",

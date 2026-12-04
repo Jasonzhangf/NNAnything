@@ -122,6 +122,7 @@ type Frame = {
   inVis: boolean;
   visKind: RustVisibility;
   kindType: string | null;
+  hasAttributes: boolean | null;
   capture: CaptureKind | null;
   implTraitText: string | null;
   ownerTypeText: string | null;
@@ -144,6 +145,8 @@ const KIND_RE = /^kind: ([A-Za-z0-9_]+)\(/;
 class RustAstTreeStreamParser {
   readonly symbols: RustSymbolRecord[] = [];
   readonly macroBoundaries: RustMacroBoundary[] = [];
+  crateHasAttributes: boolean | null = null;
+  readonly topLevelItems: { kind: string | null; name: string | null; span: RustSpan | null; hasAttributes: boolean | null }[] = [];
   private readonly stack: Frame[] = [];
   private readonly source: SourceText;
   private readonly relFile: string;
@@ -171,10 +174,16 @@ class RustAstTreeStreamParser {
       return;
     }
 
-    if (this.stack.length === 0) return;
+    if (this.stack.length === 0) {
+      if (indent === 4 && trimmed.startsWith("attrs: ")) this.crateHasAttributes = trimmed !== "attrs: [],";
+      return;
+    }
     const top = this.stack[this.stack.length - 1];
     if (top === undefined) return;
     if (trimmed === "}," && indent === top.indent) {
+      if (top.indent === 8) {
+        this.topLevelItems.push({ kind: top.kindType, name: top.name, span: top.declSpan, hasAttributes: top.hasAttributes });
+      }
       this.finalize(top);
       this.stack.pop();
       return;
@@ -216,6 +225,7 @@ class RustAstTreeStreamParser {
       inVis: false,
       visKind: "private",
       kindType: null,
+      hasAttributes: null,
       capture: null,
       implTraitText: null,
       ownerTypeText: null,
@@ -261,6 +271,7 @@ class RustAstTreeStreamParser {
 
   private onField(frame: Frame, indent: number, trimmed: string): void {
     const fieldIndent = frame.indent + 4;
+    if (indent === fieldIndent && trimmed.startsWith("attrs: ")) frame.hasAttributes = trimmed !== "attrs: [],";
 
     if (frame.attrMode === "attrs") {
       if (indent === fieldIndent + 4 && trimmed === "Attribute {") {
@@ -540,6 +551,7 @@ function runRustcAst(
   edition: RustEdition,
   parser: RustAstTreeStreamParser,
   timeoutMs: number | undefined,
+  retained?: Buffer,
 ): Promise<RustcRun> {
   return new Promise<RustcRun>(resolve => {
     let settled = false;
@@ -553,11 +565,11 @@ function runRustcAst(
       ...AST_DUMP_ARGS,
       `--edition=${edition}`,
       "--error-format=short",
-      absFile,
+      ...(retained === undefined ? [absFile] : ["--crate-name", "nn_code_source", "-"]),
     ];
     const child = spawn(rustcBin, args, {
       env: { ...process.env, RUSTC_BOOTSTRAP: RUSTC_BOOTSTRAP_ENV },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [retained === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     });
 
     let stderr = "";
@@ -573,6 +585,12 @@ function runRustcAst(
       if (timer !== null) clearTimeout(timer);
       finish({ exitCode: null, stderr, spawnError: error.message });
     });
+    if (retained !== undefined) {
+      child.stdin?.on("error", () => {
+        // A parser that closes its input early is reported by its process exit.
+      });
+      child.stdin?.end(retained);
+    }
 
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string | Buffer) => {
@@ -593,6 +611,20 @@ function runRustcAst(
       finish({ exitCode: code, stderr, spawnError: null });
     });
   });
+}
+
+export async function observeRetainedRustSyntax(file: string, source: Buffer, edition: RustEdition) {
+  const sourceText = new TextDecoder("utf-8", { fatal: true }).decode(source);
+  const parser = new RustAstTreeStreamParser(new SourceText(sourceText), file);
+  const run = await runRustcAst(DEFAULT_RUSTC, file, edition, parser, 10000, source);
+  if (run.exitCode !== 0 || run.spawnError !== null) {
+    return { status: "parse_failed" as const, reason: run.spawnError ?? run.stderr.trim() };
+  }
+  return { status: "observed" as const, symbols: parser.symbols, macroBoundaries: parser.macroBoundaries,
+    sourceLayout: { crateHasAttributes: parser.crateHasAttributes, topLevelItems: parser.topLevelItems },
+    parser: { backend: "rustc_ast_unpretty", toolchain: await detectToolchain(DEFAULT_RUSTC), edition,
+      invocation: `RUSTC_BOOTSTRAP=1 rustc -Z unpretty=ast-tree --edition=${edition} --crate-name nn_code_source -`,
+      semanticBinding: false } };
 }
 
 export async function runRustSymbolTable(

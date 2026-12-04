@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { lstat, stat } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { forwardUnifiedScore } from "../../training/unified-forward.js";
 import {
@@ -8,6 +8,7 @@ import {
 } from "../../training/literal-search-encoder.js";
 import { loadLiteralSearchPackage } from "../../training/literal-search-package.js";
 import { resolveCapabilities } from "./directory-command-search.js";
+import type { ObservedObjectRef } from "./entry-inspection.js";
 import type {
   CliFilesystemSandbox, DirectoryRef, SessionRef, SemanticDirectorySearchContentCall,
   DirectorySearchContentObservation,
@@ -23,10 +24,11 @@ export async function runUnifiedLiteralSearch(input: {
   readonly sandbox: CliFilesystemSandbox;
   readonly session: SessionRef;
   readonly directory: DirectoryRef;
+  readonly exactFile?: ObservedObjectRef;
   readonly queryLiteral: string;
   readonly stdoutByteGrant?: readonly [number, number];
 }) {
-  const { model, sandbox, session, directory, queryLiteral, stdoutByteGrant } = input;
+  const { model, sandbox, session, directory, exactFile, queryLiteral, stdoutByteGrant } = input;
   if (!queryLiteral || /[\0\r\n]/.test(queryLiteral)) {
     throw new TypeError("literal search requires a nonempty literal without NUL, CR or LF");
   }
@@ -55,20 +57,31 @@ export async function runUnifiedLiteralSearch(input: {
   }
   const requestId = randomUUID();
   const readScopeIdentity = async () => {
+    if (exactFile) {
+      await sandbox.validateObservedObject(exactFile);
+      const current = await lstat(exactFile.absolutePath, { bigint: true });
+      if (!current.isFile() || current.dev !== BigInt(exactFile.identity.dev!) || current.ino !== BigInt(exactFile.identity.ino!)) {
+        throw Object.assign(new Error("Explicit file identity changed"), { code: "STALE_REFERENCE" });
+      }
+      return [exactFile.absolutePath, current.dev.toString(), current.ino.toString(), current.size.toString(),
+        current.mtimeNs.toString(), current.ctimeNs.toString()];
+    }
     await sandbox.validateDirectoryRef(directory);
     const path = await sandbox.resolveDirectory(directory);
     const current = await stat(path.physicalPath, { bigint: true });
     return [path.physicalPath, current.dev, current.ino, current.mtimeNs, current.ctimeNs];
   };
-  const scopeIdentity = limits === undefined ? undefined : await readScopeIdentity();
+  const scopeIdentity = limits === undefined && exactFile === undefined ? undefined : await readScopeIdentity();
   const makeCall = (maxStdoutBytes?: number): SemanticDirectorySearchContentCall => ({
     operation: "directory.search.content", parameters: { session, directory, queryLiteral, fileFilter: null,
+      ...(exactFile === undefined ? {} : { exactFile }),
       ignorePolicy: "ripgrep_default", ...(maxStdoutBytes === undefined ? {} : { explicitLimits: { maxStdoutBytes } }) },
   });
   const firstCall = makeCall(limits?.[0]);
   const context = {
     requestId, stateId: `${requestId}:initial`, session, sessionSnapshot: before,
     directory: resolvedDirectory, queryLiteral, policy: "ripgrep_default", cardinality: "all",
+    ...(exactFile === undefined ? {} : { exactFile, scopeIdentity }),
     satisfactionThreshold: 100,
     model: { packageRef: binding.packageRef, modelId: binding.modelId, version: binding.version,
       route: binding.route, encoderVersion: binding.encoderVersion },
@@ -111,6 +124,8 @@ export async function runUnifiedLiteralSearch(input: {
     const exactReceipt = observation !== undefined && child !== undefined && execution.executorInvoked === true
       && isDeepStrictEqual(receipt.call, call)
       && isDeepStrictEqual(observation.directory, directory)
+      && isDeepStrictEqual(observation.exactFile, exactFile)
+      && (exactFile === undefined || observation.argv.at(-1) === exactFile.absolutePath)
       && observation.physicalDirectory === resolvedDirectory.physicalPath && observation.queryLiteral === queryLiteral
       && isDeepStrictEqual(receipt.session_before, before) && isDeepStrictEqual(receipt.session_after, before)
       && observation.toolUsed === "rg" && observation.executable === capabilities.rg
@@ -122,8 +137,9 @@ export async function runUnifiedLiteralSearch(input: {
       const reason = execution.status === "failed" ? execution.error.code
         : observation === undefined ? "SEARCH_OBSERVATION_KIND_MISMATCH" : "SEARCH_RECEIPT_BINDING_MISMATCH";
       steps.push({ stage: "receipt_rejected", ...context, dispatch, receiptRef, receipt, reason });
+      const retainedMatches = exactFile === undefined ? first : undefined;
       return { status: "incomplete" as const, coverage: first === undefined ? "unknown" as const : "partial" as const,
-        rootFact: "unknown", terminalAction: null, matchedLines: first?.matchedLines ?? [], rgMatches: first?.rgMatches,
+        rootFact: "unknown", terminalAction: null, matchedLines: retainedMatches?.matchedLines ?? [], rgMatches: retainedMatches?.rgMatches,
         reasons: [...priorReasons, reason], modelMetadata, steps, commands, receipt, dispatch };
     }
     const { matchedLines, rgMatches, coverage } = observation;
@@ -141,7 +157,8 @@ export async function runUnifiedLiteralSearch(input: {
     const eligible = attempt === 1 && capped && limits !== undefined && bindingStable;
     const post = decide({ coverage: effectiveCoverage, matches: anyMatches ? "some" : "none",
       ...(eligible ? { recheck: "stdout_limit_with_grant" as const } : {}) });
-    const rootFact = anyMatches ? "holds" : effectiveCoverage === "complete" ? "refuted" : "unknown";
+    const rootFact = exactFile && !bindingStable ? "unknown"
+      : anyMatches ? "holds" : effectiveCoverage === "complete" ? "refuted" : "unknown";
     const expectedAction = effectiveCoverage !== "complete" ? "STOP_INCOMPLETE" : anyMatches ? "STOP_MATCHES" : "STOP_NO_MATCH";
     const completeEvidence = effectiveCoverage === "complete" && observation.normalCompleted
       && observation.signal === null && observation.exitCode === (anyMatches ? 0 : 1);
@@ -163,8 +180,10 @@ export async function runUnifiedLiteralSearch(input: {
     }
     if (coverage === "complete" && !completeEvidence) reasons.push("SEARCH_COMPLETION_EVIDENCE_MISSING");
     return { status: completed ? anyMatches ? "matches" as const : "not_found" as const : "incomplete" as const,
-      coverage: effectiveCoverage, rootFact, terminalAction: post.selectedAction, matchedLines, reasons: [...new Set(reasons)],
-      ...(rgMatches === undefined ? {} : { rgMatches }), modelMetadata, steps, commands, receipt, dispatch };
+      coverage: effectiveCoverage, rootFact, terminalAction: post.selectedAction,
+      matchedLines: exactFile && !bindingStable ? [] : matchedLines, reasons: [...new Set(reasons)],
+      ...(rgMatches === undefined ? {} : { rgMatches: exactFile && !bindingStable ? [] : rgMatches }),
+      modelMetadata, steps, commands, receipt, dispatch };
   }
   throw new TypeError("search attempt budget was exhausted without a terminal receipt");
 }

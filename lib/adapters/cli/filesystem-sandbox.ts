@@ -175,6 +175,7 @@ export type SemanticDirectorySearchContentCall = Readonly<{
     session: SessionRef;
     directory: DirectoryRef;
     queryLiteral: string;
+    exactFile?: ObservedObjectRef;
     fileFilter: CliCommandFileFilter | null;
     ignorePolicy: CliCommandIgnorePolicy;
     explicitLimits?: CliCommandSearchLimits;
@@ -354,6 +355,7 @@ export type DirectorySearchContentObservation = Readonly<{
   configuredDirectory: string;
   physicalDirectory: string;
   queryLiteral: string;
+  exactFile?: ObservedObjectRef;
   toolUsed: "rg" | "grep_bsd" | "grep_gnu";
   executable: string;
   argv: readonly string[];
@@ -707,6 +709,7 @@ function readDirectorySearchParameters(
   session: SessionRef;
   directory: DirectoryRef;
   queryLiteral?: string;
+  exactFile?: ObservedObjectRef;
   fileFilter: CliCommandFileFilter | null;
   ignorePolicy: CliCommandIgnorePolicy;
   explicitLimits?: CliCommandSearchLimits;
@@ -715,7 +718,7 @@ function readDirectorySearchParameters(
   const required = needsQueryLiteral
     ? ["session", "directory", "queryLiteral", "fileFilter", "ignorePolicy"]
     : ["session", "directory", "fileFilter", "ignorePolicy"];
-  const allowed = [...required, "explicitLimits"];
+  const allowed = [...required, "explicitLimits", ...(needsQueryLiteral ? ["exactFile"] : [])];
   if (Object.keys(parameters).length < required.length || Object.keys(parameters).some(key => !allowed.includes(key))) {
     throw new TypeError(`semantic CLI parameters must contain exactly ${allowed.join(", ")} (explicitLimits optional)`);
   }
@@ -738,6 +741,7 @@ function readDirectorySearchParameters(
     session: readSessionRef(parameters.session),
     directory: readDirectoryRef(parameters.directory),
     ...(needsQueryLiteral ? { queryLiteral: queryLiteral as string } : {}),
+    ...(Object.hasOwn(parameters, "exactFile") ? { exactFile: readObservedObjectRef(parameters.exactFile) } : {}),
     fileFilter: readCommandSearchFileFilter(parameters.fileFilter, "semantic CLI parameters.fileFilter"),
     ignorePolicy: readCommandSearchIgnorePolicy(parameters.ignorePolicy, "semantic CLI parameters.ignorePolicy"),
     ...(Object.hasOwn(parameters, "explicitLimits")
@@ -889,6 +893,7 @@ export function readSemanticCliCall(value: unknown): SemanticCliCall {
         session: parameters.session,
         directory: parameters.directory,
         queryLiteral: parameters.queryLiteral as string,
+        ...(parameters.exactFile === undefined ? {} : { exactFile: parameters.exactFile }),
         fileFilter: parameters.fileFilter,
         ignorePolicy: parameters.ignorePolicy,
         ...(parameters.explicitLimits === undefined ? {} : { explicitLimits: parameters.explicitLimits }),
@@ -1617,8 +1622,24 @@ async function executeDirectorySearch(
     return failedReceipt(call, before, state, runId, "binding_identity_missing", "Directory reference was not issued by this sandbox at the current revision", "authorize", false);
   }
   let target: Awaited<ReturnType<typeof resolveDirectory>>;
+  const exactFile = call.operation === "directory.search.content" ? call.parameters.exactFile : undefined;
+  let physicalFile: string | undefined;
   try {
     target = await resolveDirectory(state, directory, true);
+    if (exactFile) {
+      if (exactFile.kind !== "cli.file" || exactFile.type !== "regular" || !sameSession(state, before, exactFile)
+        || call.parameters.fileFilter !== null || state.commandSearchLimits?.maxDepth !== undefined
+        || call.parameters.explicitLimits?.maxDepth !== undefined) {
+        return failedReceipt(call, before, state, runId, "INVALID_FILE_SEARCH_GRANT",
+          "Exact file search requires one regular file in the same session and no recursive filter", "authorize", false);
+      }
+      physicalFile = await physicalEntryCandidate(state, exactFile.absolutePath);
+      if (dirname(physicalFile) !== target.physicalPath) {
+        return failedReceipt(call, before, state, runId, "INVALID_FILE_SEARCH_GRANT",
+          "Exact file search requires the granted file's physical parent", "authorize", false);
+      }
+      validateObservedRef(state, before, exactFile, await readEntrySnapshot(physicalFile, false));
+    }
   } catch (error) {
     return failedReceipt(call, before, state, runId, failureCode(error), error instanceof Error ? error.message : String(error), "authorize", false);
   }
@@ -1642,6 +1663,7 @@ async function executeDirectorySearch(
     const result = await runDirectorySearchCommand({
       actionKind: call.operation === "directory.search.entries" ? "SEARCH_TARGET" : "SEARCH_LITERAL",
       physicalDirectory: target.physicalPath,
+      ...(physicalFile === undefined ? {} : { physicalFile }),
       queryLiteral: call.operation === "directory.search.content" ? call.parameters.queryLiteral : "",
       fileFilter: call.parameters.fileFilter,
       ignorePolicy: call.parameters.ignorePolicy,
@@ -1682,6 +1704,7 @@ async function executeDirectorySearch(
             kind: "directory.search.content",
             ...baseObservation,
             queryLiteral: call.parameters.queryLiteral,
+            ...(exactFile === undefined ? {} : { exactFile }),
             toolUsed: result.toolUsed as "rg" | "grep_bsd" | "grep_gnu",
             matchedLines: result.matchedLines,
             ...(result.rgMatches === undefined ? {} : { rgMatches: result.rgMatches }),

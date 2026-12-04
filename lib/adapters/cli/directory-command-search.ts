@@ -256,6 +256,7 @@ export type IncrementalStreamResult = Readonly<{
 export function createIncrementalStreamParser(input: Readonly<{
   toolUsed: CommandSearchTool;
   scopeRoot: string;
+  physicalFile?: string;
   fileFilter: CommandSearchFileFilter | null;
   losslessRgRecords?: boolean;
 }>) {
@@ -300,7 +301,7 @@ export function createIncrementalStreamParser(input: Readonly<{
     }
     rgMatchRecords += 1;
     if (input.losslessRgRecords) {
-      const match = readRgMatch(event.data);
+      const match = readRgMatch(event.data, input.physicalFile);
       if (match === null || fileFilter !== null) {
         parseReasons.add("malformed_rg_json_record");
         return;
@@ -321,7 +322,7 @@ export function createIncrementalStreamParser(input: Readonly<{
       }
       rawPath = decodedPath.text;
     }
-    if (rawPath === "") {
+    if (rawPath === "" || (input.physicalFile !== undefined && rawPath !== input.physicalFile)) {
       parseReasons.add("malformed_rg_json_record");
       return;
     }
@@ -499,16 +500,18 @@ function readRgPayload(value: unknown): { data: RgPayload; buffer: Buffer } | nu
   return buffer.toString("base64") === value.bytes ? { data: { bytes: value.bytes }, buffer } : null;
 }
 
-function readRgMatch(data: Record<string, unknown>): RgMatchRecord | null {
+function readRgMatch(data: Record<string, unknown>, physicalFile?: string): RgMatchRecord | null {
   const path = readRgPayload(data.path);
   const lines = readRgPayload(data.lines);
   const line = data.line_number;
   const offset = data.absolute_offset;
   if (path === null || path.buffer.length === 0 || path.buffer.includes(0) || lines === null
-    || path.buffer[0] === 0x2f || path.buffer.toString("latin1").split("/").includes("..")
     || typeof line !== "number" || !Number.isSafeInteger(line) || line < 1
     || typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0
     || !Array.isArray(data.submatches) || data.submatches.length === 0) return null;
+  if (physicalFile === undefined
+    ? path.buffer[0] === 0x2f || path.buffer.toString("latin1").split("/").includes("..")
+    : !path.buffer.equals(Buffer.from(physicalFile))) return null;
   const submatches: RgMatchRecord["submatches"][number][] = [];
   for (const item of data.submatches) {
     if (!isRecord(item)) return null;
@@ -593,6 +596,7 @@ function buildSearchArgs(input: Readonly<{
   grepFlavor: "unprobed" | "bsd" | "gnu";
   find: string | null;
   queryLiteral: string;
+  physicalFile?: string;
   fileFilter: CommandSearchFileFilter | null;
   ignorePolicy: CommandSearchIgnorePolicy;
   explicitLimits: CommandSearchLimits | undefined;
@@ -602,6 +606,9 @@ function buildSearchArgs(input: Readonly<{
   toolUsed: CommandSearchTool;
 }> {
   const { actionKind, rg, grep, grepFlavor, find, queryLiteral, fileFilter, ignorePolicy, explicitLimits } = input;
+  if (input.physicalFile !== undefined && (actionKind !== "SEARCH_LITERAL" || rg === null)) {
+    throw Object.assign(new TypeError("Exact file search requires ripgrep"), { code: "RG_REQUIRED" });
+  }
   const ignoreArgs = {
     no_ignore: ["--no-ignore", "--hidden"],
     respect_vcs_ignore: ["--no-require-git"],
@@ -621,7 +628,7 @@ function buildSearchArgs(input: Readonly<{
     if (rg !== null) {
       return {
         cmd: rg,
-        args: ["--no-config", "--json", "-n", "-F", "--no-follow", ...ignoreArgs, ...depthArgs, ...filterArgs, "-e", queryLiteral, "--", "."],
+        args: ["--no-config", "--json", "-n", "-F", "--no-follow", ...ignoreArgs, ...depthArgs, ...filterArgs, "-e", queryLiteral, "--", input.physicalFile ?? "."],
         toolUsed: "rg",
       };
     }
@@ -671,6 +678,7 @@ function buildSearchArgs(input: Readonly<{
 export async function runDirectorySearchCommand(input: Readonly<{
   actionKind: "SEARCH_LITERAL" | "SEARCH_TARGET";
   physicalDirectory: string;
+  physicalFile?: string;
   queryLiteral: string;
   fileFilter: CommandSearchFileFilter | null;
   ignorePolicy: CommandSearchIgnorePolicy;
@@ -692,6 +700,7 @@ export async function runDirectorySearchCommand(input: Readonly<{
     grepFlavor: capabilities.grepFlavor,
     find: capabilities.find,
     queryLiteral,
+    ...(input.physicalFile === undefined ? {} : { physicalFile: input.physicalFile }),
     fileFilter,
     ignorePolicy,
     explicitLimits,
@@ -708,6 +717,7 @@ export async function runDirectorySearchCommand(input: Readonly<{
   const streamParser = createIncrementalStreamParser({
     toolUsed: built.toolUsed,
     scopeRoot: physicalDirectory,
+    ...(input.physicalFile === undefined ? {} : { physicalFile: input.physicalFile }),
     fileFilter,
     losslessRgRecords: input.losslessRgRecords === true && built.toolUsed === "rg",
   });

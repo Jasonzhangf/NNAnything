@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { loadCliHybridSearchModel, runCliCommandSearchGoal } from "../../dist/cli-command-search.js";
 import { COMMAND_SEARCH_EVIDENCE_KIND } from "../../dist/adapters/cli/command-search-contract.js";
 import { loadLiteralSearchModel, runUnifiedLiteralSearch } from "../../dist/adapters/cli/unified-literal-search.js";
@@ -42,7 +42,7 @@ export async function searchWithModel(root, scopes, args) {
   }
   const patterns = args.many("--pattern");
   if (scopes.length !== 1 || patterns.length !== 1 || !patterns[0] || !args.has("--fixed-strings")) {
-    return reject("MODEL_SEARCH_REQUEST_REQUIRED", "provide one directory scope and one --fixed-strings pattern");
+    return reject("MODEL_SEARCH_REQUEST_REQUIRED", "provide one scope and one --fixed-strings pattern");
   }
   const grants = args.many("--stdout-byte-grant");
   const stdoutByteGrant = grants.length === 1 && /^\d+,\d+$/.test(grants[0]) ? grants[0].split(",").map(Number) : undefined;
@@ -61,9 +61,20 @@ export async function searchWithModel(root, scopes, args) {
       const sandbox = await createReadOnlyCliFilesystemSandbox({ root, allowReadOnlySearch: true, ripgrepOnly: true });
       try {
         const session = sandbox.bindSession(DEFAULT_READ_ONLY_SESSION_ID);
-        const directory = await sandbox.bindDirectory(session, scopes[0]);
+        let directory;
+        let exactFile;
+        try {
+          directory = await sandbox.bindDirectory(session, scopes[0]);
+        } catch (error) {
+          if (error?.code !== "NOT_DIRECTORY") throw error;
+          exactFile = await sandbox.bindFile(session, scopes[0]);
+          if (exactFile.absolutePath !== resolve(root, scopes[0])) {
+            return reject("FILE_SEARCH_SYMLINK_SCOPE", "the explicit file path must not traverse a symlink");
+          }
+          directory = await sandbox.bindDirectory(session, dirname(scopes[0]));
+        }
         trace.stoppedAt = "inference";
-        const result = await runUnifiedLiteralSearch({ model, sandbox, session, directory, queryLiteral: patterns[0], stdoutByteGrant });
+        const result = await runUnifiedLiteralSearch({ model, sandbox, session, directory, exactFile, queryLiteral: patterns[0], stdoutByteGrant });
         trace.steps = result.steps;
         trace.commands = result.commands;
         if (result.receipt?.execution.status === "failed") {
