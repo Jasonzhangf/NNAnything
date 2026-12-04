@@ -16,7 +16,7 @@ import { isValueFlowBranchEncoder } from "./value-flow-branch-encoder.js";
 import { isLiteralSearchEncoder } from "./literal-search-encoder.js";
 import { literalSearchResources } from "./literal-search-package.js";
 import { NAMED_DECLARATION_ENCODER_VERSION, NAMED_REEXPORT_ENCODER_VERSION,
-  PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_ENCODER_VERSION,
+  PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_ENCODER_VERSION, pythonAnalysisModel,
   SYMBOL_SELECTOR_ENCODER_VERSION } from "./unified-model-package.js";
 import { validateMissingModeConsistency } from "./unified-missing-mode.js";
 
@@ -248,7 +248,7 @@ export async function validateUnified64SlotTrainingData(
   const version = config.encoderVersion;
   const literalSearch = isLiteralSearchEncoder(version);
   const pythonSymbols = version === PYTHON_SYMBOL_ENCODER_VERSION || version === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION
-    || version === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION;
+    || version === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION || pythonAnalysisModel(version) !== undefined;
   if (config.schema !== UNIFIED_DATA_GATE_SCHEMA) {
     violations.push(violation("ROW_SCHEMA_INVALID", null, "config schema mismatch"));
   }

@@ -40,9 +40,21 @@ export const PYTHON_STATIC_ALIAS_TRAINED_VERSION = "0.2.0-static-alias-candidate
 export const PYTHON_LOCAL_VALUE_MODEL_ID = "python.local-value-flow.v1";
 export const PYTHON_LOCAL_VALUE_ENCODER_VERSION = "nnanything.python.local-value-flow.encoder.v1";
 export const PYTHON_LOCAL_VALUE_FROZEN_VERSION = "0.1.0-local-value-flow-frozen-candidate";
+export const PYTHON_LOCAL_VALUE_TRAINED_VERSION = "0.2.0-local-value-flow-candidate";
 export const PYTHON_CALL_MODEL_ID = "python.call-frontier.v1";
 export const PYTHON_CALL_ENCODER_VERSION = "nnanything.python.call-frontier.encoder.v1";
 export const PYTHON_CALL_FROZEN_VERSION = "0.1.0-two-hop-frozen-candidate";
+export const PYTHON_CALL_TRAINED_VERSION = "0.2.0-two-hop-call-candidate";
+
+export function pythonAnalysisModel(encoderVersion: string) {
+  if (encoderVersion === PYTHON_CALL_ENCODER_VERSION) {
+    return { id: PYTHON_CALL_MODEL_ID, initial: PYTHON_CALL_FROZEN_VERSION, trained: PYTHON_CALL_TRAINED_VERSION };
+  }
+  if (encoderVersion === PYTHON_LOCAL_VALUE_ENCODER_VERSION) {
+    return { id: PYTHON_LOCAL_VALUE_MODEL_ID, initial: PYTHON_LOCAL_VALUE_FROZEN_VERSION, trained: PYTHON_LOCAL_VALUE_TRAINED_VERSION };
+  }
+  return undefined;
+}
 
 export const BR_ENCODER_VERSION = "nnanything.browser.b-r-basic-kind.encoder.v1";
 export const L2_SEARCH_LINKS_ENCODER_VERSION = "nnanything.browser.l2-search-result-links.encoder.v1";
@@ -373,6 +385,11 @@ export function validateUnifiedModelPackage(raw: unknown): UnifiedModelPackage {
   }
   if ((encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION) !== (modelId === PYTHON_STATIC_ALIAS_CONTEXT_MODEL_ID)) {
     throw incompatible("Python contextual static alias model ID requires its paired encoder");
+  }
+  const pythonAnalysis = pythonAnalysisModel(encoderVersion);
+  if ((pythonAnalysis !== undefined || modelId === PYTHON_CALL_MODEL_ID || modelId === PYTHON_LOCAL_VALUE_MODEL_ID)
+    && modelId !== pythonAnalysis?.id) {
+    throw incompatible("Python call and value-flow models require their paired encoders");
   }
   if ((encoderVersion === VALUE_FLOW_PROPERTY_ORIGIN_ENCODER_VERSION) !== (modelId === VALUE_FLOW_PROPERTY_ORIGIN_EXPERIMENT_ID)) {
     throw incompatible("property origin model ID requires its paired encoder");

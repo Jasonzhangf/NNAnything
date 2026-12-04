@@ -1,6 +1,6 @@
 import {
   loadUnifiedModelPackageFromFile, MODEL_INCOMPATIBLE, PYTHON_LOCAL_VALUE_ENCODER_VERSION,
-  PYTHON_LOCAL_VALUE_FROZEN_VERSION, PYTHON_LOCAL_VALUE_MODEL_ID, UnifiedModelPackageError,
+  PYTHON_LOCAL_VALUE_FROZEN_VERSION, PYTHON_LOCAL_VALUE_MODEL_ID, PYTHON_LOCAL_VALUE_TRAINED_VERSION, UnifiedModelPackageError,
 } from "../../training/unified-model-package.js";
 import {
   loadFeatureThresholdsFromFile, loadMissingModeTableFromFile, UNIFIED_FEATURE_THRESHOLDS_SCHEMA, UNIFIED_MISSING_MODE_SCHEMA,
@@ -41,7 +41,7 @@ type Proof = {
 async function loadPythonLocalValueModel(path: string) {
   const loaded = await loadUnifiedModelPackageFromFile(path);
   const { modelId, version, encoderVersion, route, calibration, adoption, resources } = loaded.package;
-  if (modelId !== PYTHON_LOCAL_VALUE_MODEL_ID || version !== PYTHON_LOCAL_VALUE_FROZEN_VERSION
+  if (modelId !== PYTHON_LOCAL_VALUE_MODEL_ID || (version !== PYTHON_LOCAL_VALUE_FROZEN_VERSION && version !== PYTHON_LOCAL_VALUE_TRAINED_VERSION)
     || encoderVersion !== PYTHON_LOCAL_VALUE_ENCODER_VERSION || route.domain !== "python" || route.decisionKind !== "R"
     || calibration !== "uncalibrated" || adoption !== "not_applied"
     || resources.thresholdsSchema !== UNIFIED_FEATURE_THRESHOLDS_SCHEMA || resources.missingModeSchema !== UNIFIED_MISSING_MODE_SCHEMA) {

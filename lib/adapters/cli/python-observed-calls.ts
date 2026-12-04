@@ -1,6 +1,6 @@
 import {
   loadUnifiedModelPackageFromFile, MODEL_INCOMPATIBLE, PYTHON_CALL_ENCODER_VERSION, PYTHON_CALL_FROZEN_VERSION,
-  PYTHON_CALL_MODEL_ID, PYTHON_STATIC_ALIAS_TRAINED_VERSION, PYTHON_SYMBOL_CONTEXT_ORDER_REPLAY_VERSION,
+  PYTHON_CALL_MODEL_ID, PYTHON_CALL_TRAINED_VERSION, PYTHON_STATIC_ALIAS_TRAINED_VERSION, PYTHON_SYMBOL_CONTEXT_ORDER_REPLAY_VERSION,
   UnifiedModelPackageError,
 } from "../../training/unified-model-package.js";
 import {
@@ -43,7 +43,8 @@ type Edge = {
 async function loadFrontier(path: string) {
   const loaded = await loadUnifiedModelPackageFromFile(path);
   const { modelId, version, encoderVersion, route, calibration, adoption, resources } = loaded.package;
-  if (modelId !== PYTHON_CALL_MODEL_ID || encoderVersion !== PYTHON_CALL_ENCODER_VERSION || version !== PYTHON_CALL_FROZEN_VERSION
+  if (modelId !== PYTHON_CALL_MODEL_ID || encoderVersion !== PYTHON_CALL_ENCODER_VERSION
+    || (version !== PYTHON_CALL_FROZEN_VERSION && version !== PYTHON_CALL_TRAINED_VERSION)
     || route.domain !== "python" || route.decisionKind !== "R" || calibration !== "uncalibrated" || adoption !== "not_applied"
     || resources.thresholdsSchema !== UNIFIED_FEATURE_THRESHOLDS_SCHEMA || resources.missingModeSchema !== UNIFIED_MISSING_MODE_SCHEMA) {
     throw new UnifiedModelPackageError(MODEL_INCOMPATIBLE, "expected the dedicated Python call frontier candidate");
