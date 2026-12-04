@@ -10,7 +10,7 @@ import { parseSpanLine } from "./rust-symbol-table-adapter.js";
 export type RustByteSpan = NonNullable<ReturnType<typeof parseSpanLine>> & { startByte: number; endByte: number };
 export type RustAstLine = { text: string; indent: number; children: RustAstLine[] };
 
-async function stableRustc(): Promise<string> {
+export async function stableRustc(): Promise<string> {
   const cargoHome = process.env.CARGO_HOME ?? resolve(homedir(), ".cargo");
   if (!isAbsolute(cargoHome)) throw new TypeError("CARGO_HOME must be absolute");
   const { stdout } = await promisify(execFile)(resolve(cargoHome, "bin", "rustup"),
@@ -20,7 +20,7 @@ async function stableRustc(): Promise<string> {
   return realpath(bin);
 }
 
-function makeTree(lines: readonly string[], itemIndex: number): RustAstLine | undefined {
+export function makeTree(lines: readonly string[], itemIndex: number): RustAstLine | undefined {
   const stack: RustAstLine[] = [];
   let seen = 0;
   for (const line of lines) {
@@ -109,7 +109,7 @@ export function rustFunctionBody(source: RustSyntaxObservation, lines: readonly 
 }
 
 export async function observeRustBodySyntax(repo: string, file: string,
-  project: (source: RustSyntaxObservation, receipt: string, bytes: Buffer, lines: readonly string[]) => void) {
+  project: (source: RustSyntaxObservation, receipt: string, bytes: Buffer, lines: readonly string[], rustc: string) => void | Promise<void>) {
   const initialTrace = { semanticBinding: false, sourceReceipt: null, freshnessReceipt: null, reads: [] } as const;
   const root = await realpath(repo).then(async path => (await stat(path)).isDirectory() ? path : null).catch(() => null);
   if (!root) return { status: "incomplete" as const, reasonCode: "RUST_CALL_SOURCE_ROOT_UNAVAILABLE",
@@ -118,7 +118,6 @@ export async function observeRustBodySyntax(repo: string, file: string,
   if (!rustcBin) return { status: "incomplete" as const, reasonCode: "RUST_CALL_TOOLCHAIN_UNAVAILABLE",
     trace: { ...initialTrace, stoppedAt: "toolchain" } };
   const lines: string[] = [];
-  return observeRustSource(root, file, (source, receipt, bytes) => {
-    project(source, receipt, bytes, lines);
-  }, { rustcBin, observeLine: line => lines.push(line) });
+  return observeRustSource(root, file, (source, receipt, bytes) => project(source, receipt, bytes, lines, rustcBin),
+    { rustcBin, observeLine: line => lines.push(line) });
 }

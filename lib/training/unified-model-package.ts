@@ -24,10 +24,51 @@ export const NAMED_REEXPORT_MODEL_ID = "tsjs.symbol-selector.named-reexport.v3";
 export const RUST_DECLARATION_ENCODER_VERSION = "nnanything.rust.declaration.encoder.v1";
 export const RUST_DECLARATION_MODEL_ID = "nn-code.rust.declarations.r";
 export const RUST_CALL_RELATION_ENCODER_VERSION = "nnanything.rust.call-relation.encoder.v1";
+export const RUST_CALL_RELATION_LEXICAL_ENCODER_VERSION = "nnanything.rust.call-relation.encoder.v2";
 export const RUST_CALL_RELATION_MODEL_ID = "nn-code.rust.call-relation.r";
 export const RUST_CALL_RELATION_FROZEN_VERSION = "0.1.0-rust-call-relation-frozen-candidate";
+export const RUST_CALL_RELATION_LEXICAL_FROZEN_VERSION = "0.1.1-rust-call-relation-frozen-candidate";
+export const RUST_CALL_RELATION_LEXICAL_TRAINED_VERSION = "0.2.2-rust-call-relation-candidate";
+export const RUST_CALL_RELATION_PAIRED_VERSION = "0.2.3-rust-call-relation-candidate";
 export const RUST_CALL_RELATION_DIAGNOSTIC_VERSION = "0.1.0-rust-call-relation-diagnostic";
 export const RUST_CALL_RELATION_TRAINED_VERSION = "0.2.0-rust-call-relation-candidate";
+export const RUST_CALL_RELATION_BALANCED_VERSION = "0.2.1-rust-call-relation-candidate";
+export const RUST_PINNED_CALL_ENCODER_VERSION = "nnanything.rust.pinned-call.encoder.v1";
+export const RUST_PINNED_CALL_MODEL_ID = "nn-code.rust.pinned-call.r";
+export const RUST_PINNED_CALL_FROZEN_VERSION = "0.1.0-rust-pinned-call-frozen-candidate";
+export const RUST_PINNED_CALL_DIAGNOSTIC_VERSION = "0.1.0-rust-pinned-call-diagnostic";
+export const RUST_PINNED_CALL_TRAINED_VERSION = "0.2.0-rust-pinned-call-candidate";
+export const RUST_PINNED_CALL_BALANCED_VERSION = "0.2.1-rust-pinned-call-candidate";
+export const RUST_PINNED_CALL_REFINED_VERSION = "0.2.2-rust-pinned-call-candidate";
+export const RUST_PINNED_CALL_STATE_ENCODER_VERSION = "nnanything.rust.pinned-call.encoder.v2";
+export const RUST_PINNED_CALL_STATE_FROZEN_VERSION = "0.1.1-rust-pinned-call-frozen-candidate";
+export const RUST_PINNED_CALL_STATE_DIAGNOSTIC_VERSION = "0.1.1-rust-pinned-call-diagnostic";
+export const RUST_PINNED_CALL_STATE_TRAINED_VERSION = "0.2.3-rust-pinned-call-candidate";
+export const RUST_VALUE_RELATION_ENCODER_VERSION = "nnanything.rust.local-value.encoder.v1";
+export const RUST_VALUE_SCOPE_ENCODER_VERSION = "nnanything.rust.local-value.encoder.v2";
+export const RUST_VALUE_RELATION_MODEL_ID = "nn-code.rust.local-value.r";
+export const RUST_VALUE_RELATION_FROZEN_VERSION = "0.1.0-rust-local-value-frozen-candidate";
+export const RUST_VALUE_SCOPE_FROZEN_VERSION = "0.1.1-rust-local-value-frozen-candidate";
+export const RUST_VALUE_RELATION_TRAINED_VERSION = "0.2.0-rust-local-value-candidate";
+export const RUST_VALUE_RELATION_COVERAGE_VERSION = "0.2.1-rust-local-value-candidate";
+export const RUST_VALUE_SCOPE_TRAINED_VERSION = "0.2.2-rust-local-value-candidate";
+export const RUST_VALUE_SINK_ENCODER_VERSION = "nnanything.rust.local-sink.encoder.v1";
+export const RUST_VALUE_SINK_SCOPE_ENCODER_VERSION = "nnanything.rust.local-sink.encoder.v2";
+export const RUST_VALUE_SINK_MODEL_ID = "nn-code.rust.local-sink.r";
+export const RUST_VALUE_SINK_FROZEN_VERSION = "0.1.0-rust-local-sink-frozen-candidate";
+export const RUST_VALUE_SINK_DIAGNOSTIC_VERSION = "0.1.0-rust-local-sink-diagnostic";
+export const RUST_VALUE_SINK_TRAINED_VERSION = "0.2.0-rust-local-sink-candidate";
+export const RUST_VALUE_SINK_ORDINAL_VERSION = "0.2.1-rust-local-sink-candidate";
+export const RUST_VALUE_SINK_SCOPE_FROZEN_VERSION = "0.1.1-rust-local-sink-frozen-candidate";
+export const RUST_VALUE_SINK_SCOPE_DIAGNOSTIC_VERSION = "0.1.1-rust-local-sink-diagnostic";
+export const RUST_VALUE_SINK_SCOPE_TRAINED_VERSION = "0.2.2-rust-local-sink-candidate";
+export const RUST_MODULE_LAYOUT_ENCODER_VERSION = "nnanything.rust.module-layout.encoder.v1";
+export const RUST_MODULE_LAYOUT_MODEL_ID = "nn-code.rust.module-layout.r";
+export const RUST_MODULE_LAYOUT_FROZEN_VERSION = "0.1.0-rust-module-layout-frozen-candidate";
+export const RUST_MODULE_LAYOUT_DIAGNOSTIC_VERSION = "0.1.0-rust-module-layout-diagnostic";
+export const RUST_MODULE_LAYOUT_TRAINED_VERSION = "0.2.0-rust-module-layout-candidate";
+export const RUST_MODULE_LAYOUT_BALANCED_VERSION = "0.2.1-rust-module-layout-candidate";
+export const RUST_VALUE_RELATION_DIAGNOSTIC_VERSION = "0.1.0-rust-local-value-diagnostic";
 export const RUST_DECLARATION_FROZEN_VERSION = "0.1.0-rust-declarations-r6-frozen-candidate";
 export const RUST_DECLARATION_BALANCED_VERSION = "0.2.2-rust-declarations-candidate";
 export const RUST_DECLARATION_HEADER_CONTRAST_VERSION = "0.2.3-rust-declarations-candidate";
@@ -252,9 +293,31 @@ function validateRoute(raw: unknown): ModelRoute {
   return { domain, decisionKind };
 }
 
+export function rustCallRelationFrozenVersion(encoderVersion: string): string | undefined {
+  if (encoderVersion === RUST_CALL_RELATION_ENCODER_VERSION) return RUST_CALL_RELATION_FROZEN_VERSION;
+  if (encoderVersion === RUST_CALL_RELATION_LEXICAL_ENCODER_VERSION) return RUST_CALL_RELATION_LEXICAL_FROZEN_VERSION;
+  return undefined;
+}
+
+export function rustValueRelationFrozenVersion(encoderVersion: string): string | undefined {
+  if (encoderVersion === RUST_VALUE_RELATION_ENCODER_VERSION) return RUST_VALUE_RELATION_FROZEN_VERSION;
+  if (encoderVersion === RUST_VALUE_SCOPE_ENCODER_VERSION) return RUST_VALUE_SCOPE_FROZEN_VERSION;
+  return undefined;
+}
+
+export function isTrainedRustValueRelationVersion(encoderVersion: string, version: string | undefined): boolean {
+  if (encoderVersion === RUST_VALUE_RELATION_ENCODER_VERSION) {
+    return version === RUST_VALUE_RELATION_TRAINED_VERSION || version === RUST_VALUE_RELATION_COVERAGE_VERSION;
+  }
+  return encoderVersion === RUST_VALUE_SCOPE_ENCODER_VERSION && version === RUST_VALUE_SCOPE_TRAINED_VERSION;
+}
+
 function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): void {
   if (encoderVersion === UNIFIED_ENCODER_VERSION) return;
-  if ((encoderVersion === RUST_DECLARATION_ENCODER_VERSION || encoderVersion === RUST_CALL_RELATION_ENCODER_VERSION)
+  if ((encoderVersion === RUST_DECLARATION_ENCODER_VERSION || rustCallRelationFrozenVersion(encoderVersion)
+    || rustValueRelationFrozenVersion(encoderVersion) || encoderVersion === RUST_MODULE_LAYOUT_ENCODER_VERSION
+    || encoderVersion === RUST_VALUE_SINK_ENCODER_VERSION || encoderVersion === RUST_VALUE_SINK_SCOPE_ENCODER_VERSION
+    || encoderVersion === RUST_PINNED_CALL_ENCODER_VERSION || encoderVersion === RUST_PINNED_CALL_STATE_ENCODER_VERSION)
     && route.domain === "rust" && route.decisionKind === "R") return;
   if ((encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION
     || encoderVersion === PYTHON_STATIC_ALIAS_ENCODER_VERSION || encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION

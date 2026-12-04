@@ -16,6 +16,15 @@ const REQUIRED_BUCKETS = [
   "requiredMissing",
 ] as const;
 
+export const RUST_QUERY_THRESHOLD_BUCKETS = {
+  constraints: [0, 1, 2, 4],
+  knownFacts: [1, 2, 4, 8],
+  missingFacts: [0, 1, 2, 4],
+  objectRefs: [1, 2, 4, 8],
+  requiredArgsRatio: [0, 0.25, 0.5, 1],
+  requiredMissing: [0, 1, 2, 4],
+} as const;
+
 const BLOCKS = ["G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7"] as const;
 
 export interface MissingModeEntry {

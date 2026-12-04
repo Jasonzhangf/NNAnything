@@ -2,14 +2,14 @@ import { child, observeRustBodySyntax, rustFunctionBody, rustPathShape, sourceRa
   type RustAstLine, type RustByteSpan } from "./rust-body-syntax.js";
 import { rustIdentifierName, rustRootInventory, type RustSyntaxObservation } from "./rust-source-observation.js";
 
-type ValueRequest = { file: string; name: string; line: number; column: number; direction: "origin" };
+export type ValueRequest = { file: string; name: string; line: number; column: number; direction: "origin" };
 type Span = RustByteSpan;
 type AstLine = RustAstLine;
 type Site = { span: Span; blockSpan: Span; sourceReceipt: string };
 type PatternEvent = Site & { kind: "local_pattern"; spelling: string; patternSpan: Span };
 type WildcardAnchor = Site & { kind: "wildcard_pattern"; spelling: "_" };
-type PathEvent = Site & { kind: "bare_path"; spelling: string; role: "rvalue" | "assignee_syntax" };
-type ValueEvent = PatternEvent | PathEvent
+export type PathEvent = Site & { kind: "bare_path"; spelling: string; role: "rvalue" | "assignee_syntax" | "discarded_place" };
+export type ValueEvent = PatternEvent | PathEvent
   | (Site & { kind: "initializer"; patternSpan: Span; rhsSpan: Span | null })
   | (Site & { kind: "ordinary_assignment"; assigneeSpan: Span; rhsSpan: Span });
 type Boundary = { kind: string; span: Span | null; reasonCode: string };
@@ -34,13 +34,14 @@ function inside(offset: number, span: Span) {
   return span.startByte <= offset && offset < span.endByte;
 }
 
-function projectValues(source: RustSyntaxObservation, bytes: Buffer, lines: readonly string[], request: ValueRequest, sourceReceipt: string) {
+export function projectValues(source: RustSyntaxObservation, bytes: Buffer, lines: readonly string[], request: ValueRequest,
+  sourceReceipt: string, straightLine = false) {
   const { point, range } = sourceRanges(bytes);
   const offset = point(request.line, request.column);
   const failed = (reasonCode: string) => ({ ...empty, status: "incomplete" as const, reasonCode });
   if (offset === undefined || offset === bytes.length) return failed("RUST_VALUE_ANCHOR_POSITION_OUTSIDE_SOURCE");
-  const { rootSymbols, ordinaryRootScope } = rustRootInventory(source);
-  if (!ordinaryRootScope) return failed("RUST_VALUE_CALLER_UNASSESSED");
+  const { rootSymbols, ordinaryRootScope, closedScope } = rustRootInventory(source);
+  if (!ordinaryRootScope || straightLine && !closedScope) return failed("RUST_VALUE_CALLER_UNASSESSED");
   const matching = rootSymbols.filter(symbol => {
     const start = point(symbol.declSpan.startLine, symbol.declSpan.startCol);
     const end = point(symbol.declSpan.endLine, symbol.declSpan.endCol);
@@ -94,7 +95,8 @@ function projectValues(source: RustSyntaxObservation, bytes: Buffer, lines: read
     const rawPattern = patternSpan && bytes.subarray(patternSpan.startByte, patternSpan.endByte).toString("utf8");
     const spelling = rawPattern && /(?:^|[^_\p{XID_Continue}])((?:r#)?[_\p{XID_Start}][_\p{XID_Continue}]*)$/u.exec(rawPattern)?.[1];
     if (!actual || !name || !spelling || ident?.children.at(-1)?.text !== "None,"
-      || rustIdentifierName(spelling) !== rustIdentifierName(name)) {
+      || rustIdentifierName(spelling) !== rustIdentifierName(name)
+      || straightLine && !/^(?:mut\s+)?$/u.test(rawPattern!.slice(0, -spelling.length))) {
       stop(node, "pattern", "RUST_VALUE_UNSUPPORTED_PATTERN");
       return null;
     }
@@ -122,7 +124,7 @@ function projectValues(source: RustSyntaxObservation, bytes: Buffer, lines: read
     }
     const init = child(node, "kind: Init(");
     const rhs = child(init, "Expr {");
-    if (init) walkExpression(rhs, block);
+    if (init) walkExpression(rhs, block, child(patternNode, "kind: Wild,") !== undefined);
     else if (child(node, "kind:")?.text !== "kind: Decl,") stop(statement, "local", "RUST_VALUE_UNSUPPORTED_LOCAL");
     if (boundary) return;
     const actual = site(statement, block);
@@ -154,12 +156,16 @@ function projectValues(source: RustSyntaxObservation, bytes: Buffer, lines: read
     }
   }
 
-  function walkExpression(node: AstLine | undefined, block: Span) {
+  function walkExpression(node: AstLine | undefined, block: Span, discardPlace = false) {
     if (boundary) return;
     const kind = child(node, "kind:");
     const tag = /^kind: ([A-Za-z]+)[(,]/u.exec(kind?.text ?? "")?.[1];
     if (!node || node.text !== "Expr {" || !kind || !tag) {
       stop(node, "expression");
+      return;
+    }
+    if (straightLine && (tag === "Ret" || tag === "Binary" || tag === "Unary")) {
+      stop(node, tag, tag === "Ret" ? "RUST_VALUE_UNREACHABLE_PATH" : "RUST_VALUE_UNSUPPORTED_EFFECT");
       return;
     }
     if (child(node, "attrs:")?.text !== "attrs: [],") {
@@ -168,7 +174,7 @@ function projectValues(source: RustSyntaxObservation, bytes: Buffer, lines: read
     }
     const operands = kind.children.filter(part => part.text === "Expr {");
     const operator = child(child(kind, "Spanned {"), "node:")?.text ?? "";
-    if (tag === "Path") path(node, block, "rvalue");
+    if (tag === "Path") path(node, block, discardPlace ? "discarded_place" : "rvalue");
     else if (tag === "Block") walkBlock(child(kind, "Block {"));
     else if (tag === "Lit") {
       const variant = child(child(kind, "Lit {"), "kind:")?.text;
@@ -182,8 +188,9 @@ function projectValues(source: RustSyntaxObservation, bytes: Buffer, lines: read
       const rhsSpan = range(operands[1]);
       if (actual && rhsSpan) events.push({ ...actual, kind: "ordinary_assignment", assigneeSpan: assignee.span, rhsSpan });
       else stop(node, "assignment");
-    } else if (tag === "Paren" && operands.length === 1
-      || tag === "Unary" && operands.length === 1 && child(kind, "Neg,")
+    } else if (tag === "Paren" && operands.length === 1) {
+      walkExpression(operands[0], block, discardPlace);
+    } else if (tag === "Unary" && operands.length === 1 && child(kind, "Neg,")
       || tag === "Binary" && operands.length === 2 && arithmetic.has(operator)) {
       for (const operand of operands) walkExpression(operand, block);
     } else if (tag === "Tup") {
@@ -208,6 +215,7 @@ function projectValues(source: RustSyntaxObservation, bytes: Buffer, lines: read
   const signature = child(child(functionNode, "sig: FnSig {"), "decl: FnDecl {");
   const inputs = child(signature, "inputs:");
   if (!inputs) return failed("RUST_VALUE_CALLER_UNASSESSED");
+  if (straightLine && inputs.text !== "inputs: [],") return failed("RUST_VALUE_UNSUPPORTED_PARAMETERS");
   for (const parameter of inputs.children) {
     if (parameter.text === "},") continue;
     if (parameter.text !== "Param {" || child(parameter, "attrs:")?.text !== "attrs: [],") {
@@ -231,6 +239,12 @@ function projectValues(source: RustSyntaxObservation, bytes: Buffer, lines: read
     stop(resultType, "return_type", "RUST_VALUE_UNSUPPORTED_TYPE");
   }
   if (!boundary) walkBlock(body);
+  if (straightLine && !boundary) {
+    const assignments = events.filter(event => event.kind === "ordinary_assignment");
+    const nested = assignments.find(outer => assignments.some(inner => outer !== inner
+      && outer.rhsSpan.startByte <= inner.span.startByte && inner.span.endByte <= outer.rhsSpan.endByte));
+    if (nested) boundary = { kind: "assignment_rhs", span: nested.rhsSpan, reasonCode: "RUST_VALUE_UNSUPPORTED_EFFECT" };
+  }
   const stopped = boundary as Boundary | null;
   const cutoff = stopped?.span?.startByte;
   const prefix = cutoff === undefined ? events : events.filter(event => event.span.endByte <= cutoff);
@@ -243,6 +257,7 @@ function projectValues(source: RustSyntaxObservation, bytes: Buffer, lines: read
   if (!anchor) reason = stopped ? "RUST_VALUE_ANCHOR_UNASSESSED" : "RUST_VALUE_ANCHOR_ABSENT";
   else if (anchor.kind === "local_pattern" || anchor.kind === "wildcard_pattern") reason = "RUST_VALUE_ANCHOR_PATTERN";
   else if (anchor.role === "assignee_syntax") reason = "RUST_VALUE_ANCHOR_ASSIGNEE";
+  else if (anchor.role === "discarded_place") reason = "RUST_VALUE_ANCHOR_DISCARDED_PLACE";
   else if (rustIdentifierName(anchor.spelling) !== rustIdentifierName(request.name)) reason = "RUST_VALUE_ANCHOR_NAME_MISMATCH";
   return { caller, anchor: anchor ?? null, events: prefix, boundary: stopped, bodyCoverage: stopped ? "partial" : "complete",
     status: reason ? "incomplete" : "observed", reasonCode: reason };

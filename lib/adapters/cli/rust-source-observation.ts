@@ -40,7 +40,7 @@ export function rustRootInventory(source: RustSyntaxObservation) {
 }
 
 export async function observeRustSource(repo: string, file: string,
-  inspect?: (source: RustSyntaxObservation, receipt: string, retainedBytes: Buffer) => void,
+  inspect?: (source: RustSyntaxObservation, receipt: string, retainedBytes: Buffer) => void | Promise<void>,
   syntaxOptions?: Parameters<typeof observeRetainedRustSyntax>[3]) {
   const sandbox = await createReadOnlyCliFilesystemSandbox({ root: repo });
   const schema = "nnanything.nn-code.rust-source-observation.v1";
@@ -79,7 +79,7 @@ export async function observeRustSource(repo: string, file: string,
       return { schema, status: "incomplete" as const, reasonCode: observed.reasonCode, trace: { ...trace,
         sourceReceipt: initial.runId, stoppedAt: "parse", diagnostic: observed.reason } };
     }
-    inspect?.(observed, initial.runId, initial.bytes);
+    await inspect?.(observed, initial.runId, initial.bytes);
     const latest = await read();
     if (latest.status !== "read" || !latest.complete || !latest.bytes.equals(initial.bytes)
       || !await realpath(configuredPath).then(path => path === ref.absolutePath, () => false)) {

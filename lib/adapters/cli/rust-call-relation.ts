@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { RustSymbolRecord } from "../../filters/rust-symbol-table-policy.js";
 import { encodeUnifiedCandidateGroup, type Candidate, type DeclarationRequest, type EncoderMissingMode, type FeatureThresholds,
   type StepContext } from "../../training/unified-encoder.js";
-import { loadUnifiedModelPackageFromFile, MODEL_INCOMPATIBLE, MODEL_NOT_FOUND, RUST_CALL_RELATION_DIAGNOSTIC_VERSION,
-  RUST_CALL_RELATION_ENCODER_VERSION, RUST_CALL_RELATION_FROZEN_VERSION, RUST_CALL_RELATION_MODEL_ID, RUST_CALL_RELATION_TRAINED_VERSION,
-  UnifiedModelPackageError } from "../../training/unified-model-package.js";
+import { loadUnifiedModelPackageFromFile, MODEL_INCOMPATIBLE, MODEL_NOT_FOUND, RUST_CALL_RELATION_BALANCED_VERSION, RUST_CALL_RELATION_DIAGNOSTIC_VERSION,
+  RUST_CALL_RELATION_ENCODER_VERSION, RUST_CALL_RELATION_LEXICAL_ENCODER_VERSION, RUST_CALL_RELATION_LEXICAL_TRAINED_VERSION, RUST_CALL_RELATION_MODEL_ID,
+  RUST_CALL_RELATION_PAIRED_VERSION,
+  RUST_CALL_RELATION_TRAINED_VERSION, rustCallRelationFrozenVersion, UnifiedModelPackageError } from "../../training/unified-model-package.js";
 import { loadFeatureThresholdsFromFile, loadMissingModeTableFromFile, UNIFIED_FEATURE_THRESHOLDS_SCHEMA,
   UNIFIED_MISSING_MODE_SCHEMA } from "../../training/unified-thresholds.js";
 import { observeRustBodySyntax, sourceRanges } from "./rust-body-syntax.js";
@@ -30,7 +31,7 @@ type Observation = { observationRef: string; target: RustTarget; body: Body; reu
 type Admission = { occurrence: string; target: RustTarget; verification: string; observationRef: string | null };
 
 const schema = "nnanything.nn-code.rust-call-relation.v1";
-const relationOptions = ["judge=true", "judge=false", "judge=unknown"] as const;
+export const rustCallRelationOptions = ["judge=true", "judge=false", "judge=unknown"] as const;
 const route = { domain: "rust", decisionKind: "R" } as const;
 const readBudget = 64;
 const groupBudget = 256;
@@ -40,11 +41,15 @@ const unboundSlots = [
   [61, "G7", "x[61].matchingModule"], [62, "G7", "x[62].matchingDeclaration"],
 ] as const;
 
-async function loadModel(packagePath: string) {
+export async function loadRustCallRelationModel(packagePath: string) {
   const loaded = await loadUnifiedModelPackageFromFile(packagePath);
   const { modelId, encoderVersion, version, calibration, adoption, resources } = loaded.package;
-  if (modelId !== RUST_CALL_RELATION_MODEL_ID || encoderVersion !== RUST_CALL_RELATION_ENCODER_VERSION
-    || ![RUST_CALL_RELATION_FROZEN_VERSION, RUST_CALL_RELATION_DIAGNOSTIC_VERSION, RUST_CALL_RELATION_TRAINED_VERSION].includes(version)
+  const frozenVersion = rustCallRelationFrozenVersion(encoderVersion);
+  const existingVersion = encoderVersion === RUST_CALL_RELATION_ENCODER_VERSION
+    && [RUST_CALL_RELATION_DIAGNOSTIC_VERSION, RUST_CALL_RELATION_TRAINED_VERSION, RUST_CALL_RELATION_BALANCED_VERSION].includes(version);
+  const lexicalVersion = encoderVersion === RUST_CALL_RELATION_LEXICAL_ENCODER_VERSION
+    && [RUST_CALL_RELATION_LEXICAL_TRAINED_VERSION, RUST_CALL_RELATION_PAIRED_VERSION].includes(version);
+  if (modelId !== RUST_CALL_RELATION_MODEL_ID || (version !== frozenVersion && !existingVersion && !lexicalVersion)
     || loaded.package.route.domain !== route.domain || loaded.package.route.decisionKind !== route.decisionKind
     || calibration !== "uncalibrated" || adoption !== "not_applied"
     || resources.thresholdsSchema !== UNIFIED_FEATURE_THRESHOLDS_SCHEMA || resources.missingModeSchema !== UNIFIED_MISSING_MODE_SCHEMA) {
@@ -76,8 +81,12 @@ export function encodeRustCallRelationStep(context: Scope, thresholds: FeatureTh
   return plainVectors.map(row => {
     const vector = [...row.vector];
     if (relation) {
-      vector[23] = patternCount;
-      vector[31] = parameterCount;
+      if (thresholds.encoderVersion === RUST_CALL_RELATION_LEXICAL_ENCODER_VERSION) {
+        vector[23] = Number(matching.length > 0);
+      } else {
+        vector[23] = patternCount;
+        vector[31] = parameterCount;
+      }
       vector[45] = Number(name === rustIdentifierName(relation.target.symbol.name));
     }
     const missingMode: EncoderMissingMode[] = [...row.missingMode];
@@ -88,29 +97,12 @@ export function encodeRustCallRelationStep(context: Scope, thresholds: FeatureTh
   });
 }
 
-export async function runRustCallRelation(repo: string, request: Request, packagePath: string | null, includeSource = false) {
-  if (!packagePath) return rejectRustCallRelation(request, "MODEL_PACKAGE_REQUIRED", "model_load");
-  const loaded = await loadModel(packagePath).catch((error: unknown) => {
-    if (error instanceof UnifiedModelPackageError && (error.code === MODEL_NOT_FOUND || error.code === MODEL_INCOMPATIBLE)) return error;
-    throw error;
-  });
-  if (loaded instanceof UnifiedModelPackageError) return rejectRustCallRelation(request, loaded.code, "model_load");
-  const { model, thresholds, tensors } = loaded;
-  const requestRef = randomUUID();
+export function createRustCallRelationScorer(file: string, requestRef: string,
+  { thresholds, tensors }: Awaited<ReturnType<typeof loadRustCallRelationModel>>, remainingReads: () => number) {
   const goalRef = requestRef + ":goal";
-  const scopeRef = JSON.stringify([request.file, ["crate"]]);
+  const scopeRef = JSON.stringify([file, ["crate"]]);
   const modelSelections: { context: Scope; vectors: ReturnType<typeof encodeUnifiedCandidateGroup>; selected: Choice | null;
     rawScores: { candidateRef: string; score: number }[]; reason: string | null; relation: Relation | null }[] = [];
-  const edges: Edge[] = [];
-  const gaps: Disposition[] = [];
-  const dispositions: Disposition[] = [];
-  const depthLimits: Disposition[] = [];
-  const admissions: Admission[] = [];
-  const observations: Observation[] = [];
-  const verifications: { verification: string; occurrence: string; selection: Choice | null; accepted: boolean; reasonCode: string | null }[] = [];
-  const cachedBodies = new Map<string, Observation>();
-  let retainedSource: { receipt: string; repo: string; file: string; text: string } | null = null;
-  let finalState: StepState | null = null;
 
   function choose(options: readonly Choice[], subject: string, state: StepState | null, relation: Relation | null = null) {
     const stepId = requestRef + ":step:" + modelSelections.length;
@@ -124,7 +116,7 @@ export async function runRustCallRelation(repo: string, request: Request, packag
       bindingProjection: null, edgeRef: null, parameterProjection: [], evidenceRefs }));
     const context: Scope = {
       contextId: stepId, requestRef, stepId, route, inputSchema: "nnanything.unified-step.v1",
-      goal: { goalRef, kind: "verify", targetRef: request.file,
+      goal: { goalRef, kind: "verify", targetRef: file,
         satisfactionThreshold: { state: "known", value: 100, evidenceRefs: [] }, constraints: [] },
       skills: [{ skillRef, skillKey: "rust:source-read", contractVersion: "1", semanticClass: "observe",
         parameterSchema: { schemaVersion: "1", parameters: [] }, capabilities: [], effects: ["read_only"],
@@ -136,7 +128,7 @@ export async function runRustCallRelation(repo: string, request: Request, packag
         evidence: contextEvidence, conflicts: [] },
       action: { previousActionRef: state ? skillRef : null, receiptRef: state?.receipt ?? null, outcome: state?.outcome ?? "none" },
       evaluation: { conditionStates: [], gaps: state?.gaps ?? [] },
-      executionPolicy: { remainingBudget: { state: "known", value: readBudget - observations.length, evidenceRefs },
+      executionPolicy: { remainingBudget: { state: "known", value: remainingReads(), evidenceRefs },
         allowedEffects: ["read_only"], authorizationRevision: 0 },
       bindingEdges: [], bindingProjections: [], missingProjections: [],
       candidateGroup: { candidateGroupRef: stepId, enumeration: "complete", count: candidates.length, candidates },
@@ -147,6 +139,37 @@ export async function runRustCallRelation(repo: string, request: Request, packag
     modelSelections.push({ context, vectors, selected: selected ?? null, rawScores: decision.scores, reason: decision.reason, relation });
     return { stepId, selected: selected ?? null, reason: decision.reason };
   }
+  return { choose, modelSelections };
+}
+
+export function verifyRetainedRustCall(body: Body, call: Call, target: RustTarget, receipt: string, selection: Choice | null) {
+  const sameReceipt = call.sourceReceipt === receipt && body.caller?.sourceReceipt === receipt
+    && target.sourceReceipt === receipt && call.bindings.every(binding => binding.sourceReceipt === receipt);
+  const shadowed = call.bindings.some(binding => rustIdentifierName(binding.spelling) === rustIdentifierName(call.calleeSpelling));
+  const expected = shadowed ? "judge=false" : "judge=true";
+  return { accepted: sameReceipt && body.bodyCoverage === "complete" && selection === expected, expected };
+}
+
+export async function runRustCallRelation(repo: string, request: Request, packagePath: string | null, includeSource = false) {
+  if (!packagePath) return rejectRustCallRelation(request, "MODEL_PACKAGE_REQUIRED", "model_load");
+  const loaded = await loadRustCallRelationModel(packagePath).catch((error: unknown) => {
+    if (error instanceof UnifiedModelPackageError && (error.code === MODEL_NOT_FOUND || error.code === MODEL_INCOMPATIBLE)) return error;
+    throw error;
+  });
+  if (loaded instanceof UnifiedModelPackageError) return rejectRustCallRelation(request, loaded.code, "model_load");
+  const { model } = loaded;
+  const requestRef = randomUUID();
+  const edges: Edge[] = [];
+  const gaps: Disposition[] = [];
+  const dispositions: Disposition[] = [];
+  const depthLimits: Disposition[] = [];
+  const admissions: Admission[] = [];
+  const observations: Observation[] = [];
+  const verifications: { verification: string; occurrence: string; selection: Choice | null; accepted: boolean; reasonCode: string | null }[] = [];
+  const cachedBodies = new Map<string, Observation>();
+  const { choose, modelSelections } = createRustCallRelationScorer(request.file, requestRef, loaded, () => readBudget - observations.length);
+  let retainedSource: { receipt: string; repo: string; file: string; text: string } | null = null;
+  let finalState: StepState | null = null;
 
   const first = choose(["observe", "DEFER"], request.file, null);
   let source: Awaited<ReturnType<typeof observeRustBodySyntax>> | null = null;
@@ -180,7 +203,8 @@ export async function runRustCallRelation(repo: string, request: Request, packag
         return start !== undefined && end !== undefined && start <= positionByte && positionByte < end;
       });
     if (eligible.length !== 1) {
-      addGap(request.file, eligible.length > 1 ? "RUST_CALL_TARGET_AMBIGUOUS" : "RUST_CALL_TARGET_UNAVAILABLE");
+      if (eligible.length === 0) addGap(request.file, "RUST_CALL_TARGET_UNAVAILABLE");
+      else for (const target of eligible) addGap(target.ref, "RUST_CALL_TARGET_AMBIGUOUS");
       return;
     }
     const [root] = eligible as [RustTarget];
@@ -238,7 +262,7 @@ export async function runRustCallRelation(repo: string, request: Request, packag
         }
         const matches = request.kind === "references" ? [root] : byName(call.calleeSpelling);
         if (matches.length !== 1) {
-          addGap(occurrence, matches.length ? "RUST_CALL_TARGET_AMBIGUOUS" : "RUST_CALL_TARGET_UNAVAILABLE");
+          addGap(occurrence, matches.length ? "RUST_CALL_TARGET_AMBIGUOUS" : "RUST_CALL_UNRESOLVED_TARGET");
           continue;
         }
         if (!canScore()) {
@@ -246,13 +270,9 @@ export async function runRustCallRelation(repo: string, request: Request, packag
           continue;
         }
         const candidate = matches[0]!;
-        const choice = choose(relationOptions, occurrence, finalState, { call, target: candidate });
+        const choice = choose(rustCallRelationOptions, occurrence, finalState, { call, target: candidate });
         const verification = choice.stepId + ":verification";
-        const sameReceipt = call.sourceReceipt === receipt && caller.sourceReceipt === receipt
-          && candidate.sourceReceipt === receipt && call.bindings.every(binding => binding.sourceReceipt === receipt);
-        const shadowed = call.bindings.some(binding => rustIdentifierName(binding.spelling) === rustIdentifierName(call.calleeSpelling));
-        const expected = shadowed ? "judge=false" : "judge=true";
-        const proved = sameReceipt && body.bodyCoverage === "complete" && choice.selected === expected;
+        const { accepted: proved, expected } = verifyRetainedRustCall(body, call, candidate, receipt, choice.selected);
         const reasonCode = proved ? null : body.reasonCode ?? choice.reason ?? "RUST_CALL_RELATION_UNCONFIRMED";
         verifications.push({ verification, occurrence, selection: choice.selected, accepted: proved, reasonCode });
         if (!proved) addGap(occurrence, reasonCode ?? "RUST_CALL_RELATION_UNCONFIRMED");

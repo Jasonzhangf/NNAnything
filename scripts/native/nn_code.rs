@@ -2091,6 +2091,7 @@ fn print_help() {
            --model <name>          Model name override\n\
            --no-model              Disable model scoring\n\
            --model-package <file>  Saved unified package for the requested operation\n\
+           --sink-selector-package <file>  Saved Rust sink read-selection package\n\
            --stdout-byte-grant <first,second>  Capture limits for search and one model-selected recheck\n\
            --call-site <ref>       Source call reference, e.g. call:entry.ts@2:32-2:45\n\
            --anchor-file <file>   Source file for a model request by position\n\
@@ -2156,9 +2157,8 @@ fn main() -> ExitCode {
     }
     let explicit_rust = argv[1..].windows(2)
         .any(|pair| pair[0] == "--language" && normalize_lang(&pair[1]) == Some("rust"));
-    let rust_evidence = sub == "value-flow" && argv[1..].iter().any(|arg| arg == "--evidence-only");
-    let rust_references = sub == "symbols" && argv[1..].iter().any(|arg| arg == "--include-references");
-    if explicit_rust && (matches!(sub, "calls" | "call-depth") || rust_evidence || rust_references) {
+    let rust_symbol_profile = sub == "symbols" && argv[1..].iter().any(|arg| matches!(arg.as_str(), "--include-references" | "--module-layout"));
+    if explicit_rust && (matches!(sub, "calls" | "call-depth" | "value-flow") || rust_symbol_profile) {
         return run_compiler_backend(&argv);
     }
     if argv.get(1).is_some_and(|arg| arg == "--help" || arg == "-h") {

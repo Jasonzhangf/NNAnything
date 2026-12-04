@@ -17,7 +17,9 @@ import { isLiteralSearchEncoder } from "./literal-search-encoder.js";
 import { literalSearchResources } from "./literal-search-package.js";
 import { NAMED_DECLARATION_ENCODER_VERSION, NAMED_REEXPORT_ENCODER_VERSION,
   PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_ENCODER_VERSION, pythonAnalysisModel,
-  RUST_CALL_RELATION_ENCODER_VERSION, RUST_DECLARATION_ENCODER_VERSION, SYMBOL_SELECTOR_ENCODER_VERSION } from "./unified-model-package.js";
+  RUST_DECLARATION_ENCODER_VERSION, RUST_MODULE_LAYOUT_ENCODER_VERSION, RUST_VALUE_SINK_ENCODER_VERSION,
+  RUST_PINNED_CALL_ENCODER_VERSION, RUST_PINNED_CALL_STATE_ENCODER_VERSION, RUST_VALUE_SINK_SCOPE_ENCODER_VERSION, SYMBOL_SELECTOR_ENCODER_VERSION,
+  rustCallRelationFrozenVersion, rustValueRelationFrozenVersion } from "./unified-model-package.js";
 import { validateMissingModeConsistency } from "./unified-missing-mode.js";
 
 export const UNIFIED_DATA_GATE_SCHEMA = "nnanything.unified.data-gate.v1" as const;
@@ -249,7 +251,11 @@ export async function validateUnified64SlotTrainingData(
   const literalSearch = isLiteralSearchEncoder(version);
   const pythonSymbols = version === PYTHON_SYMBOL_ENCODER_VERSION || version === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION
     || version === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION || pythonAnalysisModel(version) !== undefined;
-  const rustModel = version === RUST_DECLARATION_ENCODER_VERSION || version === RUST_CALL_RELATION_ENCODER_VERSION;
+  const rustModel = version === RUST_DECLARATION_ENCODER_VERSION || rustValueRelationFrozenVersion(version) !== undefined
+    || version === RUST_MODULE_LAYOUT_ENCODER_VERSION || version === RUST_VALUE_SINK_ENCODER_VERSION
+    || version === RUST_PINNED_CALL_ENCODER_VERSION || version === RUST_PINNED_CALL_STATE_ENCODER_VERSION
+    || version === RUST_VALUE_SINK_SCOPE_ENCODER_VERSION
+    || rustCallRelationFrozenVersion(version) !== undefined;
   if (config.schema !== UNIFIED_DATA_GATE_SCHEMA) {
     violations.push(violation("ROW_SCHEMA_INVALID", null, "config schema mismatch"));
   }

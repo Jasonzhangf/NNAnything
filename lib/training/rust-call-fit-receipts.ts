@@ -6,7 +6,7 @@ import { rustIdentifierName } from "../adapters/cli/rust-source-observation.js";
 import { scoreTsJsSymbolGroup } from "../adapters/cli/tsjs-symbol-candidate-evidence.js";
 import type { EncoderResult, FeatureThresholds } from "./unified-encoder.js";
 import type { UnifiedTensors } from "./unified-forward.js";
-import { RUST_CALL_RELATION_ENCODER_VERSION, RUST_CALL_RELATION_FROZEN_VERSION, RUST_CALL_RELATION_MODEL_ID } from "./unified-model-package.js";
+import { RUST_CALL_RELATION_MODEL_ID, rustCallRelationFrozenVersion } from "./unified-model-package.js";
 import type { StudentGroup } from "./unified-student-converter.js";
 import type { SupervisionRow } from "./unified-supervision-converter.js";
 import { UnifiedTrainDataError } from "./unified-train-config.js";
@@ -94,8 +94,8 @@ export async function requireRustCallFitReceipts(
         && nnCode.stdout.schema === "nnanything.nn-code.rust-call-relation.v1"
         && (nnCode.stdout.status === "achieved" && nnCode.exit === 0 || nnCode.stdout.status === "incomplete" && nnCode.exit === 2)
         && request.kind === "calls" && request.entry.name
-        && model.modelId === RUST_CALL_RELATION_MODEL_ID && model.encoderVersion === RUST_CALL_RELATION_ENCODER_VERSION
-        && model.version === RUST_CALL_RELATION_FROZEN_VERSION && model.diagnostic === false
+        && model.modelId === RUST_CALL_RELATION_MODEL_ID && model.encoderVersion === thresholds.encoderVersion
+        && model.version === rustCallRelationFrozenVersion(thresholds.encoderVersion) && model.diagnostic === false
         && model.packageRef === resolve(frozenPath)
         && trace.validSource === true && trace.reads.length === 2 && read && freshness
         && read.runId === trace.sourceReceipt && freshness.runId === trace.freshnessReceipt && read.runId !== freshness.runId

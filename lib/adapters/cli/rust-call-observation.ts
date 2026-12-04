@@ -24,6 +24,12 @@ export function projectCalls(source: RustSyntaxObservation, bytes: Buffer, lines
   if (!ordinaryRootScope) return failure("RUST_CALLER_SCOPE_UNASSESSED");
   const symbol = matches[0];
   if (!symbol) return failure("RUST_CALLER_ABSENT");
+  return projectRetainedRustCallBody(source, bytes, lines, symbol, sourceReceipt);
+}
+
+export function projectRetainedRustCallBody(source: RustSyntaxObservation, bytes: Buffer, lines: readonly string[],
+  symbol: RustSyntaxObservation["symbols"][number], sourceReceipt: string) {
+  const failure = (reasonCode: string) => ({ ...empty, status: "incomplete" as const, reasonCode });
   const { range } = sourceRanges(bytes);
   const syntax = rustFunctionBody(source, lines, symbol, range);
   if (!syntax) return failure("RUST_CALLER_OBSERVATION_INCOMPLETE");

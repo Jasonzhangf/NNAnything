@@ -9,12 +9,13 @@ const WORD_OPTIONS = new Set([
   "--anchor-column", "--direction", "--tsconfig", "--rules", "--pattern", "--glob", "--limit",
   "--tool", "--result-mode", "--log-dir", "--model", "--model-server", "--models-dir",
   "--model-package", "--calls-model-package", "--handwired-root", "--call-site", "--target-file", "--read-file", "--stdout-byte-grant", "--verify-declarations",
-  "--module-root", "--alias-model-package", "--symbols-model-package",
+  "--module-root", "--alias-model-package", "--symbols-model-package", "--revision", "--crate-root", "--sink-selector-package",
+  "--module-layout-model-package",
 ]);
 const SWITCH_OPTIONS = new Set([
   "--compact", "--no-model", "--no-log", "--no-debug", "--full", "--staged",
   "--fixed-strings", "--regex", "--ignore-case", "--case-sensitive", "--hidden", "--no-ignore", "--evidence-only", "--include-references",
-  "--property-observation", "--property-origin", "--follow-static-import",
+  "--property-observation", "--property-origin", "--follow-static-import", "--module-layout",
 ]);
 const omittedDirectories = new Set([".git", "node_modules", "dist", "target"]);
 const invalidEncoding = new TextDecoder("utf-8", { fatal: true });
@@ -45,7 +46,7 @@ function isRust2021Identifier(spelling) {
     && !(raw ? forbiddenRawRustNames : rust2021Keywords).has(name.normalize("NFC")));
 }
 
-function argumentsOf(argv, rustProfile) {
+function argumentsOf(argv, rustProfile, rustModule) {
   const result = new Map();
   let invalid;
   for (let i = 0; i < argv.length; i += 1) {
@@ -55,9 +56,10 @@ function argumentsOf(argv, rustProfile) {
       continue;
     }
     const next = argv[i + 1];
-    const dashedSourcePath = ["--scope", "--entry-file", "--anchor-file"].includes(flag) && next?.endsWith(".rs");
+    const dashedSourcePath = ["--scope", "--entry-file", "--anchor-file", "--crate-root"].includes(flag) && next?.endsWith(".rs");
+    const dashedModuleScope = rustModule && flag === "--scope" && next?.split(",").some(entry => entry.endsWith(".rs"));
     if (!WORD_OPTIONS.has(flag) || next === undefined
-      || (rustProfile && next.startsWith("--") && !dashedSourcePath)) {
+      || (rustProfile && next.startsWith("--") && !dashedSourcePath && !dashedModuleScope)) {
       invalid ??= flag;
       continue;
     }
@@ -558,12 +560,16 @@ const sub = process.argv[2];
 const argv = process.argv.slice(3);
 const explicitRust = argv.some((flag, index) => flag === "--language" && isRustLanguage(argv[index + 1]));
 const rustEvidence = explicitRust && ["calls", "value-flow"].includes(sub) && argv.includes("--evidence-only");
+const rustValue = explicitRust && sub === "value-flow" && (!rustEvidence || argv.includes("--model-package"));
+const rustModule = explicitRust && sub === "symbols" && argv.includes("--module-layout");
+const rustPinnedCall = explicitRust && sub === "calls"
+  && ["--revision", "--crate-root", "--module-layout-model-package", "--calls-model-package"].some(flag => argv.includes(flag));
 const rustRelation = explicitRust && !rustEvidence && (sub === "calls" || sub === "call-depth"
   || sub === "symbols" && argv.includes("--include-references"));
-const rustProfile = rustEvidence || rustRelation;
+const rustProfile = rustEvidence || rustRelation || rustValue || rustModule;
 const trace = { command: sub, scopes: [], backend: sub === "search" ? "rg" : "typescript_compiler", stoppedAt: "arguments" };
 try {
-  const args = argumentsOf(argv, rustProfile);
+  const args = argumentsOf(argv, rustProfile, rustModule || rustPinnedCall);
   const evidenceOnly = args.has("--evidence-only");
   if (args.invalid !== undefined && !rustProfile) throw new Error(`invalid argument ${args.invalid}`);
   const scopeValues = args.many("--scope");
@@ -584,7 +590,57 @@ try {
   if (!namedEvidence && !rustProfile && args.has("--verify-declarations")) {
     throw new RequestError("NAMED_DECLARATION_EVIDENCE_REQUEST_INVALID", "--verify-declarations requires named declaration evidence mode");
   }
-  if (rustRelation) {
+  if (rustPinnedCall) {
+    const { isRustModulePath, isRustModuleRevision } = await import("../../dist/adapters/cli/rust-module-layout.js");
+    const { rejectRustPinnedCall, runRustPinnedCall } = await import("../../dist/adapters/cli/rust-pinned-call.js");
+    const crateRoot = args.one("--crate-root") ?? "";
+    const revision = args.one("--revision") ?? "";
+    const scope = scopeValues[0]?.split(",") ?? [];
+    const hasNamed = args.has("--entry-file") || args.has("--entry-symbol");
+    const hasPosition = ["--anchor-file", "--anchor-line", "--anchor-column"].some(key => args.has(key));
+    const name = args.one("--entry-symbol");
+    const line = positivePosition(args.one("--anchor-line"));
+    const column = positivePosition(args.one("--anchor-column"));
+    const request = { repository: repo, revision, crateRoot, scope, maxDepth: Number(args.one("--max-depth")),
+      entry: hasPosition ? { position: { line, column } } : { name: name ?? null } };
+    const allowed = new Set(["--repo", "--language", "--scope", "--revision", "--crate-root", "--max-depth",
+      "--entry-file", "--entry-symbol", "--anchor-file", "--anchor-line", "--anchor-column", "--model-package",
+      "--module-layout-model-package", "--calls-model-package", "--capture-source", "--compact", "--no-log"]);
+    if (args.invalid !== undefined || !args.one("--repo") || !rustLanguage || scopeValues.length !== 1 || scope.length > 3
+      || !crateRoot.endsWith(".rs") || !scope.includes(crateRoot) || scope.some(file => !isRustModulePath(file))
+      || new Set(scope).size !== scope.length || !isRustModuleRevision(revision) || args.one("--max-depth") !== "2"
+      || hasNamed === hasPosition || (hasNamed ? args.one("--entry-file") !== crateRoot || !isRust2021Identifier(name)
+        : args.one("--anchor-file") !== crateRoot || line === null || column === null)
+      || args.keys().some(key => !allowed.has(key) || args.many(key).length !== 1)) {
+      process.exitCode = emit(rejectRustPinnedCall(request, "RUST_PINNED_CALL_REQUEST_INVALID", "request"), 4);
+    } else {
+      const packagePath = key => args.one(key) ? resolve(args.one(key)) : null;
+      const report = await runRustPinnedCall(request, { composition: packagePath("--model-package"),
+        layout: packagePath("--module-layout-model-package"), calls: packagePath("--calls-model-package") }, args.has("--capture-source"));
+      process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+    }
+  } else if (rustModule) {
+    const { isRustModulePath, isRustModuleRevision, rejectRustModuleLayout, runRustModuleLayout } =
+      await import("../../dist/adapters/cli/rust-module-layout.js");
+    const file = args.one("--crate-root") ?? "";
+    const name = args.one("--symbol") ?? "";
+    const revision = args.one("--revision") ?? "";
+    const scope = scopeValues[0]?.split(",") ?? [];
+    const request = { repository: repo, revision, crateRoot: file, scope, name };
+    const allowed = new Set(["--repo", "--language", "--scope", "--symbol", "--module-layout", "--revision", "--crate-root",
+      "--model-package", "--capture-source", "--no-log", "--compact"]);
+    if (args.invalid !== undefined || !args.one("--repo") || !rustLanguage || scopeValues.length !== 1
+      || !file.endsWith(".rs") || !isRustModulePath(file) || !scope.includes(file) || scope.some(entry => !isRustModulePath(entry))
+      || new Set(scope).size !== scope.length || !isRustModuleRevision(revision)
+      || !/^(?:r#)?[A-Za-z_][A-Za-z_0-9]*$/u.test(name) || !isRust2021Identifier(name)
+      || args.keys().some(key => !allowed.has(key) || args.many(key).length !== 1)) {
+      process.exitCode = emit(rejectRustModuleLayout(request, "RUST_MODULE_LAYOUT_REQUEST_INVALID", "request"), 4);
+    } else {
+      const packagePath = args.one("--model-package");
+      const report = await runRustModuleLayout(request, packagePath ? resolve(packagePath) : null, args.has("--capture-source"));
+      process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+    }
+  } else if (rustRelation) {
     const { runRustCallRelation, rejectRustCallRelation } = await import("../../dist/adapters/cli/rust-call-relation.js");
     const references = sub === "symbols";
     const file = scopeValues[0];
@@ -616,7 +672,7 @@ try {
       const report = await runRustCallRelation(root, request, packagePath ? resolve(packagePath) : null, args.has("--capture-source"));
       process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
     }
-  } else if (!rustEvidence && (args.has("--property-observation") || args.has("--property-origin"))) {
+  } else if (!rustProfile && (args.has("--property-observation") || args.has("--property-origin"))) {
     const modeling = args.has("--property-origin");
     const allowed = new Set(["--repo", "--scope", "--language", "--anchor-file", "--anchor-symbol", "--anchor-line",
       "--anchor-column", "--direction", "--max-depth", "--full", "--no-log",
@@ -652,7 +708,7 @@ try {
       const report = await observeTsJsPropertyRead(request);
       process.exitCode = emit(report, report.status === "observed" ? 0 : 2);
     }
-  } else if (!rustEvidence && ((!evidenceOnly && sub !== "symbols")
+  } else if (!rustProfile && ((!evidenceOnly && sub !== "symbols")
     || (["value-flow", "calls", "call-depth"].includes(sub) && pythonLanguage))) {
     trace.backend = "model";
     trace.stoppedAt = "request";
@@ -727,20 +783,47 @@ try {
     } else {
       throw new RequestError("MODEL_OPERATION_UNAVAILABLE", "no approved model execution is connected for this operation");
     }
-  } else if (rustEvidence && sub === "value-flow") {
+  } else if (rustProfile && sub === "value-flow") {
+    const direction = args.one("--direction") ?? null;
+    const sink = direction === "sink";
+    const resultMode = args.one("--result-mode") ?? "all";
     const commands = new Set(["--repo", "--scope", "--language", "--anchor-file", "--anchor-symbol", "--anchor-line",
-      "--anchor-column", "--direction", "--evidence-only", "--compact", "--no-log"]);
+      "--anchor-column", "--direction", "--compact", "--no-log",
+      ...(sink ? ["--model-package", "--result-mode", "--sink-selector-package", "--capture-source"]
+        : rustValue ? ["--model-package", "--result-mode", "--capture-source"] : ["--evidence-only"])]);
     const file = args.one("--anchor-file") ?? null;
     const name = args.one("--anchor-symbol") ?? null;
     const line = positivePosition(args.one("--anchor-line"));
     const column = positivePosition(args.one("--anchor-column"));
-    const direction = args.one("--direction") ?? null;
     const request = { file, name, line, column, direction };
-    if (args.invalid !== undefined || invalidScope || !args.one("--repo") || !evidenceOnly || !rustLanguage
-      || scopeValues.length !== 1 || requested.length !== 1 || requested[0] !== file || !file?.endsWith(".rs")
+    const invalid = args.invalid !== undefined || invalidScope || !args.one("--repo") || !rustLanguage
+      || scopeValues.length !== 1 || scopeValues[0] !== file || requested.length !== 1 || requested[0] !== file || !file?.endsWith(".rs")
       || isAbsolute(file) || repoRelative(root, resolve(root, file)) !== file
-      || !isRust2021Identifier(name) || line === null || column === null || direction !== "origin"
-      || args.keys().some(key => !commands.has(key) || args.many(key).length !== 1)) {
+      || !isRust2021Identifier(name) || line === null || column === null || !sink && direction !== "origin"
+      || (sink ? resultMode !== "one" && resultMode !== "all" : resultMode !== "all")
+      || args.keys().some(key => !commands.has(key) || args.many(key).length !== 1);
+    if (sink) {
+      const { runRustValueSink, rejectRustValueSink } = await import("../../dist/adapters/cli/rust-value-sink.js");
+      const sinkRequest = { ...request, resultMode };
+      if (invalid) {
+        process.exitCode = emit(rejectRustValueSink(sinkRequest, "RUST_VALUE_SINK_REQUEST_INVALID", "request"), 4);
+      } else {
+        const selectorPath = args.one("--sink-selector-package");
+        const packagePath = args.one("--model-package");
+        const report = await runRustValueSink(root, sinkRequest, selectorPath ? resolve(selectorPath) : null,
+          packagePath ? resolve(packagePath) : null, args.has("--capture-source"));
+        process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+      }
+    } else if (rustValue) {
+      const { runRustValueRelation, rejectRustValueRelation } = await import("../../dist/adapters/cli/rust-value-relation.js");
+      if (invalid) {
+        process.exitCode = emit(rejectRustValueRelation(request, "RUST_VALUE_RELATION_REQUEST_INVALID", "request"), 4);
+      } else {
+        const packagePath = args.one("--model-package");
+        const report = await runRustValueRelation(root, request, packagePath ? resolve(packagePath) : null, args.has("--capture-source"));
+        process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+      }
+    } else if (invalid || !evidenceOnly) {
       process.exitCode = emit({ schema: "nnanything.nn-code.rust-value-observation.v1", status: "rejected",
         reasonCode: "RUST_VALUE_OBSERVATION_REQUEST_INVALID", request,
         caller: null, anchor: null, events: [], boundary: null, bodyCoverage: "unassessed",
@@ -755,7 +838,7 @@ try {
     const file = args.one("--entry-file");
     const callerName = args.one("--entry-symbol");
     if (args.invalid !== undefined || invalidScope || !args.one("--repo") || !evidenceOnly || !rustLanguage
-      || scopeValues.length !== 1 || requested.length !== 1 || requested[0] !== file || !file?.endsWith(".rs")
+      || scopeValues.length !== 1 || scopeValues[0] !== file || requested.length !== 1 || requested[0] !== file || !file?.endsWith(".rs")
       || isAbsolute(file) || repoRelative(root, resolve(root, file)) !== file
       || !isRust2021Identifier(callerName)
       || args.keys().some(key => !commands.has(key) || args.many(key).length !== 1)) {
