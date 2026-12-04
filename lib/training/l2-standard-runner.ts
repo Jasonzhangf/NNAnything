@@ -133,6 +133,7 @@ import {
   RUST_DECLARATION_FROZEN_VERSION,
   RUST_DECLARATION_TRAINED_VERSIONS,
   RUST_DECLARATION_BALANCED_VERSION,
+  RUST_DECLARATION_HEADER_CONTRAST_VERSION,
   SYMBOL_SELECTOR_ENCODER_VERSION,
   SYMBOL_SELECTOR_MODEL_ID,
   type UnifiedModelPackage,
@@ -266,6 +267,7 @@ export interface UnifiedRunnerConfig {
   readonly training?: UnifiedRunnerTrainingConfig;
   readonly warmStart?: UnifiedRunnerWarmStartConfig;
   readonly rustDeclarationPositiveGroupIds?: readonly string[];
+  readonly rustDeclarationBalanceParentConfigPath?: string;
   readonly evaluate?: UnifiedRunnerEvaluateConfig;
   readonly evaluateDev?: UnifiedRunnerEvaluateDevConfig;
   readonly warmstartAcceptance?: UnifiedWarmStartAcceptanceConfig;
@@ -1048,9 +1050,13 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
   if ((config.training?.modelId === RUST_DECLARATION_MODEL_ID) !== rust) {
     throw new UnifiedTrainDataError("Rust declaration encoder and model identity must be paired");
   }
-  const balanced = rust && config.training?.version === RUST_DECLARATION_BALANCED_VERSION;
+  const headerContrast = rust && config.training?.version === RUST_DECLARATION_HEADER_CONTRAST_VERSION;
+  const balanced = headerContrast || rust && config.training?.version === RUST_DECLARATION_BALANCED_VERSION;
   if ((config.rustDeclarationPositiveGroupIds !== undefined) !== balanced) {
     throw new UnifiedTrainDataError("Rust declaration group weights require the dedicated balanced candidate version");
+  }
+  if ((config.rustDeclarationBalanceParentConfigPath !== undefined) !== headerContrast) {
+    throw new UnifiedTrainDataError("Rust declaration header contrast requires the original balanced fit config");
   }
   const namedDeclarations = config.encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || namedReexports || pythonSymbols;
   const symbolSelector = config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION || namedDeclarations;
@@ -1240,10 +1246,38 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
     const approved = competing.filter(group => !parentGroups?.has(group.groupRef)
       && group.candidates.some(candidate => candidate.optionSemantics === "judge=true"
         && group.allowedCandidateRefs.includes(candidate.candidateRef))).map(group => group.groupRef).sort();
-    if (!Array.isArray(configured) || approved.length !== 2 || !isDeepStrictEqual([...configured].sort(), approved)) {
+    let weightedIds = approved;
+    if (headerContrast) {
+      const prior = JSON.parse(await readFile(resolve(config.rustDeclarationBalanceParentConfigPath!), "utf8")) as UnifiedRunnerConfig;
+      if (prior.training?.version !== RUST_DECLARATION_BALANCED_VERSION || prior.encoderVersion !== config.encoderVersion
+        || prior.warmStart?.sourcePackagePath !== config.warmStart?.sourcePackagePath
+        || prior.training.maxEpochs !== config.training?.maxEpochs || prior.training.learningRate !== config.training?.learningRate
+        || prior.training.seed !== config.training?.seed || !Array.isArray(prior.rustDeclarationPositiveGroupIds)) {
+        throw new UnifiedTrainDataError("Rust declaration header contrast requires the previous fixed recipe and frozen donor");
+      }
+      const priorCorpus = requireUnifiedCorpus(prior);
+      const [priorStudent, priorLabels, priorReport] = await Promise.all([
+        loadStudentRowsFile(resolve(priorCorpus.studentRowsPath), { checkGroupMetadata: true }),
+        loadSupervisionRowsFile(resolve(priorCorpus.supervisionRowsPath)),
+        readFile(resolve(prior.outputDir, "run-report.json"), "utf8").then(text => JSON.parse(text) as UnifiedRunnerReport),
+      ]);
+      const currentGroups = new Map(student.map(group => [group.group_id, group]));
+      if (priorReport.status !== "completed" || priorReport.counts?.studentGroups !== priorStudent.length
+        || priorReport.counts.supervisionRows !== priorLabels.length || priorReport.counts.optimizationWeight !== 40
+        || priorReport.paths.studentRowsPath !== priorCorpus.studentRowsPath
+        || priorReport.paths.supervisionRowsPath !== priorCorpus.supervisionRowsPath
+        || priorStudent.some(group => !isDeepStrictEqual(currentGroups.get(group.group_id), group))
+        || priorLabels.some(label => !isDeepStrictEqual(labels.get(label.group_id), label))) {
+        throw new UnifiedTrainDataError("Rust declaration header contrast must preserve the previous groups and supervision");
+      }
+      weightedIds = [...prior.rustDeclarationPositiveGroupIds].sort();
+    }
+    if (!Array.isArray(configured) || weightedIds.length !== 2 || new Set(weightedIds).size !== 2
+      || !weightedIds.every(id => approved.includes(id))
+      || !isDeepStrictEqual([...configured].sort(), weightedIds)) {
       throw new UnifiedTrainDataError("Rust declaration balance requires both admitted positive competition groups exactly once");
     }
-    groups = competing.map(group => approved.includes(group.groupRef) ? { ...group, weight: 2 } : group);
+    groups = competing.map(group => weightedIds.includes(group.groupRef) ? { ...group, weight: 2 } : group);
     optimizationWeight = groups.reduce((sum, group) => sum + (group.weight ?? 1), 0);
   }
   try {
@@ -3187,6 +3221,7 @@ export async function executeUnifiedRunnerRoute(
   const verifiedInputs = searchVersion !== undefined || config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION
     || config.encoderVersion === RUST_DECLARATION_ENCODER_VERSION || config.training?.modelId === RUST_DECLARATION_MODEL_ID
     || config.rustDeclarationPositiveGroupIds !== undefined
+    || config.rustDeclarationBalanceParentConfigPath !== undefined
     || config.encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || config.training?.modelId === PYTHON_SYMBOL_MODEL_ID
     || config.encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION || config.training?.modelId === PYTHON_SYMBOL_CONTEXT_MODEL_ID
     || config.encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION || config.training?.modelId === PYTHON_STATIC_ALIAS_CONTEXT_MODEL_ID
