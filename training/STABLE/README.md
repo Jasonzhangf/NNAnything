@@ -1,0 +1,71 @@
+# STABLE 训练方法与经验
+
+本页维护 NNAnything 已验证可复用的训练方法、失效方式和恢复动作。每次完成取证、拟合、回载或独立压测，就把新增经验写入本页对应条目。记录触发条件、实际动作、结论适用范围和可回放的运行回执。任务过程和原始样本、模型、日志继续由各自的运行目录维护。
+
+语义合同见[设计](../../docs/design.md)，训练 I/O 见[训练工作流](../../docs/training-workflow.md)，候选状态与采用见[模型演进](../../docs/model-evolution.md)，工程操作见[训练 Skill](../../.agents/skills/nnanything-training/SKILL.md)。
+
+## nn-code 的训练流程
+
+1. 从用户实际使用的结构化请求和公开 CLI 开始。明确动作、目标、满足条件、覆盖分母和停止原因。保留源码位置、真正读过的范围和棘手的反例。多跳用一次 CLI 测出每步如何依赖上一阶段的实际回执。
+2. 明确模型负责哪一个选择。AST、编译器和 rg 提供观测、执行和独立核验。模型接收当前可见特征及合法候选，再选择读取、提交关系、核验或停止。验证器只核对已提交的假设。选择错误、无据和冲突进入未决，保留原始模型选择。
+3. 先做零优化实测。用公开入口取得候选顺序、64 维输入、缺测原因、实际模型分数、动作和后验。构造相同或近似表面语法但不同真值的配对。向量碰撞时定位缺失的观测或合同，收束受影响范围。只有能区分监督才进入拟合。
+4. 按来源谱系先分 TRAIN、DEV 和独立压力。来自同一生成模板的文件、标识符、字面值和语言变体归同一来源族。独立预期来自可重现的源码语义、实际 Node 执行、独立 compiler 或直接 rg。已经看到的反例可以转为后续训练或已知回归，并标记其来源变化。
+5. 后训练用已经合格的保存包作初始化，按固定配方复放旧监督和新监督。保留旧输入、候选序、缺测、标签、阈值和资源。运行真实数据门后确认零优化回执，然后执行已审定的训练入口。保存候选和 checkpoint，保留初始化和实际优化证据。
+6. 重新开进程回载候选和 checkpoint。逐组复算原始分数、胜者、当前状态、动作后验、验证结果和用户可见输出。跑缺包、错包、选错和模型分数变化对照，界定模型对结果的实际控制。只使用隔离的诊断候选验证因果。
+7. 由独立 GCM worker 在隔离环境通过公开 nn-code 运行固定黑盒。文本逐条与直接 rg 对照，绑定和调用用独立的编译器和实际范围核验，值流用独立运行结果或具名语义见证。已确认结果逐项正确。漏检、未决、未访问和覆盖耗尽独立计数，留出分母不能靠全部未决过关。
+8. 把可复用结论更新到本页。将退出码、实际命令、模型包、逐例原始回执和恢复条件链接到对应条目。候选、拟合、回载、独立验收和采用分别记录。TS/JS 四向验收完整通过后，用这套流程推进其它语言。
+
+## 已验证的训练与工程经验
+
+| 现象 | 可复用处理方式 | 证据位置 |
+| --- | --- | --- |
+| 简单搜索的结果正确，但截断或 rg 报错后误断言无匹配 | 使用真的 rg，保存原始退出码、诊断及解析记录。完整扫描与部分匹配分开。将真正截断后的实际回执作为新状态，只有明确追加额度且模型选择补查时再次执行。保留 Git 与非 Git 忽略规则、二进制、Unicode、长行及流不完整对照。 | `search/recheck-contrast-zero-step/`、`search/current-integrated-gcm/` |
+| 精确位置能查到，目录同名却无法由一次请求读、验、停 | 具名任务分别监督读取、按同一份收据批量核验、见证结束和范围穷尽。保留有两个合法动作的反例。在同一观测状态下，`one` 可先核验，`all` 继续读。旧位置输入逐组回放，语义结果用新进程的保存模型验证。 | `relations/symbol-named-warmstart/` |
+| 按符号命中后误报当前范围完整 | 见证存在与范围穷尽各有真实依据。即使无匹配，也要完成实际读、相应语言语法校验和最终范围验证。多文件不仅重读，还在所有重读与枚举完成后核对每个文件版本。这样可发现重读后一份文件时，较早文件又被改变。保留受影响的旧回执，同时撤销最终确认。 | `relations/symbol-named-package-zero-step/v2-revision-fitted-author.jsonl`、`relations/fitted-symbol-revision-final/` |
+| 匹配拼写与真正引用混淆，或同一名字有局部遮蔽 | 把原始 token、Unicode code-point 列、编译器 UTF-16 偏移、完整声明和名字范围绑定到同一读收据。保留竞争声明。模型选择一项，核验器只证明它。对象简写有实际值引用，静态键、字符串与写目标各按实际角色处理。独立 token census 核对遗漏。 | `relations/local-reference-fix-final/` |
+| 看起来每次都能得到真实声明，但无法证明模型控制了结果 | 在同一候选组保留模型分数和输掉的候选。使用独立诊断包改变原分数顺序，确认实际提交跟着改变。核验拒绝错误绑定后，报告仍未决。诊断参数和回执保持在隔离试验里。 | `relations/named-reference-r2-review-fix-author.jsonl` |
+| 调用点有多个同起点 AST 调用，或环回入口时漏扫兄弟 | 用完整 AST 调用表达式核对精确起点。共享起点留歧义。第零层只处理指定调用点，后续环回复用原模型决策回执并形成新层见证，重新处理该层完整函数体。变动源码、配置或身份绑定时不扩边。 | `relations/calls-position-final/` |
+| JS 与 TS 表示相同，但原模型训练不足或动态效果可能修改绑定 | 先用旧权重验证新输入是否保留旧向量及分数，确认新样本来自真正 JS 源和独立 Node。后训练用旧 TS 义务加 JS 新监督。源读之后用语言和实际运行语义约束误确认。 | `value/js-origin-warmstart/`、`value/js-origin-trained-gcm/` |
+| 表面写读顺序相同，期间发生隐式执行 | 保留实际词法与执行域。getter、强制转换、计算属性、短路、类作用域、资源注册和退出是不同事实。同一字符偏移可有不同求值顺序，注册发生在资源自身的绑定写入之前、初始化表达式的赋值之后。保持之前已经证实的边，后续不确定边留证。 | `value/value-forward-effects-gcm-retry/`、`value/disposal-shadow-resource-author.jsonl` |
+| 新关系的旧权重将所有实参—形参候选判真 | 先记录错误 owner、错误 ordinal 的真实分数和独立拒绝。保留原始 ordinal 和 owner 观测，不把两者计算成正确答案输给模型。先证明原到读位置、真实调用和最后一个参数假设连续同源，再拟合新关系。后训练前用 Node 对照重复形参、mapped arguments、参数写、捕获、循环头及两包互换。 | `value/local-parameter-zero-step/author-r3.jsonl`、`value/local-parameter-zero-step/edge-controls-loop-final.jsonl` |
+| 源族数量看起来多，实际只是同一模板换参数 | 同模板归同源族。旧作者探针做已知回归。独立压力样本使用不同源码结构、实际调用方式和不同来源族，先记录真值及范围，再运行已保存的候选。 | `value/local-parameter-zero-step/warmstart-r2/` |
+| 损失下降、训练完成和包成功回载，仍可能没有学会新的正例 | 实参—形参的首轮后训练保留全部旧位置值流判定，但新关系从旧权重的全选真变成全选假。逐标签看原始分数和胜者，保留这轮真实失败，不启动独立留出。后续调表示时分别表达实参与形参的原始位置、owner 观测与动作，保留错误序号和错误 owner 的竞争，不加入组合答案。 | `value/local-parameter-zero-step/warmstart-r2/postfit.jsonl`、`value/local-parameter-zero-step/warmstart-r2/candidate/run-report.json` |
+| 新编码的零步包会改选，旧任务仍要求完全复现 | 在同一初始张量上逐项比较旧候选的顺序、64 个值、缺测、原始分数与胜者。新关系分开记录错误 owner、错误 ordinal 和两者同时不同。把真实模型选错后撤回错误候选并保留正确局部前缀写成验收。零步结果用于判断新表示是否可测，拟合之后重新核对所有旧义务。 | `value/local-parameter-r3-zero/legacy-parity.jsonl`、`value/local-parameter-r3-zero/probe-verified.jsonl` |
+| 公开推理已使用新版本，但训练脚本仍引用旧编码 | 数据门前逐项对齐实际 CLI 包、训练配置、旧样本迁移、新样本的 encoder 和 warmstart 源包。数据门 READY 只证明它收到的配置，不能证明实际拟合的是这轮要训练的编码。保留原运行，用另一个候选目录重做真实收集和零优化校验。 | `value/local-parameter-r3-zero/warmstart/validate/run-report.json`、`value/local-parameter-r3-zero/warmstart-v3/validate/run-report.json` |
+| 两条重导出路径可以共享声明端点 | 在同一组保留两条完整路径及未决动作。核验模型选择的每段文件、模块解析、原始 token、跨度和类型角色。模块无法解析时以缺测记录，已观察到的竞争路径不合才填 0。用隔离诊断包分别选择真实路径和同端点错路径，再用冻结包验证模型可保留未决。诊断结果仅用于验证模型控制与核验边界。 | `relations/reexport-r3-zero/final-probe.jsonl` |
+| 报告引用已穷尽之前，候选预算、动态语境或文件版本可能发生变化 | 在达到真实候选上限时停止评分，记录被跳过的出现位置数量和首个停止点。动态作用域和未准入模块保留覆盖缺口。先完成全部重读，再核对较早文件是否在后续重读期间发生变化。保留旧评分和证明回执，取消有影响的最终确认。用明确的 type-only hop 和引用角色进行核验，即使源码关闭了编译器诊断。 | `relations/reexport-r3-zero/final-probe.jsonl` |
+| 已读下游不等于已读上游，一项存在见证与完整覆盖需要不同条件 | 上游缺页要从每个实际观察到的导入和重导出草稿进入覆盖判断。即使根声明集合为空，也保留该缺口。部分文件读取失败时，`one` 可发布其余已读源形成且已确认新鲜的具体引用，`all` 继续保持未决。核验器用同一保留正文验证假设，最终的新鲜度由请求通过原字节授权执行。加入文件在首读后增长的黑盒，检查核验途中没有无界重读。 | `relations/reexport-r3-zero/review/result.txt`、`relations/reexport-r3-zero/fixed-probe.jsonl` |
+| 原始模型正确选路，独立入口仍可能在核验或覆盖阶段失败 | 对照同一次 CLI 的候选分数、核验诊断和未核语言位置。多目录配置须复用已实际观测的祖先配置缺席，并在路径出现时失效。文件是否存在用同一套目录项语义检查，加入最终复读期间新增悬空符号链接的对照。区分对象简写中的词法值引用与后续点访问的字段名，按不同语法角色记排除回执。固定权重复测前后差异，已暴露的独立用例转为已知回归。 | `relations/reexport-r3-zero/training-observations/independent-pressure/gcm/pressure.jsonl`、`relations/reexport-r3-zero/training-observations/known-pressure-after-fix.jsonl`、`relations/reexport-r3-zero/training-observations/metadata-symlink.jsonl` |
+| 确认被调用函数之后，返回值仍可能由不同执行结果决定 | 真实 Node 对照分开记录同步返回、参数转发、提前退出、finally 覆盖、抛错、Promise 及无显式返回。运行时回执保留值的类型，避免 JSON 把 `undefined` 和 `null` 压成同一真值。若不同返回点给出同值，保留确切站点见证。调用关系可给出已确认的函数身份，返回值仍需逐段模型选择、核验和覆盖。 | `value/return-origin-contrast/typed-result.jsonl`、`value/return-origin-contrast/design-review/review/result.txt` |
+| 同名字段未必是同一个值流站点 | 入口按完整点访问和源码跨度区分基对象、字段名和同名词法变量。用实际保留源码记录 receiver 的声明、对象字面量分配位置、字段身份、写点先后和可见效果。先用冻结包对比同名不同对象及同对象多次写的特征碰撞，再分别表达 receiver 和 key 的身份与区间观察。独立运行检查改写、对象重绑定、别名、getter、计算键和逃逸。用字段前有非 BMP 字符的用例核对 CLI 列与编译器偏移。通过显式 evidence-only CLI 暴露这些事实，训练完成后再验收属性来源。 | `value/property-origin-contrast/public-observation-fixed.jsonl`、`value/property-origin-contrast/public-controls-freshness.jsonl`、`value/property-origin-contrast/zero-step-scores.jsonl` |
+| 语法可见的写不一定属于已覆盖的区间 | 逐条记录写发生时已经读取到的 receiver 绑定。保留读后的写、对象初始化内部的写和不支持的计算写、更新写及删除。嵌套块的 receiver 未核实前保留绑定未知，避免关联到外层同名对象。遇到资源声明、可选访问和未证实的自有字段时保持未决。源码复读失败与读到不同版本给出不同原因。原生入口和参数解析都要验证显式证据模式。 | `value/property-origin-contrast/review-findings-nested.jsonl`、`value/property-origin-contrast/public-controls-freshness.jsonl` |
+| 后续写的 receiver 计数与 key 计数相同，实际可能写向不同的字段 | 在两门语言中配对后续两次写。两次分别匹配 receiver 和 key，与其中一次同时匹配两项，可以给出相同的分项计数和相反的 Node 结果。保留同一个实际写点上的两项身份观测，重新检查全部竞争向量。用写点事实做输入，最终覆盖与来源仍由模型选择和独立核验决定。 | `value/property-origin-contrast/paired-marginals-score.jsonl`、`value/property-origin-contrast/paired-joint-score.jsonl` |
+| 同一函数中的早期初始化与实际 return operand 可以落到完全相同的学习输入 | 在同一个 return 站点下比较真实 operand 和同 owner 的较早 scalar。只把「字面量或标识符」压成一位，无法表达两个位置的差别。用 TypeScript 的类型谓词或 SyntaxKind 数值提取角色。枚举名称反查可能返回 `FirstLiteralToken` 这类别名，造成假的可辨性。在冻结模型上分别表达两个实际位置后，复查原反例是否可分，再决定是否拟合。 | `value/return-origin-contrast/zero-step-collision-v3.jsonl`、`value/return-origin-contrast/zero-step-with-positions.jsonl` |
+| 函数返回到了一个变量，后续改写也使用同一绑定 | 单独保留接收调用结果的确切写点和较晚写点。原 reaching-def 模型在实际调用确认和作用域观测满足后仍须选择来源。调用效果回执只解除对应调用位置和执行域的限制，原观察仍携带该调用。两个写点属于同一绑定时，用各自位置构成独立候选。较近写通过模型选择与核验后，根查询沿该写继续。 | `value/return-origin-contrast/typed-effect-receipt-controls.jsonl`、`value/return-origin-contrast/receiver-contrast.jsonl` |
+| 两段返回关系都需要单独证明模型选择生效 | 固定同一源码快照、候选向量和 AST 核验，比较已拟合起点、隔离诊断打分、未知、同分及缺模型。正确假设只有在模型选中并经核验后才能留下边。错误 operand 或接收点被核验否决后，回执保留该选择及停止原因。将离线证据按实际范围保存，下一阶段再核对真实公开入口。 | `value/return-origin-contrast/scorer-causality.jsonl` |
+| worker 启动成功与固定压测真实完成是两个结果 | 给已在 GCM profile 中执行的 worker 指定一次固定公开命令。以实际 cli、oracle、消费者和 worker 的退出回执为准。保持首轮超时或重复执行的记录，另用独占目录取得可验收结果。 | `value/local-parameter-r3-zero/warmstart-v3/gcm/worker-exit.json`、`value/local-parameter-r3-zero/warmstart-v3/isolated-pressure/gcm/worker-exit.json` |
+
+## 已完成的本地训练实例
+
+| 能力 | 保存和回载的实例 | 运行目的 |
+| --- | --- | --- |
+| 字面搜索与补查 | `search/recheck-contrast-zero-step/first-warmstart/` | 在真实输出后验上做停止或补查选择，并以直接 rg 核对。 |
+| 精确名称声明 | `relations/symbol-named-warmstart/candidate/` | 继承位置查询权重，以相同固定引擎拟合具名读取、核验和停止，保持旧位置竞争的实际赢家。 |
+| TS/JS 局部值流 | `value/js-origin-warmstart/candidate/` | 从 TS 训练起点继承并重放旧监督，增加真实 JS 局部语义样本。 |
+| TS/JS 同文件实参到形参 | `value/local-parameter-r3-zero/warmstart-v3/` | 保持固定拟合配方，从已合格的局部值流包后训练。实参与形参各自的位置和 owner 分别入模。新进程回放旧能力、新组原始选择、核验与公开命令。独立入口在该目录的 `isolated-pressure/gcm/`，包括实际参数、后续覆写、词法遮蔽、独立 Node 真值和保留未决的默认参数。 |
+| TS/JS 有界具名重导出 | `relations/reexport-r3-zero/training-observations/validation-corpus/` | 从 v2 学到的声明和位置权重后训练。保存候选回载后，复查新增路径选择、见证和不足证据动作。新的独立来源覆盖嵌套目录、对象简写、两跳类型导出、未经授权的配置和缺少中间模块，见 `relations/reexport-r3-zero/training-observations/pressure-after-fixes/gcm/`。 |
+
+上表指实验候选。具体配置、版本、分区、评价和采用状态以各候选所在运行报告为准。已证实方法可以复用，试验参数只用于其对应配方。较新的状态沿本页证据入口取得。
+
+## 继续写入 STABLE
+
+每次有新发现就在对应条目补下列信息。可复用方法更新本页，逐例原始证据继续链接原 run。
+
+| 字段 | 记录内容 |
+| --- | --- |
+| 触发条件 | 哪个公开请求、能力、来源族、模型包和异常案例触发了发现。 |
+| 真实证据 | 实际 argv、退出状态、模型和候选分数、源读取与后验、独立真值和压力回执。 |
+| 可复用结论 | 何时复用现有模型、何时需要观测或表示修订、何时应该保留未决。 |
+| 下一轮行动 | 责任人、具体动作、候选产物和完成证据。写清哪些旧样本已变成已知回归。 |
+
+当前原始证据统一入口为 [TS/JS 运行笔记](/Volumes/extension/playground/nnanything-runs/tsjs-evidence-first-20261201/note.md) 和 [独立验证目录](/Volumes/extension/playground/nnanything-runs/tsjs-evidence-first-20261201/independent-design-review-20261203)。未结论的别名、重导出、跨函数返回值及属性路径继续在任务笔记和领域合同中跟踪。后续验证获得可复用经验时更新本页。
