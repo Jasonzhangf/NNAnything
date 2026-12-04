@@ -176,6 +176,8 @@ test("one CLI request dispatches a capped recheck from an actual model score", a
   assert.deepEqual([first.cmd, first.cwd, first.args], [second.cmd, second.cwd, second.args]);
   const [, partial, recovered] = actual.trace.steps;
   assert.deepEqual(partial.receipt.execution.observation.reasons, ["stdout_max_bytes_exceeded"]);
+  assert.equal(recovered.dispatch.stateId, partial.stateId);
+  assert.equal(recovered.previousStateId, partial.stateId);
   assert.equal(recovered.dispatch.priorReceiptRef, partial.receiptRef);
   assert.equal(recovered.dispatch.dispatchesRemaining, 0);
   assert.deepEqual(actual.reasons, ["stdout_max_bytes_exceeded"]);

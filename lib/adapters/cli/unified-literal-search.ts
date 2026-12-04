@@ -109,9 +109,10 @@ export async function runUnifiedLiteralSearch(input: {
   const priorReasons: string[] = [];
   let first: DirectorySearchContentObservation | undefined;
   let firstReceiptRef: string | null = null;
+  let stateId = context.stateId;
   for (const attempt of [1, 2] as const) {
     const call = attempt === 1 ? firstCall : makeCall(limits![1]);
-    const dispatch = { ...context, dispatchId: `${requestId}:dispatch:${attempt}`, attempt,
+    const dispatch = { ...context, stateId, dispatchId: `${requestId}:dispatch:${attempt}`, attempt,
       action: attempt === 1 ? "SEARCH_RG" : "RECHECK_RG", call, priorReceiptRef: firstReceiptRef,
       dispatchesRemaining: attempt === 1 && limits !== undefined ? 1 : 0 };
     const receipt = await sandbox.execute(call);
@@ -136,7 +137,7 @@ export async function runUnifiedLiteralSearch(input: {
     if (!exactReceipt) {
       const reason = execution.status === "failed" ? execution.error.code
         : observation === undefined ? "SEARCH_OBSERVATION_KIND_MISMATCH" : "SEARCH_RECEIPT_BINDING_MISMATCH";
-      steps.push({ stage: "receipt_rejected", ...context, dispatch, receiptRef, receipt, reason });
+      steps.push({ stage: "receipt_rejected", ...context, stateId, dispatch, receiptRef, receipt, reason });
       const retainedMatches = exactFile === undefined ? first : undefined;
       return { status: "incomplete" as const, coverage: first === undefined ? "unknown" as const : "partial" as const,
         rootFact: "unknown", terminalAction: null, matchedLines: retainedMatches?.matchedLines ?? [], rgMatches: retainedMatches?.rgMatches,
@@ -163,12 +164,13 @@ export async function runUnifiedLiteralSearch(input: {
     const completeEvidence = effectiveCoverage === "complete" && observation.normalCompleted
       && observation.signal === null && observation.exitCode === (anyMatches ? 0 : 1);
     const completed = completeEvidence && post.selectedAction === expectedAction;
-    steps.push({ stage: "post", ...context, stateId: `${requestId}:post:${attempt}`,
-      previousStateId: attempt === 1 ? context.stateId : `${requestId}:post:1`,
+    const nextStateId = `${requestId}:post:${attempt}`;
+    steps.push({ stage: "post", ...context, stateId: nextStateId, previousStateId: stateId,
       call, dispatch, receiptRef, receipt, ...post, rootFact, expectedAction, completed });
     if (post.selectedAction === "RECHECK_RG" && eligible && bindingStable) {
       first = observation;
       firstReceiptRef = receiptRef;
+      stateId = nextStateId;
       priorReasons.push(...observation.reasons);
       continue;
     }
