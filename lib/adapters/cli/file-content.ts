@@ -191,6 +191,10 @@ export async function readFileRange(
     }
     const buffer = Buffer.allocUnsafe(length);
     const { bytesRead } = await handle.read(buffer, 0, length, offset);
+    const current = await handle.stat({ bigint: true });
+    if (current.size !== after.size || current.mtimeNs !== after.mtimeNs || current.ctimeNs !== after.ctimeNs) {
+      return failure("observe", "READ_CONTENT_CHANGED", "File changed while the opened handle was being read");
+    }
     const bytes = bytesRead > 0 ? buffer.subarray(0, bytesRead) : Buffer.alloc(0);
     const size = Number(after.size);
     return { ok: true, observation: { kind: "read", absolutePath, offset, length, size, bytes: bytes.toString("base64"), bytesRead, eof: bytesRead < length, end_observed: offset + bytesRead >= size, observedRange: { offset, length }, identity: identityOf(after) } };
