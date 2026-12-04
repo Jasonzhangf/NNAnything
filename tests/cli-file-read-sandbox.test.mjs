@@ -220,7 +220,22 @@ test("P1 file.read: same-path inode swap is stale and never returns bytes", asyn
   await writeFile(other, "DIFFERENT");
   const { io } = countingIo();
   io.lstat = (path, options) => lstat(other, options);
-  io.open = (path, flags) => open(other, flags);
+  let reads = 0;
+  let closes = 0;
+  io.open = async (path, flags) => {
+    const handle = await open(other, flags);
+    return {
+      stat: options => handle.stat(options),
+      read: (...args) => {
+        reads += 1;
+        return handle.read(...args);
+      },
+      close: async () => {
+        await handle.close();
+        closes += 1;
+      },
+    };
+  };
   const second = await fixture(t, { fileReadIo: io });
   const swappedFile = join(second.startAbs, "stable.bin");
   await writeFile(swappedFile, "STABLE");
@@ -232,6 +247,8 @@ test("P1 file.read: same-path inode swap is stale and never returns bytes", asyn
   assert.equal(swappedReceipt.status, "failed");
   assert.equal(swappedReceipt.execution.error.code, "STALE_REFERENCE");
   assert.equal(swappedReceipt.execution.observation, undefined);
+  assert.equal(reads, 0, "authorize the opened identity before reading bytes");
+  assert.equal(closes, 1, "close the mismatched handle");
 });
 
 test("P1 file.read: stale session revision rejects an old ref", async t => {

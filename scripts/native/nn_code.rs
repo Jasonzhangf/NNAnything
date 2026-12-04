@@ -2158,6 +2158,11 @@ fn main() -> ExitCode {
         print_help();
         return ExitCode::from(0);
     }
+    if sub == "calls" && argv[1..].iter().any(|arg| arg == "--evidence-only")
+        && argv[1..].windows(2).any(|pair| pair[0] == "--language" && normalize_lang(&pair[1]) == Some("rust"))
+    {
+        return run_compiler_backend(&argv);
+    }
     let mut typed_language = None;
     let mut candidate_view = false;
     let mut evidence_only = false;

@@ -18,6 +18,14 @@ const SWITCH_OPTIONS = new Set([
 ]);
 const omittedDirectories = new Set([".git", "node_modules", "dist", "target"]);
 const invalidEncoding = new TextDecoder("utf-8", { fatal: true });
+// Strict and reserved keywords in the observer's Rust 2021 edition.
+const rust2021Keywords = new Set([
+  "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false",
+  "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+  "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while",
+  "abstract", "become", "box", "do", "final", "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield",
+]);
+const forbiddenRawRustNames = new Set(["crate", "self", "Self", "super"]);
 
 class RequestError extends Error {
   constructor(reasonCode, message) {
@@ -26,21 +34,40 @@ class RequestError extends Error {
   }
 }
 
-function argumentsOf(argv) {
+function isRustLanguage(value) {
+  return ["rust", "rs"].includes(value?.toLowerCase());
+}
+
+function isRust2021Identifier(spelling) {
+  const raw = spelling?.startsWith("r#");
+  const name = raw ? spelling.slice(2) : spelling;
+  return Boolean(name && name !== "_" && /^[_\p{XID_Start}][_\p{XID_Continue}]*$/u.test(name)
+    && !(raw ? forbiddenRawRustNames : rust2021Keywords).has(name.normalize("NFC")));
+}
+
+function argumentsOf(argv, rustCallEvidence) {
   const result = new Map();
+  let invalid;
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (SWITCH_OPTIONS.has(flag)) {
       result.set(flag, [...(result.get(flag) ?? []), true]);
       continue;
     }
-    if (!WORD_OPTIONS.has(flag) || i + 1 === argv.length) throw new Error(`invalid argument ${flag}`);
+    const next = argv[i + 1];
+    const dashedSourcePath = (flag === "--scope" || flag === "--entry-file") && next?.endsWith(".rs");
+    if (!WORD_OPTIONS.has(flag) || next === undefined
+      || (rustCallEvidence && next.startsWith("--") && !dashedSourcePath)) {
+      invalid ??= flag;
+      continue;
+    }
     const value = argv[++i];
     const values = result.get(flag) ?? [];
     values.push(value);
     result.set(flag, values);
   }
   return {
+    invalid,
     has: flag => result.has(flag),
     one: flag => result.get(flag)?.at(-1),
     many: flag => result.get(flag) ?? [],
@@ -524,27 +551,33 @@ function audit(root, args, compiler) {
 }
 
 const sub = process.argv[2];
+const argv = process.argv.slice(3);
+const rustCallEvidence = sub === "calls" && argv.includes("--evidence-only")
+  && argv.some((flag, index) => flag === "--language" && isRustLanguage(argv[index + 1]));
 const trace = { command: sub, scopes: [], backend: sub === "search" ? "rg" : "typescript_compiler", stoppedAt: "arguments" };
 try {
-  const args = argumentsOf(process.argv.slice(3));
+  const args = argumentsOf(argv, rustCallEvidence);
+  const evidenceOnly = args.has("--evidence-only");
+  if (args.invalid !== undefined && !rustCallEvidence) throw new Error(`invalid argument ${args.invalid}`);
   const scopeValues = args.many("--scope");
-  if (scopeValues.some(value => value.split(",").includes(""))) {
+  const invalidScope = scopeValues.some(value => value.split(",").includes(""));
+  if (invalidScope && !rustCallEvidence) {
     throw new RequestError("INVALID_SCOPE", "explicit scope components must be nonempty");
   }
   const requested = setOf(scopeValues);
   const scopes = requested.length ? requested : ["."];
   trace.scopes = scopes;
   trace.stoppedAt = "repository";
-  const root = realpathSync(args.one("--repo") ?? process.cwd());
-  const evidenceOnly = args.has("--evidence-only");
   const pythonLanguage = ["python", "py"].includes(args.one("--language")?.toLowerCase());
-  const rustLanguage = ["rust", "rs"].includes(args.one("--language")?.toLowerCase());
+  const rustLanguage = isRustLanguage(args.one("--language"));
+  const repo = args.one("--repo") ?? process.cwd();
+  const root = rustCallEvidence ? resolve(repo) : realpathSync(repo);
   const namedRequest = sub === "symbols" && args.has("--symbol") && !args.has("--anchor-file");
   const namedEvidence = evidenceOnly && namedRequest;
-  if (!namedEvidence && args.has("--verify-declarations")) {
+  if (!namedEvidence && !rustCallEvidence && args.has("--verify-declarations")) {
     throw new RequestError("NAMED_DECLARATION_EVIDENCE_REQUEST_INVALID", "--verify-declarations requires named declaration evidence mode");
   }
-  if (args.has("--property-observation") || args.has("--property-origin")) {
+  if (!rustCallEvidence && (args.has("--property-observation") || args.has("--property-origin"))) {
     const modeling = args.has("--property-origin");
     const allowed = new Set(["--repo", "--scope", "--language", "--anchor-file", "--anchor-symbol", "--anchor-line",
       "--anchor-column", "--direction", "--max-depth", "--full", "--no-log",
@@ -580,7 +613,8 @@ try {
       const report = await observeTsJsPropertyRead(request);
       process.exitCode = emit(report, report.status === "observed" ? 0 : 2);
     }
-  } else if ((!evidenceOnly && sub !== "symbols") || (["value-flow", "calls", "call-depth"].includes(sub) && pythonLanguage)) {
+  } else if (!rustCallEvidence && ((!evidenceOnly && sub !== "symbols")
+    || (["value-flow", "calls", "call-depth"].includes(sub) && pythonLanguage))) {
     trace.backend = "model";
     trace.stoppedAt = "request";
     if (sub === "search") {
@@ -653,6 +687,24 @@ try {
       process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
     } else {
       throw new RequestError("MODEL_OPERATION_UNAVAILABLE", "no approved model execution is connected for this operation");
+    }
+  } else if (rustCallEvidence) {
+    const commands = new Set(["--repo", "--scope", "--language", "--entry-file", "--entry-symbol", "--evidence-only", "--compact", "--no-log"]);
+    const file = args.one("--entry-file");
+    const callerName = args.one("--entry-symbol");
+    if (args.invalid !== undefined || invalidScope || !args.one("--repo") || !evidenceOnly || !rustLanguage
+      || scopeValues.length !== 1 || requested.length !== 1 || requested[0] !== file || !file?.endsWith(".rs")
+      || isAbsolute(file) || repoRelative(root, resolve(root, file)) !== file
+      || !isRust2021Identifier(callerName)
+      || args.keys().some(key => !commands.has(key) || args.many(key).length !== 1)) {
+      process.exitCode = emit({ schema: "nnanything.nn-code.rust-call-observation.v1", status: "rejected",
+        reasonCode: "RUST_CALL_OBSERVATION_REQUEST_INVALID", request: { file: file ?? null, callerName: callerName ?? null },
+        caller: null, candidates: [], boundary: null, bodyCoverage: "unassessed", outcome: null,
+        trace: { semanticBinding: false, sourceReceipt: null, freshnessReceipt: null, reads: [], stoppedAt: "request" } }, 4);
+    } else {
+      const { observeRustCalls } = await import("../../dist/adapters/cli/rust-call-observation.js");
+      const report = await observeRustCalls(root, file, callerName);
+      process.exitCode = emit(report, report.status === "observed" ? 0 : 2);
     }
   } else if (evidenceOnly && (["--model-package", "--calls-model-package", "--model", "--models-dir", "--model-server", "--handwired-root",
     "--call-site", "--target-file", "--stdout-byte-grant"].some(flag => args.has(flag))

@@ -990,15 +990,6 @@ function identityMatches(value: number | string | null, observed: bigint | null)
   return BigInt(value) === observed;
 }
 
-function sameOsInteger(left: number | string | null, right: number | string): boolean {
-  if (left === null) return false;
-  try {
-    return BigInt(left) === BigInt(right);
-  } catch {
-    return false;
-  }
-}
-
 async function physicalEntryCandidate(state: SandboxState, configuredPath: string): Promise<string> {
   if (configuredPath === state.scenarioRoot) return configuredPath;
   const finalComponent = basename(configuredPath);
@@ -1494,17 +1485,12 @@ async function executeFileRead(state: SandboxState, call: SemanticFileReadCall, 
     return failedReceipt(call, before, state, runId, failureCode(error), error instanceof Error ? error.message : String(error), "authorize", false);
   }
 
-  const result = state.fileReadIo === undefined
-    ? await readFileRange(configuredPath, call.parameters.offset, call.parameters.length)
-    : await readFileRange(configuredPath, call.parameters.offset, call.parameters.length, state.fileReadIo);
+  const result = await readFileRange(
+    configuredPath, call.parameters.offset, call.parameters.length, state.fileReadIo, ref.identity,
+  );
   if (!result.ok) {
     return failedReceipt(call, before, state, runId, result.error.code, result.error.message, result.error.stage, result.error.stage === "observe");
   }
-  if (!sameOsInteger(ref.identity.dev, result.observation.identity.dev)
-    || !sameOsInteger(ref.identity.ino, result.observation.identity.ino)) {
-    return failedReceipt(call, before, state, runId, "STALE_REFERENCE", "Opened file identity no longer matches the trusted reference", "observe", true);
-  }
-
   const observation: FileReadObservation = Object.freeze({
     kind: "file.read",
     ref,

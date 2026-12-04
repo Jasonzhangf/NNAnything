@@ -1,10 +1,10 @@
 // Single-file Rust symbol-table adapter. Backend is exactly
 // `rustc -Z unpretty=ast-tree`: stdout is consumed through `child_process.spawn`
-// one line at a time, so the full AST dump is never retained. File discovery and
+// one line at a time. The call observer can capture a bounded AST dump. File discovery and
 // public CLI wiring are owned by the public entry; this module processes an
 // explicit list of repo-relative `.rs` files.
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { readFile, lstat, realpath } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import path from "node:path";
@@ -27,6 +27,7 @@ import {
 const RUSTC_BOOTSTRAP_ENV = "1";
 const DEFAULT_RUSTC = "rustc";
 const AST_DUMP_ARGS = ["-Z", "unpretty=ast-tree"] as const;
+const OBSERVED_AST_BYTE_LIMIT = 16 * 1024 * 1024;
 
 /** Mutable span used internally before projection. */
 type MutableSpan = {
@@ -58,7 +59,7 @@ function parseSpanTrimming(text: string): MutableSpan | null {
   };
 }
 
-function parseSpanLine(trimmed: string): MutableSpan | null {
+export function parseSpanLine(trimmed: string): MutableSpan | null {
   if (!trimmed.startsWith("span: ")) return null;
   return parseSpanTrimming(trimmed);
 }
@@ -562,6 +563,7 @@ type RustcRun = Readonly<{
   exitCode: number | null;
   stderr: string;
   spawnError: string | null;
+  outputLimited?: true;
 }>;
 
 function runRustcAst(
@@ -571,6 +573,7 @@ function runRustcAst(
   parser: RustAstTreeStreamParser,
   timeoutMs: number | undefined,
   retained?: Buffer,
+  observeLine?: (line: string) => void,
 ): Promise<RustcRun> {
   return new Promise<RustcRun>(resolve => {
     let settled = false;
@@ -592,11 +595,12 @@ function runRustcAst(
     });
 
     let stderr = "";
+    let timedOut = false;
     let timer: NodeJS.Timeout | null = null;
     if (timeoutMs !== undefined && timeoutMs > 0) {
       timer = setTimeout(() => {
+        timedOut = true;
         child.kill("SIGKILL");
-        finish({ exitCode: null, stderr: `${stderr}\nrustc parse timed out after ${timeoutMs}ms`, spawnError: null });
       }, timeoutMs);
     }
 
@@ -617,9 +621,18 @@ function runRustcAst(
       if (stderr.length > 1_000_000) stderr = stderr.slice(0, 1_000_000);
     });
 
+    let astBytes = 0;
     if (child.stdout !== null) {
+      if (observeLine) child.stdout.on("data", (chunk: Buffer) => {
+        astBytes += chunk.byteLength;
+        if (astBytes > OBSERVED_AST_BYTE_LIMIT) child.kill("SIGKILL");
+      });
       const reader = createInterface({ input: child.stdout, crlfDelay: Number.POSITIVE_INFINITY });
-      reader.on("line", line => parser.pushLine(line));
+      reader.on("line", line => {
+        if (astBytes > OBSERVED_AST_BYTE_LIMIT) return;
+        parser.pushLine(line);
+        observeLine?.(line);
+      });
       reader.on("close", () => {
         // stdout fully drained.
       });
@@ -627,23 +640,32 @@ function runRustcAst(
 
     child.on("close", code => {
       if (timer !== null) clearTimeout(timer);
-      finish({ exitCode: code, stderr, spawnError: null });
+      if (timedOut) {
+        finish({ exitCode: null, stderr: `${stderr}\nrustc parse timed out after ${timeoutMs}ms`, spawnError: null });
+      } else if (astBytes > OBSERVED_AST_BYTE_LIMIT) {
+        finish({ exitCode: null, stderr, spawnError: "rustc AST output exceeded the observation byte limit", outputLimited: true });
+      } else {
+        finish({ exitCode: code, stderr, spawnError: null });
+      }
     });
   });
 }
 
-export async function observeRetainedRustSyntax(file: string, source: Buffer, edition: RustEdition) {
+export async function observeRetainedRustSyntax(file: string, source: Buffer, edition: RustEdition,
+  options?: { rustcBin: string; observeLine: (line: string) => void }) {
   const sourceText = new TextDecoder("utf-8", { fatal: true }).decode(source);
   const parser = new RustAstTreeStreamParser(new SourceText(sourceText), file);
-  const run = await runRustcAst(DEFAULT_RUSTC, file, edition, parser, 10000, source);
+  const rustcBin = options?.rustcBin ?? DEFAULT_RUSTC;
+  const run = await runRustcAst(rustcBin, file, edition, parser, 10000, source, options?.observeLine);
   if (run.exitCode !== 0 || run.spawnError !== null) {
-    return { status: "parse_failed" as const, reason: run.spawnError ?? run.stderr.trim() };
+    return { status: "parse_failed" as const, reason: run.spawnError ?? run.stderr.trim(),
+      reasonCode: run.outputLimited ? "RUST_AST_OUTPUT_LIMIT" : "RUST_AST_OBSERVATION_FAILED" };
   }
   return { status: "observed" as const, symbols: parser.symbols, macroBoundaries: parser.macroBoundaries,
     sourceLayout: { crateHasAttributes: parser.crateHasAttributes, topLevelItems: parser.topLevelItems,
       topLevelListComplete: parser.topLevelListComplete },
-    parser: { backend: "rustc_ast_unpretty", toolchain: await detectToolchain(DEFAULT_RUSTC), edition,
-      invocation: `RUSTC_BOOTSTRAP=1 rustc -Z unpretty=ast-tree --edition=${edition} --crate-name nn_code_source -`,
+    parser: { backend: "rustc_ast_unpretty", toolchain: await detectToolchain(rustcBin), edition,
+      invocation: `RUSTC_BOOTSTRAP=1 ${rustcBin} -Z unpretty=ast-tree --edition=${edition} --crate-name nn_code_source -`,
       semanticBinding: false } };
 }
 
@@ -856,14 +878,8 @@ async function processOneFile(
 
 async function detectToolchain(rustcBin: string): Promise<string> {
   return new Promise<string>(resolve => {
-    const child = spawn(rustcBin, ["--version"], { stdio: ["ignore", "pipe", "pipe"] });
-    let output = "";
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string | Buffer) => {
-      output += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    });
-    child.on("error", () => resolve("unknown"));
-    child.on("close", () => {
+    execFile(rustcBin, ["--version"], { timeout: 2000, maxBuffer: 16384, killSignal: "SIGKILL" }, (error, output) => {
+      if (error) return resolve("unknown");
       const text = output.trim();
       const match = /rustc ([^\s(]+)/.exec(text);
       const version = match?.[1] ?? "unknown";

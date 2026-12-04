@@ -13,11 +13,10 @@ import {
   UNIFIED_FEATURE_THRESHOLDS_SCHEMA, UNIFIED_MISSING_MODE_SCHEMA,
 } from "../../training/unified-thresholds.js";
 import { scoreTsJsSymbolGroup } from "./tsjs-symbol-candidate-evidence.js";
-import { observeRustSource } from "./rust-source-observation.js";
+import { isOrdinaryRustItem, observeRustSource, otherFunctionHeader, rustIdentifierName, rustRootInventory } from "./rust-source-observation.js";
 import type { RustSymbolRecord } from "../../filters/rust-symbol-table-policy.js";
 
 const skillRef = "rust:observe-declaration";
-const plainHeader = ["constness: No,", "coroutine_kind: None,", "safety: Default,", "ext: None,"];
 type Choice = "observe" | "RETURN" | "DEFER" | "judge=true" | "judge=false" | "judge=unknown";
 type RustStepContext = StepContext<DeclarationRequest>;
 type SyntaxSlot = Pick<EncoderMissingMode, "slotIndex" | "block" | "fieldRef"> & { value: boolean | null };
@@ -27,16 +26,6 @@ type StepObservation = {
   declaration?: DeclarationIdentity;
   conflicts: readonly string[];
 };
-
-function rustIdentifierName(spelling: string): string {
-  return (spelling.startsWith("r#") ? spelling.slice(2) : spelling).normalize("NFC");
-}
-
-function otherFunctionHeader(fields: readonly string[]): boolean | null {
-  if (fields.length !== plainHeader.length
-    || !plainHeader.every((expected, index) => fields[index]?.startsWith(expected.split(":")[0] + ":"))) return null;
-  return !isDeepStrictEqual(fields, plainHeader);
-}
 
 function observedAny(values: readonly (boolean | null)[], complete: boolean): boolean | null {
   if (values.includes(true)) return true;
@@ -161,17 +150,7 @@ export async function runRustDeclarationModel(request: { repo: string; file: str
   if (first === "observe") {
     observation = await observeRustSource(repo, file, (source, receipt) => {
       const { crateHasAttributes, topLevelItems, topLevelListComplete } = source.sourceLayout;
-      const rootSymbols = source.symbols.filter(symbol => symbol.lexicalScope.length === 1 && symbol.lexicalScope[0] === "crate");
-      const rootSymbolsBySpan = new Map(rootSymbols.map(symbol => [JSON.stringify(symbol.declSpan), symbol]));
-      const missingIdentity = !topLevelListComplete || topLevelItems.some(item => {
-        if (item.kind !== "Fn") return false;
-        const symbol = item.span === null ? undefined : rootSymbolsBySpan.get(JSON.stringify(item.span));
-        return item.name === null || symbol?.kind !== "function" || rustIdentifierName(item.name) !== rustIdentifierName(symbol.name);
-      });
-      const plainItem = (item: typeof topLevelItems[number]) => item.kind === "Fn" && item.hasAttributes === false
-        && item.span !== null && otherFunctionHeader(item.functionHeaderFields) === false;
-      const closedScope = () => !missingIdentity && crateHasAttributes === false && source.macroBoundaries.length === 0
-        && topLevelItems.length === rootSymbols.length && topLevelItems.every(plainItem);
+      const { rootSymbols, missingIdentity, closedScope } = rustRootInventory(source);
       const fileSlots: SyntaxSlot[] = [
         { slotIndex: 14, block: "G1", fieldRef: "rust.top-level-item-attributes",
           value: observedAny(topLevelItems.map(item => item.hasAttributes), topLevelListComplete) },
@@ -198,7 +177,7 @@ export async function runRustDeclarationModel(request: { repo: string; file: str
           { slotIndex: 51, block: "G6", fieldRef: "rust.current-other-function-header",
             value: item?.kind === "Fn" ? otherFunctionHeader(item.functionHeaderFields) : null },
         ] });
-        const supportedCandidate = closedScope() && !conflicting && item !== undefined && plainItem(item) && symbol.kind === "function";
+        const supportedCandidate = closedScope && !conflicting && item !== undefined && isOrdinaryRustItem(item) && symbol.kind === "function";
         const accepted = supportedCandidate && selection === "judge=true";
         const cause = supportedCandidate ? null : conflicting ? "RUST_SAME_SCOPE_DECLARATION_CONFLICT"
           : symbol.cfgConditional ? "RUST_CFG_ELIGIBILITY_UNRESOLVED"
@@ -209,7 +188,7 @@ export async function runRustDeclarationModel(request: { repo: string; file: str
         if (accepted) anchors.push(symbol);
         else reasonCode ??= cause ?? "RUST_DECLARATION_UNCONFIRMED";
       }
-      covered = closedScope() && matches.length === anchors.length;
+      covered = closedScope && matches.length === anchors.length;
       if (!covered) reasonCode ??= missingIdentity ? "RUST_DECLARATION_INVENTORY_INCOMPLETE" : "RUST_SCOPE_UNASSESSED";
       terminal = choose(covered ? ["RETURN", "DEFER"] : ["DEFER"], { receipt, conflicts, slots: fileSlots }) ?? null;
     });

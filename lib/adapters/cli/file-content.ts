@@ -168,6 +168,7 @@ export async function readFileRange(
   offset: number,
   length: number,
   io: FileReadIo = defaultIo,
+  expectedIdentity?: Readonly<{ dev: number | string | null; ino: number | string | null }>,
 ): Promise<FileReadResult> {
   if (!Number.isSafeInteger(offset) || offset < 0) {
     return failure("validate", "EINVAL", "offset must be a non-negative safe integer");
@@ -179,6 +180,10 @@ export async function readFileRange(
   if (!opened.ok) return failure(opened.error.stage, opened.error.code, opened.error.message);
   const { handle, after } = opened;
   try {
+    if (expectedIdentity !== undefined
+      && (!sameIdentity(expectedIdentity.dev, after.dev) || !sameIdentity(expectedIdentity.ino, after.ino))) {
+      return failure("observe", "STALE_REFERENCE", "Opened file identity no longer matches the trusted reference");
+    }
     if (length === 0) {
       // Legal zero-length read. The target was opened and identity checked.
       const size = Number(after.size);
