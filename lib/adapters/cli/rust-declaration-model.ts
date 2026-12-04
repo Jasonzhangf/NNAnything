@@ -6,7 +6,7 @@ import {
 } from "../../training/unified-encoder.js";
 import {
   loadUnifiedModelPackageFromFile, MODEL_INCOMPATIBLE, RUST_DECLARATION_ENCODER_VERSION, UnifiedModelPackageError,
-  RUST_DECLARATION_MODEL_ID, RUST_DECLARATION_FROZEN_VERSION, RUST_DECLARATION_TRAINED_VERSION,
+  RUST_DECLARATION_MODEL_ID, RUST_DECLARATION_FROZEN_VERSION, RUST_DECLARATION_TRAINED_VERSIONS,
 } from "../../training/unified-model-package.js";
 import {
   loadFeatureThresholdsFromFile, loadMissingModeTableFromFile,
@@ -75,7 +75,7 @@ async function loadRustDeclarationPackage(file: string) {
   const loaded = await loadUnifiedModelPackageFromFile(file);
   const { route, version, encoderVersion, calibration, adoption, resources } = loaded.package;
   if (loaded.package.modelId !== RUST_DECLARATION_MODEL_ID || encoderVersion !== RUST_DECLARATION_ENCODER_VERSION
-    || (version !== RUST_DECLARATION_FROZEN_VERSION && version !== RUST_DECLARATION_TRAINED_VERSION)
+    || (version !== RUST_DECLARATION_FROZEN_VERSION && !RUST_DECLARATION_TRAINED_VERSIONS.includes(version))
     || resources.thresholdsSchema !== UNIFIED_FEATURE_THRESHOLDS_SCHEMA || resources.missingModeSchema !== UNIFIED_MISSING_MODE_SCHEMA
     || route.domain !== "rust" || route.decisionKind !== "R" || calibration !== "uncalibrated" || adoption !== "not_applied") {
     throw new UnifiedModelPackageError(MODEL_INCOMPATIBLE, "expected a qualified Rust declaration package");

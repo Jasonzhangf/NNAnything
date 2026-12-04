@@ -24,7 +24,9 @@ export const NAMED_REEXPORT_MODEL_ID = "tsjs.symbol-selector.named-reexport.v3";
 export const RUST_DECLARATION_ENCODER_VERSION = "nnanything.rust.declaration.encoder.v1";
 export const RUST_DECLARATION_MODEL_ID = "nn-code.rust.declarations.r";
 export const RUST_DECLARATION_FROZEN_VERSION = "0.1.0-rust-declarations-r6-frozen-candidate";
-export const RUST_DECLARATION_TRAINED_VERSION = "0.2.0-rust-declarations-candidate";
+export const RUST_DECLARATION_TRAINED_VERSIONS: readonly string[] = [
+  "0.2.0-rust-declarations-candidate", "0.2.1-rust-declarations-candidate",
+];
 export const PYTHON_SYMBOL_ENCODER_VERSION = "nnanything.python.symbol-selector.encoder.v1";
 export const PYTHON_SYMBOL_MODEL_ID = "python.symbol-selector.v1";
 export const PYTHON_SYMBOL_FROZEN_VERSION = "0.1.0-frozen-candidate";

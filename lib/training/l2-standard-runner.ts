@@ -131,7 +131,7 @@ import {
   RUST_DECLARATION_ENCODER_VERSION,
   RUST_DECLARATION_MODEL_ID,
   RUST_DECLARATION_FROZEN_VERSION,
-  RUST_DECLARATION_TRAINED_VERSION,
+  RUST_DECLARATION_TRAINED_VERSIONS,
   SYMBOL_SELECTOR_ENCODER_VERSION,
   SYMBOL_SELECTOR_MODEL_ID,
   type UnifiedModelPackage,
@@ -1088,7 +1088,7 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
   if (pythonSymbols) await loadMissingModeTableFromFile(resolve(corpus.missingModeTablePath));
   if (rust) {
     if ((config.command !== "validate-data" && config.command !== "warmstart") || config.phase !== "posttraining"
-      || config.training?.modelId !== RUST_DECLARATION_MODEL_ID || config.training.version !== RUST_DECLARATION_TRAINED_VERSION) {
+      || config.training?.modelId !== RUST_DECLARATION_MODEL_ID || !RUST_DECLARATION_TRAINED_VERSIONS.includes(config.training.version)) {
       throw new UnifiedTrainDataError("Rust declaration fitting requires the dedicated warmstart candidate identity");
     }
     await loadMissingModeTableFromFile(resolve(corpus.missingModeTablePath));
