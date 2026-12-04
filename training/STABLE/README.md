@@ -104,6 +104,8 @@
 | 解析器可以读取原始授权字节，避免再次打开路径 | 核对同一源码经 rustc stdin 和经文件解析时实际标识与跨度。请求内保留同一份已授权字节，再复核源文件身份。适用范围须按实际 rustc 版本和用例验证。 | [保留字节对照](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/retained-stdin-source.json) |
 | 授权操作数变为绝对文件路径时，目录输出的解析约束不能照搬 | 在目录模式继续要求相对路径。明确文件模式只接受原始 rg 回执中与已授权绝对路径逐字节相同的匹配记录。输出的仓库相对位置从该路径推出，直接 rg 的原始行和字节偏移完整保留。比较相同观测输入和已有模型评分，验证修复范围绑定无需另训搜索。 | [解析失败原回执](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/explicit-first-probe.json) · [单文件独立压力](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/exact-file-pressure/gcm/consumer.jsonl) · [实际评分一致](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/direct-file-score-parity.json) |
 | 同一拼写在不同位置的声明与真实未解析条件，会产生不同决策输入 | 在实际 AST 读收据上构造身份同一、同名异位置、已观察的条件声明和只知名称。明确表示 x62 的相同、不同及缺测，公开原始编码对照。候选本次只是已见语法；拟合与验证分别保留来源、授权和真实候选组。 | [四组真实语法投影](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/declaration-encoding-study.json) |
+| cfg 或未知属性可能使表面相同的声明有不同资格 | 对照顶层 Item 与 crate 的真实 AST 属性列表。普通函数、crate cfg、声明外部属性、模块和宏调用分别留原始 `rustc` 证据。可能改变声明范围的输入缺口保留未决。候选的实际 scope 与请求 scope 分开，具体 cfg 原因沿其原读收据。 | [真实输入观察](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/live-crate-layout.jsonl) · [修订后的编码](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/declaration-encoding-study-r3.json) |
+| 补查时文件版本已经失效，首次部分匹配仍可能残留 | 用第一次真实 capped rg 回执启动由模型选中的补查，在两次实读之间换 inode。保留第一次原始回执和补查拒绝原因，撤回公开匹配。另测祖先路径在观察中变成符号链接的情况，观察仍须绑定原请求逻辑路径和物理文件。 | [文件替换回归](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/review-fixes-tests.log) · [祖先路径原生回执](/Volumes/extension/playground/nnanything-runs/rust-model-query-20261204/rust-ancestor-freshness.jsonl) |
 
 ## 已完成的本地训练实例
 
