@@ -9,7 +9,7 @@ const WORD_OPTIONS = new Set([
   "--anchor-column", "--direction", "--tsconfig", "--rules", "--pattern", "--glob", "--limit",
   "--tool", "--result-mode", "--log-dir", "--model", "--model-server", "--models-dir",
   "--model-package", "--calls-model-package", "--handwired-root", "--call-site", "--target-file", "--read-file", "--stdout-byte-grant", "--verify-declarations",
-  "--module-root", "--alias-model-package",
+  "--module-root", "--alias-model-package", "--symbols-model-package",
 ]);
 const SWITCH_OPTIONS = new Set([
   "--compact", "--no-model", "--no-log", "--no-debug", "--full", "--staged",
@@ -537,6 +537,7 @@ try {
   trace.stoppedAt = "repository";
   const root = realpathSync(args.one("--repo") ?? process.cwd());
   const evidenceOnly = args.has("--evidence-only");
+  const pythonLanguage = ["python", "py"].includes(args.one("--language")?.toLowerCase());
   const namedRequest = sub === "symbols" && args.has("--symbol") && !args.has("--anchor-file");
   const namedEvidence = evidenceOnly && namedRequest;
   if (!namedEvidence && args.has("--verify-declarations")) {
@@ -578,7 +579,7 @@ try {
       const report = await observeTsJsPropertyRead(request);
       process.exitCode = emit(report, report.status === "observed" ? 0 : 2);
     }
-  } else if (!evidenceOnly && sub !== "symbols") {
+  } else if ((!evidenceOnly && sub !== "symbols") || (["value-flow", "calls", "call-depth"].includes(sub) && pythonLanguage)) {
     trace.backend = "model";
     trace.stoppedAt = "request";
     if (sub === "search") {
@@ -589,10 +590,62 @@ try {
       const { queryTsJsRelation } = await import("./model-tsjs-relation.mjs");
       const report = await queryTsJsRelation(root, scopes, args);
       process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+    } else if (sub === "value-flow" && pythonLanguage) {
+      const allowed = new Set(["--repo", "--scope", "--language", "--anchor-file", "--anchor-symbol", "--anchor-line",
+        "--anchor-column", "--direction", "--max-depth", "--result-mode", "--model-package", "--full", "--compact", "--no-log"]);
+      const file = args.one("--anchor-file");
+      const name = args.one("--anchor-symbol");
+      const line = checkedNumber(args.one("--anchor-line"), 0);
+      const column = checkedNumber(args.one("--anchor-column"), 0);
+      const direction = args.one("--direction");
+      const packagePath = args.one("--model-package");
+      if (args.keys().some(key => !allowed.has(key) || args.many(key).length !== 1)
+        || !args.has("--repo") || !file || isAbsolute(file) || !file.endsWith(".py") || scopeValues[0] !== file
+        || repoRelative(root, resolve(root, file)) !== file || !name || line <= 0 || column <= 0
+        || (direction !== "origin" && direction !== "sink") || args.one("--max-depth") !== "1"
+        || args.one("--result-mode") !== "all") {
+        throw new RequestError("PYTHON_VALUE_REQUEST_INVALID", "provide an exact Python span, one scoped file, and a one-hop all value query");
+      }
+      trace.backend = "python.local-value-flow.unified-64";
+      trace.stoppedAt = "model_load";
+      if (!packagePath) {
+        process.exitCode = emit({ status: "rejected", reasonCode: "MODEL_PACKAGE_REQUIRED", modelSelections: [], trace }, 2);
+      } else {
+        const { runPythonLocalValueFlow } = await import("../../dist/adapters/cli/python-local-value-flow.js");
+        const result = await runPythonLocalValueFlow({ repo: root, file, name, line, column, direction }, resolve(packagePath));
+        process.exitCode = emit(result, result.status === "achieved" ? 0 : result.status === "incomplete" ? 2 : 4);
+      }
     } else if (sub === "value-flow") {
       const { valueFlowWithModel } = await import("./model-value-flow.mjs");
       const report = await valueFlowWithModel(root, scopes, args);
       process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+    } else if (["calls", "call-depth"].includes(sub) && pythonLanguage) {
+      const allowed = new Set(["--repo", "--scope", "--language", "--module-root", "--entry-file", "--entry-symbol",
+        "--max-depth", "--result-mode", "--model-package", "--symbols-model-package", "--alias-model-package",
+        "--full", "--compact", "--no-log"]);
+      const files = scopeValues.flatMap(value => value.split(","));
+      const entryFile = args.one("--entry-file");
+      const entrySymbol = args.one("--entry-symbol");
+      const depth = args.one("--max-depth");
+      if (sub !== "calls" || !args.has("--repo") || args.one("--module-root") !== "." || args.one("--result-mode") !== "all"
+        || (depth !== "1" && depth !== "2") || !entryFile || !entrySymbol || !files.includes(entryFile)
+        || files.length > 3 || files.some(file => !file.endsWith(".py") || /[\\/]/u.test(file))
+        || new Set(files).size !== files.length || args.keys().some(key => !allowed.has(key) || (key !== "--scope" && args.many(key).length !== 1))) {
+        throw new RequestError("PYTHON_CALL_REQUEST_INVALID", "provide a Python entry within one to three scoped files and an all query");
+      }
+      trace.backend = "python.call-frontier.unified-64";
+      trace.stoppedAt = "model_load";
+      const frontierPackage = args.one("--model-package");
+      const symbolPackage = args.one("--symbols-model-package");
+      const aliasPackage = args.one("--alias-model-package");
+      if (!frontierPackage || !symbolPackage || !aliasPackage) {
+        process.exitCode = emit({ status: "rejected", reasonCode: "MODEL_PACKAGE_REQUIRED", modelSelections: [], trace }, 2);
+      } else {
+        const { runPythonObservedCalls } = await import("../../dist/adapters/cli/python-observed-calls.js");
+        const result = await runPythonObservedCalls({ repo: root, files, entryFile, entrySymbol, maxDepth: Number(depth) },
+          { frontier: resolve(frontierPackage), local: resolve(symbolPackage), alias: resolve(aliasPackage) });
+        process.exitCode = emit(result, result.status === "achieved" ? 0 : result.status === "incomplete" ? 2 : 4);
+      }
     } else if (sub === "calls") {
       const { callsWithModel } = await import("./model-calls.mjs");
       const report = await callsWithModel(root, scopes, args);
@@ -604,7 +657,7 @@ try {
     "--call-site", "--target-file", "--stdout-byte-grant"].some(flag => args.has(flag))
     || (args.has("--read-file") && !(namedEvidence || sub === "symbols" && args.has("--anchor-file"))))) {
     throw new RequestError("CONFLICTING_QUERY_MODE", "model options cannot be used with --evidence-only");
-  } else if (sub === "symbols" && ["python", "py"].includes(args.one("--language")?.toLowerCase())) {
+  } else if (sub === "symbols" && pythonLanguage) {
     const followAlias = args.has("--follow-static-import");
     const allowed = new Set(["--repo", "--scope", "--language", "--symbol", "--anchor-file", "--anchor-line",
       "--anchor-column", "--result-mode", "--compact", "--no-log", "--full",

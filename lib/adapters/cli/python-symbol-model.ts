@@ -28,7 +28,7 @@ type Candidate = {
   missingMode: readonly { slot: number; field: string; reason: string }[];
 };
 
-async function loadPythonSymbolModel(path: string) {
+export async function loadPythonSymbolModel(path: string) {
   const loaded = await loadUnifiedModelPackageFromFile(path);
   const { modelId, version, encoderVersion, route, calibration, adoption, resources } = loaded.package;
   const legacy = modelId === PYTHON_SYMBOL_MODEL_ID && encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION
@@ -62,7 +62,8 @@ function observedCensusGap(source: ObservedPythonSource, name: string) {
 }
 
 export async function runPythonSymbolModel(request: PythonSymbolRequest, packagePath: string,
-  options?: { session: PythonSourceSession; requiredVersion: string }) {
+  options?: { session: PythonSourceSession; requiredVersion: string; deferFreshness?: boolean;
+    loaded?: Awaited<ReturnType<typeof loadPythonSymbolModel>> }) {
   const { query, mode } = request;
   const session = options?.session ?? await createPythonSourceSession(request);
   const schema = "nnanything.nn-code.python-symbol-model.v1";
@@ -70,12 +71,12 @@ export async function runPythonSymbolModel(request: PythonSymbolRequest, package
   if (!session) return { schema, status: "rejected", reasonCode: "PYTHON_SYMBOL_REQUEST_INVALID",
     query, mode, trace: { ...traceBase, stoppedAt: "request" }, modelSelections: [] };
 
-  const { model, tensors } = await loadPythonSymbolModel(packagePath);
+  const { model, tensors } = options?.loaded ?? await loadPythonSymbolModel(packagePath);
   if (options !== undefined && model.version !== options.requiredVersion) {
     throw new UnifiedModelPackageError(MODEL_INCOMPATIBLE, "Python alias queries require the qualified local binder package");
   }
   const { requestRef, receipts, retained } = session;
-  const reads: { file: string; origin: "model" | "bound_anchor" }[] = [];
+  const reads: { file: string; origin: "model" | "bound_anchor" | "retained_anchor" }[] = [];
   const groups: Candidate[][] = [];
   const verifications: {
     file: string; receiptRef: string; claims: readonly PythonOccurrenceRef[];
@@ -105,6 +106,11 @@ export async function runPythonSymbolModel(request: PythonSymbolRequest, package
     return scored.selected?.action;
   }
   async function read(file: string, origin: "model" | "bound_anchor") {
+    const previous = options?.deferFreshness ? receipts.find(receipt => receipt.file === file && receipt.status === "observed") : undefined;
+    if (previous) {
+      reads.push({ file, origin: "retained_anchor" });
+      return previous;
+    }
     reads.push({ file, origin });
     const receipt = await session!.read(file);
     if (receipt.status !== "observed") gaps.add(`source_observation_failed:${file}`);
@@ -239,6 +245,7 @@ export async function runPythonSymbolModel(request: PythonSymbolRequest, package
   const needsCompleteScope = query.kind === "name" && (mode === "all" || outcome === "scope_exhausted_no_match")
     && outcome !== null;
   for (const receipt of receipts) {
+    if (options?.deferFreshness) break;
     if (receipt.status !== "observed" || (!needsCompleteScope && !contributors.has(receipt.ref))) continue;
     const check = await session.freshness(receipt);
     freshness.push(check);

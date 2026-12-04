@@ -2169,25 +2169,40 @@ fn main() -> ExitCode {
     let mut has_legacy_model_selector = false;
     let mut model_disabled = false;
     let mut flags = argv[1..].iter();
+    let mut arguments = Vec::new();
     while let Some(flag) = flags.next() {
-        match flag.as_str() {
-            "--language" => typed_language = flags.next().map(String::as_str),
-            "--pattern" => { has_pattern = true; flags.next(); }
-            "--anchor-file" => { has_anchor = true; flags.next(); }
-            "--model-package" => { has_model_package = true; flags.next(); }
-            "--model" | "--models-dir" | "--model-server" => {
-                has_legacy_model_selector = true;
-                flags.next();
-            }
+        let flag = flag.as_str();
+        let switch = matches!(flag, "--no-model" | "--candidate-view" | "--evidence-only"
+            | "--property-observation" | "--property-origin" | "--compact" | "--no-log" | "--no-debug" | "--debug" | "--full"
+            | "--staged" | "--fixed-strings" | "--regex" | "--ignore-case" | "--case-sensitive" | "--hidden"
+            | "--no-ignore" | "--unresolved" | "--follow-up-read" | "--include-references" | "--follow-static-import");
+        let has_operand = matches!(flag, "--repo" | "--language" | "--scope" | "--symbol" | "--file" | "--entry-symbol"
+            | "--entry-file" | "--max-depth" | "--anchor-file" | "--anchor-symbol" | "--anchor-lexical-path" | "--anchor-line"
+            | "--anchor-column" | "--direction" | "--tsconfig" | "--rules" | "--pattern" | "--glob" | "--limit" | "--tool"
+            | "--result-mode" | "--log-dir" | "--model" | "--model-server" | "--models-dir" | "--model-package"
+            | "--calls-model-package" | "--handwired-root" | "--call-site" | "--target-file" | "--read-file"
+            | "--stdout-byte-grant" | "--verify-declarations" | "--module-root" | "--alias-model-package"
+            | "--symbols-model-package" | "--property-group" | "--predicate");
+        let operand = if has_operand { flags.next().map(String::as_str) } else { None };
+        if (!switch && operand.is_none())
+            || (flag == "--language" && (typed_language.is_some()
+                || !operand.is_some_and(|value| normalize_lang(value).is_some() || value.eq_ignore_ascii_case("tsjs")))) {
+            println!("{{\"status\":\"rejected\",\"reasonCode\":\"ARGUMENTS_INVALID\",\"trace\":{{\"stoppedAt\":\"arguments\"}}}}");
+            return ExitCode::from(4);
+        }
+        arguments.push((flag, operand));
+        match flag {
+            "--language" => typed_language = operand,
+            "--pattern" => has_pattern = true,
+            "--anchor-file" => has_anchor = true,
+            "--model-package" => has_model_package = true,
+            "--model" | "--models-dir" | "--model-server" => has_legacy_model_selector = true,
             "--no-model" => model_disabled = true,
             "--candidate-view" => candidate_view = true,
             "--evidence-only" => evidence_only = true,
             "--property-observation" => property_observation = true,
             "--property-origin" => property_origin = true,
-            "--compact" | "--no-log" | "--no-debug" | "--debug" | "--full" | "--staged"
-            | "--fixed-strings" | "--regex" | "--ignore-case" | "--case-sensitive" | "--hidden"
-            | "--no-ignore" | "--unresolved" | "--follow-up-read" | "--include-references" | "--follow-static-import" => {}
-            _ => { flags.next(); }
+            _ => {}
         }
     }
     if property_observation && (candidate_view || !evidence_only) {
@@ -2202,6 +2217,13 @@ fn main() -> ExitCode {
         println!("{{\"status\":\"rejected\",\"reasonCode\":\"CONFLICTING_QUERY_MODE\",\"trace\":{{\"backend\":\"candidate_diagnostic\",\"stoppedAt\":\"arguments\"}}}}");
         return ExitCode::from(4);
     }
+    let requires_python_model = matches!(sub, "value-flow" | "calls" | "call-depth")
+        && typed_language.and_then(normalize_lang) == Some("python");
+    if requires_python_model && candidate_view {
+        let reason = if sub == "value-flow" { "PYTHON_VALUE_REQUEST_INVALID" } else { "PYTHON_CALL_REQUEST_INVALID" };
+        println!("{{\"status\":\"rejected\",\"reasonCode\":{},\"trace\":{{\"stoppedAt\":\"request\"}}}}", json_escape(reason));
+        return ExitCode::from(4);
+    }
     let uses_compiler = matches!(sub, "query" | "symbols" | "calls" | "call-depth" | "value-flow")
         && match typed_language {
             Some(language) => match normalize_lang(language) {
@@ -2210,7 +2232,7 @@ fn main() -> ExitCode {
             },
             None => sub != "symbols" || has_anchor,
         };
-    if property_observation || property_origin || evidence_only || has_model_package || sub == "audit"
+    if property_observation || property_origin || evidence_only || has_model_package || requires_python_model || sub == "audit"
         || (sub == "search" && (has_pattern || !candidate_view))
         || (uses_compiler && !candidate_view)
     {
@@ -2231,7 +2253,6 @@ fn main() -> ExitCode {
     let mut model_server = env::var("NN_CODE_MODEL_SERVER").ok();
     let mut model_name: Option<String> = None;
     let mut repo: Option<PathBuf> = None;
-    let mut language_raw: Option<String> = None;
     let mut scopes: Vec<String> = Vec::new();
     let mut symbol_filters: Vec<String> = Vec::new();
     let mut file_filter: Option<String> = None;
@@ -2250,9 +2271,7 @@ fn main() -> ExitCode {
     let mut unresolved = false;
     let mut follow_up = false;
 
-    let mut i = 1usize;
-    while i < argv.len() {
-        let a = argv[i].as_str();
+    for (a, operand) in arguments {
         match a {
             "--no-log" => no_log = true,
             "--no-debug" => debug = false,
@@ -2263,36 +2282,32 @@ fn main() -> ExitCode {
             "--compact" => {}
             "--unresolved" => unresolved = true,
             "--follow-up-read" => follow_up = true,
-            _ if i + 1 < argv.len() => {
-                let next = &argv[i + 1];
+            _ => {
+                let Some(next) = operand else { continue };
                 match a {
                     "--repo" => repo = Some(PathBuf::from(next)),
-                    "--language" => language_raw = Some(next.clone()),
                     "--scope" => scopes.extend(next.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string())),
                     "--symbol" => symbol_filters.extend(next.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string())),
-                    "--file" => file_filter = Some(next.clone()),
-                    "--entry-symbol" => entry_symbol = Some(next.clone()),
-                    "--entry-file" => entry_file = Some(next.clone()),
+                    "--file" => file_filter = Some(next.to_owned()),
+                    "--entry-symbol" => entry_symbol = Some(next.to_owned()),
+                    "--entry-file" => entry_file = Some(next.to_owned()),
                     "--max-depth" => max_depth_opt = next.parse().ok(),
-                    "--anchor-symbol" => anchor_symbol = Some(next.clone()),
-                    "--anchor-file" => anchor_file = Some(next.clone()),
-                    "--anchor-lexical-path" => anchor_lexical_path = Some(next.clone()),
-                    "--direction" => direction = next.clone(),
+                    "--anchor-symbol" => anchor_symbol = Some(next.to_owned()),
+                    "--anchor-file" => anchor_file = Some(next.to_owned()),
+                    "--anchor-lexical-path" => anchor_lexical_path = Some(next.to_owned()),
+                    "--direction" => direction = next.to_owned(),
                     "--limit" => limit = next.parse().ok(),
                     "--models-dir" => if !no_model { models_dir = Some(PathBuf::from(next)); },
-                    "--model-server" => if !no_model { model_server = Some(next.clone()); },
-                    "--model" => model_name = Some(next.clone()),
+                    "--model-server" => if !no_model { model_server = Some(next.to_owned()); },
+                    "--model" => model_name = Some(next.to_owned()),
                     "--log-dir" => log_dir = PathBuf::from(next),
-                    "--property-group" => pg = next.clone(),
-                    "--predicate" => pred = next.clone(),
-                    "--tool" => tool = next.clone(),
+                    "--property-group" => pg = next.to_owned(),
+                    "--predicate" => pred = next.to_owned(),
+                    "--tool" => tool = next.to_owned(),
                     _ => {}
                 }
-                i += 1;
             }
-            _ => {}
         }
-        i += 1;
     }
 
     let run_id = format!("nn-code-{}-{}", now_ms(), std::process::id());
@@ -2336,8 +2351,8 @@ fn main() -> ExitCode {
             println!("{{\"status\":\"rejected\",\"reasonCode\":\"MISSING_REQUIRED_ARGS\",\"message\":\"--symbol is required for query\"}}");
             return ExitCode::from(4);
         }
-        let lang_opt = language_raw.as_deref().and_then(normalize_lang);
-        if language_raw.is_some() && lang_opt.is_none() {
+        let lang_opt = typed_language.and_then(normalize_lang);
+        if typed_language.is_some() && lang_opt.is_none() {
             println!("{{\"status\":\"rejected\",\"reasonCode\":\"UNSUPPORTED_LANGUAGE\",\"message\":\"--language must be a supported language\"}}");
             return ExitCode::from(4);
         }
@@ -2594,7 +2609,7 @@ fn main() -> ExitCode {
         return ExitCode::from(0);
     }
 
-    let lang = match language_raw.as_deref().and_then(normalize_lang) {
+    let lang = match typed_language.and_then(normalize_lang) {
         Some(l) => l,
         None if sub == "calls" || sub == "call-depth" || sub == "value-flow" => "typescript",
         None => {

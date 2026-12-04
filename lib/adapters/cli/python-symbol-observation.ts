@@ -124,7 +124,7 @@ export async function createPythonSourceSession(request: PythonSymbolRequest, so
   if (!files.length || files.length > fileLimit || scope.size !== files.length || !files.every(explicitPythonFile) || invalidAnchor) {
     return null;
   }
-  const requestRef = randomUUID();
+  const requestRef: string = randomUUID();
   const retained = new Map<string, Buffer>();
   const receipts: SourceReceipt[] = files.map(file => ({ file, status: "unread" }));
   const reader = sourceReader ?? ((file: string) => readScopedSource(root, file));

@@ -37,6 +37,12 @@ export const PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION = "nnanything.python.st
 export const PYTHON_STATIC_ALIAS_CONTEXT_MODEL_ID = "python.static-alias-selector.v2";
 export const PYTHON_STATIC_ALIAS_CONTEXT_FROZEN_VERSION = "0.1.0-header-static-alias-frozen-candidate";
 export const PYTHON_STATIC_ALIAS_TRAINED_VERSION = "0.2.0-static-alias-candidate";
+export const PYTHON_LOCAL_VALUE_MODEL_ID = "python.local-value-flow.v1";
+export const PYTHON_LOCAL_VALUE_ENCODER_VERSION = "nnanything.python.local-value-flow.encoder.v1";
+export const PYTHON_LOCAL_VALUE_FROZEN_VERSION = "0.1.0-local-value-flow-frozen-candidate";
+export const PYTHON_CALL_MODEL_ID = "python.call-frontier.v1";
+export const PYTHON_CALL_ENCODER_VERSION = "nnanything.python.call-frontier.encoder.v1";
+export const PYTHON_CALL_FROZEN_VERSION = "0.1.0-two-hop-frozen-candidate";
 
 export const BR_ENCODER_VERSION = "nnanything.browser.b-r-basic-kind.encoder.v1";
 export const L2_SEARCH_LINKS_ENCODER_VERSION = "nnanything.browser.l2-search-result-links.encoder.v1";
@@ -223,7 +229,8 @@ function validateRoute(raw: unknown): ModelRoute {
 function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): void {
   if (encoderVersion === UNIFIED_ENCODER_VERSION) return;
   if ((encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION
-    || encoderVersion === PYTHON_STATIC_ALIAS_ENCODER_VERSION || encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION)
+    || encoderVersion === PYTHON_STATIC_ALIAS_ENCODER_VERSION || encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION
+    || encoderVersion === PYTHON_LOCAL_VALUE_ENCODER_VERSION || encoderVersion === PYTHON_CALL_ENCODER_VERSION)
     && route.domain === "python" && route.decisionKind === "R") return;
   if ((isValueFlowBranchEncoder(encoderVersion) || encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION
     || encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || encoderVersion === NAMED_REEXPORT_ENCODER_VERSION)

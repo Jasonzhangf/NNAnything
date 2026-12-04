@@ -10,7 +10,9 @@ import {
 } from "../../training/unified-thresholds.js";
 import { scoreTsJsSymbolGroup } from "./tsjs-symbol-candidate-evidence.js";
 import { capturePythonPhysicalRoot } from "./python-root-source.js";
-import { createPythonSourceSession, type ObservedPythonSource, type PythonSymbolRequest } from "./python-symbol-observation.js";
+import {
+  createPythonSourceSession, type ObservedPythonSource, type PythonSourceSession, type PythonSymbolRequest,
+} from "./python-symbol-observation.js";
 import { runPythonSymbolModel } from "./python-symbol-model.js";
 import type { PythonOccurrence, PythonSourceSpan } from "./python-source-facts.js";
 import { verifyPythonStaticAlias } from "./python-static-alias-verifier.js";
@@ -20,7 +22,7 @@ type Action =
   | { kind: "verify_target"; file: string; declaration: PythonOccurrence; receiptRef: string }
   | { kind: "insufficient_evidence" };
 
-async function loadPythonStaticAlias(packagePath: string) {
+export async function loadPythonStaticAlias(packagePath: string) {
   const loaded = await loadUnifiedModelPackageFromFile(packagePath);
   const { modelId, version, encoderVersion, route, calibration, adoption, resources } = loaded.package;
   const base = modelId === PYTHON_STATIC_ALIAS_MODEL_ID && version === PYTHON_STATIC_ALIAS_FROZEN_VERSION
@@ -49,7 +51,13 @@ function failureCode(error: unknown) {
   return typeof code === "string" ? code : "PYTHON_ALIAS_OBSERVATION_FAILED";
 }
 
-export async function runPythonStaticAlias(request: PythonSymbolRequest, localPackage: string, aliasPackage: string) {
+export async function runPythonStaticAlias(request: PythonSymbolRequest, localPackage: string, aliasPackage: string,
+  stage?: {
+    root: Awaited<ReturnType<typeof capturePythonPhysicalRoot>>;
+    session: PythonSourceSession;
+    local: Awaited<ReturnType<typeof runPythonSymbolModel>>;
+    loaded: Awaited<ReturnType<typeof loadPythonStaticAlias>>;
+  }) {
   const schema = "nnanything.nn-code.python-static-alias.v1";
   const traceBase = { backend: "python.static_alias_selector.unified-64" };
   if (request.query.kind !== "reference" || request.files.length !== 2 || new Set(request.files).size !== 2
@@ -59,19 +67,19 @@ export async function runPythonStaticAlias(request: PythonSymbolRequest, localPa
       trace: { ...traceBase, stoppedAt: "request" }, modelSelections: [] };
   }
 
-  const { tensors, model } = await loadPythonStaticAlias(aliasPackage);
+  const { tensors, model } = stage?.loaded ?? await loadPythonStaticAlias(aliasPackage);
   let root;
   try {
-    root = await capturePythonPhysicalRoot(request.repo);
+    root = stage?.root ?? await capturePythonPhysicalRoot(request.repo);
   } catch (error) {
     return { schema, status: "incomplete", reasonCode: failureCode(error), model, modelSelections: [],
       trace: { ...traceBase, stoppedAt: "root_capture" } };
   }
-  const session = await createPythonSourceSession(request, root.read);
+  const session = stage?.session ?? await createPythonSourceSession(request, root.read);
   if (!session) return { schema, status: "rejected", reasonCode: "PYTHON_ALIAS_REQUEST_INVALID",
     trace: { ...traceBase, stoppedAt: "request" }, modelSelections: [] };
 
-  const local = await runPythonSymbolModel(request, localPackage,
+  const local = stage?.local ?? await runPythonSymbolModel(request, localPackage,
     { session, requiredVersion: PYTHON_SYMBOL_CONTEXT_ORDER_REPLAY_VERSION });
   const groups: { candidateRef: string; action: Action; vector: number[]; missingMode: [] }[][] = [];
   const modelSelections: { groupIndex: number; scores: { candidateRef: string; score: number }[];
@@ -137,6 +145,7 @@ export async function runPythonStaticAlias(request: PythonSymbolRequest, localPa
   const imported = importer.facts.imports.find(row => row.occurrence === binder.occurrence.id);
   async function finishIncomplete(reason: string) {
     stop = reason;
+    if (stage) return report();
     const fresh = await session!.freshness(importer);
     freshChecks.push(fresh);
     if (fresh.status === "current") localBinding = binder;
@@ -158,6 +167,9 @@ export async function runPythonStaticAlias(request: PythonSymbolRequest, localPa
 
   const file = `${imported.module}.py`;
   if (file === importer.file || !request.files.includes(file)) return finishIncomplete("ALIAS_TARGET_OUTSIDE_SCOPE");
+  if (stage && session.receipts.some(row => row.file === file && row.status !== "unread")) {
+    return finishIncomplete("CACHED_ALIAS_TRANSITION_UNADMITTED");
+  }
   try {
     metadata = await root.metadata(imported.module);
   } catch (error) {
@@ -190,6 +202,16 @@ export async function runPythonStaticAlias(request: PythonSymbolRequest, localPa
   }
   if (!proof.accepted) return finishIncomplete(proof.reason ?? "ALIAS_TARGET_UNCONFIRMED");
 
+  const verifiedTarget = {
+    target: selected.declaration, file, evidenceRefs: [importer.ref, observed.ref],
+    module: { name: imported.module, spelling: imported.moduleSpelling, span: imported.moduleSpan },
+    imported: { name: imported.importedName, spelling: imported.importedSpelling, span: imported.importedSpan },
+  };
+  if (stage) {
+    localBinding = binder;
+    published = verifiedTarget;
+    return report();
+  }
   try {
     const current = await root.recheck([importer.file, observed.file], imported.module);
     for (const previous of [importer, observed]) {
@@ -215,11 +237,7 @@ export async function runPythonStaticAlias(request: PythonSymbolRequest, localPa
   if (freshChecks[0]?.status !== "current" || freshChecks[1]?.status !== "current" || metadataFreshness.status !== "current") {
     stop = "ALIAS_EVIDENCE_NOT_CURRENT";
   } else {
-    published = {
-      target: selected.declaration, file, evidenceRefs: [importer.ref, observed.ref],
-      module: { name: imported.module, spelling: imported.moduleSpelling, span: imported.moduleSpan },
-      imported: { name: imported.importedName, spelling: imported.importedSpelling, span: imported.importedSpan },
-    };
+    published = verifiedTarget;
   }
   return report();
 }

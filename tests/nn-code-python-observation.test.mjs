@@ -15,6 +15,45 @@ async function fixture(t, files) {
   return root;
 }
 
+test("Python value-flow requires a model at the native query entry", async t => {
+  const root = await fixture(t, { "entry.py": "def run():\n    value = 1\n    return value\n" });
+  const args = ["value-flow", "--repo", root, "--language", "python",
+    "--scope", "entry.py", "--anchor-file", "entry.py", "--anchor-symbol", "value",
+    "--anchor-line", "3", "--anchor-column", "12", "--direction", "origin", "--max-depth", "1",
+    "--result-mode", "all", "--no-log"];
+  const result = spawnSync(binary, args, { encoding: "utf8", timeout: 20000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 2);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.reasonCode, "MODEL_PACKAGE_REQUIRED");
+  assert.equal(report.trace.stoppedAt, "model_load");
+  assert.deepEqual(report.modelSelections, []);
+  for (const [mode, reason, stage] of [
+    [["--candidate-view", "--no-model"], "PYTHON_VALUE_REQUEST_INVALID", "request"],
+    [["--evidence-only"], "PYTHON_VALUE_REQUEST_INVALID", "request"],
+    [["--candidate-view", "--no-model", "--staged", "--language", "rust"], "ARGUMENTS_INVALID", "arguments"],
+  ]) {
+    const diagnostic = spawnSync(binary, [...args, ...mode], { encoding: "utf8", timeout: 20000 });
+    assert.ifError(diagnostic.error);
+    assert.equal(diagnostic.status, 4);
+    const rejected = JSON.parse(diagnostic.stdout);
+    assert.equal(rejected.reasonCode, reason);
+    assert.equal(rejected.trace.stoppedAt, stage);
+    assert.equal(rejected.nodes, undefined);
+    assert.equal(rejected.trace.reads, undefined);
+  }
+  for (const language of [["--language", ""], ["--language", "pythno"], ["--language=python", "--staged", "--language", "rust"]]) {
+    const malformed = [...args.slice(0, 3), ...language, ...args.slice(5), "--candidate-view", "--no-model"];
+    const diagnostic = spawnSync(binary, malformed, { encoding: "utf8", timeout: 20000 });
+    assert.ifError(diagnostic.error);
+    assert.equal(diagnostic.status, 4);
+    const rejected = JSON.parse(diagnostic.stdout);
+    assert.equal(rejected.reasonCode, "ARGUMENTS_INVALID");
+    assert.equal(rejected.trace.stoppedAt, "arguments");
+    assert.equal(rejected.nodes, undefined);
+  }
+});
+
 function cli(root, ...args) {
   const child = spawnSync(binary, ["symbols", "--repo", root, "--language", "python", "--evidence-only", "--no-log", ...args],
     { encoding: "utf8", timeout: 20000 });
