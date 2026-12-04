@@ -132,6 +132,7 @@ import {
   RUST_DECLARATION_MODEL_ID,
   RUST_DECLARATION_FROZEN_VERSION,
   RUST_DECLARATION_TRAINED_VERSIONS,
+  RUST_DECLARATION_BALANCED_VERSION,
   SYMBOL_SELECTOR_ENCODER_VERSION,
   SYMBOL_SELECTOR_MODEL_ID,
   type UnifiedModelPackage,
@@ -264,6 +265,7 @@ export interface UnifiedRunnerConfig {
   readonly corpus?: UnifiedRunnerCorpusConfig;
   readonly training?: UnifiedRunnerTrainingConfig;
   readonly warmStart?: UnifiedRunnerWarmStartConfig;
+  readonly rustDeclarationPositiveGroupIds?: readonly string[];
   readonly evaluate?: UnifiedRunnerEvaluateConfig;
   readonly evaluateDev?: UnifiedRunnerEvaluateDevConfig;
   readonly warmstartAcceptance?: UnifiedWarmStartAcceptanceConfig;
@@ -468,6 +470,7 @@ interface UnifiedRunnerCounts {
   readonly labelMissingExcluded: number;
   readonly trainableGroups: number;
   readonly singletonGroupsExcluded?: number;
+  readonly optimizationWeight?: number;
   readonly learnedRows: number;
 }
 
@@ -1045,6 +1048,10 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
   if ((config.training?.modelId === RUST_DECLARATION_MODEL_ID) !== rust) {
     throw new UnifiedTrainDataError("Rust declaration encoder and model identity must be paired");
   }
+  const balanced = rust && config.training?.version === RUST_DECLARATION_BALANCED_VERSION;
+  if ((config.rustDeclarationPositiveGroupIds !== undefined) !== balanced) {
+    throw new UnifiedTrainDataError("Rust declaration group weights require the dedicated balanced candidate version");
+  }
   const namedDeclarations = config.encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || namedReexports || pythonSymbols;
   const symbolSelector = config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION || namedDeclarations;
   const route = `${config.route.domain}/${config.route.decisionKind}`;
@@ -1225,13 +1232,27 @@ async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?
   if (pythonSymbols || rust) requireConsistentRankings(student, labels, rust ? "Rust declaration" : "Python symbol");
   const rows = dataGateRowsForRunner(gateStudent, gateSupervision, config.route);
   const observedGroups = buildEncodedGroups(student, supervision);
-  const groups = pythonAnalysis || rust ? observedGroups.filter(group => group.candidates.length > 1) : observedGroups;
+  const competing = pythonAnalysis || rust ? observedGroups.filter(group => group.candidates.length > 1) : observedGroups;
+  let groups = competing;
+  let optimizationWeight: number | undefined;
+  if (balanced) {
+    const configured = config.rustDeclarationPositiveGroupIds;
+    const approved = competing.filter(group => !parentGroups?.has(group.groupRef)
+      && group.candidates.some(candidate => candidate.optionSemantics === "judge=true"
+        && group.allowedCandidateRefs.includes(candidate.candidateRef))).map(group => group.groupRef).sort();
+    if (!Array.isArray(configured) || approved.length !== 2 || !isDeepStrictEqual([...configured].sort(), approved)) {
+      throw new UnifiedTrainDataError("Rust declaration balance requires both admitted positive competition groups exactly once");
+    }
+    groups = competing.map(group => approved.includes(group.groupRef) ? { ...group, weight: 2 } : group);
+    optimizationWeight = groups.reduce((sum, group) => sum + (group.weight ?? 1), 0);
+  }
   try {
     if (literalSearch) validateLiteralSearchTrainGroups(groups, searchVersion);
   } catch (error) {
     throw new UnifiedTrainDataError(error instanceof Error ? error.message : String(error));
   }
   return { student, supervision, rows, groups,
+    optimizationWeight,
     singletonGroupsExcluded: pythonAnalysis || rust ? observedGroups.length - groups.length : undefined };
 }
 
@@ -1708,6 +1729,9 @@ async function writeUnifiedRunnerReport(
   }
   if (report.counts?.singletonGroupsExcluded !== undefined) {
     lines.push("- Singleton Groups Excluded from Optimization: `" + report.counts.singletonGroupsExcluded + "`");
+  }
+  if (report.counts?.optimizationWeight !== undefined) {
+    lines.push(`- Optimization Weight: \`${report.counts.optimizationWeight}\``);
   }
   lines.push(
     "",
@@ -3162,6 +3186,7 @@ export async function executeUnifiedRunnerRoute(
   const searchVersion = isLiteralSearchEncoder(config.encoderVersion) ? config.encoderVersion : undefined;
   const verifiedInputs = searchVersion !== undefined || config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION
     || config.encoderVersion === RUST_DECLARATION_ENCODER_VERSION || config.training?.modelId === RUST_DECLARATION_MODEL_ID
+    || config.rustDeclarationPositiveGroupIds !== undefined
     || config.encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || config.training?.modelId === PYTHON_SYMBOL_MODEL_ID
     || config.encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION || config.training?.modelId === PYTHON_SYMBOL_CONTEXT_MODEL_ID
     || config.encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION || config.training?.modelId === PYTHON_STATIC_ALIAS_CONTEXT_MODEL_ID
@@ -3262,6 +3287,7 @@ export async function executeUnifiedRunnerRoute(
         studentGroups: boundInputs.student.length,
         trainableGroups: boundInputs.groups.length,
         singletonGroupsExcluded: boundInputs.singletonGroupsExcluded,
+        ...(boundInputs.optimizationWeight === undefined ? {} : { optimizationWeight: boundInputs.optimizationWeight }),
       } }),
       hybridPackageLoaded: false,
       paths: {
@@ -3575,6 +3601,7 @@ export async function executeUnifiedRunnerRoute(
       labelMissingExcluded: dataGate.counts.labelMissingExcluded,
       trainableGroups: encodedGroups.length,
       ...(boundInputs?.singletonGroupsExcluded === undefined ? {} : { singletonGroupsExcluded: boundInputs.singletonGroupsExcluded }),
+      ...(boundInputs?.optimizationWeight === undefined ? {} : { optimizationWeight: boundInputs.optimizationWeight }),
       learnedRows: dataGate.counts.learnedRows,
     };
     if (dataGate.status === "DATA_INVALID") {
