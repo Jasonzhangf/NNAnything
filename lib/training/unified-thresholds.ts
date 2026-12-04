@@ -85,7 +85,7 @@ function assertBucket(value: unknown, label: string): number[] {
   return numbers;
 }
 
-export function validateFeatureThresholds(raw: unknown): FeatureThresholds {
+export function validateFeatureThresholds(raw: unknown, expectedEncoder: string = UNIFIED_ENCODER_VERSION): FeatureThresholds {
   const resource = assertObject(raw, "featureThresholds");
   if (resource.schema !== UNIFIED_FEATURE_THRESHOLDS_SCHEMA) {
     throw thresholdError("feature thresholds schema mismatch", {
@@ -95,9 +95,9 @@ export function validateFeatureThresholds(raw: unknown): FeatureThresholds {
   }
   const route = assertString(resource.route, "route");
   const encoderVersion = assertString(resource.encoderVersion, "encoderVersion");
-  if (encoderVersion !== UNIFIED_ENCODER_VERSION) {
+  if (encoderVersion !== expectedEncoder) {
     throw thresholdError("feature thresholds encoderVersion mismatch", {
-      expected: UNIFIED_ENCODER_VERSION,
+      expected: expectedEncoder,
       actual: encoderVersion,
     });
   }
@@ -145,9 +145,9 @@ export function validateMissingModeTable(raw: unknown): UnifiedMissingModeTable 
   return { schema: UNIFIED_MISSING_MODE_SCHEMA, entries };
 }
 
-export async function loadFeatureThresholdsFromFile(path: string): Promise<FeatureThresholds> {
+export async function loadFeatureThresholdsFromFile(path: string, expectedEncoder?: string): Promise<FeatureThresholds> {
   const raw = JSON.parse(await readFile(resolve(path), "utf8")) as unknown;
-  return validateFeatureThresholds(raw);
+  return validateFeatureThresholds(raw, expectedEncoder);
 }
 
 export async function loadMissingModeTableFromFile(path: string): Promise<UnifiedMissingModeTable> {

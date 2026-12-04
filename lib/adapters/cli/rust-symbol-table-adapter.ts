@@ -123,6 +123,7 @@ type Frame = {
   visKind: RustVisibility;
   kindType: string | null;
   hasAttributes: boolean | null;
+  functionHeaderFields: string[];
   capture: CaptureKind | null;
   implTraitText: string | null;
   ownerTypeText: string | null;
@@ -146,10 +147,18 @@ class RustAstTreeStreamParser {
   readonly symbols: RustSymbolRecord[] = [];
   readonly macroBoundaries: RustMacroBoundary[] = [];
   crateHasAttributes: boolean | null = null;
-  readonly topLevelItems: { kind: string | null; name: string | null; span: RustSpan | null; hasAttributes: boolean | null }[] = [];
+  private topLevelList: "unseen" | "open" | "closed" = "unseen";
+  readonly topLevelItems: {
+    kind: string | null; name: string | null; span: RustSpan | null; hasAttributes: boolean | null;
+    functionHeaderFields: readonly string[];
+  }[] = [];
   private readonly stack: Frame[] = [];
   private readonly source: SourceText;
   private readonly relFile: string;
+
+  get topLevelListComplete(): boolean {
+    return this.topLevelList === "closed" && this.stack.length === 0;
+  }
 
   constructor(source: SourceText, relFile: string) {
     this.source = source;
@@ -176,13 +185,18 @@ class RustAstTreeStreamParser {
 
     if (this.stack.length === 0) {
       if (indent === 4 && trimmed.startsWith("attrs: ")) this.crateHasAttributes = trimmed !== "attrs: [],";
+      if (indent === 4 && trimmed === "items: [") this.topLevelList = "open";
+      if (indent === 4 && (trimmed === "items: []," || trimmed === "]," && this.topLevelList === "open")) {
+        this.topLevelList = "closed";
+      }
       return;
     }
     const top = this.stack[this.stack.length - 1];
     if (top === undefined) return;
     if (trimmed === "}," && indent === top.indent) {
       if (top.indent === 8) {
-        this.topLevelItems.push({ kind: top.kindType, name: top.name, span: top.declSpan, hasAttributes: top.hasAttributes });
+        this.topLevelItems.push({ kind: top.kindType, name: top.name, span: top.declSpan, hasAttributes: top.hasAttributes,
+          functionHeaderFields: top.functionHeaderFields });
       }
       this.finalize(top);
       this.stack.pop();
@@ -226,6 +240,7 @@ class RustAstTreeStreamParser {
       visKind: "private",
       kindType: null,
       hasAttributes: null,
+      functionHeaderFields: [],
       capture: null,
       implTraitText: null,
       ownerTypeText: null,
@@ -272,6 +287,10 @@ class RustAstTreeStreamParser {
   private onField(frame: Frame, indent: number, trimmed: string): void {
     const fieldIndent = frame.indent + 4;
     if (indent === fieldIndent && trimmed.startsWith("attrs: ")) frame.hasAttributes = trimmed !== "attrs: [],";
+    if (frame.kindType === "Fn" && indent === frame.indent + 20
+      && ["constness:", "coroutine_kind:", "safety:", "ext:"].some(field => trimmed.startsWith(field))) {
+      frame.functionHeaderFields.push(trimmed);
+    }
 
     if (frame.attrMode === "attrs") {
       if (indent === fieldIndent + 4 && trimmed === "Attribute {") {
@@ -621,7 +640,8 @@ export async function observeRetainedRustSyntax(file: string, source: Buffer, ed
     return { status: "parse_failed" as const, reason: run.spawnError ?? run.stderr.trim() };
   }
   return { status: "observed" as const, symbols: parser.symbols, macroBoundaries: parser.macroBoundaries,
-    sourceLayout: { crateHasAttributes: parser.crateHasAttributes, topLevelItems: parser.topLevelItems },
+    sourceLayout: { crateHasAttributes: parser.crateHasAttributes, topLevelItems: parser.topLevelItems,
+      topLevelListComplete: parser.topLevelListComplete },
     parser: { backend: "rustc_ast_unpretty", toolchain: await detectToolchain(DEFAULT_RUSTC), edition,
       invocation: `RUSTC_BOOTSTRAP=1 rustc -Z unpretty=ast-tree --edition=${edition} --crate-name nn_code_source -`,
       semanticBinding: false } };

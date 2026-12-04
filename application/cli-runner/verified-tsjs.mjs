@@ -538,6 +538,7 @@ try {
   const root = realpathSync(args.one("--repo") ?? process.cwd());
   const evidenceOnly = args.has("--evidence-only");
   const pythonLanguage = ["python", "py"].includes(args.one("--language")?.toLowerCase());
+  const rustLanguage = ["rust", "rs"].includes(args.one("--language")?.toLowerCase());
   const namedRequest = sub === "symbols" && args.has("--symbol") && !args.has("--anchor-file");
   const namedEvidence = evidenceOnly && namedRequest;
   if (!namedEvidence && args.has("--verify-declarations")) {
@@ -657,17 +658,35 @@ try {
     "--call-site", "--target-file", "--stdout-byte-grant"].some(flag => args.has(flag))
     || (args.has("--read-file") && !(namedEvidence || sub === "symbols" && args.has("--anchor-file"))))) {
     throw new RequestError("CONFLICTING_QUERY_MODE", "model options cannot be used with --evidence-only");
-  } else if (evidenceOnly && sub === "symbols" && ["rust", "rs"].includes(args.one("--language")?.toLowerCase())) {
-    const allowed = new Set(["--repo", "--scope", "--language", "--evidence-only", "--compact", "--full", "--no-log"]);
+  } else if (sub === "symbols" && rustLanguage) {
+    const allowed = new Set(["--repo", "--scope", "--language", "--compact", "--full", "--no-log",
+      ...(evidenceOnly ? ["--evidence-only"] : ["--symbol", "--result-mode", "--model-package"])]);
     const file = scopeValues[0];
     if (!args.has("--repo") || scopeValues.length !== 1 || !file?.endsWith(".rs") || isAbsolute(file)
       || repoRelative(root, resolve(root, file)) !== file
       || args.keys().some(key => !allowed.has(key) || args.many(key).length !== 1)) {
       throw new RequestError("RUST_OBSERVATION_REQUEST_INVALID", "provide one explicit repository-relative Rust source file");
     }
-    const { observeRustSource } = await import("../../dist/adapters/cli/rust-source-observation.js");
-    const report = await observeRustSource(root, file);
-    process.exitCode = emit(report, report.status === "observed" ? 0 : 2);
+    if (evidenceOnly) {
+      const { observeRustSource } = await import("../../dist/adapters/cli/rust-source-observation.js");
+      const report = await observeRustSource(root, file);
+      process.exitCode = emit(report, report.status === "observed" ? 0 : 2);
+    } else {
+      const name = args.one("--symbol");
+      const packagePath = args.one("--model-package");
+      if (!name || !/^(?:r#)?[_\p{ID_Start}][_\p{ID_Continue}]*$/u.test(name) || (args.one("--result-mode") ?? "all") !== "all") {
+        throw new RequestError("RUST_DECLARATION_REQUEST_INVALID", "provide one exact Rust name and an all query");
+      }
+      trace.backend = "rust.declaration.unified-64";
+      trace.stoppedAt = "model_load";
+      if (!packagePath) {
+        process.exitCode = emit({ status: "rejected", reasonCode: "MODEL_PACKAGE_REQUIRED", modelSelections: [], trace }, 2);
+      } else {
+        const { runRustDeclarationModel } = await import("../../dist/adapters/cli/rust-declaration-model.js");
+        const report = await runRustDeclarationModel({ repo: root, file, name }, resolve(packagePath));
+        process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+      }
+    }
   } else if (sub === "symbols" && pythonLanguage) {
     const followAlias = args.has("--follow-static-import");
     const allowed = new Set(["--repo", "--scope", "--language", "--symbol", "--anchor-file", "--anchor-line",

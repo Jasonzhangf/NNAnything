@@ -5,7 +5,10 @@ import { observeRetainedRustSyntax } from "./rust-symbol-table-adapter.js";
 
 const sourceByteLimit = 1024 * 1024;
 
-export async function observeRustSource(repo: string, file: string) {
+type RustSyntaxObservation = Extract<Awaited<ReturnType<typeof observeRetainedRustSyntax>>, { status: "observed" }>;
+
+export async function observeRustSource(repo: string, file: string,
+  inspect?: (source: RustSyntaxObservation, receipt: string) => void) {
   const sandbox = await createReadOnlyCliFilesystemSandbox({ root: repo });
   const schema = "nnanything.nn-code.rust-source-observation.v1";
   const trace = { backend: "rustc_ast_unpretty", semanticBinding: false, reads: [] as {
@@ -43,6 +46,7 @@ export async function observeRustSource(repo: string, file: string) {
       return { schema, status: "incomplete", reasonCode: "RUST_AST_OBSERVATION_FAILED", trace: { ...trace,
         sourceReceipt: initial.runId, stoppedAt: "parse", diagnostic: observed.reason } };
     }
+    inspect?.(observed, initial.runId);
     const latest = await read();
     if (latest.status !== "read" || !latest.complete || !latest.bytes.equals(initial.bytes)
       || !await realpath(configuredPath).then(path => path === ref.absolutePath, () => false)) {
