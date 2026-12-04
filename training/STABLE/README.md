@@ -1,6 +1,6 @@
 # STABLE 训练方法与经验
 
-本页维护 NNAnything 已验证可复用的训练方法、失效方式和恢复动作。每次完成取证、拟合、回载或独立压测，就把新增经验写入本页对应条目。记录触发条件、实际动作、结论适用范围和可回放的运行回执。任务过程和原始样本、模型、日志继续由各自的运行目录维护。
+本页维护 NNAnything 已验证可复用的训练方法、失效方式和恢复动作。每次完成取证、拟合、回载或独立压测，就把新增经验写入本页对应条目。记录触发条件、实际动作、结论适用范围和可回放的运行回执。任务过程和原始样本、模型、日志继续由各自的运行目录维护。表中的相对证据路径以[独立验证目录](#继续写入-stable)为根。
 
 语义合同见[设计](../../docs/design.md)，训练 I/O 见[训练工作流](../../docs/training-workflow.md)，候选状态与采用见[模型演进](../../docs/model-evolution.md)，工程操作见[训练 Skill](../../.agents/skills/nnanything-training/SKILL.md)。
 
@@ -19,6 +19,7 @@
 
 | 现象 | 可复用处理方式 | 证据位置 |
 | --- | --- | --- |
+| 源码读点后的声明也能使整个文件产生语法早期错误 | 在形成属性评分输入前，对同一保留源码做完整的只读语法核验。TS 先由固定编译器消去类型，再用 Node 检查 JavaScript。用真实 CLI 对照直属提升声明、内嵌块冲突及合法 sibling 块。验证评分后源发生变化时，保留分数和核验轨迹，撤销发布边。 | `value/property-origin-contrast/model-stage-design/whole-source-syntax-typed-fixed.jsonl`、`value/property-origin-contrast/model-stage-design/model-controls.jsonl` |
 | 简单搜索的结果正确，但截断或 rg 报错后误断言无匹配 | 使用真的 rg，保存原始退出码、诊断及解析记录。完整扫描与部分匹配分开。将真正截断后的实际回执作为新状态，只有明确追加额度且模型选择补查时再次执行。保留 Git 与非 Git 忽略规则、二进制、Unicode、长行及流不完整对照。 | `search/recheck-contrast-zero-step/`、`search/current-integrated-gcm/` |
 | 精确位置能查到，目录同名却无法由一次请求读、验、停 | 具名任务分别监督读取、按同一份收据批量核验、见证结束和范围穷尽。保留有两个合法动作的反例。在同一观测状态下，`one` 可先核验，`all` 继续读。旧位置输入逐组回放，语义结果用新进程的保存模型验证。 | `relations/symbol-named-warmstart/` |
 | 按符号命中后误报当前范围完整 | 见证存在与范围穷尽各有真实依据。即使无匹配，也要完成实际读、相应语言语法校验和最终范围验证。多文件不仅重读，还在所有重读与枚举完成后核对每个文件版本。这样可发现重读后一份文件时，较早文件又被改变。保留受影响的旧回执，同时撤销最终确认。 | `relations/symbol-named-package-zero-step/v2-revision-fitted-author.jsonl`、`relations/fitted-symbol-revision-final/` |
@@ -40,6 +41,8 @@
 | 同名字段未必是同一个值流站点 | 入口按完整点访问和源码跨度区分基对象、字段名和同名词法变量。用实际保留源码记录 receiver 的声明、对象字面量分配位置、字段身份、写点先后和可见效果。先用冻结包对比同名不同对象及同对象多次写的特征碰撞，再分别表达 receiver 和 key 的身份与区间观察。独立运行检查改写、对象重绑定、别名、getter、计算键和逃逸。用字段前有非 BMP 字符的用例核对 CLI 列与编译器偏移。通过显式 evidence-only CLI 暴露这些事实，训练完成后再验收属性来源。 | `value/property-origin-contrast/public-observation-fixed.jsonl`、`value/property-origin-contrast/public-controls-freshness.jsonl`、`value/property-origin-contrast/zero-step-scores.jsonl` |
 | 语法可见的写不一定属于已覆盖的区间 | 逐条记录写发生时已经读取到的 receiver 绑定。保留读后的写、对象初始化内部的写和不支持的计算写、更新写及删除。嵌套块的 receiver 未核实前保留绑定未知，避免关联到外层同名对象。遇到资源声明、可选访问和未证实的自有字段时保持未决。源码复读失败与读到不同版本给出不同原因。原生入口和参数解析都要验证显式证据模式。 | `value/property-origin-contrast/review-findings-nested.jsonl`、`value/property-origin-contrast/public-controls-freshness.jsonl` |
 | 后续写的 receiver 计数与 key 计数相同，实际可能写向不同的字段 | 在两门语言中配对后续两次写。两次分别匹配 receiver 和 key，与其中一次同时匹配两项，可以给出相同的分项计数和相反的 Node 结果。保留同一个实际写点上的两项身份观测，重新检查全部竞争向量。用写点事实做输入，最终覆盖与来源仍由模型选择和独立核验决定。 | `value/property-origin-contrast/paired-marginals-score.jsonl`、`value/property-origin-contrast/paired-joint-score.jsonl` |
+| 冻结模型错判写点，核验器仍能避免错误边发布 | 分开保留候选级模型胜者、核验拒绝和公开结果。属性候选从实际 CLI 取向量，原模型的 74 个判断里有 30 个误判，逐项留在分母。对同值写点增加独立站点见证。后训练前用数据门核对新旧组与初始化张量，回载后复算全部新旧胜者，再以公开 CLI 的写入跨度和 Node 实际值验收。 | `value/property-origin-contrast/model-stage-design/actual-model-train-receipts.jsonl`、`value/property-origin-contrast/model-stage-design/fit-review/review/result.txt`、`value/property-origin-contrast/model-stage-design/cold-reload.jsonl` |
+| 独立消费者退出成功时，部分 CLI 请求可以按约定未决 | 支持用例逐条核对唯一写入跨度、实际模型分数、核验、源回执和 Node 实际值。输入超出范围时要求明确未决原因和空边。将消费者退出码和各 CLI 请求退出码都保留，正例与未决对照分别计入预先约定的分母。 | `value/property-origin-contrast/model-stage-design/independent-pressure/gcm/consumer.jsonl`、`value/property-origin-contrast/model-stage-design/independent-pressure/gcm/consumer.exit` |
 | 同一函数中的早期初始化与实际 return operand 可以落到完全相同的学习输入 | 在同一个 return 站点下比较真实 operand 和同 owner 的较早 scalar。只把「字面量或标识符」压成一位，无法表达两个位置的差别。用 TypeScript 的类型谓词或 SyntaxKind 数值提取角色。枚举名称反查可能返回 `FirstLiteralToken` 这类别名，造成假的可辨性。在冻结模型上分别表达两个实际位置后，复查原反例是否可分，再决定是否拟合。 | `value/return-origin-contrast/zero-step-collision-v3.jsonl`、`value/return-origin-contrast/zero-step-with-positions.jsonl` |
 | 函数返回到了一个变量，后续改写也使用同一绑定 | 单独保留接收调用结果的确切写点和较晚写点。原 reaching-def 模型在实际调用确认和作用域观测满足后仍须选择来源。调用效果回执只解除对应调用位置和执行域的限制，原观察仍携带该调用。两个写点属于同一绑定时，用各自位置构成独立候选。较近写通过模型选择与核验后，根查询沿该写继续。 | `value/return-origin-contrast/typed-effect-receipt-controls.jsonl`、`value/return-origin-contrast/receiver-contrast.jsonl` |
 | 两段返回关系都需要单独证明模型选择生效 | 固定同一源码快照、候选向量和 AST 核验，比较已拟合起点、隔离诊断打分、未知、同分及缺模型。正确假设只有在模型选中并经核验后才能留下边。错误 operand 或接收点被核验否决后，回执保留该选择及停止原因。将离线证据按实际范围保存，下一阶段再核对真实公开入口。 | `value/return-origin-contrast/scorer-causality.jsonl` |
@@ -54,6 +57,7 @@
 | TS/JS 局部值流 | `value/js-origin-warmstart/candidate/` | 从 TS 训练起点继承并重放旧监督，增加真实 JS 局部语义样本。 |
 | TS/JS 同文件实参到形参 | `value/local-parameter-r3-zero/warmstart-v3/` | 保持固定拟合配方，从已合格的局部值流包后训练。实参与形参各自的位置和 owner 分别入模。新进程回放旧能力、新组原始选择、核验与公开命令。独立入口在该目录的 `isolated-pressure/gcm/`，包括实际参数、后续覆写、词法遮蔽、独立 Node 真值和保留未决的默认参数。 |
 | TS/JS 有界具名重导出 | `relations/reexport-r3-zero/training-observations/validation-corpus/` | 从 v2 学到的声明和位置权重后训练。保存候选回载后，复查新增路径选择、见证和不足证据动作。新的独立来源覆盖嵌套目录、对象简写、两跳类型导出、未经授权的配置和缺少中间模块，见 `relations/reexport-r3-zero/training-observations/pressure-after-fixes/gcm/`。 |
+| TS/JS 同文件静态属性来源 | `value/property-origin-contrast/model-stage-design/warmstart-corpus/candidate/` | 从保存的参数 v3 张量继承，重放 88 个旧组，与 74 个实际属性组按独立审定配方拟合。新进程回放全部候选组及 14 个已知 CLI 请求。独立 GCM 以四个支持用例逐项验证写入来源，并以三个超范围用例验证明确未决。候选保持 `uncalibrated/not_applied`。 |
 
 上表指实验候选。具体配置、版本、分区、评价和采用状态以各候选所在运行报告为准。已证实方法可以复用，试验参数只用于其对应配方。较新的状态沿本页证据入口取得。
 
@@ -68,4 +72,4 @@
 | 可复用结论 | 何时复用现有模型、何时需要观测或表示修订、何时应该保留未决。 |
 | 下一轮行动 | 责任人、具体动作、候选产物和完成证据。写清哪些旧样本已变成已知回归。 |
 
-当前原始证据统一入口为 [TS/JS 运行笔记](/Volumes/extension/playground/nnanything-runs/tsjs-evidence-first-20261201/note.md) 和 [独立验证目录](/Volumes/extension/playground/nnanything-runs/tsjs-evidence-first-20261201/independent-design-review-20261203)。未结论的别名、重导出、跨函数返回值及属性路径继续在任务笔记和领域合同中跟踪。后续验证获得可复用经验时更新本页。
+当前原始证据统一入口为 [TS/JS 运行笔记](/Volumes/extension/playground/nnanything-runs/tsjs-evidence-first-20261201/note.md) 和 [独立验证目录](/Volumes/extension/playground/nnanything-runs/tsjs-evidence-first-20261201/independent-design-review-20261203)。各能力完整验收范围及待完成事项继续在任务笔记和领域合同中跟踪。
