@@ -2204,7 +2204,10 @@ fn main() -> ExitCode {
     }
     let uses_compiler = matches!(sub, "query" | "symbols" | "calls" | "call-depth" | "value-flow")
         && match typed_language {
-            Some(language) => matches!(normalize_lang(language), None | Some("typescript" | "javascript")),
+            Some(language) => match normalize_lang(language) {
+                Some("python") => sub == "symbols",
+                normalized => matches!(normalized, None | Some("typescript" | "javascript")),
+            },
             None => sub != "symbols" || has_anchor,
         };
     if property_observation || property_origin || evidence_only || has_model_package || sub == "audit"

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
+import { PYTHON_SOURCE_FACTS, type PythonSyntaxFacts } from "./python-source-facts.js";
 import {
   projectSyntaxSymbolTableResult,
   syntaxSymbolIdFor,
@@ -15,7 +16,26 @@ const execFileAsync = promisify(execFile);
 
 const PYTHON_AST_SCRIPT = `
 import ast, json, sys
+${PYTHON_SOURCE_FACTS}
 p = sys.argv[1]
+if len(sys.argv) == 3 and sys.argv[2] == "--observe":
+    import io, tokenize
+    raw = sys.stdin.buffer.read()
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+        with io.TextIOWrapper(io.BytesIO(raw), encoding=encoding, newline="") as stream:
+            lines = stream.readlines()
+        if not lines or lines[-1].endswith(("\\n", "\\r")):
+            lines.append("")
+        source = "".join(lines)
+        tree = ast.parse(source, filename=p)
+        compile(tree, p, "exec", dont_inherit=True)
+        print(json.dumps({"ok": True, "encoding": encoding,
+                          "toolchain": sys.version.split()[0], "facts": observe(source, lines, tree)}))
+    except (SyntaxError, UnicodeError, LookupError, tokenize.TokenError) as error:
+        print(json.dumps({"ok": False, "error": str(error), "toolchain": sys.version.split()[0]}))
+    sys.exit(0)
+
 src = open(p, "r", encoding="utf-8").read()
 try:
     tree = ast.parse(src, filename=p)
@@ -75,6 +95,21 @@ def visit(node, scope, owner):
 visit(tree, [], None)
 print(json.dumps({"ok": True, "symbols": symbols, "imports": imports}))
 `;
+
+export async function observePythonSyntax(source: Buffer, file: string): Promise<
+  | { ok: true; encoding: string; toolchain: string; facts: PythonSyntaxFacts }
+  | { ok: false; error: string; toolchain: string }
+> {
+  const subprocess = execFileAsync("python3", ["-I", "-B", "-c", PYTHON_AST_SCRIPT, file, "--observe"], {
+    maxBuffer: 4 * 1024 * 1024, timeout: 10000,
+  });
+  subprocess.child.stdin?.on("error", () => {
+    // A failed interpreter is reported by execFile's result.
+  });
+  subprocess.child.stdin?.end(source);
+  const { stdout } = await subprocess;
+  return JSON.parse(stdout);
+}
 
 export async function runPythonSymbolTable(
   rawRequest: Record<string, unknown>,

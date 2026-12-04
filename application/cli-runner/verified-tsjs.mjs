@@ -603,6 +603,41 @@ try {
     "--call-site", "--target-file", "--stdout-byte-grant"].some(flag => args.has(flag))
     || (args.has("--read-file") && !(namedEvidence || sub === "symbols" && args.has("--anchor-file"))))) {
     throw new RequestError("CONFLICTING_QUERY_MODE", "model options cannot be used with --evidence-only");
+  } else if (sub === "symbols" && ["python", "py"].includes(args.one("--language")?.toLowerCase())) {
+    const allowed = new Set(["--repo", "--scope", "--language", "--symbol", "--anchor-file", "--anchor-line",
+      "--anchor-column", "--result-mode", "--compact", "--no-log", "--full",
+      ...(evidenceOnly ? ["--read-file", "--evidence-only"] : ["--model-package"])]);
+    const name = args.one("--symbol");
+    const file = args.one("--anchor-file");
+    const line = checkedNumber(args.one("--anchor-line"), 0);
+    const column = checkedNumber(args.one("--anchor-column"), 0);
+    const mode = args.one("--result-mode") ?? "all";
+    const invalidCode = evidenceOnly ? "PYTHON_OBSERVATION_REQUEST_INVALID" : "PYTHON_SYMBOL_REQUEST_INVALID";
+    if ((mode !== "one" && mode !== "all")
+      || (name !== undefined ? file !== undefined || args.has("--anchor-line") || args.has("--anchor-column")
+        : file === undefined || line === 0 || column === 0)
+      || args.keys().some(flag => !allowed.has(flag)
+        || (flag !== "--scope" && flag !== "--read-file" && args.many(flag).length !== 1))) {
+      throw new RequestError(invalidCode, "provide an exact name or reference position and explicit Python files");
+    }
+    const request = { repo: root, files: scopeValues.flatMap(value => value.split(",")), mode,
+      query: name === undefined ? { kind: "reference", file, line, column } : { kind: "name", name } };
+    if (evidenceOnly) {
+      const { observePythonSymbols } = await import("../../dist/adapters/cli/python-symbol-observation.js");
+      const result = await observePythonSymbols({ ...request, readFiles: args.many("--read-file") });
+      process.exitCode = emit(result, result.status === "observed" ? 0 : result.status === "incomplete" ? 2 : 4);
+    } else {
+      trace.backend = "python.symbol_selector.unified-64";
+      trace.stoppedAt = "model_load";
+      const packagePath = args.one("--model-package");
+      if (!packagePath) {
+        process.exitCode = emit({ status: "rejected", reasonCode: "MODEL_PACKAGE_REQUIRED", modelSelections: [], trace }, 2);
+      } else {
+        const { runPythonSymbolModel } = await import("../../dist/adapters/cli/python-symbol-model.js");
+        const result = await runPythonSymbolModel(request, resolve(packagePath));
+        process.exitCode = emit(result, result.status === "achieved" ? 0 : result.status === "incomplete" ? 2 : 4);
+      }
+    }
   } else if (namedRequest) {
     const name = args.one("--symbol");
     const mode = args.one("--result-mode") ?? "all";

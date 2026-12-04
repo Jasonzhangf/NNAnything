@@ -21,6 +21,8 @@ export const NAMED_DECLARATION_ENCODER_VERSION = "nnanything.tsjs.symbol-selecto
 export const NAMED_DECLARATION_MODEL_ID = "tsjs.symbol-selector.named-declaration.v2";
 export const NAMED_REEXPORT_ENCODER_VERSION = "nnanything.tsjs.symbol-selector.named-reexport.encoder.v3";
 export const NAMED_REEXPORT_MODEL_ID = "tsjs.symbol-selector.named-reexport.v3";
+export const PYTHON_SYMBOL_ENCODER_VERSION = "nnanything.python.symbol-selector.encoder.v1";
+export const PYTHON_SYMBOL_MODEL_ID = "python.symbol-selector.v1";
 
 export const BR_ENCODER_VERSION = "nnanything.browser.b-r-basic-kind.encoder.v1";
 export const L2_SEARCH_LINKS_ENCODER_VERSION = "nnanything.browser.l2-search-result-links.encoder.v1";
@@ -206,6 +208,7 @@ function validateRoute(raw: unknown): ModelRoute {
 
 function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): void {
   if (encoderVersion === UNIFIED_ENCODER_VERSION) return;
+  if (encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION && route.domain === "python" && route.decisionKind === "R") return;
   if ((isValueFlowBranchEncoder(encoderVersion) || encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION
     || encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || encoderVersion === NAMED_REEXPORT_ENCODER_VERSION)
     && route.domain === "tsjs" && route.decisionKind === "R") return;
