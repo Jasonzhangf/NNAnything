@@ -17,7 +17,7 @@ import { isLiteralSearchEncoder } from "./literal-search-encoder.js";
 import { literalSearchResources } from "./literal-search-package.js";
 import { NAMED_DECLARATION_ENCODER_VERSION, NAMED_REEXPORT_ENCODER_VERSION,
   PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_ENCODER_VERSION, pythonAnalysisModel,
-  SYMBOL_SELECTOR_ENCODER_VERSION } from "./unified-model-package.js";
+  RUST_DECLARATION_ENCODER_VERSION, SYMBOL_SELECTOR_ENCODER_VERSION } from "./unified-model-package.js";
 import { validateMissingModeConsistency } from "./unified-missing-mode.js";
 
 export const UNIFIED_DATA_GATE_SCHEMA = "nnanything.unified.data-gate.v1" as const;
@@ -249,11 +249,12 @@ export async function validateUnified64SlotTrainingData(
   const literalSearch = isLiteralSearchEncoder(version);
   const pythonSymbols = version === PYTHON_SYMBOL_ENCODER_VERSION || version === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION
     || version === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION || pythonAnalysisModel(version) !== undefined;
+  const rustDeclarations = version === RUST_DECLARATION_ENCODER_VERSION;
   if (config.schema !== UNIFIED_DATA_GATE_SCHEMA) {
     violations.push(violation("ROW_SCHEMA_INVALID", null, "config schema mismatch"));
   }
   const symbolSelector = version === SYMBOL_SELECTOR_ENCODER_VERSION || version === NAMED_DECLARATION_ENCODER_VERSION
-    || version === NAMED_REEXPORT_ENCODER_VERSION || pythonSymbols;
+    || version === NAMED_REEXPORT_ENCODER_VERSION || pythonSymbols || rustDeclarations;
   if (version !== UNIFIED_ENCODER_VERSION && !isValueFlowBranchEncoder(version) && !literalSearch && !symbolSelector) {
     violations.push(
       violation("ROW_SCHEMA_INVALID", null, `encoder version ${config.encoderVersion} is incompatible`),
@@ -269,11 +270,12 @@ export async function validateUnified64SlotTrainingData(
       }
       thresholdsRoute = "cli/A";
     } else {
-      const thresholds = await loadFeatureThresholdsFromFile(resolve(config.thresholdsPath));
+      const thresholds = await loadFeatureThresholdsFromFile(resolve(config.thresholdsPath), rustDeclarations ? version : undefined);
       thresholdsRoute = thresholds.route;
       if (pythonSymbols && thresholdsRoute !== "python/R") {
         throw new TypeError("Python symbol thresholds use another route");
       }
+      if (rustDeclarations && thresholdsRoute !== "rust/R") throw new TypeError("Rust declaration thresholds use another route");
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
