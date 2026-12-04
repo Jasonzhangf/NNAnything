@@ -9,8 +9,14 @@
 
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { loadFeatureThresholdsFromFile } from "./unified-thresholds.js";
 import { UNIFIED_ENCODER_VERSION } from "./unified-encoder.js";
+import { isValueFlowBranchEncoder } from "./value-flow-branch-encoder.js";
+import { isLiteralSearchEncoder } from "./literal-search-encoder.js";
+import { literalSearchResources } from "./literal-search-package.js";
+import { NAMED_DECLARATION_ENCODER_VERSION, NAMED_REEXPORT_ENCODER_VERSION,
+  SYMBOL_SELECTOR_ENCODER_VERSION } from "./unified-model-package.js";
 import { validateMissingModeConsistency } from "./unified-missing-mode.js";
 
 export const UNIFIED_DATA_GATE_SCHEMA = "nnanything.unified.data-gate.v1" as const;
@@ -235,12 +241,17 @@ function validateRow(
 
 export async function validateUnified64SlotTrainingData(
   config: UnifiedDataGateConfig,
+  actualRows?: readonly UnifiedDataGateRow[],
 ): Promise<UnifiedDataGateResult> {
   const violations: UnifiedDataGateViolation[] = [];
+  const version = config.encoderVersion;
+  const literalSearch = isLiteralSearchEncoder(version);
   if (config.schema !== UNIFIED_DATA_GATE_SCHEMA) {
     violations.push(violation("ROW_SCHEMA_INVALID", null, "config schema mismatch"));
   }
-  if (config.encoderVersion !== UNIFIED_ENCODER_VERSION) {
+  const symbolSelector = version === SYMBOL_SELECTOR_ENCODER_VERSION || version === NAMED_DECLARATION_ENCODER_VERSION
+    || version === NAMED_REEXPORT_ENCODER_VERSION;
+  if (version !== UNIFIED_ENCODER_VERSION && !isValueFlowBranchEncoder(version) && !literalSearch && !symbolSelector) {
     violations.push(
       violation("ROW_SCHEMA_INVALID", null, `encoder version ${config.encoderVersion} is incompatible`),
     );
@@ -248,8 +259,16 @@ export async function validateUnified64SlotTrainingData(
 
   let thresholdsRoute = "(missing)";
   try {
-    const thresholds = await loadFeatureThresholdsFromFile(resolve(config.thresholdsPath));
-    thresholdsRoute = thresholds.route;
+    if (literalSearch) {
+      const thresholds: unknown = JSON.parse(await readFile(resolve(config.thresholdsPath), "utf8"));
+      if (!isDeepStrictEqual(thresholds, literalSearchResources(version).thresholds)) {
+        throw new TypeError("literal search thresholds resource does not match the encoder");
+      }
+      thresholdsRoute = "cli/A";
+    } else {
+      const thresholds = await loadFeatureThresholdsFromFile(resolve(config.thresholdsPath));
+      thresholdsRoute = thresholds.route;
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     violations.push(
@@ -260,8 +279,11 @@ export async function validateUnified64SlotTrainingData(
   let rows: UnifiedDataGateRow[] = [];
   const unassessed: UnifiedUnassessedRow[] = [];
   try {
-    const text = await readFile(resolve(config.rowsPath), "utf8");
-    for (const raw of parseRows(text)) {
+    if ((literalSearch || symbolSelector) && actualRows === undefined) {
+      throw new TypeError("this candidate data gate requires actual fit rows");
+    }
+    const source = actualRows ?? parseRows(await readFile(resolve(config.rowsPath), "utf8"));
+    for (const raw of source) {
       const pending = validateRow(raw, config.partition, violations);
       if (pending !== null) unassessed.push(pending);
       else rows.push(raw as UnifiedDataGateRow);

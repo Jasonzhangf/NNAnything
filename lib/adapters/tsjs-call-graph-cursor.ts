@@ -2,6 +2,7 @@ import type { Ref } from "../training/unified-encoder.js";
 
 export interface CallGraphRequest {
   readonly entryDeclarationRef: Ref;
+  readonly entryCallSiteRef?: Ref;
   readonly scopeRefs: readonly Ref[];
   readonly maxDepth: number;
   readonly outcome: "one" | "all";
@@ -236,6 +237,7 @@ export function createCallGraphCursor(
   requestRef: Ref, request: CallGraphRequest, entryWitness: CallGraphWitness,
 ): CallGraphCursor {
   if (!requestRef || !request.entryDeclarationRef || !Number.isSafeInteger(request.maxDepth)
+    || (request.entryCallSiteRef !== undefined && !request.entryCallSiteRef)
     || request.maxDepth < 0 || (request.outcome !== "one" && request.outcome !== "all")
     || request.scopeRefs.length === 0 || request.scopeRefs.some(scope => !scope)
     || new Set(request.scopeRefs).size !== request.scopeRefs.length) {
@@ -297,6 +299,14 @@ export function nextCallGraphExpansion(cursor: CallGraphCursor): FrontierEntry |
       || (left.entryRef < right.entryRef ? -1 : left.entryRef > right.entryRef ? 1 : 0))[0] ?? null;
 }
 
+export function callGraphBodyCondition(expansionRef: string, purpose: "expand" | "freshness") {
+  return JSON.stringify([expansionRef, "tsjs.call_graph.read_body", purpose]);
+}
+
+export function callGraphCompletionCondition(requestRef: string) {
+  return JSON.stringify([requestRef, "all-coverage"]);
+}
+
 function activeExpansion(cursor: CallGraphCursor): ExpansionLedgerRecord {
   ensureRunning(cursor);
   const expansion = cursor.ledgers.expansions.find(entry => entry.status === "in_progress");
@@ -346,16 +356,42 @@ export function recordCallGraphSites(cursor: CallGraphCursor, observation: {
   readonly stateRef: Ref;
   readonly receiptRef: Ref;
   readonly sites: readonly CallGraphObservedSite[];
+  readonly cachedEntryEdge?: ConfirmedCallGraphEdge;
 }): CallGraphCursor {
   const expansion = activeExpansion(cursor);
   if (!observation.stateRef || !observation.receiptRef || expansion.receiptRefs.length > 0) {
     throw new TypeError("call graph expansion already has a source observation or receipt is missing");
   }
+  if (cursor.request.entryCallSiteRef !== undefined && expansion.reachedDepth === 0
+    && (observation.sites.length > 1
+      || observation.sites.some(site => site.callSiteRelationRef !== cursor.request.entryCallSiteRef))) {
+    throw new TypeError("position-root coverage can contain only the anchored call");
+  }
   const sites = [...cursor.ledgers.callSites];
   const relations = [...cursor.ledgers.relations];
   const siteRefs = new Set(sites.map(item => item.callSiteRelationRef));
   const relationRefs = new Set(relations.map(item => item.pendingRelationRef));
+  const cachedEdge = observation.cachedEntryEdge;
+  const cachedRelation = cachedEdge === undefined ? undefined : cursor.ledgers.relations.find(relation =>
+    relation.callSiteRelationRef === cursor.request.entryCallSiteRef && relation.confirmedEdgeRef === cachedEdge.confirmedEdgeRef
+    && relation.status === "true" && relation.receiptRef === cachedEdge.receiptRef);
+  const cachedOccurrence = cachedEdge === undefined ? undefined : cursor.ledgers.edgeOccurrences.find(edge =>
+    edge.confirmedEdgeRef === cachedEdge.confirmedEdgeRef && edge.reachedDepth === 1);
+  if (cachedEdge !== undefined && (cachedRelation === undefined || cachedOccurrence === undefined
+    || expansion.reachedDepth === 0 || expansion.declarationRef !== cursor.request.entryDeclarationRef
+    || observation.sites[0]?.callSiteRelationRef !== cursor.request.entryCallSiteRef
+    || cachedOccurrence.stateRef !== cachedEdge.stateRef
+    || cachedEdge.evidenceRefs.some(ref => !cachedOccurrence.evidenceRefs.includes(ref)))) {
+    throw new TypeError("position-root reuse requires the same committed root call evidence");
+  }
   for (const site of observation.sites) {
+    if (cachedRelation !== undefined && site.callSiteRelationRef === cachedRelation.callSiteRelationRef) {
+      if (site.candidates.length !== 1 || site.candidates[0]!.pendingRelationRef !== cachedRelation.pendingRelationRef
+        || site.candidates[0]!.bindingCandidateRef !== cachedRelation.bindingCandidateRef) {
+        throw new TypeError("position-root cached candidate identity changed");
+      }
+      continue;
+    }
     const candidateRefs = new Set(site.candidates.map(candidate => candidate.bindingCandidateRef));
     if (!site.callSiteRelationRef || siteRefs.has(site.callSiteRelationRef) || site.candidates.length === 0
       || candidateRefs.size !== site.candidates.length
@@ -379,13 +415,17 @@ export function recordCallGraphSites(cursor: CallGraphCursor, observation: {
       });
     }
   }
+  const reused = cachedRelation !== undefined && cachedEdge !== undefined
+    ? witnessedEdge(cursor, expansion, cachedEdge, cachedRelation, cachedEdge.receiptRef) : undefined;
   return update(cursor, {
+    ...reused,
     visited: cursor.visited.map(entry => entry.expansionRef === expansion.expansionRef
       ? { ...entry, stateRef: observation.stateRef, receiptRef: observation.receiptRef } : entry),
     ledgers: {
+      ...reused?.ledgers,
       callSites: sites, relations,
       expansions: cursor.ledgers.expansions.map(item => item === expansion ? {
-        ...item, receiptRefs: [observation.receiptRef],
+        ...item, receiptRefs: [observation.receiptRef, ...(cachedEdge === undefined ? [] : [cachedEdge.receiptRef])],
         callSiteRelationRefs: observation.sites.map(site => site.callSiteRelationRef),
       } : item),
     },
@@ -549,9 +589,13 @@ export function recordCallGraphOutcome(cursor: CallGraphCursor, outcome: CallGra
 }
 
 export function previousCallGraphExpansion(cursor: CallGraphCursor): ExpansionLedgerRecord | null {
-  const active = activeExpansion(cursor);
+  return reusableCallGraphExpansion(cursor, activeExpansion(cursor));
+}
+
+export function reusableCallGraphExpansion(cursor: CallGraphCursor, expansion: { declarationRef: Ref; reachedDepth: number }) {
   return cursor.ledgers.expansions.find(item =>
-    item.declarationRef === active.declarationRef && item.reachedDepth < active.reachedDepth
+    item.declarationRef === expansion.declarationRef && item.reachedDepth < expansion.reachedDepth
+    && (cursor.request.entryCallSiteRef === undefined || item.reachedDepth !== 0)
     && item.status === "closed") ?? null;
 }
 

@@ -47,8 +47,13 @@ test("model mode cannot turn into the old compiler path when no model was suppli
   assert.equal(legacyShape.body.reasonCode, "MODEL_PACKAGE_REQUIRED");
   assert.deepEqual(legacyShape.body.trace.commands, []);
   const flow = cli(root, "value-flow", "--anchor-file", "entry.ts", "--anchor-symbol", "hit");
-  assert.equal(flow.exit, 4);
-  assert.equal(flow.body.reasonCode, "MODEL_OPERATION_UNAVAILABLE");
+  assert.equal(flow.exit, 2);
+  assert.equal(flow.body.reasonCode, "MODEL_PACKAGE_REQUIRED");
+  assert.deepEqual(flow.body.trace.decisions, []);
+  const refs = cli(root, "symbols", "--scope", "entry.ts", "--symbol", "hit", "--include-references", "--language", "ts");
+  const languageFirst = cli(root, "symbols", "--scope", "entry.ts", "--symbol", "hit", "--language", "ts", "--include-references");
+  assert.equal(refs.body.reasonCode, "MODEL_PACKAGE_REQUIRED");
+  assert.equal(refs.exit, languageFirst.exit);
   for (const scope of ["", ","]) {
     const invalid = cli(root, "search", "--scope", scope, "--fixed-strings", "--pattern", "hit");
     assert.equal(invalid.exit, 4);

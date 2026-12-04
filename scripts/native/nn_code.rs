@@ -2080,6 +2080,7 @@ fn print_help() {
            nn-code audit --repo <path> --staged --rules <repo-relative-json-path>\n\n\
          TS/JS is the default for query, calls and value-flow.\n\
          TS/JS model query requires --model-package, --target-file, --symbol, and a call site or exact source position.\n\
+         TS/JS model symbols requires a dedicated --model-package, --scope, and an exact source position.\n\
          The compiler and direct rg path require --evidence-only.\n\n\
          Options:\n\
            --symbol <name[,name2]> Exact symbol filter (supports comma-separated batch or repeated flag)\n\
@@ -2089,11 +2090,12 @@ fn print_help() {
            --model-server <url>    Shared nn-infer --http server URL\n\
            --model <name>          Model name override\n\
            --no-model              Disable model scoring\n\
-           --model-package <file>  Saved TS/JS unified model package\n\
+           --model-package <file>  Saved unified package for the requested operation\n\
+           --stdout-byte-grant <first,second>  Capture limits for search and one model-selected recheck\n\
            --call-site <ref>       Source call reference, e.g. call:entry.ts@2:32-2:45\n\
-           --anchor-file <file>   Source file for a model query by position\n\
-           --anchor-line <n>      One-based line at the start of the call\n\
-           --anchor-column <n>    One-based Unicode code-point column at the start of the call\n\
+           --anchor-file <file>   Source file for a model request by position\n\
+           --anchor-line <n>      One-based source line\n\
+           --anchor-column <n>    One-based Unicode code-point column\n\
            --target-file <path>   File containing the requested exported function\n\
            --read-file <path>     Add an observed source file to the call-site request\n\
            --evidence-only        Run compiler or rg comparison without a model\n\
@@ -2159,7 +2161,10 @@ fn main() -> ExitCode {
     let mut typed_language = None;
     let mut candidate_view = false;
     let mut evidence_only = false;
+    let mut property_observation = false;
+    let mut property_origin = false;
     let mut has_pattern = false;
+    let mut has_anchor = false;
     let mut has_model_package = false;
     let mut has_legacy_model_selector = false;
     let mut model_disabled = false;
@@ -2168,6 +2173,7 @@ fn main() -> ExitCode {
         match flag.as_str() {
             "--language" => typed_language = flags.next().map(String::as_str),
             "--pattern" => { has_pattern = true; flags.next(); }
+            "--anchor-file" => { has_anchor = true; flags.next(); }
             "--model-package" => { has_model_package = true; flags.next(); }
             "--model" | "--models-dir" | "--model-server" => {
                 has_legacy_model_selector = true;
@@ -2176,11 +2182,21 @@ fn main() -> ExitCode {
             "--no-model" => model_disabled = true,
             "--candidate-view" => candidate_view = true,
             "--evidence-only" => evidence_only = true,
+            "--property-observation" => property_observation = true,
+            "--property-origin" => property_origin = true,
             "--compact" | "--no-log" | "--no-debug" | "--debug" | "--full" | "--staged"
             | "--fixed-strings" | "--regex" | "--ignore-case" | "--case-sensitive" | "--hidden"
-            | "--no-ignore" | "--unresolved" | "--follow-up-read" => {}
+            | "--no-ignore" | "--unresolved" | "--follow-up-read" | "--include-references" => {}
             _ => { flags.next(); }
         }
+    }
+    if property_observation && (candidate_view || !evidence_only) {
+        println!("{{\"status\":\"rejected\",\"reasonCode\":\"PROPERTY_OBSERVATION_REQUEST_INVALID\",\"message\":\"property observation requires --evidence-only\"}}");
+        return ExitCode::from(4);
+    }
+    if property_origin && (candidate_view || evidence_only || model_disabled) {
+        println!("{{\"status\":\"rejected\",\"reasonCode\":\"PROPERTY_ORIGIN_REQUEST_INVALID\",\"message\":\"property origin requires a model request\"}}");
+        return ExitCode::from(4);
     }
     if candidate_view && (evidence_only || (model_disabled && (has_model_package || has_legacy_model_selector))) {
         println!("{{\"status\":\"rejected\",\"reasonCode\":\"CONFLICTING_QUERY_MODE\",\"trace\":{{\"backend\":\"candidate_diagnostic\",\"stoppedAt\":\"arguments\"}}}}");
@@ -2189,9 +2205,9 @@ fn main() -> ExitCode {
     let uses_compiler = matches!(sub, "query" | "symbols" | "calls" | "call-depth" | "value-flow")
         && match typed_language {
             Some(language) => matches!(normalize_lang(language), None | Some("typescript" | "javascript")),
-            None => sub != "symbols",
+            None => sub != "symbols" || has_anchor,
         };
-    if evidence_only || has_model_package || sub == "audit"
+    if property_observation || property_origin || evidence_only || has_model_package || sub == "audit"
         || (sub == "search" && (has_pattern || !candidate_view))
         || (uses_compiler && !candidate_view)
     {

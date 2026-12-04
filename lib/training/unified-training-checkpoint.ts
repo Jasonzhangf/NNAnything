@@ -10,9 +10,10 @@
 import { mkdir, open, readFile, rename } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { UNIFIED_PARAMETER_COUNTS, type UnifiedTensors } from "./unified-forward.js";
-import type {
-  ModelRoute,
-  UnifiedModelPackageResources,
+import {
+  unifiedTrainingResourceSchemas,
+  type ModelRoute,
+  type UnifiedModelPackageResources,
 } from "./unified-model-package.js";
 import type { UnifiedTrainConfig, UnifiedTrainEpochRecord } from "./unified-train-config.js";
 import { monotonicSeconds, type UnifiedCheckpointIoTiming } from "./unified-timing.js";
@@ -183,15 +184,16 @@ function validateRoute(raw: unknown): ModelRoute {
   return { domain, decisionKind };
 }
 
-function validateResources(raw: unknown): UnifiedModelPackageResources {
+function validateResources(raw: unknown, encoderVersion: string): UnifiedModelPackageResources {
   const resources = assertObject(raw, "resources");
   const thresholdsSchema = assertNonEmptyString(resources.thresholdsSchema, "resources.thresholdsSchema");
   const missingModeSchema = assertNonEmptyString(resources.missingModeSchema, "resources.missingModeSchema");
-  if (thresholdsSchema !== "nnanything.feature-thresholds.v1") {
-    throw invalid("resources.thresholdsSchema must be nnanything.feature-thresholds.v1");
+  const expected = unifiedTrainingResourceSchemas(encoderVersion);
+  if (thresholdsSchema !== expected.thresholdsSchema) {
+    throw invalid(`resources.thresholdsSchema must be ${expected.thresholdsSchema}`);
   }
-  if (missingModeSchema !== "nnanything.unified.missing-mode.v1") {
-    throw invalid("resources.missingModeSchema must be nnanything.unified.missing-mode.v1");
+  if (missingModeSchema !== expected.missingModeSchema) {
+    throw invalid(`resources.missingModeSchema must be ${expected.missingModeSchema}`);
   }
   const validated = {
     thresholdsRef: assertNonEmptyString(resources.thresholdsRef, "resources.thresholdsRef"),
@@ -544,6 +546,7 @@ export function validateUnifiedTrainingCheckpoint(
   ) {
     throw invalid("cumulativeTimingSeconds must equal timing.cumulative.totalWallSeconds");
   }
+  const encoderVersion = assertNonEmptyString(checkpoint.encoderVersion, "encoderVersion");
   return {
     schema: UNIFIED_TRAINING_CHECKPOINT_SCHEMA,
     modelId: assertNonEmptyString(checkpoint.modelId, "modelId"),
@@ -552,8 +555,8 @@ export function validateUnifiedTrainingCheckpoint(
     inputSchema: checkpoint.inputSchema === "nnanything.unified-step.v1"
       ? "nnanything.unified-step.v1"
       : (() => { throw invalid("checkpoint.inputSchema must be nnanything.unified-step.v1"); })(),
-    encoderVersion: assertNonEmptyString(checkpoint.encoderVersion, "encoderVersion"),
-    resources: validateResources(checkpoint.resources),
+    encoderVersion,
+    resources: validateResources(checkpoint.resources, encoderVersion),
     architecture: validateArchitecture(checkpoint.architecture),
     recipe,
     completedEpochs,

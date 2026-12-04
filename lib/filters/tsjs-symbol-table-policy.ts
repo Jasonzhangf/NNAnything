@@ -356,6 +356,7 @@ export type TsJsSymbolTableRequest = Readonly<{
   language: TsJsLanguage;
   scope: readonly string[];
   files: readonly string[];
+  mixedSourcePair?: readonly [caller: string, target: string];
   symbol?: string | null;
   file?: string | null;
 }>;
@@ -578,6 +579,21 @@ export function validateTsJsSymbolRequest(raw: unknown): TsJsSymbolValidation {
 
   const matchesLanguage = (value: string): boolean =>
     language === "typescript" ? isTypeScriptSourceName(value) : isJavaScriptSourceName(value);
+  const oppositeLanguage = (value: string): boolean =>
+    language === "typescript" ? isJavaScriptSourceName(value) : isTypeScriptSourceName(value);
+  const rawPair = record["mixedSourcePair"];
+  let mixedSourcePair: TsJsSymbolTableRequest["mixedSourcePair"];
+  if (rawPair !== undefined) {
+    if (!Array.isArray(rawPair) || rawPair.length !== 2 || rawPair.some(file => typeof file !== "string")) {
+      return rejected("invalid_mixed_source_pair", "mixedSourcePair must contain one caller and one direct target");
+    }
+    const [caller, target] = rawPair.map(file => normalizeRepoRelative(file));
+    if (!caller || !target || !isSafeRepoRelative(caller) || !isSafeRepoRelative(target)
+      || !matchesLanguage(caller) || !oppositeLanguage(target)) {
+      return rejected("invalid_mixed_source_pair", "mixedSourcePair must use safe paths in the caller and opposite languages");
+    }
+    mixedSourcePair = Object.freeze([caller, target]);
+  }
 
   // The public entry owns directory discovery and passes the already-selected
   // repo-relative regular files here. This module never traverses directories.
@@ -594,13 +610,16 @@ export function validateTsJsSymbolRequest(raw: unknown): TsJsSymbolValidation {
     if (!isSafeRepoRelative(normalized)) {
       return rejected("file_escape", `files[${index}] escapes the repository`);
     }
-    if (!matchesLanguage(normalized)) {
+    if (!matchesLanguage(normalized) && normalized !== mixedSourcePair?.[1]) {
       return rejected(
         "invalid_file",
         `files[${index}] is not a ${language} source file`,
       );
     }
     files.push(normalized);
+  }
+  if (mixedSourcePair && (new Set(files).size !== mixedSourcePair.length || mixedSourcePair.some(file => !files.includes(file)))) {
+    return rejected("invalid_mixed_source_pair", "producer files must match the mixed pair");
   }
 
   let symbol: string | null = null;
@@ -630,6 +649,7 @@ export function validateTsJsSymbolRequest(raw: unknown): TsJsSymbolValidation {
       language,
       scope: Object.freeze(scope),
       files: Object.freeze(files),
+      ...(mixedSourcePair === undefined ? {} : { mixedSourcePair }),
       symbol,
       file,
     }),

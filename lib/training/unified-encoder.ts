@@ -686,6 +686,18 @@ export function encodeUnifiedCandidate(
     x[63] = 0.5;
   }
 
+  if (relationshipSlots !== null) {
+    for (const [slotIndex, block, fieldRef] of [
+      [44, "G5", "x[44].visibleBinding"],
+      [45, "G5", "x[45].matchingName"],
+      [46, "G5", "x[46].matchingKind"],
+      [61, "G7", "x[61].matchingModule"],
+      [62, "G7", "x[62].matchingDeclaration"],
+    ] as const) {
+      if (x[slotIndex] === -1) missingMode.push({ slotIndex, block, fieldRef, reason: "not_requested", fill: -1 });
+    }
+  }
+
   return {
     candidateRef: candidate.candidateRef,
     vector: Object.freeze(x),

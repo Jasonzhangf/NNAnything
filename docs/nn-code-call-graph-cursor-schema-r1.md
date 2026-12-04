@@ -118,6 +118,7 @@ type CallGraphCursor = {
   requestRef: Ref;
   request: {
     entryDeclarationRef: Ref;
+    entryCallSiteRef?: Ref;
     scopeRefs: readonly Ref[];
     maxDepth: number;
     outcome: "one" | "all";
@@ -136,6 +137,10 @@ type CallGraphCursor = {
 `entryDeclarationRef` 对应根 `Goal.targetRef` 的显式入口绑定，不能从路径字符串
 重造。`scopeRefs` 对应 `Goal.constraints` 与 `State.facts`；`maxDepth` 是请求
 不变量。来源：`emma-unified-decision-contract.md`:155-187、:1599-1608。
+
+给定源码位置时，`entryCallSiteRef` 绑定已读取正文中唯一的调用表达式。
+深度零只处理该调用。回到同一函数的后继层读取完整函数体，复用该调用已确认的
+模型决策与独立核验回执，并为新深度记录见证。续接沿用同一入口位置身份。
 
 ### 4.2 Frontier 与 visited
 
@@ -392,7 +397,7 @@ judge/control 为 `control`，对 inspect/advance 为 `read_only`。来源：
 
 | cursor stop          | 现有 control.stopReason | 根评价                     |
 | -------------------- | ----------------------- | -------------------------- |
-| `frontier_exhausted` | `no_remaining_work`     | 独立评价；不自动 satisfied |
+| `frontier_exhausted` | `root_evaluation`        | all 覆盖证据经独立根评价确认 |
 | `one_satisfied`      | `root_evaluation`       | 根 verify 独立评价         |
 | `execution_failed`   | `fatal_error`           | failed 或未满足，保留原错  |
 | `budget_exhausted`   | `budget`                | exceeded，不满足           |
@@ -400,6 +405,12 @@ judge/control 为 `control`，对 inspect/advance 为 `read_only`。来源：
 
 依据：`docs/recursive-goal-module.md`:629-667、:756-778；
 `lib/workflow/recursive-goal/contracts.ts`:557-563。
+
+在 `all` 完成路径，derive 先提交已闭合的调用图状态，独立根评价核对实际范围、
+函数体读证、已结算关系与深度见证。引擎发出 `completed / root_evaluation`
+之后，报告可同时保留领域停止 `frontier_exhausted`。已完成的根不生成可恢复 checkpoint。
+恢复校验仍接受旧 R1 记录的 `frontier_exhausted / no_remaining_work` 组合，用于核对已有记录；
+当前公开调用入口成功时只发出 `completed / root_evaluation`。
 
 ## 5. 状态转移
 

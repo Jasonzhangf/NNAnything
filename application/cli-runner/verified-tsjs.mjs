@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { repoRelative } from "../../dist/adapters/cli/source-path.js";
 
 const WORD_OPTIONS = new Set([
@@ -8,11 +8,12 @@ const WORD_OPTIONS = new Set([
   "--max-depth", "--anchor-file", "--anchor-symbol", "--anchor-lexical-path", "--anchor-line",
   "--anchor-column", "--direction", "--tsconfig", "--rules", "--pattern", "--glob", "--limit",
   "--tool", "--result-mode", "--log-dir", "--model", "--model-server", "--models-dir",
-  "--model-package", "--handwired-root", "--call-site", "--target-file", "--read-file",
+  "--model-package", "--calls-model-package", "--handwired-root", "--call-site", "--target-file", "--read-file", "--stdout-byte-grant", "--verify-declarations",
 ]);
 const SWITCH_OPTIONS = new Set([
   "--compact", "--no-model", "--no-log", "--no-debug", "--full", "--staged",
-  "--fixed-strings", "--regex", "--ignore-case", "--case-sensitive", "--hidden", "--no-ignore", "--evidence-only",
+  "--fixed-strings", "--regex", "--ignore-case", "--case-sensitive", "--hidden", "--no-ignore", "--evidence-only", "--include-references",
+  "--property-observation", "--property-origin",
 ]);
 const omittedDirectories = new Set([".git", "node_modules", "dist", "target"]);
 const invalidEncoding = new TextDecoder("utf-8", { fatal: true });
@@ -29,7 +30,7 @@ function argumentsOf(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (SWITCH_OPTIONS.has(flag)) {
-      result.set(flag, [true]);
+      result.set(flag, [...(result.get(flag) ?? []), true]);
       continue;
     }
     if (!WORD_OPTIONS.has(flag) || i + 1 === argv.length) throw new Error(`invalid argument ${flag}`);
@@ -534,7 +535,49 @@ try {
   trace.scopes = scopes;
   trace.stoppedAt = "repository";
   const root = realpathSync(args.one("--repo") ?? process.cwd());
-  if (!args.has("--evidence-only")) {
+  const evidenceOnly = args.has("--evidence-only");
+  const namedRequest = sub === "symbols" && args.has("--symbol") && !args.has("--anchor-file");
+  const namedEvidence = evidenceOnly && namedRequest;
+  if (!namedEvidence && args.has("--verify-declarations")) {
+    throw new RequestError("NAMED_DECLARATION_EVIDENCE_REQUEST_INVALID", "--verify-declarations requires named declaration evidence mode");
+  }
+  if (args.has("--property-observation") || args.has("--property-origin")) {
+    const modeling = args.has("--property-origin");
+    const allowed = new Set(["--repo", "--scope", "--language", "--anchor-file", "--anchor-symbol", "--anchor-line",
+      "--anchor-column", "--direction", "--max-depth", "--full", "--no-log",
+      ...(modeling ? ["--property-origin", "--result-mode", "--model-package"]
+        : ["--property-observation", "--evidence-only"])]);
+    const file = args.one("--anchor-file");
+    const language = args.one("--language") ?? "tsjs";
+    const line = checkedNumber(args.one("--anchor-line"), 0);
+    const column = checkedNumber(args.one("--anchor-column"), 0);
+    const symbol = args.one("--anchor-symbol");
+    const rel = file && !isAbsolute(file) ? repoRelative(root, resolve(root, file)) : null;
+    if (sub !== "value-flow" || evidenceOnly === modeling || args.keys().some(key => !allowed.has(key) || args.many(key).length !== 1)
+      || scopeValues.length !== 1 || file !== rel || scopeValues[0] !== rel || !rel || !/\.[jt]s$/.test(rel)
+      || rel.endsWith(".d.ts") || (language !== "tsjs" && !rel.endsWith("." + language))
+      || !symbol || line <= 0 || column <= 0 || (args.one("--direction") ?? "origin") !== "origin"
+      || (args.one("--max-depth") ?? "1") !== "1" || (args.one("--result-mode") ?? "all") !== "all") {
+      throw new RequestError(modeling ? "PROPERTY_ORIGIN_REQUEST_INVALID" : "PROPERTY_OBSERVATION_REQUEST_INVALID",
+        "provide one exact scoped TS/JS property read");
+    }
+    const request = { repo: root, file: rel, symbol, position: { line, column } };
+    if (modeling) {
+      trace.stoppedAt = "property_model";
+      const packagePath = args.one("--model-package");
+      if (!packagePath) {
+        process.exitCode = emit({ status: "rejected", reasonCode: "MODEL_PACKAGE_REQUIRED", trace }, 2);
+      } else {
+        const { runUnifiedPropertyOrigin } = await import("../../dist/adapters/cli/unified-property-origin.js");
+        const report = await runUnifiedPropertyOrigin(request, resolve(packagePath), args.has("--full"));
+        process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+      }
+    } else {
+      const { observeTsJsPropertyRead } = await import("../../dist/adapters/cli/tsjs-property-observation.js");
+      const report = await observeTsJsPropertyRead(request);
+      process.exitCode = emit(report, report.status === "observed" ? 0 : 2);
+    }
+  } else if (!evidenceOnly && sub !== "symbols") {
     trace.backend = "model";
     trace.stoppedAt = "request";
     if (sub === "search") {
@@ -545,12 +588,99 @@ try {
       const { queryTsJsRelation } = await import("./model-tsjs-relation.mjs");
       const report = await queryTsJsRelation(root, scopes, args);
       process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+    } else if (sub === "value-flow") {
+      const { valueFlowWithModel } = await import("./model-value-flow.mjs");
+      const report = await valueFlowWithModel(root, scopes, args);
+      process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+    } else if (sub === "calls") {
+      const { callsWithModel } = await import("./model-calls.mjs");
+      const report = await callsWithModel(root, scopes, args);
+      process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
     } else {
       throw new RequestError("MODEL_OPERATION_UNAVAILABLE", "no approved model execution is connected for this operation");
     }
-  } else if (["--model-package", "--model", "--models-dir", "--model-server", "--handwired-root",
-    "--call-site", "--target-file", "--read-file"].some(flag => args.has(flag))) {
+  } else if (evidenceOnly && (["--model-package", "--calls-model-package", "--model", "--models-dir", "--model-server", "--handwired-root",
+    "--call-site", "--target-file", "--stdout-byte-grant"].some(flag => args.has(flag))
+    || (args.has("--read-file") && !(namedEvidence || sub === "symbols" && args.has("--anchor-file"))))) {
     throw new RequestError("CONFLICTING_QUERY_MODE", "model options cannot be used with --evidence-only");
+  } else if (namedRequest) {
+    const name = args.one("--symbol");
+    const mode = args.one("--result-mode") ?? "all";
+    const requestedLanguage = args.one("--language")?.toLowerCase() ?? "tsjs";
+    const language = { typescript: "ts", javascript: "js" }[requestedLanguage] ?? requestedLanguage;
+    let scope = requested.length === 1 && !isAbsolute(scopes[0]) ? repoRelative(root, resolve(root, scopes[0])) : null;
+    const aliasScope = !evidenceOnly && args.has("--include-references") && requested.length > 1;
+    let explicitSources;
+    let metadataFiles;
+    if (aliasScope) {
+      const rawScopes = scopeValues.flatMap(value => value.split(","));
+      const paths = rawScopes.map(value => isAbsolute(value) ? null : repoRelative(root, resolve(root, value)));
+      explicitSources = paths.filter(file => file !== null && /\.[jt]s$/.test(file) && !file.endsWith(".d.ts"));
+      metadataFiles = paths.filter(file => !explicitSources.includes(file));
+      const beyondLanguage = explicitSources.some(file => language !== "tsjs" && !file.endsWith("." + language));
+      if (paths.includes(null) || new Set(paths).size !== paths.length || beyondLanguage
+        || explicitSources.length < 3 || explicitSources.length > 4
+        || metadataFiles.some(file => !["package.json", "tsconfig.json", "jsconfig.json"].includes(basename(file))
+          || !explicitSources.some(source => repoRelative(resolve(root, dirname(file)), resolve(root, source)) !== null))) {
+        throw new RequestError("MODEL_REEXPORT_SCOPE_REQUIRED",
+          "provide three or four explicit TS/JS sources and any authorized ancestor compiler metadata");
+      }
+      scope = ".";
+    }
+    const readFiles = args.many("--read-file").map(file => isAbsolute(file) ? null : repoRelative(root, resolve(root, file)));
+    const verifyFiles = args.many("--verify-declarations").map(file => isAbsolute(file) ? null : repoRelative(root, resolve(root, file)));
+    const packagePath = args.one("--model-package");
+    if (!evidenceOnly && (!packagePath || args.has("--no-model"))) {
+      throw new RequestError("MODEL_PACKAGE_REQUIRED", "provide a dedicated exact-name declaration selector package");
+    }
+    const allowed = new Set(["--repo", "--scope", "--language", "--symbol", "--result-mode", "--compact", "--no-log",
+      ...(evidenceOnly ? ["--verify-declarations", "--evidence-only", "--read-file"] : ["--model-package", "--full", "--include-references"])]);
+    if (!/^[$_\p{ID_Start}][$_\u200c\u200d\p{ID_Continue}]*$/u.test(name ?? "") || !["ts", "js", "tsjs"].includes(language)
+      || (mode !== "one" && mode !== "all") || scope === null || readFiles.includes(null) || verifyFiles.includes(null)
+      || args.keys().some(flag => !allowed.has(flag))
+      || ["--symbol", "--result-mode", "--language", "--model-package", ...(aliasScope ? [] : ["--scope"])]
+        .some(flag => args.many(flag).length > 1)) {
+      throw new RequestError(evidenceOnly ? "NAMED_DECLARATION_EVIDENCE_REQUEST_INVALID" : "MODEL_NAMED_DECLARATION_REQUEST_INVALID",
+        "provide one exact name, scope and result mode");
+    }
+    trace.stoppedAt = packagePath ? "model_load" : "candidate_evidence";
+    const { observeTsJsNamedDeclarationEvidence } = await import("../../dist/adapters/cli/tsjs-symbol-name-evidence.js");
+    const report = await observeTsJsNamedDeclarationEvidence({ repo: root, scope: scope || ".", name, language, mode, readFiles, verifyFiles,
+      ...(aliasScope ? { explicitSources, metadataFiles } : {}),
+      ...(args.has("--include-references") ? { includeReferences: true } : {}),
+      ...(packagePath ? { packagePath: resolve(packagePath) } : {}) });
+    process.exitCode = emit(report, report.status === "observed" || report.status === "achieved" ? 0 : 2);
+  } else if (sub === "symbols" && (!evidenceOnly || args.has("--anchor-file"))) {
+    trace.stoppedAt = "request";
+    const packagePath = args.one("--model-package");
+    if (!evidenceOnly && (!packagePath || args.has("--no-model"))) {
+      throw new RequestError("MODEL_PACKAGE_REQUIRED", "provide a dedicated symbol selector package");
+    }
+    const { observeTsJsSymbolCandidates, canonicalTsJsEvidencePath } =
+      await import("../../dist/adapters/cli/tsjs-symbol-candidate-evidence.js");
+    const rawAnchor = args.one("--anchor-file");
+    const rawRead = args.one("--read-file");
+    const anchorFile = rawAnchor && !isAbsolute(rawAnchor) ? canonicalTsJsEvidencePath(root, rawAnchor) : null;
+    const readFile = rawRead && !isAbsolute(rawRead) ? canonicalTsJsEvidencePath(root, rawRead) : null;
+    const searchScopes = scopes.map(scope => isAbsolute(scope) ? null : repoRelative(root, resolve(root, scope)));
+    const line = checkedNumber(args.one("--anchor-line"), 0);
+    const column = checkedNumber(args.one("--anchor-column"), 0);
+    const language = args.one("--language")?.toLowerCase();
+    const tsAnchor = anchorFile && /\.[cm]?tsx?$/.test(anchorFile);
+    const validLanguage = language === undefined || language === "tsjs"
+      || (tsAnchor ? language === "ts" || language === "typescript" : language === "js" || language === "javascript");
+    const allowed = new Set(["--repo", "--scope", "--anchor-file", "--anchor-line", "--anchor-column",
+      "--language", "--compact", "--no-log", ...(evidenceOnly ? ["--evidence-only", "--read-file"] : ["--model-package"])]);
+    if (!anchorFile || (rawRead !== undefined && !readFile) || !line || !column || !args.has("--scope")
+      || !validLanguage || searchScopes.includes(null) || args.keys().some(flag => !allowed.has(flag))
+      || ["--anchor-file", "--anchor-line", "--anchor-column", "--read-file", "--model-package"].some(flag => args.many(flag).length > 1)) {
+      throw new RequestError(evidenceOnly ? "SYMBOL_EVIDENCE_REQUEST_INVALID" : "MODEL_SYMBOL_REQUEST_INVALID",
+        "provide one in-scope anchor file, line and column");
+    }
+    trace.stoppedAt = packagePath ? "model_load" : "candidate_evidence";
+    const report = await observeTsJsSymbolCandidates({ repo: root, scopes: searchScopes.map(scope => scope || "."),
+      anchorFile, position: { line, column }, ...(readFile ? { readFile } : {}), ...(packagePath ? { packagePath: resolve(packagePath) } : {}) });
+    process.exitCode = emit(report, report.status === "observed" || report.status === "achieved" ? 0 : 2);
   } else if (sub === "search") {
     trace.stoppedAt = "search";
     const report = textSearch(root, scopes, args);
@@ -562,6 +692,8 @@ try {
     process.exitCode = sub === "audit" ? audit(root, args, compiler) : await typedQuery(root, scopes, args, sub, compiler);
   }
 } catch (error) {
-  const reasonCode = error instanceof RequestError ? error.reasonCode : "ANALYSIS_FAILED";
-  process.exitCode = emit({ status: "rejected", reasonCode, message: String(error?.message ?? error), trace }, error instanceof RequestError ? 4 : 2);
+  const modelError = error?.code === "MODEL_NOT_FOUND" || error?.code === "MODEL_INCOMPATIBLE";
+  const reasonCode = error instanceof RequestError ? error.reasonCode : modelError ? error.code : "ANALYSIS_FAILED";
+  process.exitCode = emit({ status: "rejected", reasonCode, message: String(error?.message ?? error), trace,
+    ...(sub === "symbols" && modelError ? { modelSelections: [] } : {}) }, error instanceof RequestError ? 4 : 2);
 }

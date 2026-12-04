@@ -2317,7 +2317,7 @@ export async function observeTsJsStepwiseRequestAtPosition(
 ): Promise<TsJsStepwiseBridgeOutcome> {
   let callerText: string | undefined;
   const source = await readTsJsBridgeSource(input, {
-    captureSource: { file: input.entryFile, receive: text => { callerText = text; } },
+    captureSource: (file, text) => { if (file === input.entryFile) callerText = text; },
   });
   if ("record" in source) return source;
   const sourceCoverage = source.result.coverage;
@@ -2352,8 +2352,11 @@ export async function observeTsJsStepwiseRequestAtPosition(
   return lexicalBridgeOutcome(canonicalInput, source.result, observation);
 }
 
-export async function observeTsJsStepwiseRequest(input: TsJsStepwiseBridgeInput): Promise<TsJsStepwiseBridgeOutcome> {
-  const source = await readTsJsBridgeSource(input);
+export async function observeTsJsStepwiseRequest(
+  input: TsJsStepwiseBridgeInput,
+  options?: TsJsSymbolTableAdapterOptions,
+): Promise<TsJsStepwiseBridgeOutcome> {
+  const source = await readTsJsBridgeSource(input, options);
   if ("record" in source) return source;
   const { producerRequest, result } = source;
   const canonicalInput = { ...input, producerRequest };

@@ -3,7 +3,8 @@ import type {
   AcceptedRoot, RecursiveGoalStopReason, RemainingRequirement,
 } from "../workflow/recursive-goal/contracts.js";
 import {
-  callGraphCoverage, callGraphStepCondition, stopCallGraph, type CallGraphCursor, type CallGraphObservedSite,
+  callGraphBodyCondition, callGraphCompletionCondition, callGraphCoverage, callGraphStepCondition,
+  nextCallGraphExpansion, nextCallGraphRelation, stopCallGraph, type CallGraphCursor, type CallGraphObservedSite,
   type CallGraphRequest, type CallGraphWitness,
 } from "./tsjs-call-graph-cursor.js";
 
@@ -37,7 +38,10 @@ type DecisionReceipt = { readonly candidateGroupRef: string; readonly evidenceRe
 
 type RuntimeReceipt = { readonly stateRef: string } & (
   | { readonly kind: "source"; readonly expansionRef: string; readonly declarationRef: string;
-    readonly sites: readonly CallGraphObservedSite[] }
+    readonly sites: readonly CallGraphObservedSite[];
+    readonly liveDispatch?: { readonly reachedDepth: number; readonly witnessPathRef: string } }
+  | { readonly kind: "body_freshness"; readonly expansionRef: string;
+    readonly reachedDepth: number; readonly witnessPathRef: string; readonly current: boolean }
   | { readonly kind: "scope_failure"; readonly scopeCursorRef: string; readonly errorRef: string }
   | DecisionReceipt
 );
@@ -72,6 +76,16 @@ export interface CallGraphContinuationRuntime {
   /** Stage definitions derived by this root, keyed by the actual engine condition ID. */
   readonly stages?: ReadonlyMap<string, { readonly candidateGroupRef: string;
     readonly pendingRelationRef: string; readonly stateRef: string }>;
+  readonly bodyStages?: ReadonlyMap<string, { readonly expansionRef: string;
+    readonly witnessPathRef: string; readonly purpose: "expand" | "freshness" }>;
+  readonly completionStageRef?: string;
+  /** An engine receipt committed at the stop before its graph derivation ran. */
+  readonly committedDecision?: {
+    readonly receiptRef: string;
+    readonly stateRef: string;
+    readonly conditionId: string;
+    readonly conditionSettled: boolean;
+  };
   readonly errors: ReadonlySet<string>;
   readonly scope: readonly ScopeCursor[];
 }
@@ -99,6 +113,9 @@ function record(shape: Shape): Check {
 
 const unknownReasons = ["not_observed", "evidence_insufficient", "conflicting", "unsupported", "dynamic_undecidable"];
 const expansionIdentity = { declarationRef: ref, reachedDepth: depth };
+const requestShape = { entryDeclarationRef: ref, scopeRefs: refs, maxDepth: depth, outcome: choice("one", "all") };
+const hasSymbolRoot = record(requestShape);
+const hasPositionRoot = record({ ...requestShape, entryCallSiteRef: ref });
 const pathLink = { stateRef: ref, witnessPathRef: ref };
 const scopeStatus = choice("open", "closed", "failed");
 const stopReasons = {
@@ -111,7 +128,7 @@ const stopReasons = {
 const readCursorShape = record({
   schema: choice("nnanything.call-graph-cursor.v1"),
   requestRef: ref,
-  request: record({ entryDeclarationRef: ref, scopeRefs: refs, maxDepth: depth, outcome: choice("one", "all") }),
+  request: value => hasSymbolRoot(value) || hasPositionRoot(value),
   frontier: list(record({
     ...expansionIdentity, ...pathLink, entryRef: ref, remainingDepth: depth, status: choice("pending", "active", "closed"),
   })),
@@ -201,11 +218,13 @@ function checkWitness(
 
 /** Read the saved domain cursor at the continuation boundary. */
 export function restoreCallGraphCursor(value: unknown, runtime: CallGraphContinuationRuntime): CallGraphCursor {
+  requireGraph(runtime.stopReason !== "root_evaluation", "completed root is not a resumable checkpoint");
   requireGraph(readCursorShape(value), "unsupported schema or field shape");
   const cursor = value as CallGraphCursor;
   const { request, ledgers, active, stop } = cursor;
   const root = runtime.acceptedRoot;
   requireGraph(cursor.requestRef === root.requestId && request.entryDeclarationRef === root.rootGoal.entryDeclarationRef
+    && request.entryCallSiteRef === root.rootGoal.entryCallSiteRef
     && request.maxDepth === root.rootGoal.maxDepth && request.outcome === root.rootGoal.outcome
     && sameRefs(request.scopeRefs, root.rootGoal.scopeRefs), "request differs from accepted root");
   requireGraph(ledgers.scope.length === runtime.scope.length
@@ -241,16 +260,49 @@ export function restoreCallGraphCursor(value: unknown, runtime: CallGraphContinu
   };
   const scopeFailures = new Set<string>();
   const sourceOwners = new Map<string, string>();
+  const entryBody = cursor.frontier.find(entry => entry.reachedDepth === 0);
+  const freshness = new Map<string, boolean>();
+  const pendingExpansion = nextCallGraphExpansion({ ...cursor, stop: null });
+  const committed = runtime.committedDecision;
+  let committedSeen = false;
   const decisionsByRelation = new Map<string, { ref: string; receipt: RuntimeReceipt & DecisionReceipt }[]>();
   const successorGroups = new Set(Array.from(runtime.stateGroups?.values() ?? [], state => state.candidateGroupRef));
   for (const [ref, receipt] of runtime.receipts) {
     checkRuntimeRefs(runtime, receipt);
     if (receipt.kind === "source") {
-      requireGraph(visited.get(receipt.expansionRef)?.receiptRef === ref, "completed source observation is missing");
-      for (const site of receipt.sites) {
-        requireGraph(!sourceOwners.has(site.callSiteRelationRef), "source observations repeat a call site");
-        sourceOwners.set(site.callSiteRelationRef, receipt.expansionRef);
+      const visit = visited.get(receipt.expansionRef);
+      const live = receipt.liveDispatch;
+      if (live !== undefined) {
+        const entry = frontier.get(receipt.expansionRef);
+        requireGraph(entry?.declarationRef === receipt.declarationRef && entry.reachedDepth === live.reachedDepth
+          && entry.remainingDepth > 0 && entry.witnessPathRef === live.witnessPathRef,
+        "live source observation differs from its frontier witness");
       }
+      if (request.entryCallSiteRef !== undefined && receipt.expansionRef === entryBody?.entryRef) {
+        requireGraph(receipt.sites.length <= 1 && receipt.sites.every(site => site.callSiteRelationRef === request.entryCallSiteRef),
+          "position-root source includes a sibling call");
+      }
+      if (visit === undefined && live !== undefined) {
+        requireGraph(pendingExpansion?.entryRef === receipt.expansionRef && stop !== null,
+          "live source observation is not pending at the saved stop");
+        continue;
+      }
+      requireGraph(visit?.receiptRef === ref, "completed source observation is missing");
+      for (const site of receipt.sites) {
+        const previous = sourceOwners.get(site.callSiteRelationRef);
+        const anchored = site.callSiteRelationRef === request.entryCallSiteRef
+          && receipt.declarationRef === request.entryDeclarationRef && visit.reachedDepth > 0
+          && previous === entryBody?.entryRef && site.candidates.length === 1
+          && relations.get(site.candidates[0]!.pendingRelationRef)?.status === "true";
+        requireGraph(previous === undefined || anchored, "source observations repeat a call site");
+        if (previous === undefined) sourceOwners.set(site.callSiteRelationRef, receipt.expansionRef);
+      }
+    } else if (receipt.kind === "body_freshness") {
+      const entry = frontier.get(receipt.expansionRef);
+      requireGraph(entry?.reachedDepth === receipt.reachedDepth && entry.witnessPathRef === receipt.witnessPathRef
+        && visited.get(receipt.expansionRef)?.receiptRef != null && !freshness.has(receipt.expansionRef),
+      "freshness receipt has no owning body observation");
+      freshness.set(receipt.expansionRef, receipt.current);
     } else if (receipt.kind === "scope_failure") {
       const scope = ledgers.scope.find(item => item.cursorRef === receipt.scopeCursorRef);
       requireGraph(scope?.status === "failed" && !scopeFailures.has(scope.cursorRef), "scope failure has no owning enumeration");
@@ -265,6 +317,15 @@ export function restoreCallGraphCursor(value: unknown, runtime: CallGraphContinu
       const relation = group === undefined ? undefined : relations.get(group.pendingRelationRef);
       requireGraph(group !== undefined && relation?.callSiteRelationRef === group.callSiteRelationRef,
         "decision receipt has no owning relation");
+      if (committed?.receiptRef === ref) {
+        requireGraph((runtime.stopReason === "budget" || runtime.stopReason === "cancel" || runtime.stopReason === "step_boundary")
+          && active?.pendingRelationRef === relation.pendingRelationRef && active.candidateGroupRef === receipt.candidateGroupRef
+          && active.decisionReceiptRef !== ref && relation.status === "pending" && receipt.stateRef === committed.stateRef
+          && committed.conditionId === callGraphStepCondition(active.pendingRelationRef, active.candidateGroupRef),
+        "committed decision does not belong to the active graph step");
+        committedSeen = true;
+        continue;
+      }
       const history = decisionsByRelation.get(relation.pendingRelationRef) ?? [];
       if (history.length === 0) decisionsByRelation.set(relation.pendingRelationRef, history);
       const previous = history.at(-1);
@@ -281,6 +342,7 @@ export function restoreCallGraphCursor(value: unknown, runtime: CallGraphContinu
       history.push({ ref, receipt });
     }
   }
+  requireGraph(committed === undefined || committedSeen, "committed decision receipt is missing");
   requireGraph(ledgers.scope.every(scope => scope.status !== "failed" || scopeFailures.has(scope.cursorRef)),
     "failed scope has no original scope failure receipt");
 
@@ -334,9 +396,13 @@ export function restoreCallGraphCursor(value: unknown, runtime: CallGraphContinu
       && runtime.states.has(source.stateRef)
       && sameRefs(expansion.callSiteRelationRefs, source.sites.map(site => site.callSiteRelationRef))
       && (visit.receiptRef === null ? visit.stateRef === entry.stateRef
+        && (request.entryCallSiteRef === undefined || source.expansionRef !== entryBody?.entryRef)
         && (visited.get(source.expansionRef)?.reachedDepth ?? entry.reachedDepth) < entry.reachedDepth
         : visit.receiptRef === sourceRef && visit.stateRef === source.stateRef && source.expansionRef === entry.entryRef),
     "expansion does not match its source observation");
+    if (entry.status === "closed" && source.liveDispatch !== undefined) {
+      requireGraph(freshness.get(source.expansionRef) === true, "closed expansion lacks committed body freshness");
+    }
     const terminalReceipts = source.sites.flatMap(observed => {
       const site = sites.get(observed.callSiteRelationRef);
       requireGraph(site !== undefined
@@ -472,7 +538,24 @@ export function restoreCallGraphCursor(value: unknown, runtime: CallGraphContinu
     const stage = runtime.stages?.get(conditionId);
     requireGraph(runtime.stages === undefined || (stage?.pendingRelationRef === active.pendingRelationRef
       && stage.candidateGroupRef === active.candidateGroupRef && runtime.states.has(stage.stateRef)), "remaining stage differs from the active candidate group");
-    remainingCondition = [conditionId];
+    remainingCondition = committed?.conditionSettled === true ? [] : [conditionId];
+  } else if (remaining.length === 1) {
+    const ref = remaining[0]!;
+    const body = runtime.bodyStages?.get(ref);
+    if (body !== undefined) {
+      const entry = frontier.get(body.expansionRef);
+      const ready = body.purpose === "expand" ? pendingExpansion?.entryRef === body.expansionRef
+        : activeExpansion === body.expansionRef && visited.get(body.expansionRef)?.receiptRef != null
+          && nextCallGraphRelation({ ...cursor, stop: null }) === null;
+      requireGraph(ready && entry?.witnessPathRef === body.witnessPathRef && entry.remainingDepth > 0
+        && ref === callGraphBodyCondition(entry.entryRef, body.purpose),
+      "remaining body read differs from the frontier witness");
+      remainingCondition = [ref];
+    } else if (ref === runtime.completionStageRef && ref === callGraphCompletionCondition(cursor.requestRef)
+      && request.outcome === "all") {
+      const priorGaps = cursor.gaps.filter(gap => gap.gapRef !== `${cursor.requestRef}:stop:${stop?.reason}`);
+      if (callGraphCoverage({ ...cursor, stop: null, gaps: priorGaps }).status === "complete") remainingCondition = [ref];
+    }
   }
   requireGraph(sameRefs(remaining, remainingCondition), "remaining requirements mismatch");
   requireGraph(runtime.stopReason === (stop === null ? "step_boundary" : stopReasons[stop.reason])

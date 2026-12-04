@@ -7,6 +7,20 @@ import {
 import { UNIFIED_INPUT_SCHEMA, UNIFIED_ENCODER_VERSION } from "./unified-encoder.js";
 import { BA1_ENCODER_VERSION } from "./b-a1-route-encoder.js";
 import { CLI_ENCODER_VERSION, CLI_RAW_ENCODER_VERSION } from "./cli-route-encoder.js";
+import { isLiteralSearchEncoder, LITERAL_SEARCH_RESOURCE_SCHEMAS } from "./literal-search-encoder.js";
+import {
+  isValueFlowBranchEncoder, isValueFlowLocalParameterEncoder, valueFlowBranchModelId,
+  VALUE_FLOW_LOCAL_PARAMETER_EXPERIMENT_ID, VALUE_FLOW_LOCAL_PARAMETER_WIDE_EXPERIMENT_ID,
+  VALUE_FLOW_PROPERTY_ORIGIN_ENCODER_VERSION, VALUE_FLOW_PROPERTY_ORIGIN_EXPERIMENT_ID,
+  VALUE_FLOW_RETURN_ORIGIN_ENCODER_VERSION, VALUE_FLOW_RETURN_ORIGIN_EXPERIMENT_ID,
+} from "./value-flow-branch-encoder.js";
+
+export const SYMBOL_SELECTOR_ENCODER_VERSION = "nnanything.tsjs.symbol-selector.encoder.v1";
+export const SYMBOL_SELECTOR_MODEL_ID = "nn-code.tsjs.symbol-selector.r";
+export const NAMED_DECLARATION_ENCODER_VERSION = "nnanything.tsjs.symbol-selector.named-declaration.encoder.v2";
+export const NAMED_DECLARATION_MODEL_ID = "tsjs.symbol-selector.named-declaration.v2";
+export const NAMED_REEXPORT_ENCODER_VERSION = "nnanything.tsjs.symbol-selector.named-reexport.encoder.v3";
+export const NAMED_REEXPORT_MODEL_ID = "tsjs.symbol-selector.named-reexport.v3";
 
 export const BR_ENCODER_VERSION = "nnanything.browser.b-r-basic-kind.encoder.v1";
 export const L2_SEARCH_LINKS_ENCODER_VERSION = "nnanything.browser.l2-search-result-links.encoder.v1";
@@ -38,6 +52,13 @@ export interface UnifiedModelPackageResources {
   readonly missingModeTableRef: string;
   readonly missingModeSchema: string;
   readonly slotMapRef?: string;
+}
+
+export function unifiedTrainingResourceSchemas(encoderVersion: string) {
+  return isLiteralSearchEncoder(encoderVersion) ? LITERAL_SEARCH_RESOURCE_SCHEMAS : {
+    thresholdsSchema: "nnanything.feature-thresholds.v1",
+    missingModeSchema: "nnanything.unified.missing-mode.v1",
+  };
 }
 
 export interface UnifiedModelPackage {
@@ -185,6 +206,9 @@ function validateRoute(raw: unknown): ModelRoute {
 
 function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): void {
   if (encoderVersion === UNIFIED_ENCODER_VERSION) return;
+  if ((isValueFlowBranchEncoder(encoderVersion) || encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION
+    || encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || encoderVersion === NAMED_REEXPORT_ENCODER_VERSION)
+    && route.domain === "tsjs" && route.decisionKind === "R") return;
   if (
     (encoderVersion === BA1_ENCODER_VERSION
       || encoderVersion === BR_ENCODER_VERSION
@@ -197,7 +221,8 @@ function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): vo
     return;
   }
   if (
-    (encoderVersion === CLI_ENCODER_VERSION || encoderVersion === CLI_RAW_ENCODER_VERSION)
+    (encoderVersion === CLI_ENCODER_VERSION || encoderVersion === CLI_RAW_ENCODER_VERSION
+      || isLiteralSearchEncoder(encoderVersion))
     && route.domain === "cli"
     && route.decisionKind === "A"
   ) {
@@ -303,7 +328,25 @@ export function validateUnifiedModelPackage(raw: unknown): UnifiedModelPackage {
   }
   const route = validateRoute(pkg.route);
   const encoderVersion = assertString(pkg.encoderVersion, "encoderVersion");
+  const modelId = assertString(pkg.modelId, "modelId");
   validateRouteEncoderPair(route, encoderVersion);
+  if ((encoderVersion === NAMED_DECLARATION_ENCODER_VERSION) !== (modelId === NAMED_DECLARATION_MODEL_ID)) {
+    throw incompatible("named declaration model ID requires its paired encoder");
+  }
+  if ((encoderVersion === NAMED_REEXPORT_ENCODER_VERSION) !== (modelId === NAMED_REEXPORT_MODEL_ID)) {
+    throw incompatible("named re-export model ID requires its paired encoder");
+  }
+  if ((encoderVersion === VALUE_FLOW_PROPERTY_ORIGIN_ENCODER_VERSION) !== (modelId === VALUE_FLOW_PROPERTY_ORIGIN_EXPERIMENT_ID)) {
+    throw incompatible("property origin model ID requires its paired encoder");
+  }
+  if ((encoderVersion === VALUE_FLOW_RETURN_ORIGIN_ENCODER_VERSION) !== (modelId === VALUE_FLOW_RETURN_ORIGIN_EXPERIMENT_ID)) {
+    throw incompatible("return origin model ID requires its paired encoder");
+  }
+  const localParameterEncoder = isValueFlowLocalParameterEncoder(encoderVersion);
+  const localParameterModel = modelId === VALUE_FLOW_LOCAL_PARAMETER_EXPERIMENT_ID || modelId === VALUE_FLOW_LOCAL_PARAMETER_WIDE_EXPERIMENT_ID;
+  if ((localParameterEncoder || localParameterModel) && modelId !== valueFlowBranchModelId(encoderVersion)) {
+    throw incompatible("local parameter model ID requires its paired encoder");
+  }
   if (pkg.calibration !== undefined && pkg.calibration !== "uncalibrated") {
     throw incompatible("calibration must be uncalibrated", { actual: pkg.calibration });
   }
@@ -312,7 +355,7 @@ export function validateUnifiedModelPackage(raw: unknown): UnifiedModelPackage {
   }
   return {
     schema: UNIFIED_MODEL_PACKAGE_SCHEMA,
-    modelId: assertString(pkg.modelId, "modelId"),
+    modelId,
     version: assertString(pkg.version, "version"),
     route,
     inputSchema: UNIFIED_INPUT_SCHEMA,

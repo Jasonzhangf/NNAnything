@@ -45,13 +45,17 @@ import type {
   PreviousExecutionProjection,
   StepContext,
 } from "../training/unified-encoder.js";
-import { encodeUnifiedCandidateGroup } from "../training/unified-encoder.js";
+import { encodeUnifiedCandidateGroup, UNIFIED_ENCODER_VERSION } from "../training/unified-encoder.js";
 import { forwardUnifiedScore } from "../training/unified-forward.js";
 import type { UnifiedTensors } from "../training/unified-forward.js";
+import { VALUE_FLOW_EXPERIMENT_ID } from "../training/value-flow-relationship-adapter.js";
+import { VALUE_FLOW_BRANCH_EXPERIMENT_ID, VALUE_FLOW_MIRRORED_EXPERIMENT_ID, VALUE_FLOW_SINGLE_SOURCE_EXPERIMENT_ID } from "../training/value-flow-branch-encoder.js";
 import {
   MODEL_INCOMPATIBLE,
+  SYMBOL_SELECTOR_MODEL_ID,
   UnifiedModelPackageError,
   loadUnifiedModelPackageFromFile,
+  type UnifiedModelPackage,
   type UnifiedModelPackageBinding,
 } from "../training/unified-model-package.js";
 import {
@@ -455,12 +459,15 @@ export interface TsJsUnifiedDecisionResult {
   >;
 }
 
-function assertRoute(binding: UnifiedModelPackageBinding): void {
-  if (binding.route.domain !== "tsjs" || binding.route.decisionKind !== "R") {
+function assertRelationPackage(model: UnifiedModelPackage): void {
+  const dedicatedToAnotherOperation = [VALUE_FLOW_EXPERIMENT_ID, VALUE_FLOW_BRANCH_EXPERIMENT_ID,
+    VALUE_FLOW_MIRRORED_EXPERIMENT_ID, VALUE_FLOW_SINGLE_SOURCE_EXPERIMENT_ID, SYMBOL_SELECTOR_MODEL_ID].includes(model.modelId);
+  if (model.route.domain !== "tsjs" || model.route.decisionKind !== "R"
+    || model.encoderVersion !== UNIFIED_ENCODER_VERSION || dedicatedToAnotherOperation) {
     throw new UnifiedModelPackageError(
       MODEL_INCOMPATIBLE,
-      "tsjs unified decision adapter requires a tsjs/R model package",
-      { route: binding.route },
+      "tsjs unified decision adapter requires a tsjs/R relation model with the unified encoder",
+      { route: model.route, encoderVersion: model.encoderVersion, modelId: model.modelId },
     );
   }
 }
@@ -780,8 +787,8 @@ export async function runTsJsUnifiedDecision(
   }
 
   const loaded = await loadUnifiedModelPackageFromFile(request.packagePath);
+  assertRelationPackage(loaded.package);
   const binding = loaded.bind();
-  assertRoute(binding);
   const thresholds = await loadFeatureThresholdsFromFile(loaded.resolvedResources.thresholdsPath);
   await loadMissingModeTableFromFile(loaded.resolvedResources.missingModeTablePath);
 
@@ -1191,7 +1198,8 @@ export interface TsJsUnifiedStepExecutor {
  * are derived from the parsed source, not from the request.
  */
 export function createTsJsFileBackedStepExecutor(
-  options: Readonly<{ readonly sourceRoot: string; readonly files?: readonly string[] }>,
+  options: Readonly<{ readonly sourceRoot: string; readonly files?: readonly string[];
+    readonly admitReads?: (reads: readonly { readonly file: string; readonly text: string }[]) => void }>,
 ): TsJsUnifiedStepExecutor {
   const sourceRoot = resolve(options.sourceRoot);
   if (options.files?.some(file => !safeReadSetRelativePath(file))) {
@@ -1269,11 +1277,12 @@ export function createTsJsFileBackedStepExecutor(
           }
         },
       };
-      moduleReads = await Promise.all(modulePaths.map(async (modulePath, index) => {
+      const executedReads = await Promise.all(modulePaths.map(async (modulePath, index) => {
         const text = await readFile(physicalModulePaths[index]!, "utf8");
         const moduleRef = repoFile(modulePath);
         return {
           moduleRef,
+          text,
           facts: collectTsJsModuleFactRecords(
             ts.createSourceFile(
               modulePath,
@@ -1292,6 +1301,8 @@ export function createTsJsFileBackedStepExecutor(
           lines: text.split("\n").length,
         };
       }));
+      options.admitReads?.(executedReads.map(({ moduleRef, text }) => ({ file: moduleRef, text })));
+      moduleReads = executedReads;
     } catch (error) {
       const nativeCode = typeof (error as { code?: unknown }).code === "string"
         ? (error as { code: string }).code
@@ -6941,11 +6952,43 @@ function multiStepPayloadOf(result: {
 
 async function loadTsJsMultiStepRuntime(packagePath: string) {
   const loaded = await loadUnifiedModelPackageFromFile(packagePath);
+  assertRelationPackage(loaded.package);
   const binding = loaded.bind();
-  assertRoute(binding);
   const thresholds = await loadFeatureThresholdsFromFile(loaded.resolvedResources.thresholdsPath);
   await loadMissingModeTableFromFile(loaded.resolvedResources.missingModeTablePath);
   return { binding, thresholds, encoderVersion: loaded.package.encoderVersion };
+}
+
+const multiStepSkills = [
+  { id: MULTI_STEP_RELATION_JUDGE_SKILL_ID, version: "relation.judge.v1", capability: "relation.judge" },
+  { id: MULTI_STEP_RELATION_READ_SKILL_ID, version: "relation.read.v1", capability: "relation.read" },
+  { id: MULTI_STEP_RELATION_OBSERVE_SKILL_ID, version: "relation.observe.v1", capability: "relation.observe" },
+  { id: MULTI_STEP_RELATION_CONTROL_SKILL_ID, version: "relation.control.v1", capability: "relation.control" },
+].map(skill => ({
+  ...skill, mode: "atomic", evaluatorId: MULTI_STEP_ROOT_EVALUATOR_ID,
+  requiredEffects: ["read_only"], allowedEffects: ["read_only"],
+  retry: "completed_no_effect", effectClass: "read_only",
+} as const));
+const multiStepEvaluator = {
+  id: MULTI_STEP_ROOT_EVALUATOR_ID, goalType: "verify",
+  thresholdContract: "0..100", allowsPartialSatisfaction: false,
+} as const;
+const multiStepSelector = { id: MULTI_STEP_ROOT_SELECTOR_ID, skillIds: multiStepSkills.map(skill => skill.id) };
+
+function attachLocalCallProjection(episode: RelationStepEpisode, declaration: DeclarationIdentity): RelationStepEpisode {
+  const edge = episode.observedBindings?.[0];
+  const read = episode.receipts?.find(receipt => receipt.origin === "source_observation" && receipt.action === "read_source");
+  if (edge?.edgeKind !== "local" || read === undefined || declaration.moduleRef === null) {
+    throw new TypeError("local call projection requires the observed caller binding and source receipt");
+  }
+  return {
+    ...episode,
+    observedBindings: [{ ...edge,
+      sourceModule: { state: "known", value: declaration.moduleRef, evidenceRefs: declaration.evidenceRefs },
+      sourceContent: { state: "observed", resultRefs: [read.receiptId], reason: null, evidenceRefs: read.evidenceRefs },
+      visibility: { state: "known", value: "reachable", evidenceRefs: declaration.evidenceRefs } }],
+    observedDeclarations: [declaration],
+  };
 }
 
 /** Supplies relation callbacks to the graph controller without invoking a relation runner. */
@@ -6953,8 +6996,11 @@ export async function loadTsJsObservedCallGraphRelations(packagePath: string) {
   const runtime = await loadTsJsMultiStepRuntime(packagePath);
   return {
     binding: runtime.binding,
-    prepare: (request: Omit<TsJsUnifiedMultiStepDecisionRequest, "packagePath">) =>
-      prepareTsJsUnifiedMultiStep({ ...request, packagePath }, () => Promise.resolve(runtime), true),
+    skills: multiStepSkills,
+    evaluator: multiStepEvaluator,
+    selector: multiStepSelector,
+    prepare: (request: Omit<TsJsUnifiedMultiStepDecisionRequest, "packagePath">, localDeclaration?: DeclarationIdentity) =>
+      prepareTsJsUnifiedMultiStep({ ...request, packagePath }, () => Promise.resolve(runtime), true, localDeclaration),
   };
 }
 
@@ -6978,6 +7024,7 @@ async function prepareTsJsUnifiedMultiStep(
   request: TsJsUnifiedMultiStepDecisionRequest,
   loadRuntime: () => ReturnType<typeof loadTsJsMultiStepRuntime>,
   continueObservedGraphRelation = false,
+  localDeclaration?: DeclarationIdentity,
 ) {
   const grantedEffects = grantedSet(request.grantedEffects);
   if (!grantedEffects.has("read_only")) {
@@ -7002,7 +7049,8 @@ async function prepareTsJsUnifiedMultiStep(
 
   const startId = multiStepStartStepId(episodes);
   const startEpisode = episodes.find(episode => episode.stepId === startId)!;
-  const startContext = relationStepContext(startEpisode);
+  const startContext = relationStepContext(localDeclaration === undefined
+    ? startEpisode : attachLocalCallProjection(startEpisode, localDeclaration));
   const initialStateValue: MultiStepState = {
     stateRef: `ms:${request.requestId}:${startContext.stepId}`,
     requestId: request.requestId,
@@ -7050,68 +7098,6 @@ async function prepareTsJsUnifiedMultiStep(
     contextId: startContext.contextId,
     grantedEffects: [...grantedEffects],
   };
-
-  const skills = [
-    {
-      id: MULTI_STEP_RELATION_JUDGE_SKILL_ID,
-      version: "relation.judge.v1",
-      mode: "atomic",
-      capability: "relation.judge",
-      evaluatorId: MULTI_STEP_ROOT_EVALUATOR_ID,
-      requiredEffects: ["read_only"],
-      allowedEffects: ["read_only"],
-      retry: "completed_no_effect",
-      effectClass: "read_only",
-    },
-    {
-      id: MULTI_STEP_RELATION_READ_SKILL_ID,
-      version: "relation.read.v1",
-      mode: "atomic",
-      capability: "relation.read",
-      evaluatorId: MULTI_STEP_ROOT_EVALUATOR_ID,
-      requiredEffects: ["read_only"],
-      allowedEffects: ["read_only"],
-      retry: "completed_no_effect",
-      effectClass: "read_only",
-    },
-    {
-      id: MULTI_STEP_RELATION_OBSERVE_SKILL_ID,
-      version: "relation.observe.v1",
-      mode: "atomic",
-      capability: "relation.observe",
-      evaluatorId: MULTI_STEP_ROOT_EVALUATOR_ID,
-      requiredEffects: ["read_only"],
-      allowedEffects: ["read_only"],
-      retry: "completed_no_effect",
-      effectClass: "read_only",
-    },
-    {
-      id: MULTI_STEP_RELATION_CONTROL_SKILL_ID,
-      version: "relation.control.v1",
-      mode: "atomic",
-      capability: "relation.control",
-      evaluatorId: MULTI_STEP_ROOT_EVALUATOR_ID,
-      requiredEffects: ["read_only"],
-      allowedEffects: ["read_only"],
-      retry: "completed_no_effect",
-      effectClass: "read_only",
-    },
-  ] as const;
-  const evaluators = [{
-    id: MULTI_STEP_ROOT_EVALUATOR_ID,
-    goalType: "verify",
-    thresholdContract: "0..100",
-    allowsPartialSatisfaction: false,
-  }] as const;
-  const selectors = [{
-    id: MULTI_STEP_ROOT_SELECTOR_ID,
-    skillIds: [
-      MULTI_STEP_RELATION_JUDGE_SKILL_ID,
-      MULTI_STEP_RELATION_READ_SKILL_ID,
-      MULTI_STEP_RELATION_OBSERVE_SKILL_ID,
-      MULTI_STEP_RELATION_CONTROL_SKILL_ID,
-    ],
-  }] as const;
 
   const adapter: MultiStepAdapter = {
     validateRequest: async (envelope: RecursiveGoalRequestEnvelope): Promise<
@@ -7806,9 +7792,9 @@ async function prepareTsJsUnifiedMultiStep(
     null
   > = {
     adapter,
-    enabledSkills: [...skills],
-    enabledEvaluators: [...evaluators],
-    selectors: [...selectors],
+    enabledSkills: multiStepSkills,
+    enabledEvaluators: [multiStepEvaluator],
+    selectors: [multiStepSelector],
     comparators: {
       sameGoal: (left, right) => jsonEqual(left, right),
       sameBindings: (left, right) => jsonEqual(left, right),

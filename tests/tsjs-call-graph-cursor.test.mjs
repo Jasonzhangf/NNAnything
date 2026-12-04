@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -299,6 +299,64 @@ test("a related unclosed or failed candidate blocks one on the whole requested p
 });
 
 const relationPackage = process.env.NN_CODE_TEST_TSJS_PACKAGE;
+
+test("live body receipts restore across budget boundaries without fabricated freshness", {
+  skip: !relationPackage && "requires a saved nn-code TS/JS model package",
+}, async t => {
+  const { runTsJsObservedCallGraph } = await import("../dist/adapters/tsjs-observed-call-graph.js");
+  const { restoreCallGraphCursor } = await import("../dist/adapters/tsjs-call-graph-continuation.js");
+  const repo = await realpath(await mkdtemp(join(tmpdir(), "nn-body-budget-")));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  await writeFile(join(repo, "entry.ts"), "export function entry(){ return 780; }\n");
+  const entryDeclarationRef = "decl:entry.ts#top:entry";
+  const entryWitness = witness(entryDeclarationRef);
+  const graph = { entryDeclarationRef, maxDepth: 1, outcome: "all", scopeRefs: ["."] };
+  for (const maxTransitions of [6, 10, 13, 17]) {
+    const requestId = `graph-body-budget:${maxTransitions}`;
+    const result = await runTsJsObservedCallGraph({
+      requestId, repo, entryFile: "entry.ts", packagePath: relationPackage,
+      graph, entryWitness, scopeProofs: [{ scopeRef: ".", enumeratedRefs: ["entry.ts"] }],
+      limits: { maxTransitions }, async proposeExpansion({ declarationRef }) {
+        return { declarationRef, receiptRef: "body:entry", sites: [] };
+      },
+    });
+    assert.equal(result.report.control.stopReason, "budget");
+    const checkpoint = result.report.continuation;
+    const frame = result.report.frames.find(item => item.frameId === result.acceptedRoot.rootFrameId);
+    const receipts = new Map(result.report.evidence.flatMap(({ id, payload, stateRef }) => {
+      if (payload.kind === "coverage") return [[id, { kind: "source", stateRef, expansionRef: payload.expansionRef,
+        declarationRef: payload.proof.declarationRef, sites: payload.sites,
+        liveDispatch: { reachedDepth: payload.reachedDepth, witnessPathRef: payload.witnessPathRef } }]];
+      if (payload.kind === "body_receipt" && payload.purpose === "freshness") return [[id, { kind: "body_freshness",
+        stateRef, expansionRef: payload.expansionRef, reachedDepth: payload.reachedDepth,
+        witnessPathRef: payload.witnessPathRef, current: payload.result === "current" }]];
+      return [];
+    }));
+    const runtime = {
+      acceptedRoot: { ...checkpoint.acceptedRoot, rootGoal: graph }, stopReason: "budget", stop: frame.cursor.stop,
+      remainingRequirements: checkpoint.remainingRequirements,
+      states: new Set(checkpoint.states.map(item => item.id)), evidence: new Set(result.report.evidence.map(item => item.id)),
+      receipts, witnesses: new Map([[entryWitness.witnessPathRef, {
+        ...entryWitness, declarationRef: entryDeclarationRef, reachedDepth: 0, edge: null,
+      }]]), groups: new Map(), errors: new Set(checkpoint.errors.map(item => item.errorId)),
+      bodyStages: new Map(checkpoint.dependencies.filter(({ condition }) => condition.goal.kind === "tsjs.call_graph.read_body")
+        .map(({ condition }) => [condition.id, { purpose: condition.goal.purpose, expansionRef: condition.goal.expansion.entryRef,
+          witnessPathRef: condition.goal.expansion.witnessPathRef }])),
+      completionStageRef: checkpoint.dependencies.find(({ condition }) => condition.goal.kind === "tsjs.call_graph.coverage_proof")?.condition.id,
+      scope: [{ scopeRef: ".", cursorRef: `${requestId}:scope:0`, status: "closed", enumeratedRefs: ["entry.ts"], nextRef: null }],
+    };
+    let restored;
+    assert.doesNotThrow(() => { restored = restoreCallGraphCursor(JSON.parse(JSON.stringify(frame.cursor)), runtime); },
+      JSON.stringify({ maxTransitions, remaining: runtime.remainingRequirements, completion: runtime.completionStageRef,
+        bodyStages: [...runtime.bodyStages], coverage: frame.cursor.coverage }));
+    assert.deepEqual(restored, frame.cursor);
+    if (maxTransitions === 6) assert.equal(frame.cursor.visited.length, 0);
+    if (maxTransitions === 17) {
+      const compromised = new Map([...receipts].filter(([, receipt]) => receipt.kind !== "body_freshness"));
+      assert.throws(() => restoreCallGraphCursor(frame.cursor, { ...runtime, receipts: compromised }), /committed body freshness/);
+    }
+  }
+});
 
 test("continuation rejects a candidate group from another pending call", async () => {
   const { restoreCallGraphCursor } = await import("../dist/adapters/tsjs-call-graph-continuation.js");
@@ -696,6 +754,7 @@ async function verifySavedModelGraph(t, language, entrySignature = "") {
 
   const unobserved = `unobserved.${extension}`;
   await writeFile(join(sourceRoot, unobserved), "export function notObserved() { return 33; }\n");
+  observedFiles.push(unobserved);
   const result = await runTsJsObservedCallGraph({
     ...runQuery, observations: withFirst({ ...firstObservation, sites: [{
       ...firstSite, candidates: [{ ...firstCandidate, episode: {
@@ -714,8 +773,8 @@ async function verifySavedModelGraph(t, language, entrySignature = "") {
   assert.ok(report.frames.filter(frame => calls.some(call => call.frameId === frame.frameId))
     .every(frame => frame.parentFrameId === rootFrame.frameId));
   assert.ok(observations.every(observation => report.evidence.some(item =>
-    item.id === observation.receiptRef && item.payload.kind === "source"
-    && item.payload.declarationRef === observation.declarationRef)));
+    item.id === observation.receiptRef && item.payload.kind === "coverage"
+    && item.payload.proof.declarationRef === observation.declarationRef)));
   assert.ok(rootFrame.cursor.visited.filter(expansion => expansion.receiptRef !== null).every(expansion =>
     report.evidence.some(item => item.id === expansion.receiptRef && item.stateRef === expansion.stateRef)));
   assert.deepEqual(calls.map(call => call.sourceResult.value.candidateChoice.candidateRef),
@@ -742,9 +801,12 @@ async function verifySavedModelGraph(t, language, entrySignature = "") {
     assert.equal(confirmation.payload.confirmation.directImport.moduleFile, expectedFile);
     assert.ok(confirmation.payload.confirmation.reads.every(read => read.file !== unobserved));
   }
-  assert.equal(evaluateCallGraphCursor(rootFrame.cursor), "unknown");
-  assert.equal(report.control.stopReason, "fatal_error");
-  assert.ok(report.errors.some(error => error.source.category === "derivation_closed"));
+  assert.equal(report.control.stopReason, "root_evaluation", JSON.stringify(report.errors));
+  assert.equal(report.control.outcome, "completed");
+  assert.equal(rootFrame.cursor.stop.reason, "frontier_exhausted");
+  assert.equal(evaluateCallGraphCursor(rootFrame.cursor), "satisfied");
+  assert.equal(report.rootEvaluation.result, "satisfied");
+  assert.equal(report.continuation, null);
   t.diagnostic(JSON.stringify({ root: acceptedRoot.requestId, control: report.control,
     receipts: calls.map(call => call.sourceResult.value.executionReceipt),
     coverage: rootFrame.cursor.coverage, boundaries: rootFrame.cursor.ledgers.depthBoundaries }));
@@ -760,6 +822,194 @@ async function verifySavedModelGraph(t, language, entrySignature = "") {
   assert.deepEqual(partialCursor.frontier.filter(entry => entry.status === "pending").map(entry => entry.declarationRef),
     [branch]);
   assert.equal(evaluateCallGraphCursor(partialCursor), "unknown");
+
+  const leafProof = { declarationRef: leaf, receiptRef: "receipt:empty-leaf", sites: [] };
+  const emptyLeaf = await runTsJsObservedCallGraph({
+    ...rootRequest, requestId: "request:graph:verified-empty-leaf",
+    observations: [...observations, leafProof], graph: { ...rootRequest.graph, maxDepth: 3 },
+  });
+  assert.equal(emptyLeaf.kind, "run_result");
+  assert.equal(emptyLeaf.report.control.stopReason, "root_evaluation");
+  assert.equal(emptyLeaf.report.rootEvaluation.result, "satisfied");
+  const leafReceipt = emptyLeaf.report.evidence.find(item => item.id === leafProof.receiptRef);
+  assert.deepEqual(leafReceipt.payload.proof.callSiteRefs, []);
+  assert.deepEqual(leafReceipt.payload.proof.unsupported, []);
+
+  const omittedSite = await runTsJsObservedCallGraph({
+    ...rootRequest, requestId: "request:graph:omitted-site",
+    observations: [{ ...firstObservation, sites: [] }],
+  });
+  assert.equal(omittedSite.kind, "run_result");
+  assert.equal(omittedSite.report.rootEvaluation.result, "unknown");
+  const omittedCursor = omittedSite.report.frames.find(frame => frame.frameId === omittedSite.acceptedRoot.rootFrameId).cursor;
+  assert.equal(omittedCursor.coverage.status, "open");
+  assert.equal(omittedCursor.stop, null);
+  const omittedReceipt = omittedSite.report.evidence.find(item => item.id === firstObservation.receiptRef);
+  assert.deepEqual(omittedReceipt.payload.proof.callSiteRefs, [firstSite.callSiteRelationRef]);
+
+  const editedDuringSelection = await runTsJsObservedCallGraph({
+    ...rootRequest, requestId: "request:graph:caller-text-change", observations: [firstObservation],
+    onStepSelection: () => writeFileSync(join(sourceRoot, entryFile), files[entryFile] + "// edited during inference\n"),
+  }).finally(() => writeFile(join(sourceRoot, entryFile), files[entryFile]));
+  assert.equal(editedDuringSelection.kind, "run_result");
+  const editedCursor = editedDuringSelection.report.frames.find(frame => frame.frameId === editedDuringSelection.acceptedRoot.rootFrameId).cursor;
+  assert.deepEqual(editedCursor.ledgers.edgeOccurrences, []);
+  const editedConfirmation = editedDuringSelection.report.evidence.find(item => item.payload.kind === "confirmation");
+  assert.equal(editedConfirmation.payload.confirmation.reason, "observed_caller_source_changed");
+
+  const editedLeaf = await runTsJsObservedCallGraph({
+    ...rootRequest, requestId: "request:graph:leaf-text-change",
+    observations: [...observations, leafProof], graph: { ...rootRequest.graph, maxDepth: 3 },
+    onStepSelection: capture => {
+      if (capture.context.goal.requestedDeclaration?.name === "leaf") {
+        writeFileSync(join(sourceRoot, leafFile), "export function leaf() { const nested = () => 42; return nested(); }\n");
+      }
+    },
+  }).finally(() => writeFile(join(sourceRoot, leafFile), files[leafFile]));
+  assert.equal(editedLeaf.kind, "run_result");
+  const editedLeafCursor = editedLeaf.report.frames.find(frame => frame.frameId === editedLeaf.acceptedRoot.rootFrameId).cursor;
+  assert.equal(editedLeafCursor.stop, null);
+  assert.equal(editedLeafCursor.ledgers.edgeOccurrences.length, 1);
+  const leafConfirmation = editedLeaf.report.evidence.find(item => item.payload.kind === "confirmation"
+    && item.payload.confirmation.reason === "observed_source_changed");
+  assert.deepEqual(leafConfirmation?.payload.confirmation.changedSources, [leafFile]);
+
+  if (language === "typescript" && !entrySignature) {
+    const config = join(sourceRoot, "tsconfig.json");
+    const lazy = {
+      ...rootRequest, observations: undefined, graph: { ...rootRequest.graph, maxDepth: 3 },
+      async proposeExpansion({ declarationRef }) {
+        return [...observations, leafProof].find(row => row.declarationRef === declarationRef);
+      },
+    };
+    for (const change of ["target", "settings"]) {
+      let mutated = false;
+      const afterConfirmation = await runTsJsObservedCallGraph({
+        ...lazy, requestId: `request:graph:live-change-${change}`,
+        trace: { segmentId: `trace:live-change-${change}`, emit({ payload: event }) {
+          if (event.kind !== "atomic_returned" || event.details.sourceResult?.value?.candidateChoice?.candidateRef !== "c:judge:true"
+            || mutated) return;
+          mutated = true;
+          if (change === "target") writeFileSync(join(sourceRoot, middleFile), files[middleFile] + "// changed after confirmation\n");
+          else writeFileSync(config, '{"compilerOptions":{"module":"NodeNext"}}\n');
+        } },
+      }).finally(async () => {
+        await writeFile(join(sourceRoot, middleFile), files[middleFile]);
+        await rm(config, { force: true });
+      });
+      assert.equal(mutated, true, JSON.stringify({ change, control: afterConfirmation.report.control,
+        body: afterConfirmation.report.evidence.filter(item => item.payload.kind === "body_receipt"),
+        results: afterConfirmation.report.atomicResults.map(item => item.sourceResult?.value?.candidateChoice ?? null) }));
+      const frame = afterConfirmation.report.frames.find(item => item.frameId === afterConfirmation.acceptedRoot.rootFrameId);
+      assert.equal(frame.cursor.ledgers.edgeOccurrences.length, 1);
+      assert.notEqual(afterConfirmation.report.rootEvaluation.result, "satisfied");
+      const changed = afterConfirmation.report.evidence.find(item => item.payload.kind === "body_receipt"
+        && item.payload.result === "changed");
+      assert.equal(changed?.payload.purpose, change === "target" ? "expand" : "freshness");
+      assert.match(changed?.payload.reason ?? "", change === "target" ? /SOURCE_OBSERVATION_CHANGED/ : /configuration presence changed/);
+    }
+
+    for (const { maxTransitions, positionRoot } of [
+      { maxTransitions: 12, positionRoot: false }, { maxTransitions: 13, positionRoot: false },
+      { maxTransitions: 14, positionRoot: false }, { maxTransitions: 13, positionRoot: true },
+    ]) {
+      const graph = positionRoot ? { ...lazy.graph, entryCallSiteRef: firstSite.callSiteRelationRef } : lazy.graph;
+      const paused = await runTsJsObservedCallGraph({
+        ...lazy, graph, requestId: `request:graph:live-observation-budget:${maxTransitions}:${positionRoot}`,
+        ...(positionRoot ? { entryAnchorText: files[entryFile] } : {}), limits: { maxTransitions },
+      });
+      assert.equal(paused.report.control.stopReason, "budget");
+      const checkpoint = paused.report.continuation;
+      const rootFrameId = paused.acceptedRoot.rootFrameId;
+      const { cursor: saved } = checkpoint.frames.find(item => item.frameId === rootFrameId);
+      assert.deepEqual(checkpoint.stack.find(item => item.frameId === rootFrameId).cursor, saved);
+      assert.deepEqual(paused.report.frames.find(item => item.frameId === rootFrameId).cursor, saved);
+      assert.equal(saved.stop.reason, "budget_exhausted");
+      assert.equal(saved.active.decisionReceiptRef, null);
+      const body = checkpoint.evidence.find(item => item.payload.kind === "coverage");
+      assert.equal(body.payload.sites.length, 1);
+      assert.equal(body.payload.reachedDepth, 0);
+      const relationStages = checkpoint.dependencies.filter(({ condition }) => condition.goal.pendingRelationRef !== undefined);
+      const stages = new Map(relationStages.map(({ condition }) => [condition.id, {
+        candidateGroupRef: condition.goal.candidateGroupRef, pendingRelationRef: condition.goal.pendingRelationRef,
+        stateRef: condition.goal.parentStateRef,
+      }]));
+      const groups = new Map([...stages.values()].map(({ candidateGroupRef, pendingRelationRef }) => {
+        const site = body.payload.sites.find(row => row.candidates.some(candidate => candidate.pendingRelationRef === pendingRelationRef));
+        return [candidateGroupRef, { pendingRelationRef, callSiteRelationRef: site.callSiteRelationRef }];
+      }));
+      const sourceReceipt = {
+        kind: "source", stateRef: body.stateRef, expansionRef: body.payload.expansionRef,
+        declarationRef: body.payload.proof.declarationRef, sites: body.payload.sites,
+        liveDispatch: { reachedDepth: body.payload.reachedDepth, witnessPathRef: body.payload.witnessPathRef },
+      };
+      const receipts = new Map([[body.id, sourceReceipt]]);
+      const last = checkpoint.states.findLast(state => state.value.last !== null)?.value.last;
+      let committedDecision;
+      if (last) {
+        assert.equal(last.confirmationReason, null);
+        const { executionReceipt, observedPostState } = last.payload;
+        const stage = relationStages.find(({ condition }) => condition.goal.candidateGroupRef === observedPostState.candidateGroupRef);
+        receipts.set(executionReceipt.receiptId, { kind: "true", stateRef: last.localState.stateRef,
+          candidateGroupRef: observedPostState.candidateGroupRef, evidenceRefs: last.completion.evidenceRefs });
+        committedDecision = { receiptRef: executionReceipt.receiptId, stateRef: last.localState.stateRef,
+          conditionId: stage.condition.id, conditionSettled: stage.fact === "satisfied" };
+      }
+      assert.equal(committedDecision !== undefined, maxTransitions > 12);
+      const { scopeRef, enumeratedRefs } = lazy.scopeProofs[0];
+      const runtime = {
+        acceptedRoot: { ...checkpoint.acceptedRoot, rootGoal: graph }, stopReason: "budget", stop: saved.stop,
+        remainingRequirements: checkpoint.remainingRequirements,
+        states: new Set(checkpoint.states.map(state => state.id)), evidence: new Set(checkpoint.evidence.map(item => item.id)),
+        receipts, committedDecision,
+        witnesses: new Map([[entryWitness.witnessPathRef, { ...entryWitness, declarationRef: root, reachedDepth: 0, edge: null }]]),
+        groups, stages, errors: new Set(checkpoint.errors.map(error => error.errorId)),
+        scope: [{ scopeRef, cursorRef: `${checkpoint.acceptedRoot.requestId}:scope:0`, status: "closed", enumeratedRefs, nextRef: null }],
+      };
+      assert.deepEqual(restoreCallGraphCursor(JSON.parse(JSON.stringify(saved)), runtime), saved);
+      if (positionRoot) {
+        assert.equal(saved.request.entryCallSiteRef, firstSite.callSiteRelationRef);
+        const changed = { ...saved, request: { ...saved.request, entryCallSiteRef: "call:another-position" } };
+        assert.throws(() => restoreCallGraphCursor(changed, runtime), /request differs from accepted root/);
+        const sibling = { ...body.payload.sites[0], callSiteRelationRef: "call:sibling" };
+        const swapped = new Map(receipts).set(body.id, { ...sourceReceipt, sites: [sibling] });
+        assert.throws(() => restoreCallGraphCursor(saved, { ...runtime, receipts: swapped }), /position-root source includes a sibling/);
+      }
+      const invalid = new Map(receipts);
+      invalid.set(body.id, { ...sourceReceipt, liveDispatch: { ...sourceReceipt.liveDispatch, witnessPathRef: "wrong" } });
+      assert.throws(() => restoreCallGraphCursor(saved, { ...runtime, receipts: invalid }), /frontier witness/);
+      if (committedDecision) assert.throws(() => restoreCallGraphCursor(saved, { ...runtime, committedDecision: undefined }), /decision receipt history/);
+    }
+
+    await writeFile(config, '{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"}}\n');
+    let selected = 0;
+    const changedConfig = await runTsJsObservedCallGraph({
+      ...rootRequest, requestId: "request:graph:config-change", onStepSelection() {
+        if (++selected === 2) writeFileSync(config, '{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"}}\n// edited\n');
+      },
+    }).finally(() => rm(config));
+    assert.equal(changedConfig.kind, "run_result");
+    const configCursor = changedConfig.report.frames.find(frame => frame.frameId === changedConfig.acceptedRoot.rootFrameId).cursor;
+    assert.equal(configCursor.stop, null);
+    assert.equal(configCursor.ledgers.edgeOccurrences.length, 1);
+    const configFailure = changedConfig.report.evidence.find(item => item.payload.kind === "confirmation"
+      && item.payload.confirmation.reason === "compiler_confirmation_failed");
+    assert.match(configFailure?.payload.confirmation.diagnostic, /compiler configuration changed during traversal/);
+
+    selected = 0;
+    const appearedConfig = await runTsJsObservedCallGraph({
+      ...rootRequest, requestId: "request:graph:config-appears", onStepSelection() {
+        if (++selected === 2) writeFileSync(config, '{"compilerOptions":{"module":"NodeNext","moduleSuffixes":[".native",""]}}\n');
+      },
+    }).finally(() => rm(config, { force: true }));
+    assert.equal(appearedConfig.kind, "run_result");
+    const appearedCursor = appearedConfig.report.frames.find(frame => frame.frameId === appearedConfig.acceptedRoot.rootFrameId).cursor;
+    assert.equal(appearedCursor.stop, null);
+    assert.equal(appearedCursor.ledgers.edgeOccurrences.length, 1);
+    const appearedFailure = appearedConfig.report.evidence.find(item => item.payload.kind === "confirmation"
+      && item.payload.confirmation.reason === "compiler_confirmation_failed");
+    assert.match(appearedFailure?.payload.confirmation.diagnostic, /compiler configuration presence changed during traversal/);
+  }
 
   const oneRequest = {
     ...rootRequest, requestId: "request:graph:one", observations,
@@ -835,6 +1085,7 @@ async function verifySavedModelGraph(t, language, entrySignature = "") {
     for (const file of [variantFile, otherFile]) {
       await writeFile(join(sourceRoot, file), "export function branch() { return -1; }\n");
     }
+    observedFiles.push(variantFile, otherFile);
     const requestRef = "request:graph:other-candidate";
     const candidateFamily = { sourceGroup: "graph-known-source", language, semanticStratum: "module_export",
       partition: "LIVE", derivationFamily: "graph-known-source" };
@@ -875,15 +1126,17 @@ async function verifySavedModelGraph(t, language, entrySignature = "") {
     const otherPath = join(sourceRoot, otherFile);
     const otherBackup = `${otherPath}.saved`;
     let selections = 0;
+    let sourceWithheld = false;
     const incomplete = await runTsJsObservedCallGraph({ ...oneWithAlternative, requestId: "request:graph:one-related-gap",
       onStepSelection: () => {
         if (++selections === 2) {
           renameSync(otherPath, otherBackup);
+          sourceWithheld = true;
           mkdirSync(otherPath);
         }
       },
     }).finally(async () => {
-      if (selections === 2) {
+      if (sourceWithheld) {
         await rm(otherPath, { recursive: true });
         await rename(otherBackup, otherPath);
       }
@@ -1183,7 +1436,7 @@ test("a graph model observes the anchored caller and evaluates the same relation
     evidence: new Set(limited.report.evidence.map(item => item.id)),
     receipts: new Map([[sourceReceipt.id, {
       kind: "source", stateRef: sourceReceipt.stateRef, expansionRef: `${accepted.requestId}:expansion:0:${entry}`,
-      declarationRef: sourceReceipt.payload.declarationRef,
+      declarationRef: sourceReceipt.payload.proof.declarationRef,
       sites: [{ callSiteRelationRef: callSiteRef, candidates: [{ pendingRelationRef, bindingCandidateRef: null }] }],
     }], [limitedRead.receiptId, actualRead]]),
     witnesses: new Map([[rootWitness.witnessPathRef, { ...rootWitness, declarationRef: entry, reachedDepth: 0, edge: null }]]),
@@ -1325,7 +1578,9 @@ test("a graph model observes the anchored caller and evaluates the same relation
   const wrongSite = `call:${targetFile}@1:${column}-1:${column + otherCall.length}`;
   const [site] = observation.sites;
   const mismatched = await runTsJsObservedCallGraph({
-    ...graphRequest, requestId: `${requestId}:different-call-site`, observations: [{ ...observation, sites: [{
+    ...graphRequest, requestId: `${requestId}:different-call-site`,
+    scopeProofs: [{ scopeRef: ".", enumeratedRefs: [entryFile, targetFile, variantFile] }],
+    observations: [{ ...observation, sites: [{
       ...site, candidates: [{ episode: { ...episode, remainingObligations: [{ ...episode.remainingObligations[0],
         arguments: [{ name: "target", type: "call_site", valueRef: wrongSite }],
       }] }, bindingCandidateRef: null }],

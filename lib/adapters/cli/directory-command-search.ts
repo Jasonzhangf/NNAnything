@@ -42,6 +42,16 @@ export type CommandMatchedLineRecord = Readonly<{
   matchedLineHasTrailingLF: boolean | "unobservable_in_grep_stream";
 }>;
 
+type RgPayload = Readonly<{ text: string }> | Readonly<{ bytes: string }>;
+
+export type RgMatchRecord = Readonly<{
+  path: RgPayload;
+  lines: RgPayload;
+  line_number: number;
+  absolute_offset: number;
+  submatches: readonly Readonly<{ match: RgPayload; start: number; end: number }>[];
+}>;
+
 export type CommandSpawnLedgerEntry = Readonly<{
   purpose: "search_command" | "probe_grep_version";
   toolUsed?: CommandSearchTool;
@@ -72,6 +82,7 @@ export type CommandSearchExecResult = Readonly<{
   reasons: readonly string[];
   matchedEntries: readonly string[];
   matchedLines: readonly CommandMatchedLineRecord[];
+  rgMatches?: readonly RgMatchRecord[];
   queryMatches: 1;
   spawnLedger: readonly CommandSpawnLedgerEntry[];
 }>;
@@ -226,6 +237,7 @@ function hasSubdirsBeyondDepth(scopeRoot: string, maxDepth: number): boolean {
 export type IncrementalStreamResult = Readonly<{
   matchedEntries: readonly string[];
   matchedLines: readonly CommandMatchedLineRecord[];
+  rgMatches?: readonly RgMatchRecord[];
   crossChunkRecordSplits: number;
   unterminatedRemainderBytes: number;
   unterminatedFragmentDiscarded: boolean;
@@ -245,9 +257,12 @@ export function createIncrementalStreamParser(input: Readonly<{
   toolUsed: CommandSearchTool;
   scopeRoot: string;
   fileFilter: CommandSearchFileFilter | null;
+  losslessRgRecords?: boolean;
 }>) {
   const { toolUsed, scopeRoot, fileFilter } = input;
   const filteredMatches: CommandMatchedLineRecord[] = [];
+  const rgMatches: RgMatchRecord[] = [];
+  const rgJsonDecoder = new TextDecoder("utf-8", { fatal: true });
   const matchedFileSet = new Set<string>();
   let remainder: Buffer = Buffer.alloc(0);
   let crossChunkRecordSplits = 0;
@@ -258,7 +273,7 @@ export function createIncrementalStreamParser(input: Readonly<{
   function consumeRgJsonLine(lineBuffer: Buffer): void {
     let event: unknown;
     try {
-      event = JSON.parse(lineBuffer.toString("utf8"));
+      event = JSON.parse(input.losslessRgRecords ? rgJsonDecoder.decode(lineBuffer) : lineBuffer.toString("utf8"));
     } catch {
       parseReasons.add("malformed_rg_json_record");
       return;
@@ -284,6 +299,14 @@ export function createIncrementalStreamParser(input: Readonly<{
       return;
     }
     rgMatchRecords += 1;
+    if (input.losslessRgRecords) {
+      const match = readRgMatch(event.data);
+      if (match === null || fileFilter !== null) {
+        parseReasons.add("malformed_rg_json_record");
+        return;
+      }
+      rgMatches.push(match);
+    }
     let rawPath = pathOf(event.data, "path.text");
     if (rawPath === null) {
       const encodedPath = pathOf(event.data, "path.bytes");
@@ -293,7 +316,7 @@ export function createIncrementalStreamParser(input: Readonly<{
       }
       const decodedPath = decodeUtf8Base64(encodedPath);
       if (decodedPath === null) {
-        parseReasons.add("unrepresentable_byte_record");
+        if (!input.losslessRgRecords) parseReasons.add("unrepresentable_byte_record");
         return;
       }
       rawPath = decodedPath.text;
@@ -322,7 +345,7 @@ export function createIncrementalStreamParser(input: Readonly<{
     } else if (encodedLine !== null) {
       const decodedLine = decodeUtf8Base64(encodedLine);
       if (decodedLine === null) {
-        parseReasons.add("unrepresentable_byte_record");
+        if (!input.losslessRgRecords) parseReasons.add("unrepresentable_byte_record");
         return;
       }
       hasLF = decodedLine.bytes.length > 0
@@ -436,6 +459,7 @@ export function createIncrementalStreamParser(input: Readonly<{
     return {
       matchedEntries: Array.from(matchedFileSet).sort(),
       matchedLines: Object.freeze([...filteredMatches]),
+      ...(input.losslessRgRecords ? { rgMatches: Object.freeze([...rgMatches]) } : {}),
       crossChunkRecordSplits,
       unterminatedRemainderBytes: remainder.length,
       unterminatedFragmentDiscarded: remainder.length > 0,
@@ -463,6 +487,39 @@ function decodeUtf8Base64(value: string): Readonly<{ bytes: Buffer; text: string
   } catch {
     return null;
   }
+}
+
+function readRgPayload(value: unknown): { data: RgPayload; buffer: Buffer } | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.text === "string" && !Object.hasOwn(value, "bytes")) {
+    return { data: { text: value.text }, buffer: Buffer.from(value.text) };
+  }
+  if (typeof value.bytes !== "string" || Object.hasOwn(value, "text")) return null;
+  const buffer = Buffer.from(value.bytes, "base64");
+  return buffer.toString("base64") === value.bytes ? { data: { bytes: value.bytes }, buffer } : null;
+}
+
+function readRgMatch(data: Record<string, unknown>): RgMatchRecord | null {
+  const path = readRgPayload(data.path);
+  const lines = readRgPayload(data.lines);
+  const line = data.line_number;
+  const offset = data.absolute_offset;
+  if (path === null || path.buffer.length === 0 || path.buffer.includes(0) || lines === null
+    || path.buffer[0] === 0x2f || path.buffer.toString("latin1").split("/").includes("..")
+    || typeof line !== "number" || !Number.isSafeInteger(line) || line < 1
+    || typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0
+    || !Array.isArray(data.submatches) || data.submatches.length === 0) return null;
+  const submatches: RgMatchRecord["submatches"][number][] = [];
+  for (const item of data.submatches) {
+    if (!isRecord(item)) return null;
+    const { start, end } = item;
+    const match = readRgPayload(item.match);
+    if (match === null || typeof start !== "number" || typeof end !== "number" || !Number.isSafeInteger(start)
+      || !Number.isSafeInteger(end) || start < 0 || start >= end || end > lines.buffer.length
+      || !lines.buffer.subarray(start, end).equals(match.buffer)) return null;
+    submatches.push({ match: match.data, start, end });
+  }
+  return { path: path.data, lines: lines.data, line_number: line, absolute_offset: offset, submatches };
 }
 
 function pathOf(record: Record<string, unknown>, dotted: string): string | null {
@@ -625,6 +682,7 @@ export async function runDirectorySearchCommand(input: Readonly<{
     find: string | null;
   }>;
   spawnLedger: CommandSpawnLedgerEntry[];
+  losslessRgRecords?: boolean;
 }>): Promise<CommandSearchExecResult> {
   const { actionKind, physicalDirectory, queryLiteral, fileFilter, ignorePolicy, explicitLimits, capabilities, spawnLedger } = input;
   const built = buildSearchArgs({
@@ -651,13 +709,15 @@ export async function runDirectorySearchCommand(input: Readonly<{
     toolUsed: built.toolUsed,
     scopeRoot: physicalDirectory,
     fileFilter,
+    losslessRgRecords: input.losslessRgRecords === true && built.toolUsed === "rg",
   });
+  const maxStdoutBytes = explicitLimits?.maxStdoutBytes ?? (input.losslessRgRecords ? 32 * 1024 * 1024 : undefined);
   const stream = await runStreamingProcess({
     cmd: built.cmd,
     args: built.args,
     cwd: physicalDirectory,
     timeoutMs: explicitLimits?.timeoutMs ?? 60000,
-    ...(explicitLimits?.maxStdoutBytes === undefined ? {} : { maxStdoutBytes: explicitLimits.maxStdoutBytes }),
+    ...(maxStdoutBytes === undefined ? {} : { maxStdoutBytes }),
     onStdoutChunk: (chunk) => streamParser.pushChunk(chunk),
   });
   const parsed = streamParser.finish();
@@ -753,6 +813,7 @@ export async function runDirectorySearchCommand(input: Readonly<{
     reasons: Object.freeze(reasons),
     matchedEntries: parsed.matchedEntries,
     matchedLines: parsed.matchedLines,
+    ...(parsed.rgMatches === undefined ? {} : { rgMatches: parsed.rgMatches }),
     queryMatches: 1,
     spawnLedger: Object.freeze([...spawnLedger]),
   };

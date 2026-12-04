@@ -70,6 +70,17 @@ import {
 } from "./unified-supervision-converter.js";
 import type { RelationStepEpisode } from "./unified-step-context-builder.js";
 import type { EncodedGroup } from "./group-loss.js";
+import { isLiteralSearchEncoder, type LiteralSearchEncoderVersion } from "./literal-search-encoder.js";
+import { LITERAL_SEARCH_RESOURCES, validateLiteralSearchResources } from "./literal-search-package.js";
+import { validateLiteralSearchTrainGroups } from "./literal-search-train-data.js";
+import { VALUE_FLOW_EXPERIMENT_ID } from "./value-flow-relationship-adapter.js";
+import {
+  isValueFlowBranchEncoder, valueFlowBranchModelId, VALUE_FLOW_BRANCH_EXPERIMENT_ID, VALUE_FLOW_MIRRORED_EXPERIMENT_ID,
+  VALUE_FLOW_SINGLE_SOURCE_ENCODER_VERSION, VALUE_FLOW_SINGLE_SOURCE_EXPERIMENT_ID,
+  isValueFlowLocalParameterEncoder, VALUE_FLOW_LOCAL_PARAMETER_EXPERIMENT_ID, VALUE_FLOW_LOCAL_PARAMETER_WIDE_EXPERIMENT_ID,
+  VALUE_FLOW_PROPERTY_ORIGIN_ENCODER_VERSION, VALUE_FLOW_PROPERTY_ORIGIN_EXPERIMENT_ID,
+  VALUE_FLOW_RETURN_ORIGIN_ENCODER_VERSION, VALUE_FLOW_RETURN_ORIGIN_EXPERIMENT_ID,
+} from "./value-flow-branch-encoder.js";
 import {
   UNIFIED_TRAIN_CONFIG_SCHEMA,
   buildEncodedGroups,
@@ -96,9 +107,16 @@ import {
 } from "./unified-training-checkpoint.js";
 import {
   loadUnifiedModelPackageFromFile,
+  NAMED_DECLARATION_ENCODER_VERSION,
+  NAMED_DECLARATION_MODEL_ID,
+  NAMED_REEXPORT_ENCODER_VERSION,
+  NAMED_REEXPORT_MODEL_ID,
+  SYMBOL_SELECTOR_ENCODER_VERSION,
+  SYMBOL_SELECTOR_MODEL_ID,
   type UnifiedModelPackage,
   type UnifiedModelPackageResource,
 } from "./unified-model-package.js";
+import { namedDeclarationActionSlots, type NamedDeclarationActionKind } from "./tsjs-named-declaration-encoder.js";
 import {
   addCheckpointIoTiming,
   addPackageReloadSeconds,
@@ -706,6 +724,173 @@ function dataGateRowsForRunner(
   });
 }
 
+function isNamedReexportAction(candidate: StudentGroup["candidates"][number], first: readonly number[]): boolean {
+  const { input, optionSemantics } = candidate;
+  if (input.slice(0, 25).some(value => value !== 0) || input.slice(37).some(value => value !== 0)
+    || [32, 35].some(slot => (input[slot] !== 0 && input[slot] !== 1) || input[slot] !== first[slot])) return false;
+  if (optionSemantics === "insufficient_evidence") {
+    return input[26] === 1 && [25, 27, 28, 29, 30, 31, 33, 34, 36].every(slot => input[slot] === 0);
+  }
+  return optionSemantics === "verify_alias_binding" && input[25] === 1 && input[26] === 0
+    && (input[27] === 0.5 || input[27] === 1)
+    && [28, 30].every(slot => input[slot] === -1 || input[slot] === 0 || input[slot] === 1)
+    && [29, 31, 33, 34, 36].every(slot => input[slot] === 0 || input[slot] === 1)
+    && (input[27] === 1 || [29, 30, 34].every(slot => input[slot] === 0));
+}
+
+async function loadVerifiedFitInputs(config: UnifiedRunnerConfig, searchVersion?: LiteralSearchEncoderVersion) {
+  const corpus = requireUnifiedCorpus(config);
+  const literalSearch = searchVersion !== undefined;
+  const namedReexports = config.encoderVersion === NAMED_REEXPORT_ENCODER_VERSION;
+  const namedDeclarations = config.encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || namedReexports;
+  const symbolSelector = config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION || namedDeclarations;
+  const route = `${config.route.domain}/${config.route.decisionKind}`;
+  const expectedRoute = literalSearch ? "cli/A" : "tsjs/R";
+  if (config.dataGate.encoderVersion !== config.encoderVersion || route !== expectedRoute) {
+    throw new UnifiedTrainDataError(`training requires the matching ${expectedRoute} data gate`);
+  }
+  const valueFlowModel = config.training?.modelId === VALUE_FLOW_BRANCH_EXPERIMENT_ID
+    || config.training?.modelId === VALUE_FLOW_MIRRORED_EXPERIMENT_ID
+    || config.training?.modelId === VALUE_FLOW_SINGLE_SOURCE_EXPERIMENT_ID
+    || config.training?.modelId === VALUE_FLOW_LOCAL_PARAMETER_EXPERIMENT_ID
+    || config.training?.modelId === VALUE_FLOW_LOCAL_PARAMETER_WIDE_EXPERIMENT_ID
+    || config.training?.modelId === VALUE_FLOW_PROPERTY_ORIGIN_EXPERIMENT_ID
+    || config.training?.modelId === VALUE_FLOW_RETURN_ORIGIN_EXPERIMENT_ID;
+  if ((valueFlowModel || isValueFlowBranchEncoder(config.encoderVersion))
+    && config.training?.modelId !== valueFlowBranchModelId(config.encoderVersion)) {
+    throw new UnifiedTrainDataError("value-flow branch training requires the matching model identity and encoder version");
+  }
+  if ((config.encoderVersion === VALUE_FLOW_SINGLE_SOURCE_ENCODER_VERSION
+    || isValueFlowLocalParameterEncoder(config.encoderVersion)
+    || config.encoderVersion === VALUE_FLOW_PROPERTY_ORIGIN_ENCODER_VERSION
+    || config.encoderVersion === VALUE_FLOW_RETURN_ORIGIN_ENCODER_VERSION)
+    && config.command !== "validate-data" && config.command !== "warmstart") {
+    throw new UnifiedTrainDataError("this value-flow fitting requires a saved initializer and posttraining");
+  }
+  const symbolModelId = namedReexports ? NAMED_REEXPORT_MODEL_ID
+    : namedDeclarations ? NAMED_DECLARATION_MODEL_ID : SYMBOL_SELECTOR_MODEL_ID;
+  if (config.training !== undefined && ((config.training.modelId === symbolModelId) !== symbolSelector
+    || (!symbolSelector && [NAMED_DECLARATION_MODEL_ID, NAMED_REEXPORT_MODEL_ID].includes(config.training.modelId)))) {
+    throw new UnifiedTrainDataError("symbol-selector training requires the matching model identity and encoder version");
+  }
+  if (namedDeclarations && config.command !== "validate-data" && config.command !== "warmstart") {
+    throw new UnifiedTrainDataError("named declaration fitting requires a saved initializer and posttraining");
+  }
+  if (literalSearch) {
+    try {
+      await validateLiteralSearchResources({
+        thresholdsPath: resolve(config.dataGate.thresholdsPath),
+        missingModeTablePath: resolve(corpus.missingModeTablePath),
+        slotMapPath: corpus.slotMapPath === undefined ? null : resolve(corpus.slotMapPath),
+      }, searchVersion);
+    } catch (error) {
+      throw new UnifiedTrainDataError(error instanceof Error ? error.message : String(error));
+    }
+  }
+  const admissions = await loadUnifiedFamilyAdmissions(corpus.admissionsPath);
+  const student = await loadStudentRowsFile(resolve(corpus.studentRowsPath), { checkGroupMetadata: true });
+  const supervision = await loadSupervisionRowsFile(resolve(corpus.supervisionRowsPath));
+  const labels = new Map(supervision.map(row => [row.group_id, row]));
+  if (student.length !== supervision.length || labels.size !== supervision.length) {
+    throw new UnifiedTrainDataError("student and supervision groups differ");
+  }
+  const gateStudent: StudentGroup[] = [];
+  const gateSupervision: SupervisionRow[] = [];
+  for (const group of student) {
+    requireAdmittedTrainingSource(admissions, group.sourceGroup);
+    requireAdmittedSourcePartition(admissions, group.sourceGroup, group.partition);
+    const label = labels.get(group.group_id);
+    if (label?.sourceGroup !== group.sourceGroup || label.sampleId !== group.sampleId
+      || group.encoderVersion !== config.encoderVersion || group.candidateEnumeration !== "complete") {
+      throw new UnifiedTrainDataError(`invalid training group ${group.group_id}`);
+    }
+    if (literalSearch) {
+      gateStudent.push(group);
+      gateSupervision.push(label);
+      continue;
+    }
+    if (symbolSelector) {
+      const positionalActions = ["read_file", "verify_binding", "insufficient_evidence"];
+      const aliasGroup = namedReexports && group.candidates.some(candidate =>
+        candidate.optionSemantics === "verify_alias_binding" || candidate.input[25] === 1 || candidate.input[26] === 1);
+      const named = namedDeclarations && !aliasGroup
+        && group.candidates.every(candidate => candidate.input.slice(0, 16).every(value => value === 0));
+      const namedKinds = new Set(Object.keys(namedDeclarationActionSlots));
+      const allowedRefs = new Set(label.goldAllowedCandidateRefs);
+      const labelsByVector = new Map<string, boolean>();
+      const multiplicity = new Map<string, number>();
+      const canonicalAllowed: string[] = [];
+      if (group.partition !== "TRAIN" || label.partition !== "TRAIN" || label.labelMissing || allowedRefs.size === 0) {
+        throw new UnifiedTrainDataError(`symbol selector requires complete TRAIN supervision for ${group.group_id}`);
+      }
+      const canonical = group.candidates.map(candidate => {
+        const input = candidate.input;
+        const allowed = allowedRefs.delete(candidate.candidateRef);
+        const positionalAction = positionalActions.indexOf(candidate.optionSemantics);
+        const namedSlot = namedDeclarationActionSlots[candidate.optionSemantics as NamedDeclarationActionKind];
+        const valid = aliasGroup ? isNamedReexportAction(candidate, group.candidates[0]!.input)
+          : named ? namedKinds.has(candidate.optionSemantics)
+          && input.slice(16, 20).every((value, offset) => value === Number(offset + 16 === namedSlot))
+          && input.slice(20, 25).every((value, offset) => (value === 0 || value === 1)
+            && value === group.candidates[0]!.input[20 + offset])
+          && input.slice(25).every(value => value === 0)
+          : positionalAction !== -1
+            && positionalActions.every((_, slot) => input[slot] === Number(slot === positionalAction))
+            && input.slice(3, 16).every(value => value === -1 || value === 0 || value === 1)
+            && input.slice(16).every(value => value === 0);
+        if (!valid || candidate.candidateKind !== "action") {
+          throw new UnifiedTrainDataError(`invalid symbol selector action vector for ${group.group_id}`);
+        }
+        const key = JSON.stringify(input);
+        const previous = labelsByVector.get(key);
+        if (previous !== undefined && previous !== allowed) {
+          throw new UnifiedTrainDataError(`identical symbol selector candidates have conflicting supervision in ${group.group_id}`);
+        }
+        labelsByVector.set(key, allowed);
+        const ordinal = multiplicity.get(key) ?? 0;
+        multiplicity.set(key, ordinal + 1);
+        const candidateRef = `${key}:${ordinal}`;
+        if (allowed) canonicalAllowed.push(candidateRef);
+        return { ...candidate, candidateRef };
+      });
+      const stopCount = group.candidates.filter(candidate => candidate.optionSemantics === "insufficient_evidence").length;
+      const shape = aliasGroup ? stopCount === 1 && group.candidates.length > 1 && label.goldAllowedCandidateRefs.length === 1
+        : named ? group.candidates.length === new Set(group.candidates.map(candidate => candidate.optionSemantics)).size
+        && (group.candidates.length === 1 || !group.candidates.some(candidate => candidate.optionSemantics === "insufficient_evidence"))
+        && label.goldAllowedCandidateRefs.length === 1
+        : stopCount === 1;
+      if (allowedRefs.size !== 0 || !shape) {
+        throw new UnifiedTrainDataError(`invalid allowed actions or stop action count for ${group.group_id}`);
+      }
+      gateStudent.push({ ...group, candidates: canonical });
+      gateSupervision.push({ ...label, goldAllowedCandidateRefs: canonicalAllowed.sort() });
+      continue;
+    }
+    const semantics = new Map(group.candidates.map(candidate => [candidate.candidateRef, candidate.optionSemantics]));
+    const [allowed, ...otherAllowed] = label.goldAllowedCandidateRefs;
+    const answer = allowed === undefined ? undefined : semantics.get(allowed);
+    if (group.partition !== "TRAIN" || label.partition !== "TRAIN" || label.labelMissing
+      || otherAllowed.length !== 0 || (answer !== "judge=true" && answer !== "judge=false")
+      || group.candidates.length !== 3 || semantics.size !== 3
+      || ["judge=true", "judge=false", "judge=unknown"].some(option =>
+        group.candidates.filter(candidate => candidate.optionSemantics === option && candidate.candidateKind === "relation").length !== 1)) {
+      throw new UnifiedTrainDataError(`value-flow TRAIN group requires three judge actions and one true or false label: ${group.group_id}`);
+    }
+    // Candidate references are local to the group. Compare the same semantic
+    // options across groups when checking identical inputs for conflicting gold.
+    gateStudent.push({ ...group, candidates: group.candidates.map(candidate => ({ ...candidate, candidateRef: candidate.optionSemantics })) });
+    gateSupervision.push({ ...label, goldAllowedCandidateRefs: [answer] });
+  }
+  const rows = dataGateRowsForRunner(gateStudent, gateSupervision, config.route);
+  const groups = buildEncodedGroups(student, supervision);
+  try {
+    if (literalSearch) validateLiteralSearchTrainGroups(groups, searchVersion);
+  } catch (error) {
+    throw new UnifiedTrainDataError(error instanceof Error ? error.message : String(error));
+  }
+  return { student, supervision, rows, groups };
+}
+
 async function writeJsonlAtomic(targetPath: string, rows: readonly unknown[]): Promise<string> {
   const text = rows.length === 0
     ? ""
@@ -716,6 +901,7 @@ async function writeJsonlAtomic(targetPath: string, rows: readonly unknown[]): P
 function buildUnifiedTrainConfig(config: UnifiedRunnerConfig): UnifiedTrainConfig {
   const training = requireUnifiedTraining(config);
   const corpus = requireUnifiedCorpus(config);
+  const literalSearch = isLiteralSearchEncoder(config.encoderVersion);
   return {
     schema: UNIFIED_TRAIN_CONFIG_SCHEMA,
     route: config.route,
@@ -732,9 +918,11 @@ function buildUnifiedTrainConfig(config: UnifiedRunnerConfig): UnifiedTrainConfi
       : { ceilingAmendment: training.ceilingAmendment }),
     resources: {
       thresholdsRef: resolve(config.dataGate.thresholdsPath),
-      thresholdsSchema: "nnanything.feature-thresholds.v1",
+      thresholdsSchema: literalSearch
+        ? LITERAL_SEARCH_RESOURCES.thresholds.schema : "nnanything.feature-thresholds.v1",
       missingModeTableRef: resolve(corpus.missingModeTablePath),
-      missingModeSchema: "nnanything.unified.missing-mode.v1",
+      missingModeSchema: literalSearch
+        ? LITERAL_SEARCH_RESOURCES.missingModeTable.schema : "nnanything.unified.missing-mode.v1",
       ...(corpus.slotMapPath === undefined ? {} : { slotMapRef: resolve(corpus.slotMapPath) }),
     },
     modelId: training.modelId,
@@ -878,6 +1066,28 @@ function assertWarmStartCompatible(
   trainConfig: UnifiedTrainConfig,
 ): void {
   const mismatches: string[] = [];
+  if (config.encoderVersion === VALUE_FLOW_SINGLE_SOURCE_ENCODER_VERSION
+    && source.package.modelId !== VALUE_FLOW_SINGLE_SOURCE_EXPERIMENT_ID) {
+    mismatches.push("single-source value-flow requires a matching initializer model identity");
+  }
+  if (isValueFlowLocalParameterEncoder(config.encoderVersion)
+    && source.package.modelId !== valueFlowBranchModelId(config.encoderVersion)) {
+    mismatches.push("local parameter value-flow requires a matching initializer model identity");
+  }
+  if (config.encoderVersion === VALUE_FLOW_PROPERTY_ORIGIN_ENCODER_VERSION
+    && source.package.modelId !== VALUE_FLOW_PROPERTY_ORIGIN_EXPERIMENT_ID) {
+    mismatches.push("property origin fitting requires a matching initializer model identity");
+  }
+  if (config.encoderVersion === VALUE_FLOW_RETURN_ORIGIN_ENCODER_VERSION
+    && source.package.modelId !== VALUE_FLOW_RETURN_ORIGIN_EXPERIMENT_ID) {
+    mismatches.push("return origin fitting requires a matching initializer model identity");
+  }
+  if (config.encoderVersion === NAMED_DECLARATION_ENCODER_VERSION && source.package.modelId !== NAMED_DECLARATION_MODEL_ID) {
+    mismatches.push("named declaration fitting requires a matching initializer model identity");
+  }
+  if (config.encoderVersion === NAMED_REEXPORT_ENCODER_VERSION && source.package.modelId !== NAMED_REEXPORT_MODEL_ID) {
+    mismatches.push("named re-export fitting requires a matching initializer model identity");
+  }
   if (
     source.package.route.domain !== config.route.domain
     || source.package.route.decisionKind !== config.route.decisionKind
@@ -2590,7 +2800,19 @@ export async function executeUnifiedRunnerRoute(
   let warmStartSourcePackageLoadSeconds = 0;
   const outputDir = resolve(config.outputDir);
   await mkdir(outputDir, { recursive: true });
-  if (command === "warmstart") {
+  const searchVersion = isLiteralSearchEncoder(config.encoderVersion) ? config.encoderVersion : undefined;
+  const verifiedInputs = searchVersion !== undefined || config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION
+    || config.encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || config.training?.modelId === NAMED_DECLARATION_MODEL_ID
+    || config.encoderVersion === NAMED_REEXPORT_ENCODER_VERSION || config.training?.modelId === NAMED_REEXPORT_MODEL_ID
+    || config.training?.modelId === SYMBOL_SELECTOR_MODEL_ID || config.training?.modelId === VALUE_FLOW_EXPERIMENT_ID
+    || config.training?.modelId === VALUE_FLOW_BRANCH_EXPERIMENT_ID || config.training?.modelId === VALUE_FLOW_MIRRORED_EXPERIMENT_ID
+    || config.training?.modelId === VALUE_FLOW_SINGLE_SOURCE_EXPERIMENT_ID
+    || config.training?.modelId === VALUE_FLOW_LOCAL_PARAMETER_EXPERIMENT_ID
+    || config.training?.modelId === VALUE_FLOW_LOCAL_PARAMETER_WIDE_EXPERIMENT_ID
+    || config.training?.modelId === VALUE_FLOW_PROPERTY_ORIGIN_EXPERIMENT_ID
+    || config.training?.modelId === VALUE_FLOW_RETURN_ORIGIN_EXPERIMENT_ID
+    || isValueFlowBranchEncoder(config.encoderVersion);
+  if (command === "warmstart" || verifiedInputs) {
     // A warm-start failure before the optimizer is still an optimizer with zero
     // steps; the accepted contract requires this explicit zero for evidence.
     completedOptimizerSteps = 0;
@@ -2608,7 +2830,26 @@ export async function executeUnifiedRunnerRoute(
 
   if (command === "validate-data") {
     const validationStartedNs = process.hrtime.bigint();
-    const dataGate = await validateUnified64SlotTrainingData(config.dataGate);
+    let validationFailure: string | undefined;
+    let actualRows: readonly UnifiedDataGateRow[] | undefined;
+    if (verifiedInputs) {
+      try {
+        actualRows = (await loadVerifiedFitInputs(config, searchVersion)).rows;
+      } catch (error) {
+        validationFailure = error instanceof Error ? error.message : String(error);
+        actualRows = [];
+      }
+    }
+    const validatedGate = await validateUnified64SlotTrainingData(config.dataGate, actualRows);
+    const dataGate = validationFailure === undefined ? validatedGate : {
+      ...validatedGate,
+      status: "DATA_INVALID" as const,
+      firstViolation: { reasonCode: "ROW_SCHEMA_INVALID" as const, rowId: null, message: validationFailure },
+      violations: [
+        { reasonCode: "ROW_SCHEMA_INVALID" as const, rowId: null, message: validationFailure },
+        ...validatedGate.violations,
+      ],
+    };
     dataValidationSeconds = monotonicSeconds(validationStartedNs);
     const endedAt = new Date().toISOString();
     const totalWallSeconds = monotonicSeconds(commandStartNs);
@@ -2631,11 +2872,12 @@ export async function executeUnifiedRunnerRoute(
       startedAt,
       endedAt,
       wallSeconds: totalWallSeconds,
-      optimizerSteps: null,
+      optimizerSteps: verifiedInputs ? 0 : null,
       processedRows: null,
-      committedOptimizerSteps: null,
+      committedOptimizerSteps: verifiedInputs ? 0 : null,
       committedProcessedRows: null,
-      stopReason: dataGate.status,
+      stopReason: status,
+      ...(validationFailure === undefined ? {} : { error: { code: "DATA_INVALID", message: validationFailure } }),
       thisRun: {
         loadSeconds,
         dataValidationSeconds,
@@ -2930,13 +3172,14 @@ export async function executeUnifiedRunnerRoute(
     }
 
     const loadStartedNs = process.hrtime.bigint();
+    const boundInputs = verifiedInputs ? await loadVerifiedFitInputs(config, searchVersion) : undefined;
     let admissions: ReadonlyMap<string, UnifiedFamilyAdmission>;
     let studentGroups: readonly StudentGroup[];
     let supervisionRows: readonly SupervisionRow[];
     try {
       admissions = await loadUnifiedFamilyAdmissions(corpus.admissionsPath);
-      studentGroups = await loadStudentRowsFile(studentRowsPath);
-      supervisionRows = await loadSupervisionRowsFile(supervisionRowsPath);
+      studentGroups = boundInputs?.student ?? await loadStudentRowsFile(studentRowsPath);
+      supervisionRows = boundInputs?.supervision ?? await loadSupervisionRowsFile(supervisionRowsPath);
       for (const group of studentGroups) {
         requireAdmittedTrainingSource(admissions, group.sourceGroup);
       }
@@ -2949,10 +3192,10 @@ export async function executeUnifiedRunnerRoute(
     const dataValidationStartedNs = process.hrtime.bigint();
     let encodedGroups: readonly EncodedGroup[];
     try {
-      dataGate = await validateUnified64SlotTrainingData(config.dataGate);
+      dataGate = await validateUnified64SlotTrainingData(config.dataGate, boundInputs?.rows);
       encodedGroups = dataGate.status === "DATA_INVALID"
         ? []
-        : buildEncodedGroups(studentGroups, supervisionRows);
+        : boundInputs?.groups ?? buildEncodedGroups(studentGroups, supervisionRows);
     } finally {
       dataValidationSeconds = (dataValidationSeconds ?? 0) + monotonicSeconds(dataValidationStartedNs);
     }

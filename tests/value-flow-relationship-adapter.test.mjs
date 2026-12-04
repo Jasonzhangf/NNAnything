@@ -396,7 +396,9 @@ function firstReachingCandidate(observations) {
 
 function slots(student) {
   const x = student.xByOption["judge=unknown"];
-  return { x15: x[15], x23: x[23], x31: x[31], x51: x[51], x55: x[55], missingMode: student.missingMode };
+  const relationshipSlots = new Set([15, 23, 31, 51, 55]);
+  return { x15: x[15], x23: x[23], x31: x[31], x51: x[51], x55: x[55],
+    missingMode: student.missingMode.filter(entry => relationshipSlots.has(entry.slotIndex)) };
 }
 
 function reachingProjection(sourceText, sourceLine, sinkLine) {
@@ -687,8 +689,9 @@ test("a return or throw before a read prevents assuming straight-line value flow
     const readDuringExit = readSite(observation, "x", 5);
     const readAfterExit = readSite(observation, "x", 7);
     const inside = projectValueFlowRelationship(reachingDefCandidate(assigned, readDuringExit), observation);
-    assert.equal(inside.admission.status, "eligible");
-    assert.equal(inside.projection.orderFlowAndCoverage.value.orderFlowIndex, 1);
+    assert.equal(inside.admission.status, "unsupported");
+    assert.deepEqual(inside.admission.reasons, ["branch_sink_out_of_slice"]);
+    assert.equal(inside.projection.orderFlowAndCoverage.value.orderFlowIndex, 0);
     for (const write of [writeSite(observation, "x", 2), assigned]) {
       const later = projectValueFlowRelationship(reachingDefCandidate(write, readAfterExit), observation);
       assert.deepEqual(later.admission, {

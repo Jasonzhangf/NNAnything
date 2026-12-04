@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadCliHybridSearchModel, runCliCommandSearchGoal } from "../../dist/cli-command-search.js";
 import { COMMAND_SEARCH_EVIDENCE_KIND } from "../../dist/adapters/cli/command-search-contract.js";
+import { loadLiteralSearchModel, runUnifiedLiteralSearch } from "../../dist/adapters/cli/unified-literal-search.js";
+import { UNIFIED_MODEL_PACKAGE_SCHEMA } from "../../dist/training/unified-model-package.js";
 import {
   createReadOnlyCliFilesystemSandbox,
   DEFAULT_READ_ONLY_SESSION_ID,
@@ -9,7 +12,7 @@ import {
 
 const searchOptions = new Set([
   "--repo", "--scope", "--model-package", "--handwired-root", "--pattern", "--fixed-strings",
-  "--case-sensitive", "--compact", "--no-log", "--no-model",
+  "--case-sensitive", "--compact", "--no-log", "--no-model", "--stdout-byte-grant",
 ]);
 
 export function modelSearchCompletion(domain) {
@@ -41,9 +44,54 @@ export async function searchWithModel(root, scopes, args) {
   if (scopes.length !== 1 || patterns.length !== 1 || !patterns[0] || !args.has("--fixed-strings")) {
     return reject("MODEL_SEARCH_REQUEST_REQUIRED", "provide one directory scope and one --fixed-strings pattern");
   }
+  const grants = args.many("--stdout-byte-grant");
+  const stdoutByteGrant = grants.length === 1 && /^\d+,\d+$/.test(grants[0]) ? grants[0].split(",").map(Number) : undefined;
+  if (grants.length > 0 && (!stdoutByteGrant || !stdoutByteGrant.every(Number.isSafeInteger)
+    || stdoutByteGrant[0] < 1 || stdoutByteGrant[1] <= stdoutByteGrant[0])) {
+    return reject("MODEL_SEARCH_GRANT_INVALID", "provide an increasing pair of stdout byte limits");
+  }
   try {
     trace.stoppedAt = "model_load";
     const handwiredRoot = args.one("--handwired-root");
+    const packageSchema = JSON.parse(await readFile(resolve(packagePath), "utf8")).schema;
+    if (packageSchema === UNIFIED_MODEL_PACKAGE_SCHEMA) {
+      trace.backend = "cli.literal-search.unified-64";
+      const model = await loadLiteralSearchModel(resolve(packagePath));
+      trace.stoppedAt = "scope_binding";
+      const sandbox = await createReadOnlyCliFilesystemSandbox({ root, allowReadOnlySearch: true, ripgrepOnly: true });
+      try {
+        const session = sandbox.bindSession(DEFAULT_READ_ONLY_SESSION_ID);
+        const directory = await sandbox.bindDirectory(session, scopes[0]);
+        trace.stoppedAt = "inference";
+        const result = await runUnifiedLiteralSearch({ model, sandbox, session, directory, queryLiteral: patterns[0], stdoutByteGrant });
+        trace.steps = result.steps;
+        trace.commands = result.commands;
+        if (result.receipt?.execution.status === "failed") {
+          trace.diagnostics.push(result.receipt.execution.error);
+        } else if (result.receipt?.execution.status === "succeeded") {
+          const observation = result.receipt.execution.observation;
+          if (observation.stderr !== "" || observation.signal !== null) {
+            trace.diagnostics.push({ exitCode: observation.exitCode, signal: observation.signal, stderr: observation.stderr });
+          }
+        }
+        trace.stoppedAt = result.status === "incomplete" ? "incomplete" : "completed";
+        return {
+          ...report, status: result.status, coverage: result.coverage, reasons: result.reasons,
+          rootFact: result.rootFact, terminalAction: result.terminalAction,
+          model: { ...result.modelMetadata, packageRef: model.binding.packageRef },
+          rgMatches: result.rgMatches ?? [],
+          matches: result.matchedLines.map(line => ({
+            file: join(directory.path, line.relPath), line: line.lineNumber,
+            text: line.lineText + (line.matchedLineHasTrailingLF === true ? "\n" : ""),
+          })),
+        };
+      } finally {
+        await sandbox.cleanup();
+      }
+    }
+    if (packageSchema !== "cli.hybrid-package.v1" || stdoutByteGrant !== undefined) {
+      return reject("MODEL_INCOMPATIBLE", `unsupported search package schema ${String(packageSchema)}`);
+    }
     const l2Model = await loadCliHybridSearchModel({ packagePath: resolve(packagePath), handwiredRoot });
     trace.stoppedAt = "scope_binding";
     const sandbox = await createReadOnlyCliFilesystemSandbox({ root, allowReadOnlySearch: true });

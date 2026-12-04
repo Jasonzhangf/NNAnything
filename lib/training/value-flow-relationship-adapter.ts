@@ -14,6 +14,7 @@ import type {
   RelationKind,
   RelationshipProjection,
   RoleAndOrdinalValue,
+  StepContext,
 } from "./unified-encoder.js";
 import {
   UNIFIED_ENCODER_VERSION,
@@ -27,6 +28,7 @@ import {
 } from "./unified-step-context-builder.js";
 
 export const VALUE_FLOW_PROJECTION_ADAPTER_ID = "value-flow-relationship-adapter.v1" as const;
+export const VALUE_FLOW_EXPERIMENT_ID = "tsjs.value-flow.reaching-def.single-ts.v1";
 export const VALUE_FLOW_PARTIAL_ORDINAL_SLICE = 1 as const;
 
 export interface ValueFlowSpan {
@@ -60,6 +62,7 @@ export interface ValueFlowRawSite {
 export interface ValueFlowControlRecord {
   readonly kind: "if" | "loop";
   readonly conditionSpan: ValueFlowSpan;
+  readonly conditionParameterRef: Ref | null;
   readonly trueBranchSpan: ValueFlowSpan | null;
   readonly falseBranchSpan: ValueFlowSpan | null;
   readonly hasElse: boolean;
@@ -73,6 +76,7 @@ export interface ValueFlowUnsupportedSyntaxRecord {
     | "try"
     | "switch"
     | "with"
+    | "external_execution"
     | "abrupt_completion"
     | "compound_assignment"
     | "nested_assignment"
@@ -81,6 +85,8 @@ export interface ValueFlowUnsupportedSyntaxRecord {
   readonly reason: "increment_out_of_slice" | "control_flow_out_of_slice" | "assignment_out_of_slice";
   readonly span: ValueFlowSpan;
   readonly executionRef: Ref;
+  readonly abruptKind?: "return" | "throw";
+  readonly touchedBindings?: readonly Ref[];
 }
 
 export interface ValueFlowRawObservation {
@@ -89,6 +95,8 @@ export interface ValueFlowRawObservation {
   readonly sites: readonly ValueFlowRawSite[];
   readonly controlRecords: readonly ValueFlowControlRecord[];
   readonly unsupportedSyntaxRecords: readonly ValueFlowUnsupportedSyntaxRecord[];
+  readonly implicitEffects?: readonly { span: ValueFlowSpan; executionRef: Ref; afterInitializer?: true }[];
+  readonly usesArguments?: boolean;
 }
 
 export interface ValueFlowCandidateSide {
@@ -109,6 +117,13 @@ export interface ValueFlowRelationshipCandidate {
   readonly source: ValueFlowCandidateSide;
   readonly sink: ValueFlowCandidateSide;
   readonly coverage: ValueFlowCandidateCoverage;
+}
+
+export interface ValueFlowLocalCallCompletion {
+  readonly callSiteRef: Ref;
+  readonly executionRef: Ref;
+  readonly callSpan: ValueFlowSpan;
+  readonly invocationReceiptRef: Ref;
 }
 
 export type ValueFlowAdmissionStatus = "eligible" | "not_ready" | "unsupported";
@@ -140,8 +155,8 @@ export interface ValueFlowStudentEvidence {
   readonly admission: ValueFlowAdmission;
 }
 
-function spanOf(sf: ts.SourceFile, node: ts.Node): ValueFlowSpan {
-  const start = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+function spanOf(sf: ts.SourceFile, node: ts.Node, startOffset = node.getStart(sf)): ValueFlowSpan {
+  const start = sf.getLineAndCharacterOfPosition(startOffset);
   const end = sf.getLineAndCharacterOfPosition(node.getEnd());
   return Object.freeze({
     startLine: start.line + 1,
@@ -210,7 +225,11 @@ function bindingIdentifiers(name: ts.BindingName): readonly ts.Identifier[] {
 
 function isLexicalDeclarationList(node: ts.Node | undefined): node is ts.VariableDeclarationList {
   return node !== undefined && ts.isVariableDeclarationList(node)
-    && (node.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0;
+    && (node.flags & ts.NodeFlags.BlockScoped) !== 0;
+}
+
+function isUsingDeclarationList(node: ts.Node): node is ts.VariableDeclarationList {
+  return ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.Using) !== 0;
 }
 
 function parseErrorOf(sf: ts.SourceFile): string | null {
@@ -312,6 +331,19 @@ function isAssignmentInsideConditionalContext(node: ts.Node): boolean {
   return false;
 }
 
+function isConditionallyEvaluatedExpression(node: ts.Node): boolean {
+  let child = node;
+  for (let parent = child.parent; parent !== undefined; parent = child.parent) {
+    if (ts.isStatement(parent) || ts.isFunctionLike(parent)) return false;
+    if ((ts.isConditionalExpression(parent) && child !== parent.condition)
+      || (ts.isBinaryExpression(parent) && isShortCircuitBinary(parent) && child === parent.right)
+      || (ts.isCallChain(parent) && parent.arguments.some(arg => arg === child))
+      || (ts.isElementAccessChain(parent) && parent.argumentExpression === child)) return true;
+    child = parent;
+  }
+  return false;
+}
+
 function containsNestedAssignment(node: ts.Node): boolean {
   let found = false;
   const visit = (current: ts.Node): void => {
@@ -334,10 +366,31 @@ function parenthesizedParent(node: ts.Node | undefined): ts.Node | undefined {
   return current;
 }
 
+function writtenCallee(node: ts.Expression): ts.Expression {
+  while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAsExpression(node)
+    || ts.isTypeAssertionExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
+  return node;
+}
+
+function mayRunImplicitCode(node: ts.Node): boolean {
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)
+    || ts.isSpreadElement(node) || ts.isSpreadAssignment(node) || ts.isTemplateSpan(node)
+    || ts.isComputedPropertyName(node)) return true;
+  if (ts.isPrefixUnaryExpression(node)) {
+    return node.operator === ts.SyntaxKind.PlusToken || node.operator === ts.SyntaxKind.MinusToken
+      || node.operator === ts.SyntaxKind.TildeToken;
+  }
+  return ts.isBinaryExpression(node) && !isAssignmentBinary(node) && !isShortCircuitBinary(node)
+    && node.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken
+    && node.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken
+    && node.operatorToken.kind !== ts.SyntaxKind.CommaToken
+    && (!ts.isLiteralExpression(node.left) || !ts.isLiteralExpression(node.right));
+}
+
 function isBindingDeclarationName(node: ts.Node): boolean {
   const parent = node.parent;
   return parent !== undefined && (
-    ((ts.isVariableDeclaration(parent) || ts.isParameter(parent)) && parent.name === node)
+    ((ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isClassLike(parent)) && parent.name === node)
     || (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node))
   );
 }
@@ -345,7 +398,8 @@ function isBindingDeclarationName(node: ts.Node): boolean {
 function isFunctionName(node: ts.Node): boolean {
   const parent = node.parent;
   return parent !== undefined
-    && (ts.isFunctionDeclaration(parent) || ts.isFunctionExpression(parent))
+    && (ts.isFunctionDeclaration(parent) || ts.isFunctionExpression(parent) || ts.isMethodDeclaration(parent)
+      || ts.isGetAccessorDeclaration(parent) || ts.isSetAccessorDeclaration(parent))
     && (parent as ts.FunctionLikeDeclaration).name === node;
 }
 
@@ -362,11 +416,19 @@ function erasedValueDeclaration(node: ts.Node): boolean {
     ) === true);
 }
 
-function walkSource(sourceText: string, relPath: string): ValueFlowRawObservation {
-  const sf = ts.createSourceFile(relPath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+function containsArgumentsReference(node: ts.Node): true | undefined {
+  if (ts.isIdentifier(node) && node.text === "arguments" && !isStaticPropertyName(node)) return true;
+  return ts.forEachChild(node, containsArgumentsReference);
+}
+
+function walkSource(sourceText: string, relPath: string, javaScript: boolean): ValueFlowRawObservation {
+  const sf = ts.createSourceFile(relPath, sourceText, ts.ScriptTarget.Latest, true,
+    javaScript ? ts.ScriptKind.JS : ts.ScriptKind.TS);
   const sites: ValueFlowRawSite[] = [];
   const controlRecords: ValueFlowControlRecord[] = [];
   const unsupportedSyntaxRecords: ValueFlowUnsupportedSyntaxRecord[] = [];
+  const implicitEffects: NonNullable<ValueFlowRawObservation["implicitEffects"]>[number][] = [];
+  const branchParameterRefs = new Set<Ref>();
   const scopeStack: string[] = [];
   type LexicalScope = Readonly<{
     kind: "function" | "block";
@@ -444,6 +506,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
     readonly calleeName?: string | null;
     readonly ordinalIndex?: number | null;
     readonly positionalArity?: number | null;
+    readonly expressionConditional?: boolean;
   }): void {
     const siteRef = siteRefFor(
       relPath,
@@ -467,12 +530,26 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
       // so ordering uses the whole declaration instead of the bound name.
       orderSpan: input.orderSpan ?? input.span,
       scopeChain: Object.freeze([...scopeStack]),
-      conditionalKinds: Object.freeze(conditionalKinds()),
+      conditionalKinds: Object.freeze(input.expressionConditional ? [...conditionalKinds(), "expression_branch"] : conditionalKinds()),
       insideLoop: insideLoop(),
       calleeName: input.calleeName ?? null,
       ordinalIndex: input.ordinalIndex ?? null,
       positionalArity: input.positionalArity ?? null,
     }));
+  }
+
+  function touchedBindings(node: ts.Node): readonly Ref[] {
+    const found = new Set<Ref>();
+    function collect(child: ts.Node) {
+      if (ts.isFunctionLike(child) || ts.isTypeNode(child)) return;
+      if (ts.isIdentifier(child) && !isStaticPropertyName(child)) {
+        const ref = resolveDecl(child.text);
+        if (ref !== null) found.add(ref);
+      }
+      ts.forEachChild(child, collect);
+    }
+    collect(node);
+    return [...found];
   }
 
   function declarationRefFor(name: string, span: ValueFlowSpan): Ref {
@@ -489,8 +566,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
   function predeclareDirectDeclarations(container: ts.SourceFile | ts.Block): void {
     for (const statement of container.statements) {
       if (erasedValueDeclaration(statement)) continue;
-      if (ts.isFunctionDeclaration(statement) && statement.name !== undefined
-        && ts.isIdentifier(statement.name)) {
+      if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name !== undefined) {
         const nameSpan = spanOf(sf, statement.name);
         declareIn(currentLexicalScope(), statement.name.text, declarationRefFor(statement.name.text, nameSpan));
       } else if (ts.isVariableStatement(statement)) {
@@ -510,9 +586,8 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
   }
 
   function predeclareHoistedVarDeclarations(node: ts.Node, scope: LexicalScope): void {
-    if (ts.isFunctionLike(node) || erasedValueDeclaration(node)) return;
-    if (ts.isVariableDeclarationList(node)
-      && (node.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0) {
+    if (ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node) || erasedValueDeclaration(node)) return;
+    if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0) {
       for (const declaration of node.declarations) {
         for (const identifier of bindingIdentifiers(declaration.name)) {
           declareVarIn(scope, identifier.text, declarationRefFor(identifier.text, spanOf(sf, identifier)));
@@ -533,9 +608,15 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
       }
       return;
     }
+    if (mayRunImplicitCode(node)) {
+      implicitEffects.push({ span: spanOf(sf, ts.isTemplateSpan(node) ? node.expression : node), executionRef: currentExecutionRef });
+    }
     if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)
-      || ts.isMethodDeclaration(node) || ts.isArrowFunction(node) || ts.isConstructorDeclaration(node)) {
+      || ts.isMethodDeclaration(node) || ts.isArrowFunction(node) || ts.isConstructorDeclaration(node)
+      || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) {
       const nameNode = (node as ts.FunctionLikeDeclaration).name;
+      const computedName = nameNode !== undefined && ts.isComputedPropertyName(nameNode) ? nameNode : undefined;
+      if (computedName !== undefined) visit(computedName);
       let ownerDeclRef: Ref | null = null;
       if (nameNode !== undefined && ts.isIdentifier(nameNode)) {
         const nameSpan = spanOf(sf, nameNode);
@@ -559,8 +640,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
       if (node.body !== undefined) {
         predeclareHoistedVarDeclarations(node.body, functionScope);
       }
-      if (ownerDeclRef !== null && nameNode !== undefined && ts.isIdentifier(nameNode)
-        && !ts.isFunctionDeclaration(node)) {
+      if (ownerDeclRef !== null && nameNode !== undefined && ts.isIdentifier(nameNode) && ts.isFunctionExpression(node)) {
         declareIn(functionScope, nameNode.text, ownerDeclRef);
       }
       const parameters = node.parameters.filter(param => !ts.isIdentifier(param.name) || param.name.text !== "this");
@@ -571,6 +651,10 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
           const declRef = declarationRefFor(identifier.text, span);
           declareIn(functionScope, identifier.text, declRef);
           if (identifier === param.name) {
+            if (param.dotDotDotToken === undefined
+              && (param.type === undefined || param.type.kind === ts.SyntaxKind.BooleanKeyword)) {
+              branchParameterRefs.add(declRef);
+            }
             addSite({
               kind: "param",
               symbolName: identifier.text,
@@ -583,17 +667,29 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
           }
         }
       });
-      ts.forEachChild(node, visit);
+      ts.forEachChild(node, child => { if (child !== computedName) visit(child); });
       currentExecutionRef = previousExecutionRef;
       lexicalScopes.pop();
       scopeStack.pop();
       return;
     }
 
+    if (ts.isClassStaticBlockDeclaration(node)) {
+      const scope: LexicalScope = { kind: "function", declarations: new Map() };
+      lexicalScopes.push(scope);
+      predeclareHoistedVarDeclarations(node.body, scope);
+      visit(node.body);
+      lexicalScopes.pop();
+      return;
+    }
     if (ts.isBlock(node)) {
       pushBlockScope();
       predeclareDirectDeclarations(node);
       ts.forEachChild(node, visit);
+      if (node.statements.some(statement => ts.isVariableStatement(statement) && isUsingDeclarationList(statement.declarationList))) {
+        // The closing brace can run the registered disposers before the next statement.
+        implicitEffects.push({ span: spanOf(sf, node, node.getEnd() - 1), executionRef: currentExecutionRef });
+      }
       popBlockScope();
       return;
     }
@@ -615,10 +711,21 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
           reason: "increment_out_of_slice",
           span: spanOf(sf, node),
           executionRef: currentExecutionRef,
+          touchedBindings: touchedBindings(node),
         }));
       }
     }
 
+    if (ts.isClassLike(node)) {
+      unsupportedSyntaxRecords.push(Object.freeze({
+        kind: "external_execution", reason: "control_flow_out_of_slice", span: spanOf(sf, node), executionRef: currentExecutionRef,
+      }));
+      pushBlockScope();
+      if (node.name !== undefined) declareLexicalBindings(node.name);
+      ts.forEachChild(node, visit);
+      popBlockScope();
+      return;
+    }
     if (ts.isTryStatement(node)) {
       unsupportedSyntaxRecords.push(Object.freeze({
         kind: "try",
@@ -640,16 +747,29 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
         span: spanOf(sf, node),
         executionRef: currentExecutionRef,
       }));
+    } else if (ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node)
+      || ts.isAwaitExpression(node) || ts.isYieldExpression(node)) {
+      unsupportedSyntaxRecords.push(Object.freeze({
+        kind: "external_execution",
+        reason: "control_flow_out_of_slice",
+        span: spanOf(sf, node),
+        executionRef: currentExecutionRef,
+      }));
     } else if (ts.isReturnStatement(node) || ts.isThrowStatement(node)) {
       unsupportedSyntaxRecords.push(Object.freeze({
         kind: "abrupt_completion",
         reason: "control_flow_out_of_slice",
         span: spanOf(sf, node),
         executionRef: currentExecutionRef,
+        abruptKind: ts.isReturnStatement(node) ? "return" : "throw",
       }));
     }
 
     if (ts.isVariableDeclaration(node) && ts.isVariableDeclarationList(node.parent)) {
+      if (isUsingDeclarationList(node.parent)) {
+        // Each initializer is registered before the next declarator evaluates.
+        implicitEffects.push({ span: spanOf(sf, node), executionRef: currentExecutionRef, afterInitializer: true });
+      }
       const blockScoped = isLexicalDeclarationList(node.parent);
       const scope = blockScoped ? currentLexicalScope() : nearestFunctionScope();
       for (const identifier of bindingIdentifiers(node.name)) {
@@ -691,6 +811,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
           reason: "assignment_out_of_slice",
           span: spanOf(sf, node),
           executionRef: currentExecutionRef,
+          touchedBindings: touchedBindings(node),
         }));
         return;
       }
@@ -700,6 +821,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
           reason: "assignment_out_of_slice",
           span: spanOf(sf, node),
           executionRef: currentExecutionRef,
+          touchedBindings: touchedBindings(node),
         }));
         return;
       }
@@ -709,6 +831,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
           reason: "assignment_out_of_slice",
           span: spanOf(sf, node),
           executionRef: currentExecutionRef,
+          touchedBindings: touchedBindings(node),
         }));
         return;
       }
@@ -718,6 +841,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
           reason: "assignment_out_of_slice",
           span: spanOf(sf, node),
           executionRef: currentExecutionRef,
+          touchedBindings: touchedBindings(node),
         }));
         return;
       }
@@ -738,7 +862,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
         }
       }
     } else if (ts.isCallExpression(node)) {
-      const calleeExpression = node.expression;
+      const calleeExpression = writtenCallee(node.expression);
       const calleeName = ts.isIdentifier(calleeExpression)
         ? calleeExpression.text
         : textOf(sf, calleeExpression);
@@ -783,11 +907,13 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
         }));
       }
       const conditionSpan = spanOf(sf, node.expression);
+      const conditionRef = ts.isIdentifier(node.expression) ? resolveDecl(node.expression.text) : null;
       const trueBranchSpan = spanOf(sf, node.thenStatement);
       const falseBranchSpan = node.elseStatement === undefined ? null : spanOf(sf, node.elseStatement);
       controlRecords.push(Object.freeze({
         kind: "if",
         conditionSpan,
+        conditionParameterRef: conditionRef !== null && branchParameterRefs.has(conditionRef) ? conditionRef : null,
         trueBranchSpan,
         falseBranchSpan,
         hasElse: node.elseStatement !== undefined,
@@ -820,6 +946,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
       controlRecords.push(Object.freeze({
         kind: "loop",
         conditionSpan: spanOf(sf, node),
+        conditionParameterRef: null,
         trueBranchSpan: bodySpan,
         falseBranchSpan: null,
         hasElse: false,
@@ -848,6 +975,7 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
           symbolName: node.text,
           declRef,
           span: spanOf(sf, node),
+          expressionConditional: isConditionallyEvaluatedExpression(node),
         });
       }
     }
@@ -866,14 +994,17 @@ function walkSource(sourceText: string, relPath: string): ValueFlowRawObservatio
     sites: Object.freeze(unique),
     controlRecords: Object.freeze(controlRecords),
     unsupportedSyntaxRecords: Object.freeze(unsupportedSyntaxRecords),
+    ...(implicitEffects.length === 0 ? {} : { implicitEffects: Object.freeze(implicitEffects) }),
+    ...(javaScript ? { usesArguments: containsArgumentsReference(sf) === true } : {}),
   });
 }
 
 export function observeValueFlowSource(input: Readonly<{
   relPath: string;
   sourceText: string;
+  javaScript?: boolean;
 }>): ValueFlowRawObservation {
-  return walkSource(input.sourceText, input.relPath);
+  return walkSource(input.sourceText, input.relPath, input.javaScript === true);
 }
 
 function siteByRef(observation: ValueFlowRawObservation, siteRef: Ref | null): ValueFlowRawSite | null {
@@ -887,11 +1018,12 @@ function observedSide(side: ValueFlowCandidateSide): boolean {
 
 export function enumerateValueFlowCandidates(
   observation: ValueFlowRawObservation,
+  focus?: Readonly<{ direction: "origin" | "sink"; siteRef: Ref }>,
 ): readonly ValueFlowRelationshipCandidate[] {
-  const writes = observation.sites.filter(site => site.kind === "write");
-  const reads = observation.sites.filter(site => site.kind === "read");
-  const calls = observation.sites.filter(site => site.kind === "call_arg");
-  const params = observation.sites.filter(site => site.kind === "param");
+  const writes = observation.sites.filter(site => site.kind === "write"
+    && (focus?.direction !== "sink" || site.siteRef === focus.siteRef));
+  const reads = observation.sites.filter(site => site.kind === "read"
+    && (focus?.direction !== "origin" || site.siteRef === focus.siteRef));
   const candidates: ValueFlowRelationshipCandidate[] = [];
   for (const write of writes) {
     for (const read of reads) {
@@ -908,6 +1040,15 @@ export function enumerateValueFlowCandidates(
       }));
     }
   }
+  if (focus !== undefined) return candidates;
+  return Object.freeze([...candidates, ...enumerateValueFlowParameterCandidates(
+    observation.sites.filter(site => site.kind === "call_arg"),
+    observation.sites.filter(site => site.kind === "param"),
+  )]);
+}
+
+export function enumerateValueFlowParameterCandidates(calls: readonly ValueFlowRawSite[], params: readonly ValueFlowRawSite[]) {
+  const candidates: ValueFlowRelationshipCandidate[] = [];
   for (const call of calls) {
     if (call.ordinalIndex === null) continue;
     for (const param of params) {
@@ -1068,12 +1209,15 @@ function callEffectUncovered(
   sourceSpan: ValueFlowSpan,
   sinkSpan: ValueFlowSpan,
   sourceExecutionRef: Ref,
+  completedCall?: ValueFlowLocalCallCompletion,
 ): boolean {
   return observation.sites.some(site =>
     site.kind === "call"
     && site.executionRef === sourceExecutionRef
     && after(site.span, sourceSpan)
-    && spanEndsBefore(site.span, sinkSpan));
+    && spanEndsBefore(site.span, sinkSpan)
+    && !(completedCall?.callSiteRef === site.siteRef && completedCall.executionRef === site.executionRef
+      && spanKey(completedCall.callSpan) === spanKey(site.span)));
 }
 
 function orderFlowForReachingDef(
@@ -1081,12 +1225,13 @@ function orderFlowForReachingDef(
   candidate: ValueFlowRelationshipCandidate,
   source: ValueFlowRawSite,
   sink: ValueFlowRawSite,
+  completedCall?: ValueFlowLocalCallCompletion,
 ): Readonly<{
   readonly value: OrderFlowAndCoverageValue;
   readonly unsupported: boolean;
   readonly reasons: readonly string[];
 }> {
-  const flowReason = unsupportedFlowReason(candidate, observation, source, sink);
+  const flowReason = unsupportedFlowReason(candidate, observation, source, sink, completedCall);
   if (flowReason !== null) {
     return Object.freeze({
       value: Object.freeze({ orderFlowIndex: 0, coverageIndex: 2 }),
@@ -1162,13 +1307,17 @@ function unsupportedFlowReason(
   observation: ValueFlowRawObservation,
   source: ValueFlowRawSite | null,
   sink: ValueFlowRawSite | null,
+  completedCall?: ValueFlowLocalCallCompletion,
 ): string | null {
   if (source === null || sink === null) return null;
+  if (candidate.relationKind === "reaching_def" && sink.conditionalKinds.length > 0) {
+    return "branch_sink_out_of_slice";
+  }
   if (candidate.relationKind === "reaching_def" && source.executionRef !== sink.executionRef) {
     return "execution_domain_out_of_slice";
   }
   if (candidate.relationKind === "reaching_def"
-    && callEffectUncovered(observation, source.span, sink.span, source.executionRef)) {
+    && callEffectUncovered(observation, source.span, sink.span, source.executionRef, completedCall)) {
     return "call_effect_out_of_slice";
   }
   const syntaxRecord = observation.unsupportedSyntaxRecords.find(record => {
@@ -1203,8 +1352,10 @@ function bindingForArgToParam(
 export function projectValueFlowRelationship(
   candidate: ValueFlowRelationshipCandidate,
   observation: ValueFlowRawObservation,
+  completedCall?: ValueFlowLocalCallCompletion,
 ): ValueFlowProjectionResult {
-  const evidenceRefs = Object.freeze([`ev:${candidate.candidateRef}`]);
+  const evidenceRefs = Object.freeze([`ev:${candidate.candidateRef}`,
+    ...(completedCall === undefined ? [] : [completedCall.invocationReceiptRef])]);
   const source = siteByRef(observation, candidate.source.siteRef);
   const sink = siteByRef(observation, candidate.sink.siteRef);
   const sourceOrdinalOutOfSlice = ordinalOutOfSlice(candidate.source);
@@ -1228,7 +1379,7 @@ export function projectValueFlowRelationship(
   }
   if (source !== null && sink !== null
     && !observation.parseError) {
-    const flowReason = unsupportedFlowReason(candidate, observation, source, sink);
+    const flowReason = unsupportedFlowReason(candidate, observation, source, sink, completedCall);
     if (flowReason !== null) {
       reasons.push(flowReason);
       denominatorEligible = false;
@@ -1254,7 +1405,7 @@ export function projectValueFlowRelationship(
     const coverageIndex = candidate.coverage.orderObserved && candidate.coverage.bodyObserved ? 2 : 0;
     orderFlow = known(Object.freeze({ orderFlowIndex: 7, coverageIndex }), evidenceRefs);
   } else if (source !== null && sink !== null) {
-    const order = orderFlowForReachingDef(observation, candidate, source, sink);
+    const order = orderFlowForReachingDef(observation, candidate, source, sink, completedCall);
     orderFlow = order.unsupported
       ? unsupportedWithValue(order.value, evidenceRefs)
       : known(order.value, evidenceRefs);
@@ -1294,11 +1445,12 @@ export function projectValueFlowRelationship(
   });
 }
 
-export function encodeValueFlowRelationshipStudent(
+export function prepareValueFlowRelationshipContext(
   candidate: ValueFlowRelationshipCandidate,
   observation: ValueFlowRawObservation,
-): ValueFlowStudentEvidence {
-  const result = projectValueFlowRelationship(candidate, observation);
+  completedCall?: ValueFlowLocalCallCompletion,
+): Readonly<{ episode: RelationStepEpisode; context: StepContext; admission: ValueFlowAdmission }> {
+  const result = projectValueFlowRelationship(candidate, observation, completedCall);
   const evidenceRefs = result.projection.evidenceRefs;
   const failureMode = result.admission.status === "eligible"
     ? null
@@ -1308,7 +1460,7 @@ export function encodeValueFlowRelationshipStudent(
     stepId: DEFAULT_RELATION_STEP_ID,
     requestId: "req:value-flow-relationship-adapter",
     sourceGroup: "value-flow-relationship-adapter",
-    language: "ts",
+    language: observation.usesArguments === undefined ? "ts" : "js",
     semanticStratum: "value_flow",
     partition: "dev",
     entryFile: observation.relPath,
@@ -1326,6 +1478,22 @@ export function encodeValueFlowRelationshipStudent(
     adapterRef: VALUE_FLOW_PROJECTION_ADAPTER_ID,
   });
   const context = relationStepContext(episode);
+  const candidates = context.candidateGroup.candidates.filter(item => item.optionSemantics.startsWith("judge="));
+  return {
+    episode,
+    admission: result.admission,
+    context: {
+      ...context,
+      candidateGroup: { ...context.candidateGroup, count: candidates.length, candidates },
+    },
+  };
+}
+
+export function encodeValueFlowRelationshipStudent(
+  candidate: ValueFlowRelationshipCandidate,
+  observation: ValueFlowRawObservation,
+): ValueFlowStudentEvidence {
+  const { context, admission } = prepareValueFlowRelationshipContext(candidate, observation);
   const encoded = encodeUnifiedCandidateGroup(context);
   const xByOption: Record<string, readonly number[]> = {};
   const missingMode: (ValueFlowStudentEvidence["missingMode"][number])[] = [];
@@ -1344,6 +1512,6 @@ export function encodeValueFlowRelationshipStudent(
     inputSchema: UNIFIED_INPUT_SCHEMA,
     xByOption: Object.freeze(xByOption),
     missingMode: Object.freeze(missingMode),
-    admission: result.admission,
+    admission,
   });
 }

@@ -34,6 +34,7 @@ import {
   type PathRef,
 } from "./entry-inspection.js";
 import {
+  findBinaryOnPathFs,
   runDirectorySearchCommand,
   resolveCapabilities,
   type CliCommandFileFilter,
@@ -42,6 +43,7 @@ import {
   type CommandMatchedLineRecord,
   type CommandSearchTool,
   type CommandSpawnLedgerEntry,
+  type RgMatchRecord,
 } from "./directory-command-search.js";
 import type { CliEffect as ObservationEffect, CliFailure, CliResult, PwdObservation } from "./observation.js";
 
@@ -368,6 +370,7 @@ export type DirectorySearchContentObservation = Readonly<{
   reasons: readonly string[];
   matchedEntries: readonly string[];
   matchedLines: readonly CommandMatchedLineRecord[];
+  rgMatches?: readonly RgMatchRecord[];
   queryMatches: 1;
   spawnLedger: readonly CommandSpawnLedgerEntry[];
 }>;
@@ -421,6 +424,7 @@ type SandboxState = {
   readonly fileReadLinesOptions?: FileReadLinesOptions;
   readonly commandSearchLimits?: CliCommandSearchLimits;
   readonly commandSearchCapabilities?: CommandSearchCapabilities;
+  readonly losslessRgRecords?: boolean;
   readonly boundRefs: Map<string, ObservedObjectRef>;
   readonly issuedDirectoryRefs: Map<string, number>;
   active: boolean;
@@ -1644,6 +1648,7 @@ async function executeDirectorySearch(
       explicitLimits: mergedCommandSearchLimits(state.commandSearchLimits, call.parameters.explicitLimits),
       capabilities,
       spawnLedger: ledger,
+      losslessRgRecords: state.losslessRgRecords === true,
     });
     const baseObservation = {
       directory,
@@ -1679,6 +1684,7 @@ async function executeDirectorySearch(
             queryLiteral: call.parameters.queryLiteral,
             toolUsed: result.toolUsed as "rg" | "grep_bsd" | "grep_gnu",
             matchedLines: result.matchedLines,
+            ...(result.rgMatches === undefined ? {} : { rgMatches: result.rgMatches }),
           });
     return Object.freeze({
       call,
@@ -1960,6 +1966,7 @@ export async function createReadOnlyCliFilesystemSandbox(options: {
   readonly scenarioId?: string;
   readonly sessionId?: string;
   readonly allowReadOnlySearch?: boolean;
+  readonly ripgrepOnly?: boolean;
 }): Promise<CliFilesystemSandbox> {
   const input = expectRecord(options, "read-only sandbox options");
   const allowed = [
@@ -1967,6 +1974,7 @@ export async function createReadOnlyCliFilesystemSandbox(options: {
     ...(Object.hasOwn(input, "scenarioId") ? ["scenarioId"] : []),
     ...(Object.hasOwn(input, "sessionId") ? ["sessionId"] : []),
     ...(Object.hasOwn(input, "allowReadOnlySearch") ? ["allowReadOnlySearch"] : []),
+    ...(Object.hasOwn(input, "ripgrepOnly") ? ["ripgrepOnly"] : []),
   ];
   exactKeys(input, allowed, "read-only sandbox options");
   const rootValue = nonEmpty(input.root, "read-only sandbox root");
@@ -1980,6 +1988,9 @@ export async function createReadOnlyCliFilesystemSandbox(options: {
   const allowReadOnlySearch = Object.hasOwn(input, "allowReadOnlySearch")
     ? input.allowReadOnlySearch === true
     : false;
+  const commandSearchCapabilities = options.ripgrepOnly === true
+    ? { rg: findBinaryOnPathFs("rg"), grep: null, grepFlavor: "unprobed" as const, find: null }
+    : undefined;
   const physicalRoot = await realpath(rootValue);
   const rootAttributes = await lstat(physicalRoot);
   if (!rootAttributes.isDirectory()) throw new TypeError("read-only sandbox root must be a directory");
@@ -2002,6 +2013,8 @@ export async function createReadOnlyCliFilesystemSandbox(options: {
     boundRefs: new Map(),
     issuedDirectoryRefs: new Map(),
     active: true,
+    ...(commandSearchCapabilities === undefined ? {} : { commandSearchCapabilities }),
+    ...(options.ripgrepOnly === true ? { losslessRgRecords: true } : {}),
   };
 
   return createSandboxHandle(state, { ownsScenarioRoot: false });
