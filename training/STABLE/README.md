@@ -48,6 +48,8 @@
 | 函数返回到了一个变量，后续改写也使用同一绑定 | 单独保留接收调用结果的确切写点和较晚写点。原 reaching-def 模型在实际调用确认和作用域观测满足后仍须选择来源。调用效果回执只解除对应调用位置和执行域的限制，原观察仍携带该调用。两个写点属于同一绑定时，用各自位置构成独立候选。较近写通过模型选择与核验后，根查询沿该写继续。 | `value/return-origin-contrast/typed-effect-receipt-controls.jsonl`、`value/return-origin-contrast/receiver-contrast.jsonl` |
 | 已确认调用目标，调用方声明仍可能超出可证明的执行范围 | 使用同一源码的真实调用回执和 Node 真值对照。分别检查普通 const、let 后续覆盖、const 赋值失败以及 var。调用入口已拒绝 const 赋值的情形，组合器沿用该回执。组合器只准入约定的普通 const/let，并保留 var 的已确认调用及该阶段未决。 | `value/return-origin-contrast/caller-execution-red.jsonl`、`value/return-origin-contrast/caller-execution-fixed.jsonl`、`value/return-origin-contrast/production-boundary-after-caller-check.jsonl` |
 | 两段返回关系都需要单独证明模型选择生效 | 固定同一源码快照、候选向量和 AST 核验，比较已拟合起点、隔离诊断打分、未知、同分及缺模型。正确假设只有在模型选中并经核验后才能留下边。错误 operand 或接收点被核验否决后，回执保留该选择及停止原因。将离线证据按实际范围保存，下一阶段再核对真实公开入口。 | `value/return-origin-contrast/scorer-causality.jsonl` |
+| 更近的写在语法上存在，运行可能在到达它之前中断 | 独立核对从调用到根读取的正常完成条件。实跑 const 改写、初始化前写入、调用抛错和合法 let 覆盖。对未执行到的读取保留模型分数与停止原因。合法覆盖从较新写结束，真实调用核验沿用原回执。 | `value/return-origin-contrast/composition-implementation-review/review/result.txt`、`value/return-origin-contrast/composed-abrupt-fixed.jsonl` |
+| 最后一轮读取发现源文件或配置变化 | 用真实变化对照检查公共结果是否撤销边。将读取、调用确认、完成回执、关系判断及其证据依赖标记为过期，并保留历史分数用于复盘。通过新进程分别保存正常三段执行、各阶段单独的错选/未知/同分和缺包回执。用旧入口的同模型回执比较向量、分数、动作及结果。 | `value/return-origin-contrast/public-model-controls.jsonl`、`value/return-origin-contrast/public-old-entry-parity.jsonl` |
 | worker 启动成功与固定压测真实完成是两个结果 | 给已在 GCM profile 中执行的 worker 指定一次固定公开命令。以实际 cli、oracle、消费者和 worker 的退出回执为准。保持首轮超时或重复执行的记录，另用独占目录取得可验收结果。 | `value/local-parameter-r3-zero/warmstart-v3/gcm/worker-exit.json`、`value/local-parameter-r3-zero/warmstart-v3/isolated-pressure/gcm/worker-exit.json` |
 
 ## 已完成的本地训练实例
