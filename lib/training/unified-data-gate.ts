@@ -22,6 +22,7 @@ import { CPP_DECLARATION_ENCODER_VERSION, CPP_DIRECT_CALL_ENCODER_VERSION, CPP_L
   PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_ENCODER_VERSION, pythonAnalysisModel,
   RUST_DECLARATION_ENCODER_VERSION, RUST_MODULE_LAYOUT_ENCODER_VERSION, RUST_VALUE_SINK_ENCODER_VERSION,
   RUST_PINNED_CALL_ENCODER_VERSION, RUST_PINNED_CALL_STATE_ENCODER_VERSION, RUST_VALUE_SINK_SCOPE_ENCODER_VERSION, SYMBOL_SELECTOR_ENCODER_VERSION,
+  SWIFT_QUERY_CONTRAST_ENCODER_VERSION, SWIFT_QUERY_ENCODER_VERSION,
   rustCallRelationFrozenVersion, rustValueRelationFrozenVersion } from "./unified-model-package.js";
 import { validateMissingModeConsistency } from "./unified-missing-mode.js";
 
@@ -252,6 +253,7 @@ export async function validateUnified64SlotTrainingData(
   const violations: UnifiedDataGateViolation[] = [];
   const version = config.encoderVersion;
   const literalSearch = isLiteralSearchEncoder(version);
+  const swiftModel = [SWIFT_QUERY_ENCODER_VERSION, SWIFT_QUERY_CONTRAST_ENCODER_VERSION].includes(version);
   const cppModel = [CPP_DECLARATION_ENCODER_VERSION, CPP_DIRECT_CALL_ENCODER_VERSION, CPP_LOCAL_ORIGIN_ENCODER_VERSION,
     CPP_LOCAL_SINK_ENCODER_VERSION, CPP_LOCAL_ORIGIN_ORDER_ENCODER_VERSION, CPP_LOCAL_SINK_ORDER_ENCODER_VERSION,
     CPP_LOCAL_SINK_INVARIANT_ENCODER_VERSION,
@@ -267,7 +269,7 @@ export async function validateUnified64SlotTrainingData(
     violations.push(violation("ROW_SCHEMA_INVALID", null, "config schema mismatch"));
   }
   const symbolSelector = version === SYMBOL_SELECTOR_ENCODER_VERSION || version === NAMED_DECLARATION_ENCODER_VERSION
-    || version === NAMED_REEXPORT_ENCODER_VERSION || pythonSymbols || rustModel || cppModel;
+    || version === NAMED_REEXPORT_ENCODER_VERSION || pythonSymbols || rustModel || cppModel || swiftModel;
   if (version !== UNIFIED_ENCODER_VERSION && !isValueFlowBranchEncoder(version) && !literalSearch && !symbolSelector) {
     violations.push(
       violation("ROW_SCHEMA_INVALID", null, `encoder version ${config.encoderVersion} is incompatible`),
@@ -283,13 +285,14 @@ export async function validateUnified64SlotTrainingData(
       }
       thresholdsRoute = "cli/A";
     } else {
-      const thresholds = await loadFeatureThresholdsFromFile(resolve(config.thresholdsPath), rustModel || cppModel ? version : undefined);
+      const thresholds = await loadFeatureThresholdsFromFile(resolve(config.thresholdsPath), rustModel || cppModel || swiftModel ? version : undefined);
       thresholdsRoute = thresholds.route;
       if (pythonSymbols && thresholdsRoute !== "python/R") {
         throw new TypeError("Python symbol thresholds use another route");
       }
       if (rustModel && thresholdsRoute !== "rust/R") throw new TypeError("Rust model thresholds use another route");
       if (cppModel && thresholdsRoute !== "cpp/R") throw new TypeError("C++ thresholds use another route");
+      if (swiftModel && thresholdsRoute !== "swift/R") throw new TypeError("Swift thresholds use another route");
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

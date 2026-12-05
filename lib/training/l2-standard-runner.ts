@@ -188,6 +188,12 @@ import {
   CPP_TWO_HOP_FROZEN_VERSION,
   CPP_TWO_HOP_MODEL_ID,
   CPP_TWO_HOP_TRAINED_VERSION,
+  SWIFT_QUERY_AMBIGUITY_VERSION,
+  SWIFT_QUERY_CONTRAST_ENCODER_VERSION,
+  SWIFT_QUERY_CONTRAST_TRAINED_VERSION,
+  SWIFT_QUERY_ENCODER_VERSION,
+  SWIFT_QUERY_MODEL_ID,
+  SWIFT_QUERY_TRAINED_VERSION,
   RUST_VALUE_RELATION_COVERAGE_VERSION,
   RUST_VALUE_RELATION_ENCODER_VERSION,
   RUST_VALUE_RELATION_MODEL_ID,
@@ -217,6 +223,7 @@ import { requireCppTwoHopFitReceipts } from "./cpp-two-hop-fit-receipts.js";
 import { requireCppLocalOriginFitReceipts } from "./cpp-local-origin-fit-receipts.js";
 import { requireCppLocalSinkFitReceipts } from "./cpp-local-sink-fit-receipts.js";
 import { requireCppNamedReferenceFitReceipts } from "./cpp-named-call-reference-fit-receipts.js";
+import { requireSwiftQueryFitReceipts } from "./swift-query-fit-receipts.js";
 import { scoreTsJsSymbolGroup } from "../adapters/cli/tsjs-symbol-candidate-evidence.js";
 import { requireRustPinnedCallResources } from "../adapters/cli/rust-pinned-call.js";
 import { UNIFIED_ENCODER_VERSION } from "./unified-encoder.js";
@@ -304,6 +311,8 @@ export interface UnifiedRunnerCorpusConfig {
   readonly missingModeTablePath: string;
   readonly slotMapPath?: string;
   readonly parentFitConfigPath?: string;
+  readonly swiftQueryObservationRowsPath?: string;
+  readonly swiftQueryPriorFitConfigPath?: string;
   readonly rustObservationRowsPath?: string;
   readonly rustCallObservationRowsPath?: string;
   readonly rustValueObservationRowsPath?: string;
@@ -1264,6 +1273,25 @@ async function requireRustObservationChains(student: readonly StudentGroup[], pa
 async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: UnifiedRunnerConfig, searchVersion?: LiteralSearchEncoderVersion) {
   const corpus = requireUnifiedCorpus(config);
   const literalSearch = searchVersion !== undefined;
+  const swiftContrast = config.encoderVersion === SWIFT_QUERY_CONTRAST_ENCODER_VERSION;
+  const swift = swiftContrast || config.encoderVersion === SWIFT_QUERY_ENCODER_VERSION;
+  const swiftAmbiguity = !swiftContrast && swift && config.training?.version === SWIFT_QUERY_AMBIGUITY_VERSION;
+  const swiftVersion = swiftContrast ? SWIFT_QUERY_CONTRAST_TRAINED_VERSION
+    : swiftAmbiguity ? SWIFT_QUERY_AMBIGUITY_VERSION : SWIFT_QUERY_TRAINED_VERSION;
+  if (swift || config.training?.modelId === SWIFT_QUERY_MODEL_ID) {
+    const training = config.training;
+    if (!swift || config.route.domain !== "swift" || config.route.decisionKind !== "R"
+      || config.phase !== "pretraining" || config.command !== "train" || config.warmStart !== undefined
+      || (command !== "validate-data" && command !== "train")
+      || training?.modelId !== SWIFT_QUERY_MODEL_ID || training.version !== swiftVersion
+      || training.optimizer !== "full_batch_sgd" || training.init !== "xavier_uniform"
+      || training.learningRate !== 0.025 || training.maxEpochs !== 960 || training.seed !== 20261204
+      || training.epochsThisRun !== undefined || training.checkpointPath !== undefined || training.ceilingAmendment !== undefined
+      || (corpus.swiftQueryPriorFitConfigPath !== undefined) !== swiftAmbiguity) {
+      throw new UnifiedTrainDataError("Swift requires its fixed isolated source-query pretraining recipe");
+    }
+    await loadMissingModeTableFromFile(resolve(corpus.missingModeTablePath));
+  }
   const namedReexports = config.encoderVersion === NAMED_REEXPORT_ENCODER_VERSION;
   const pythonAlias = config.encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION;
   const pythonAnalysis = pythonAnalysisModel(config.encoderVersion);
@@ -1447,7 +1475,7 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
   const namedDeclarations = config.encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || namedReexports || pythonSymbols;
   const symbolSelector = config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION || namedDeclarations;
   const route = `${config.route.domain}/${config.route.decisionKind}`;
-  const expectedRoute = literalSearch ? "cli/A" : pythonSymbols ? "python/R" : cpp || cppCall || cppComposition || cppValue ? "cpp/R"
+  const expectedRoute = literalSearch ? "cli/A" : swift ? "swift/R" : pythonSymbols ? "python/R" : cpp || cppCall || cppComposition || cppValue ? "cpp/R"
     : rust || retainsRustSource || rustSink || rustPinned ? "rust/R" : "tsjs/R";
   if (config.dataGate.encoderVersion !== config.encoderVersion || route !== expectedRoute) {
     throw new UnifiedTrainDataError(`training requires the matching ${expectedRoute} data gate`);
@@ -1558,7 +1586,7 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
       || group.encoderVersion !== config.encoderVersion || group.candidateEnumeration !== "complete") {
       throw new UnifiedTrainDataError(`invalid training group ${group.group_id}`);
     }
-    if (literalSearch) {
+    if (literalSearch || swift) {
       gateStudent.push(group);
       gateSupervision.push(label);
       continue;
@@ -1653,6 +1681,21 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
     // options across groups when checking identical inputs for conflicting gold.
     gateStudent.push({ ...group, candidates: group.candidates.map(candidate => ({ ...candidate, candidateRef: candidate.optionSemantics })) });
     gateSupervision.push({ ...label, goldAllowedCandidateRefs: [answer] });
+  }
+  if (swift) await requireSwiftQueryFitReceipts(corpus, student, labels, config.dataGate.thresholdsPath);
+  if (swiftAmbiguity) {
+    const prior = JSON.parse(await readFile(resolve(corpus.swiftQueryPriorFitConfigPath!), "utf8")) as UnifiedRunnerConfig;
+    const priorCorpus = requireUnifiedCorpus(prior);
+    const { swiftQueryPriorFitConfigPath: _priorPath, ...evidence } = corpus;
+    const report = JSON.parse(await readFile(resolve(prior.outputDir, "run-report.json"), "utf8")) as UnifiedRunnerReport;
+    if (prior.command !== "train" || prior.phase !== config.phase || prior.warmStart !== undefined
+      || !isDeepStrictEqual(prior.route, config.route) || !isDeepStrictEqual(prior.dataGate, config.dataGate)
+      || !isDeepStrictEqual(prior.training, { ...config.training, version: SWIFT_QUERY_TRAINED_VERSION })
+      || !isDeepStrictEqual(priorCorpus, { ...evidence, packagePath: priorCorpus.packagePath })
+      || report.status !== "failed" || report.error?.code !== "SWIFT_QUERY_FIT_INCOMPLETE" || report.committedOptimizerSteps !== 960
+      || resolve(config.outputDir) === resolve(prior.outputDir) || resolve(corpus.packagePath) === resolve(priorCorpus.packagePath)) {
+      throw new UnifiedTrainDataError("Swift ambiguity fitting requires the original fixed fit and identical TRAIN corpus");
+    }
   }
   if (rust && parentGroups) await requireRustObservationChains(student, parentGroups, corpus.rustObservationRowsPath);
   if (retainsRustSource) {
@@ -1763,6 +1806,19 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
   let groups = competing;
   let optimizationWeight: number | undefined;
   let optimizationGroupWeights: UnifiedRunnerCounts["optimizationGroupWeights"];
+  if (swiftAmbiguity) {
+    const weights = competing.map(group => {
+      const allowed = group.allowedCandidateRefs[0];
+      const input = group.candidates[0]!.input;
+      return allowed === "DEFER" && (input[23] === 1 || input[25] === 1) && input[41]! > 1 / 3 ? 4 : 1;
+    });
+    if (competing.length !== 74 || weights.filter(weight => weight === 4).length !== 2) {
+      throw new UnifiedTrainDataError("Swift requires the two retained ambiguity groups and the complete 74-group corpus");
+    }
+    groups = competing.map((group, index) => ({ ...group, weight: weights[index]! }));
+    optimizationGroupWeights = groups.map(group => ({ groupRef: group.groupRef, weight: group.weight! }));
+    optimizationWeight = weights.reduce<number>((total, weight) => total + weight, 0);
+  }
   if (cppSinkBalanced) {
     const weights = competing.map(group =>
       group.candidates.filter(candidate => candidate.candidateRef.startsWith("read@") && candidate.input[55]! >= 0).length > 1 ? 2 : 1);
@@ -4063,6 +4119,8 @@ export async function executeUnifiedRunnerRoute(
   await mkdir(outputDir, { recursive: true });
   const searchVersion = isLiteralSearchEncoder(config.encoderVersion) ? config.encoderVersion : undefined;
   const verifiedInputs = searchVersion !== undefined || config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION
+    || [SWIFT_QUERY_ENCODER_VERSION, SWIFT_QUERY_CONTRAST_ENCODER_VERSION].includes(config.encoderVersion)
+    || config.training?.modelId === SWIFT_QUERY_MODEL_ID
     || config.encoderVersion === CPP_DECLARATION_ENCODER_VERSION || config.training?.modelId === CPP_DECLARATION_MODEL_ID
     || config.encoderVersion === CPP_DIRECT_CALL_ENCODER_VERSION || config.training?.modelId === CPP_DIRECT_CALL_MODEL_ID
     || config.encoderVersion === CPP_TWO_HOP_ENCODER_VERSION || config.training?.modelId === CPP_TWO_HOP_MODEL_ID
@@ -4526,8 +4584,9 @@ export async function executeUnifiedRunnerRoute(
     const cppNamed = config.encoderVersion === CPP_NAMED_CALL_REFS_ENCODER_VERSION;
     const cppFit = cppOrigin || cppSink || cppNamed
       || [CPP_DECLARATION_ENCODER_VERSION, CPP_DIRECT_CALL_ENCODER_VERSION, CPP_TWO_HOP_ENCODER_VERSION].includes(config.encoderVersion);
-    if (cppFit && (existsSync(packagePath) || existsSync(checkpointPath))) {
-      throw new UnifiedTrainDataError("C++ refuses to overwrite a saved candidate or checkpoint");
+    const swiftFit = [SWIFT_QUERY_ENCODER_VERSION, SWIFT_QUERY_CONTRAST_ENCODER_VERSION].includes(config.encoderVersion);
+    if ((cppFit || swiftFit) && (existsSync(packagePath) || existsSync(checkpointPath))) {
+      throw new UnifiedTrainDataError(`${swiftFit ? "Swift" : "C++"} refuses to overwrite a saved candidate or checkpoint`);
     }
     let resumeFrom: UnifiedTrainingCheckpoint | undefined;
     if (command === "resume") {
@@ -4691,7 +4750,7 @@ export async function executeUnifiedRunnerRoute(
     if (result.report.status === "paused") {
       return await finalize("paused", 0);
     }
-    if (cppFit) {
+    if (cppFit || swiftFit) {
       const unresolved = encodedGroups.filter(group => {
         const candidates = group.candidates.map(candidate => ({ candidateRef: candidate.candidateRef, vector: candidate.input }));
         const decision = scoreTsJsSymbolGroup(candidates, result.tensors);
@@ -4702,8 +4761,8 @@ export async function executeUnifiedRunnerRoute(
         const scope = config.encoderVersion === CPP_DECLARATION_ENCODER_VERSION ? "DECLARATION"
           : config.encoderVersion === CPP_DIRECT_CALL_ENCODER_VERSION ? "DIRECT_CALL" : cppOrigin ? "LOCAL_ORIGIN"
             : cppSink ? "LOCAL_SINK" : cppNamed ? "NAMED_REFERENCE" : "TWO_HOP";
-        error = { code: `CPP_${scope}_FIT_INCOMPLETE`,
-          message: `C++ ${scope.toLowerCase().replaceAll("_", " ")} fit did not satisfy the fixed budget and gold groups: ${unresolved.map(group => group.groupRef).join(", ")}` };
+        error = { code: swiftFit ? "SWIFT_QUERY_FIT_INCOMPLETE" : `CPP_${scope}_FIT_INCOMPLETE`,
+          message: `${swiftFit ? "Swift source-query" : `C++ ${scope.toLowerCase().replaceAll("_", " ")}`} fit did not satisfy the fixed budget and gold groups: ${unresolved.map(group => group.groupRef).join(", ")}` };
         return await finalize("failed", 1);
       }
     }

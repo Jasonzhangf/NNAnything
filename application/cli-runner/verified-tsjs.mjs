@@ -47,7 +47,7 @@ function isRust2021Identifier(spelling) {
     && !(raw ? forbiddenRawRustNames : rust2021Keywords).has(name.normalize("NFC")));
 }
 
-function argumentsOf(argv, rustProfile, rustModule, cppQuery) {
+function argumentsOf(argv, rustProfile, rustModule, singleFileQuery) {
   const result = new Map();
   let invalid;
   for (let i = 0; i < argv.length; i += 1) {
@@ -59,10 +59,10 @@ function argumentsOf(argv, rustProfile, rustModule, cppQuery) {
     const next = argv[i + 1];
     const dashedSourcePath = ["--scope", "--entry-file", "--anchor-file", "--crate-root"].includes(flag) && next?.endsWith(".rs");
     const dashedModuleScope = rustModule && flag === "--scope" && next?.split(",").some(entry => entry.endsWith(".rs"));
-    const dashedCppSourcePath = ["--scope", "--anchor-file"].includes(flag) && /\.(?:cpp|cc|cxx)$/u.test(next ?? "");
+    const dashedSingleFilePath = ["--scope", "--anchor-file"].includes(flag) && /\.(?:cpp|cc|cxx|swift)$/u.test(next ?? "");
     if (!WORD_OPTIONS.has(flag) || next === undefined
       || (flag === "--model-package" && next.startsWith("--"))
-      || (cppQuery && next.startsWith("--") && !dashedCppSourcePath)
+      || (singleFileQuery && next.startsWith("--") && !dashedSingleFilePath)
       || (rustProfile && next.startsWith("--") && !dashedSourcePath && !dashedModuleScope)) {
       invalid ??= flag;
       continue;
@@ -162,7 +162,7 @@ function emit(report, exit) {
   return exit;
 }
 
-async function runCppQuery(request, packagePath, reject, run) {
+async function runPackagedQuery(request, packagePath, reject, run) {
   const packageRef = packagePath ? resolve(packagePath) : null;
   if (packageRef === null) {
     return { ...reject(request, "MODEL_PACKAGE_REQUIRED", "model_load"), packageRef, model: null };
@@ -582,6 +582,9 @@ const cppDeclarationRequest = explicitCpp && sub === "symbols";
 const cppCallRequest = explicitCpp && ["calls", "call-depth"].includes(sub);
 const cppValueRequest = explicitCpp && sub === "value-flow";
 const cppQuery = cppDeclarationRequest || cppCallRequest || cppValueRequest;
+const swiftQuery = ["symbols", "calls", "call-depth", "value-flow"].includes(sub)
+  && argv.some((flag, index) => flag === "--language" && argv[index + 1]?.toLowerCase() === "swift");
+const singleFileQuery = cppQuery || swiftQuery;
 const rustEvidence = explicitRust && ["calls", "value-flow"].includes(sub) && argv.includes("--evidence-only");
 const rustValue = explicitRust && sub === "value-flow" && (!rustEvidence || argv.includes("--model-package"));
 const rustModule = explicitRust && sub === "symbols" && argv.includes("--module-layout");
@@ -592,11 +595,11 @@ const rustRelation = explicitRust && !rustEvidence && (sub === "calls" || sub ==
 const rustProfile = rustEvidence || rustRelation || rustValue || rustModule;
 const trace = { command: sub, scopes: [], backend: sub === "search" ? "rg" : "typescript_compiler", stoppedAt: "arguments" };
 try {
-  const args = argumentsOf(argv, rustProfile, rustModule || rustPinnedCall, cppQuery);
+  const args = argumentsOf(argv, rustProfile, rustModule || rustPinnedCall, singleFileQuery);
   if (args.many("--language").length > 1) throw new RequestError("ARGUMENTS_INVALID", "specify at most one language");
   const cppLanguage = args.one("--language")?.toLowerCase();
   const evidenceOnly = args.has("--evidence-only");
-  if (args.invalid !== undefined && !rustProfile && !cppQuery) throw new Error(`invalid argument ${args.invalid}`);
+  if (args.invalid !== undefined && !rustProfile && !singleFileQuery) throw new Error(`invalid argument ${args.invalid}`);
   const scopeValues = args.many("--scope");
   const invalidScope = scopeValues.some(value => value.split(",").includes(""));
   if (invalidScope && !rustProfile) {
@@ -609,13 +612,42 @@ try {
   const pythonLanguage = ["python", "py"].includes(args.one("--language")?.toLowerCase());
   const rustLanguage = isRustLanguage(args.one("--language"));
   const repo = args.one("--repo") ?? process.cwd();
-  const root = rustProfile || cppQuery ? resolve(repo) : realpathSync(repo);
+  const root = rustProfile || singleFileQuery ? resolve(repo) : realpathSync(repo);
   const namedRequest = sub === "symbols" && args.has("--symbol") && !args.has("--anchor-file");
   const namedEvidence = evidenceOnly && namedRequest;
   if (!namedEvidence && !rustProfile && args.has("--verify-declarations")) {
     throw new RequestError("NAMED_DECLARATION_EVIDENCE_REQUEST_INVALID", "--verify-declarations requires named declaration evidence mode");
   }
-  if (cppDeclarationRequest) {
+  if (swiftQuery) {
+    const { rejectSwiftQuery, runSwiftQuery } = await import("../../dist/adapters/cli/swift-query-model.js");
+    const named = sub === "symbols";
+    const depth = args.one("--max-depth");
+    const file = scopeValues[0] ?? "";
+    const name = args.one("--symbol") ?? "";
+    const direction = args.one("--direction");
+    const position = { line: positivePosition(args.one("--anchor-line")), column: positivePosition(args.one("--anchor-column")) };
+    const operation = named ? args.has("--include-references") ? "references" : "declaration" : sub === "calls" ? "calls" : direction;
+    const request = { repo: root, file, operation, ...(named ? { name } : { position, maxDepth: Number(depth) }) };
+    const allowed = new Set(["--repo", "--language", "--scope", "--model-package", "--compact", "--full", "--no-log"]);
+    const ownFlags = named ? ["--symbol", "--include-references", "--result-mode"]
+      : ["--anchor-file", "--anchor-line", "--anchor-column", "--max-depth", ...(sub === "value-flow" ? ["--direction"] : [])];
+    ownFlags.forEach(flag => allowed.add(flag));
+    const validTarget = named
+      ? args.one("--result-mode") === "all" && /^[_\p{XID_Start}][_\p{XID_Continue}]*$/u.test(name)
+      : args.one("--anchor-file") === file && position.line !== null && position.column !== null
+        && (sub === "calls" ? depth === "1" || depth === "2" : sub === "value-flow" && depth === "1" && ["origin", "sink"].includes(direction));
+    if (args.invalid !== undefined || !args.one("--repo") || scopeValues.length !== 1 || requested[0] !== file
+      || !file.endsWith(".swift") || isAbsolute(file) || file.includes("\\") || repoRelative(root, resolve(root, file)) !== file
+      || !validTarget || args.keys().some(key => !allowed.has(key) || args.many(key).length !== 1)) {
+      process.exitCode = emit(rejectSwiftQuery(request, "SWIFT_QUERY_REQUEST_INVALID"), 4);
+    } else {
+      trace.backend = "swift.source-query.unified-64";
+      trace.stoppedAt = "model_load";
+      const report = await runPackagedQuery(request, args.one("--model-package"), rejectSwiftQuery, runSwiftQuery);
+      process.exitCode = emit(report, report.status === "achieved" ? 0
+        : ["SWIFT_SOURCE_SYMLINK_SCOPE", "RESOURCE_OUTSIDE_SCOPE", "NOT_REGULAR_FILE", "SANDBOX_ESCAPE"].includes(report.reasonCode) ? 4 : 2);
+    }
+  } else if (cppDeclarationRequest) {
     const { isCppQueryIdentifier } = await import("../../dist/adapters/cli/cpp-retained-observation.js");
     const references = args.has("--include-references");
     const { reject, run } = references ? await import("../../dist/adapters/cli/cpp-named-call-references.js")
@@ -637,7 +669,7 @@ try {
     } else {
       trace.backend = references ? "cpp.named-direct-references.unified-64" : "cpp.declaration.unified-64";
       trace.stoppedAt = "model_load";
-      const report = await runCppQuery(request, args.one("--model-package"), reject, run);
+      const report = await runPackagedQuery(request, args.one("--model-package"), reject, run);
       const unauthorized = references && ["CPP_SOURCE_SYMLINK_SCOPE", "RESOURCE_OUTSIDE_SCOPE", "NOT_REGULAR_FILE", "SANDBOX_ESCAPE"]
         .includes(report.reasonCode);
       process.exitCode = emit(report, report.status === "achieved" ? 0 : unauthorized ? 4 : 2);
@@ -664,7 +696,7 @@ try {
     } else {
       trace.backend = twoHop ? "cpp.direct-call-two-hop.unified-64" : "cpp.direct-call.unified-64";
       trace.stoppedAt = "model_load";
-      const report = await runCppQuery(request, args.one("--model-package"), reject, run);
+      const report = await runPackagedQuery(request, args.one("--model-package"), reject, run);
       process.exitCode = emit(report, report.status === "achieved" ? 0
         : ["CPP_SOURCE_SYMLINK_SCOPE", "RESOURCE_OUTSIDE_SCOPE", "NOT_REGULAR_FILE", "SANDBOX_ESCAPE"].includes(report.reasonCode) ? 4 : 2);
     }
@@ -690,7 +722,7 @@ try {
     } else {
       trace.backend = direction === "sink" ? "cpp.local-sink.unified-64" : "cpp.local-origin.unified-64";
       trace.stoppedAt = "model_load";
-      const report = await runCppQuery(request, args.one("--model-package"), reject, run);
+      const report = await runPackagedQuery(request, args.one("--model-package"), reject, run);
       process.exitCode = emit(report, report.status === "achieved" ? 0
         : ["CPP_SOURCE_SYMLINK_SCOPE", "RESOURCE_OUTSIDE_SCOPE", "NOT_REGULAR_FILE", "SANDBOX_ESCAPE"].includes(report.reasonCode) ? 4 : 2);
     }

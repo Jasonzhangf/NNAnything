@@ -25,6 +25,13 @@ export const RUST_DECLARATION_ENCODER_VERSION = "nnanything.rust.declaration.enc
 export const RUST_DECLARATION_MODEL_ID = "nn-code.rust.declarations.r";
 export const CPP_DECLARATION_ENCODER_VERSION = "nnanything.cpp.declaration.encoder.v1";
 export const CPP_DECLARATION_MODEL_ID = "nn-code.cpp.declarations.r";
+export const SWIFT_QUERY_MODEL_ID = "nn-code.swift.source-query.r";
+export const SWIFT_QUERY_ENCODER_VERSION = "nnanything.swift.source-query.encoder.v1";
+export const SWIFT_QUERY_DIAGNOSTIC_VERSION = "0.1.0-swift-source-query-diagnostic";
+export const SWIFT_QUERY_TRAINED_VERSION = "0.1.0-swift-source-query-candidate";
+export const SWIFT_QUERY_AMBIGUITY_VERSION = "0.1.1-swift-source-query-candidate";
+export const SWIFT_QUERY_CONTRAST_ENCODER_VERSION = "nnanything.swift.source-query.encoder.v2";
+export const SWIFT_QUERY_CONTRAST_TRAINED_VERSION = "0.2.0-swift-source-query-candidate";
 export const CPP_DECLARATION_FROZEN_VERSION = "0.1.0-cpp-declaration-frozen-candidate";
 export const CPP_DECLARATION_DIAGNOSTIC_VERSION = "0.1.0-cpp-declaration-diagnostic";
 export const CPP_DECLARATION_TRAINED_VERSION = "0.2.0-cpp-declaration-candidate";
@@ -363,6 +370,8 @@ export function isTrainedRustValueRelationVersion(encoderVersion: string, versio
 
 function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): void {
   if (encoderVersion === UNIFIED_ENCODER_VERSION) return;
+  if ([SWIFT_QUERY_ENCODER_VERSION, SWIFT_QUERY_CONTRAST_ENCODER_VERSION].includes(encoderVersion)
+    && route.domain === "swift" && route.decisionKind === "R") return;
   if ([CPP_DECLARATION_ENCODER_VERSION, CPP_DIRECT_CALL_ENCODER_VERSION, CPP_TWO_HOP_ENCODER_VERSION,
     CPP_NAMED_CALL_REFS_ENCODER_VERSION, CPP_LOCAL_ORIGIN_ENCODER_VERSION, CPP_LOCAL_SINK_ENCODER_VERSION,
     CPP_LOCAL_ORIGIN_ORDER_ENCODER_VERSION, CPP_LOCAL_SINK_ORDER_ENCODER_VERSION,

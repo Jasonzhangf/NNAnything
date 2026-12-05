@@ -2161,6 +2161,11 @@ fn main() -> ExitCode {
     if explicit_rust && (matches!(sub, "calls" | "call-depth" | "value-flow") || rust_symbol_profile) {
         return run_compiler_backend(&argv);
     }
+    let explicit_swift = argv[1..].windows(2)
+        .any(|pair| pair[0] == "--language" && normalize_lang(&pair[1]) == Some("swift"));
+    if explicit_swift && matches!(sub, "symbols" | "calls" | "call-depth" | "value-flow") {
+        return run_compiler_backend(&argv);
+    }
     if argv.get(1).is_some_and(|arg| arg == "--help" || arg == "-h") {
         print_help();
         return ExitCode::from(0);
