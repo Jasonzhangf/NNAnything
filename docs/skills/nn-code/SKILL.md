@@ -1,19 +1,37 @@
 ---
 name: nn-code
-description: 使用全局 nn-code 和显式模型包做单次字面搜索、符号与引用、调用链及局部值流查询，读取已确认结果、覆盖范围、未决原因和模型执行过程。
+description: 代码查找的必用入口。查询固定字面量、符号声明和引用、调用链、写入来源或值的去向时，按本 Skill 运行全局 nn-code 和对应模型，读取确认结果、覆盖范围及未知原因。
 ---
 
 # 使用 nn-code
 
-从 PATH 运行 `nn-code`。本机交付入口为 `~/.local/bin/nn-code`，发布包位于
-`~/.local/share/nn-code/releases/request-logs-20261205`。该目录的 `model-catalog.json` 列出模型包路径、版本和用途。
-以下命令使用显式模型包，便于核对当前请求实际加载的版本。运行需要本机 `node`，搜索需要 `rg`。
+## 什么时候必须用
+
+TS、JS、Python、Rust、C++ 和 Swift 的代码查询按下表选择首个查询命令。
+
+| 想知道什么 | 首个命令 |
+| --- | --- |
+| 一个固定词句在哪些行出现 | `nn-code search`。适用于单范围、大小写敏感的单行字面量。 |
+| 符号在哪里声明，哪些位置引用该声明 | `nn-code symbols`。查引用时加 `--include-references` 或使用下面的语言专用入口。 |
+| 某个调用点连到哪里，或入口后面有哪些调用 | `nn-code calls`。同一次命令传入证据范围及 `--max-depth`。 |
+| 当前值来自哪次写入，某次写入流向哪里 | `nn-code value-flow`。给出准确位置和 `origin` 或 `sink`。 |
+
+优先用已知文件和行列直接构造请求。找文件、补未知锚点、做正则或使用自定义 glob 时可以直接用 `rg`。
+拿到 `partial`、`incomplete` 或 `rejected`，先读回执的范围和原因。只对未闭合部分补查。工具或包缺失时记录具体原因后继续查证。
+正常工作使用默认日志。验收、性能对照和故障复现可用独立日志目录。
+
+## 从当前安装取得模型
+
+本机从 PATH 运行 `nn-code`。安装包的 `model-catalog.json` 列出模型路径和版本。
+以下命令解析当前二进制所在的本地发布包。使用显式模型包调用。运行需要本机 `node`，搜索需要 `rg`。
 按语言使用本机的 Python、Rust、Clang 或 Xcode Swift 工具链。
 
 ```sh
 export REPO='/absolute/path/to/repo'
-export NN_MODELS="$HOME/.local/share/nn-code/releases/request-logs-20261205/models"
-command -v nn-code
+NN_CODE_BIN=$(command -v nn-code)
+NN_RELEASE=$(node -p 'require("node:path").resolve(require("node:fs").realpathSync(process.argv[1]), "../../..")' "$NN_CODE_BIN")
+test -r "$NN_RELEASE/model-catalog.json"
+export NN_MODELS="$NN_RELEASE/models"
 ```
 
 `--scope`、`--anchor-file` 和 `--entry-file` 均用仓库相对路径。行和调用参数中的字符列从 1 开始。

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,7 +63,7 @@ function runProcess(argv: string[], bytes: Buffer, cwd: string, env: NodeJS.Proc
   });
 }
 
-async function swiftCompiler(bytes: Buffer): Promise<CompilerResult> {
+async function swiftCompiler(bytes: Buffer, prepareCache = false): Promise<CompilerResult> {
   const scratch = await realpath(await mkdtemp(join(tmpdir(), "nn-swift-query-")));
   const env = { PATH: "/usr/bin:/bin", LC_ALL: "C", TMPDIR: scratch };
   try {
@@ -79,16 +79,42 @@ async function swiftCompiler(bytes: Buffer): Promise<CompilerResult> {
       || !sdk.startsWith(join(developer, "Platforms/MacOSX.platform/Developer/SDKs") + "/")) {
       throw new Error("unrecognized Xcode toolchain");
     }
-    const readable = [toolchain, sdk, "/System", "/usr/lib", "/dev", scratch].map(path => `(subpath ${JSON.stringify(path)})`).join(" ");
+    // Clang modules record their absolute cache path. Only seed at the final
+    // installation path, and keep query source out of the writable cache.
+    const installedCache = resolve(dirname(observer), "../swift-query-sdk-cache");
+    const marker = join(installedCache, "ready.json");
+    const signature = JSON.stringify([installedCache, frontend, sdk,
+      (await stat(frontend)).mtimeMs, (await stat(sdk)).mtimeMs]);
+    let cache = scratch;
+    if (prepareCache) await mkdir(installedCache, { recursive: true, mode: 0o700 });
+    const cacheAtInstallPath = await realpath(installedCache).catch(() => null) === installedCache;
+    const ready = cacheAtInstallPath && await readFile(marker, "utf8").catch(() => null) === signature;
+    if (prepareCache && !cacheAtInstallPath) throw new Error("invalid Swift compiler cache installation path");
+    if (ready || prepareCache) cache = installedCache;
+    const readable = [toolchain, sdk, "/System", "/usr/lib", "/dev", scratch, cache]
+      .map(path => `(subpath ${JSON.stringify(path)})`).join(" ");
+    const writable = prepareCache && !ready ? `(require-any (subpath ${JSON.stringify(scratch)}) (subpath ${JSON.stringify(cache)}))`
+      : `(subpath ${JSON.stringify(scratch)})`;
     const profile = `(version 1) (allow default) (deny file-read-data) (allow file-read-data ${readable} (literal "/"))`
       + ` (deny network*) (deny process-fork) (deny process-exec (require-not (literal ${JSON.stringify(frontend)})))`
-      + ` (deny file-write* (require-not (subpath ${JSON.stringify(scratch)})))`;
-    return await runProcess(["/usr/bin/sandbox-exec", "-p", profile, frontend, "-dump-ast", "-sdk", sdk,
-      "-module-cache-path", scratch, "-module-name", "NNQuery", "-"], bytes, scratch, env);
+      + ` (deny file-write* (require-not ${writable}))`;
+    const result = await runProcess(["/usr/bin/sandbox-exec", "-p", profile, frontend, "-dump-ast", "-sdk", sdk,
+      "-module-cache-path", cache, "-module-name", "NNQuery", "-"], bytes, scratch, env);
+    if (prepareCache && !ready && result.receipt.exit === 0 && result.output.startsWith('(source_file "<stdin>"')) {
+      await writeFile(marker, signature, { mode: 0o600 });
+    }
+    return result;
   } catch (error) {
     return { output: "", receipt: { argv: [], exit: null, signal: null, stderr: "", error: String(error) } };
   } finally {
     await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+export async function prepareSwiftQueryCompilerCache() {
+  const { output, receipt } = await swiftCompiler(Buffer.from("func nnCodeSDKSeed() -> Int { return 1 }\n"), true);
+  if (receipt.exit !== 0 || !output.startsWith('(source_file "<stdin>"')) {
+    throw new Error(`Swift query SDK cache preparation failed: ${receipt.error ?? receipt.stderr}`);
   }
 }
 
