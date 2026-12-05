@@ -141,22 +141,33 @@ test("a stale file recheck keeps the capped receipt but withdraws its public mat
   assert.ok(actual.steps[1].receipt.execution.observation.rgMatches.length > 0);
 });
 
-test("real invalid-byte line is retained losslessly and scores every terminal", async t => {
+test("the native search CLI preserves invalid-byte lines in directory and file matches", async t => {
   const f = await fixture(t);
   const bytes = Buffer.concat([Buffer.from("needle"), Buffer.from([255, 10])]);
-  await writeFile(join(f.root, "scope", "invalid.ts"), bytes);
-  const result = await searchWithModel(f.root, ["scope"], f.args());
-  assert.equal(result.status, "matches");
-  assert.equal(result.coverage, "complete");
-  assert.equal(result.matches.length, 3);
-  assert.deepEqual(result.matches.find(match => match.file === "scope/invalid.ts"), {
-    file: "scope/invalid.ts", line: 1, text: null, textBytes: bytes.toString("base64"),
-  });
-  const raw = result.rgMatches.find(match => match.path.text === "./invalid.ts");
-  assert.deepEqual(raw.lines, { bytes: bytes.toString("base64") });
-  assert.deepEqual(raw.submatches, [{ match: { text: "needle" }, start: 0, end: 6 }]);
-  assert.equal(result.trace.steps[1].scores.length, 3);
-  assert.equal(result.trace.commands.filter(c => c.purpose === "search_command").length, 1);
+  const file = "scope/invalid.ts";
+  const absoluteFile = join(f.root, file);
+  await writeFile(absoluteFile, bytes);
+  const run = promisify(execFile);
+  const binary = process.env.NN_CODE_TEST_BINARY ?? "./dist/bin/nn-code";
+  const sortRecords = records => records.toSorted((a, b) =>
+    a.path.text.localeCompare(b.path.text) || a.line_number - b.line_number);
+  for (const [scope, rgTarget, count] of [["scope", ".", 3], [file, absoluteFile, 1]]) {
+    const receipt = await run(binary, ["search", "--repo", f.root, "--scope", scope, "--pattern", "needle",
+      "--fixed-strings", "--model-package", f.path, "--no-log"]);
+    const result = JSON.parse(receipt.stdout);
+    assert.equal(result.status, "matches");
+    assert.equal(result.coverage, "complete");
+    assert.equal(result.matches.length, count);
+    assert.deepEqual(result.matches.find(match => match.file === file), {
+      file, line: 1, text: null, textBytes: bytes.toString("base64"),
+    });
+    const direct = await run("rg", ["--no-config", "--json", "-n", "-F", "--no-follow", "-e", "needle", "--", rgTarget],
+      { cwd: join(f.root, "scope") });
+    const expected = direct.stdout.trimEnd().split("\n").map(JSON.parse).filter(row => row.type === "match").map(row => row.data);
+    assert.deepEqual(sortRecords(result.rgMatches), sortRecords(expected));
+    assert.equal(result.trace.steps[1].scores.length, 3);
+    assert.equal(result.trace.commands.filter(c => c.purpose === "search_command").length, 1);
+  }
 });
 
 test("one CLI request dispatches a capped recheck from an actual model score", async t => {

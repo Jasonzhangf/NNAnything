@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   callGraphCoverage,
   callGraphStepCondition,
@@ -32,6 +34,9 @@ import {
   readStepwiseEpisodeRecords,
 } from "../dist/training/unified-student-converter.js";
 import { relationStepContext } from "../dist/training/unified-step-context-builder.js";
+import { createXavierTensors } from "../dist/training/unified-forward.js";
+import { createUnifiedModelPackage } from "../dist/training/unified-model-package.js";
+import { UNIFIED_FEATURE_THRESHOLDS_SCHEMA, UNIFIED_MISSING_MODE_SCHEMA } from "../dist/training/unified-thresholds.js";
 
 function witness(name) {
   return {
@@ -1240,23 +1245,43 @@ test("a TypeScript traversal admits the unique runtime body behind an overload",
   skip: !relationPackage && "requires a saved TS/JS model package",
 }, t => verifySavedModelGraph(t, "typescript", " export function root(): number;"));
 
-test("a named call entry retains an observed nested binding separately from an unobserved name", {
-  skip: !relationPackage && "requires a saved TS/JS model package",
-}, async t => {
-  const { callsWithModel } = await import("../application/cli-runner/model-calls.mjs");
+test("the native calls CLI preserves named TSX and JS entry failures with source evidence", async t => {
   const repo = await mkdtemp(join(tmpdir(), "nn-code-call-entry-"));
   t.after(() => rm(repo, { recursive: true, force: true }));
-  const file = "entry.tsx";
-  const source = "function view() {\n  const callback = useCallback(() => leaf(), []);\n}\n";
-  await writeFile(join(repo, file), source);
-  for (const [name, reason, declarations] of [
-    ["callback", "MODEL_CALL_ENTRY_UNSUPPORTED", 1],
-    ["missing", "MODEL_CALL_ENTRY_UNOBSERVED", 0],
+  const binary = process.env.NN_CODE_TEST_BINARY
+    ?? fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
+  let packagePath = relationPackage;
+  if (!packagePath) {
+    // A valid engineering package exercises loading. These entry failures stop before scoring.
+    const fixtures = new URL("fixtures/unified-64-slot/", import.meta.url);
+    const thresholdsRef = "feature-thresholds-r-unified-step-encoder-v2.json";
+    const missingModeTableRef = "missing-mode-table.json";
+    await copyFile(new URL(thresholdsRef, fixtures), join(repo, thresholdsRef));
+    await copyFile(new URL(missingModeTableRef, fixtures), join(repo, missingModeTableRef));
+    const engineeringPackage = createUnifiedModelPackage({
+      modelId: "engineering-only-call-entry", version: "1", route: { domain: "tsjs", decisionKind: "R" },
+      tensors: createXavierTensors(11), resources: {
+        thresholdsRef, thresholdsSchema: UNIFIED_FEATURE_THRESHOLDS_SCHEMA,
+        missingModeTableRef, missingModeSchema: UNIFIED_MISSING_MODE_SCHEMA,
+      },
+    });
+    packagePath = join(repo, "candidate.json");
+    await writeFile(packagePath, JSON.stringify(engineeringPackage));
+  }
+  const tsx = "function view() {\n  const callback = useCallback(() => leaf(), []);\n}\n";
+  const js = "(function () {\n  function showFailure() { return message(); }\n})();\n";
+  await writeFile(join(repo, "entry.tsx"), tsx);
+  await writeFile(join(repo, "entry.js"), js);
+  for (const [file, source, language, name, reason, declarations] of [
+    ["entry.tsx", tsx, "ts", "callback", "MODEL_CALL_ENTRY_UNSUPPORTED", 1],
+    ["entry.js", js, "js", "showFailure", "MODEL_CALL_ENTRY_UNSUPPORTED", 1],
+    ["entry.js", js, "js", "missing", "MODEL_CALL_ENTRY_UNOBSERVED", 0],
   ]) {
-    const options = new Map([["--scope", file], ["--entry-file", file], ["--entry-symbol", name],
-      ["--model-package", relationPackage]]);
-    const result = await callsWithModel(repo, [file], { one: key => options.get(key),
-      has: key => options.has(key), keys: () => [...options.keys()] });
+    const run = spawnSync(binary, ["calls", "--repo", repo, "--scope", file, "--language", language,
+      "--entry-file", file, "--entry-symbol", name, "--model-package", packagePath, "--no-log"], { encoding: "utf8" });
+    assert.ifError(run.error);
+    assert.equal(run.status, 2, run.stderr);
+    const result = JSON.parse(run.stdout);
     assert.equal(result.status, "incomplete");
     assert.equal(result.reasonCode, reason);
     assert.deepEqual(result.edges, []);
