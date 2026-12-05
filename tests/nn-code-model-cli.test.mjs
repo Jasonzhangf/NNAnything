@@ -6,6 +6,11 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { modelSearchCompletion } from "../application/cli-runner/model-command-search.mjs";
+import { createXavierTensors } from "../dist/training/unified-forward.js";
+import { defaultThresholds } from "../dist/training/unified-encoder.js";
+import {
+  createUnifiedModelPackage, NAMED_DECLARATION_ENCODER_VERSION, NAMED_DECLARATION_MODEL_ID,
+} from "../dist/training/unified-model-package.js";
 
 const binary = process.env.NN_CODE_TEST_BINARY
   ?? fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
@@ -28,6 +33,57 @@ function cli(root, ...args) {
   assert.ifError(run.error);
   return { exit: run.status, body: JSON.parse(run.stdout) };
 }
+
+test("Rust calls report incompatible arguments before reading source or loading weights", async t => {
+  const file = "src/lib.rs";
+  const nested = "src/child.rs";
+  const root = await fixture(t, { [file]: "fn entry() {}" });
+  const deep = cli(root, "calls", "--language", "rust", "--scope", file,
+    "--entry-file", file, "--entry-symbol", "entry", "--max-depth", "3", "--model-package", "missing.json");
+  assert.equal(deep.exit, 4);
+  assert.equal(deep.body.reasonCode, "RUST_CALL_RELATION_REQUEST_INVALID");
+  assert.deepEqual(deep.body.parameterErrors.map(item => item.argument), ["--max-depth"]);
+  assert.match(deep.body.parameterErrors[0].message, /1 or 2/);
+  assert.deepEqual(deep.body.trace.reads, []);
+  assert.deepEqual(deep.body.modelSelections, []);
+
+  const pinned = cli(root, "calls", "--language", "rust", "--revision", "origin/main", "--crate-root", file,
+    "--scope", `${file},${nested},src/foo.rs,src/bar.rs`, "--entry-file", nested, "--entry-symbol", "entry",
+    "--max-depth", "2", "--model-package", "missing.json");
+  assert.equal(pinned.exit, 4);
+  assert.equal(pinned.body.reasonCode, "RUST_PINNED_CALL_REQUEST_INVALID");
+  assert.deepEqual(pinned.body.parameterErrors.map(item => item.argument), ["--scope", "--revision", "--entry-file"]);
+  assert.deepEqual(pinned.body.trace.astObservations, []);
+  assert.deepEqual(pinned.body.modelSelections, []);
+});
+
+test("TSX named references report the file type separately from the scope shape", async t => {
+  const thresholds = { ...defaultThresholds(), route: "tsjs/R" };
+  const model = createUnifiedModelPackage({
+    modelId: NAMED_DECLARATION_MODEL_ID, encoderVersion: NAMED_DECLARATION_ENCODER_VERSION,
+    route: { domain: "tsjs", decisionKind: "R" }, version: "1",
+    tensors: createXavierTensors(11), resources: {
+      thresholdsRef: "thresholds.json", thresholdsSchema: thresholds.schema,
+      missingModeTableRef: "missing.json", missingModeSchema: "nnanything.unified.missing-mode.v1",
+    },
+  });
+  const file = "entry.tsx";
+  const root = await fixture(t, {
+    [file]: "export function Icon() { return <div />; }",
+    "thresholds.json": JSON.stringify(thresholds),
+    "missing.json": JSON.stringify({ schema: "nnanything.unified.missing-mode.v1", entries: [] }),
+    "model.json": JSON.stringify(model),
+  });
+  for (const [scope, reason] of [[file, "REFERENCE_SOURCE_EXTENSION_UNSUPPORTED"], [".", "REFERENCE_SCOPE_REQUIRES_SINGLE_FILE"]]) {
+    const result = cli(root, "symbols", "--language", "ts", "--scope", scope, "--symbol", "Icon",
+      "--include-references", "--model-package", join(root, "model.json"));
+    assert.equal(result.exit, 2);
+    assert.equal(result.body.status, "rejected");
+    assert.equal(result.body.reason, reason);
+    assert.deepEqual(result.body.trace.reads, []);
+    assert.deepEqual(result.body.trace.modelSelections, []);
+  }
+});
 
 test("model mode cannot turn into the old compiler path when no model was supplied", async t => {
   const root = await fixture(t, { "entry.ts": "export const hit = 1;" });

@@ -269,6 +269,8 @@
 - 以 RG 完整记录生成公开命中列表。比较每条记录的路径、原始行、换行、偏移和匹配跨度，覆盖目录和明确文件。保持非 UTF-8 原始字节，避免成功回执遗漏命中。
 - 在模型图扩展前保存入口观测事实。Hook 声明、嵌套函数或未观测到的名字按各自原因返回未决，并保留源码读取和已见声明位置。用普通顶层函数作模型执行对照，确认真实候选选择和已核验调用边。
   [修复前公开入口回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/before.jsonl) · [安装后公开入口回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/installed-after.jsonl)
+- 参数拒绝回执应给出已定位的参数与允许值。Rust 固定版本调用可在同一回执说明多个独立参数问题。TS/JS 单文件引用先区分范围形状和文件种类。通过公开 CLI 检查拒绝阶段的真实退出码、原因及空读取和模型选择。
+  [原始请求回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/diagnostics-live-before.jsonl) · [安装后回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/diagnostics-live-installed.jsonl)
 
 ## 已完成的本地训练实例
 

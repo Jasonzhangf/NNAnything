@@ -178,9 +178,9 @@ export async function observeTsJsNamedDeclarationEvidence(request: NameEvidenceR
   });
 
   if (loaded !== null) {
-    if (includeReferences && explicitSources === undefined
-      && (scopeObservation.kind !== "file" || !/\.[jt]s$/.test(scope) || scope.endsWith(".d.ts"))) {
-      return result("rejected", "REFERENCE_SCOPE_REQUIRES_SINGLE_FILE");
+    if (includeReferences && explicitSources === undefined) {
+      if (scopeObservation.kind !== "file") return result("rejected", "REFERENCE_SCOPE_REQUIRES_SINGLE_FILE");
+      if (!/\.[jt]s$/.test(scope) || scope.endsWith(".d.ts")) return result("rejected", "REFERENCE_SOURCE_EXTENSION_UNSUPPORTED");
     }
     const compilerScopes = [...sourceScopes, ...metadataFiles];
     const metadata = { texts: new Map<string, string>(), presence: new Map<string, boolean>() };

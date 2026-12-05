@@ -742,13 +742,28 @@ try {
     const allowed = new Set(["--repo", "--language", "--scope", "--revision", "--crate-root", "--max-depth",
       "--entry-file", "--entry-symbol", "--anchor-file", "--anchor-line", "--anchor-column", "--model-package",
       "--module-layout-model-package", "--calls-model-package", "--capture-source", "--compact", "--no-log"]);
-    if (args.invalid !== undefined || !args.one("--repo") || !rustLanguage || scopeValues.length !== 1 || scope.length > 3
-      || !crateRoot.endsWith(".rs") || !scope.includes(crateRoot) || scope.some(file => !isRustModulePath(file))
-      || new Set(scope).size !== scope.length || !isRustModuleRevision(revision) || args.one("--max-depth") !== "2"
-      || hasNamed === hasPosition || (hasNamed ? args.one("--entry-file") !== crateRoot || !isRust2021Identifier(name)
-        : args.one("--anchor-file") !== crateRoot || line === null || column === null)
+    const parameterErrors = [];
+    if (scopeValues.length !== 1 || scope.length > 3 || !scope.includes(crateRoot)
+      || scope.some(file => !isRustModulePath(file)) || new Set(scope).size !== scope.length) {
+      parameterErrors.push({ argument: "--scope", message: "provide one comma-separated scope with the crate root and at most two distinct repository-relative candidate paths" });
+    }
+    if (!isRustModuleRevision(revision)) {
+      parameterErrors.push({ argument: "--revision", message: "provide HEAD, a full commit ID, or a fully qualified refs/heads/ or refs/tags/ reference" });
+    }
+    if (args.one("--max-depth") !== "2") {
+      parameterErrors.push({ argument: "--max-depth", message: "pinned Rust calls require depth 2" });
+    }
+    if (hasNamed !== hasPosition) {
+      const entryArgument = hasNamed ? "--entry-file" : "--anchor-file";
+      if (args.one(entryArgument) !== crateRoot) {
+        parameterErrors.push({ argument: entryArgument, message: "the entry file must equal --crate-root" });
+      }
+    }
+    if (args.invalid !== undefined || !args.one("--repo") || !rustLanguage || !crateRoot.endsWith(".rs")
+      || parameterErrors.length > 0 || hasNamed === hasPosition
+      || (hasNamed ? !isRust2021Identifier(name) : line === null || column === null)
       || args.keys().some(key => !allowed.has(key) || args.many(key).length !== 1)) {
-      process.exitCode = emit(rejectRustPinnedCall(request, "RUST_PINNED_CALL_REQUEST_INVALID", "request"), 4);
+      process.exitCode = emit({ ...rejectRustPinnedCall(request, "RUST_PINNED_CALL_REQUEST_INVALID", "request"), parameterErrors }, 4);
     } else {
       const packagePath = key => args.one(key) ? resolve(args.one(key)) : null;
       const report = await runRustPinnedCall(request, { composition: packagePath("--model-package"),
@@ -792,6 +807,10 @@ try {
       kind: "calls", file: file ?? null, maxDepth: Number(depth),
       entry: hasPosition ? { position: { line, column } } : { name: name ?? null },
     };
+    const parameterErrors = [];
+    if (!references && !["1", "2"].includes(depth)) {
+      parameterErrors.push({ argument: "--max-depth", message: "single-file Rust calls support depth 1 or 2" });
+    }
     if (sub === "call-depth") {
       process.exitCode = emit(rejectRustCallRelation(request, "MODEL_OPERATION_UNAVAILABLE", "request"), 4);
     } else if (args.invalid !== undefined || invalidScope || !args.one("--repo") || !rustLanguage
@@ -799,10 +818,11 @@ try {
       || isAbsolute(file) || repoRelative(root, resolve(root, file)) !== file
       || (args.one("--result-mode") ?? "all") !== "all"
       || args.keys().some(key => !allowed.has(key) || args.many(key).length !== 1)
-      || (references ? !isRust2021Identifier(name) : hasNamed === hasPosition || !["1", "2"].includes(depth)
+      || parameterErrors.length > 0
+      || (references ? !isRust2021Identifier(name) : hasNamed === hasPosition
         || (hasNamed ? args.one("--entry-file") !== file || !isRust2021Identifier(name)
           : args.one("--anchor-file") !== file || line === null || column === null))) {
-      process.exitCode = emit(rejectRustCallRelation(request, "RUST_CALL_RELATION_REQUEST_INVALID", "request"), 4);
+      process.exitCode = emit({ ...rejectRustCallRelation(request, "RUST_CALL_RELATION_REQUEST_INVALID", "request"), parameterErrors }, 4);
     } else {
       const packagePath = args.one("--model-package");
       const report = await runRustCallRelation(root, request, packagePath ? resolve(packagePath) : null, args.has("--capture-source"));

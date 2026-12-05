@@ -62,6 +62,7 @@ rg --no-config --json -n -F --no-follow -e 'loadConfig' -- "$REPO/src"
 ## TypeScript 和 JavaScript
 
 同一组模型包用于两种语言。JS 设置 `NN_LANGUAGE=js`，并将示例文件和证据范围改为 JS 项目的实际路径。
+单文件具名引用支持 `.ts` 和 `.js` 实现文件。`REFERENCE_SOURCE_EXTENSION_UNSUPPORTED` 表示文件种类超出该路由的支持域。`REFERENCE_SCOPE_REQUIRES_SINGLE_FILE` 表示该请求须改用明确文件。
 跨文件引用要把使用位置、目标声明、重导出链条及实际需要的项目配置都列入 scope。
 
 ```sh
@@ -111,6 +112,7 @@ nn-code value-flow --repo "$REPO" --language python --scope entry.py \
 ## Rust
 
 文件版覆盖已支持的普通函数、同文件直接引用和局部读写。如果文件含宏、属性或其他未评估的作用域，`RUST_CALLER_SCOPE_UNASSESSED` 表示当前请求无法闭合引用或调用范围。保留读取回执并按未知处理。下列 `origin` 以准确的读点为锚。
+文件版调用的 `--max-depth` 为 1 或 2。请求被拒绝时，读取 `parameterErrors` 中已定位的参数和要求。
 
 ```sh
 nn-code symbols --repo "$REPO" --language rust --scope src/lib.rs \
@@ -126,7 +128,7 @@ nn-code value-flow --repo "$REPO" --language rust --scope src/lib.rs \
 ```
 
 `sink` 改用写点并同时传 `--sink-selector-package "$NN_MODELS/rust/rust-sink/candidate.json"`，
-保留 `rust/rust-origin/candidate.json` 作为主模型包。需要跨一级外部模块时使用固定 Git 树：
+保留 `rust/rust-origin/candidate.json` 作为主模型包。跨一级外部模块的固定 Git 树调用从 crate root 进入，深度为 2。scope 使用一个逗号分隔参数，包含 crate root 及最多两个候选文件。revision 使用 `HEAD`、完整提交 ID 或完整的 `refs/heads/`、`refs/tags/` 引用。
 
 ```sh
 nn-code calls --repo "$REPO" --language rust --revision HEAD --crate-root src/lib.rs \
