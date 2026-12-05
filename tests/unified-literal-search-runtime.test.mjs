@@ -148,7 +148,10 @@ test("real invalid-byte line is retained losslessly and scores every terminal", 
   const result = await searchWithModel(f.root, ["scope"], f.args());
   assert.equal(result.status, "matches");
   assert.equal(result.coverage, "complete");
-  assert.equal(result.matches.length, 2);
+  assert.equal(result.matches.length, 3);
+  assert.deepEqual(result.matches.find(match => match.file === "scope/invalid.ts"), {
+    file: "scope/invalid.ts", line: 1, text: null, textBytes: bytes.toString("base64"),
+  });
   const raw = result.rgMatches.find(match => match.path.text === "./invalid.ts");
   assert.deepEqual(raw.lines, { bytes: bytes.toString("base64") });
   assert.deepEqual(raw.submatches, [{ match: { text: "needle" }, start: 0, end: 6 }]);

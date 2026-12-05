@@ -1240,6 +1240,34 @@ test("a TypeScript traversal admits the unique runtime body behind an overload",
   skip: !relationPackage && "requires a saved TS/JS model package",
 }, t => verifySavedModelGraph(t, "typescript", " export function root(): number;"));
 
+test("a named call entry retains an observed nested binding separately from an unobserved name", {
+  skip: !relationPackage && "requires a saved TS/JS model package",
+}, async t => {
+  const { callsWithModel } = await import("../application/cli-runner/model-calls.mjs");
+  const repo = await mkdtemp(join(tmpdir(), "nn-code-call-entry-"));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const file = "entry.tsx";
+  const source = "function view() {\n  const callback = useCallback(() => leaf(), []);\n}\n";
+  await writeFile(join(repo, file), source);
+  for (const [name, reason, declarations] of [
+    ["callback", "MODEL_CALL_ENTRY_UNSUPPORTED", 1],
+    ["missing", "MODEL_CALL_ENTRY_UNOBSERVED", 0],
+  ]) {
+    const options = new Map([["--scope", file], ["--entry-file", file], ["--entry-symbol", name],
+      ["--model-package", relationPackage]]);
+    const result = await callsWithModel(repo, [file], { one: key => options.get(key),
+      has: key => options.has(key), keys: () => [...options.keys()] });
+    assert.equal(result.status, "incomplete");
+    assert.equal(result.reasonCode, reason);
+    assert.deepEqual(result.edges, []);
+    assert.equal(result.trace.stoppedAt, "entry_observation");
+    assert.deepEqual(result.trace.entry.receipt, { file, bytes: Buffer.byteLength(source) });
+    assert.equal(result.trace.entry.declarations.length, declarations);
+    if (declarations > 0) assert.equal(result.trace.entry.declarations[0].nameSpan.startLine, 2);
+    assert.deepEqual(result.trace.selections, []);
+  }
+});
+
 test("a traversal preserves the model decision but does not visit an edge with a different direct import", {
   skip: !relationPackage && "requires a saved TS/JS model package",
 }, async t => {

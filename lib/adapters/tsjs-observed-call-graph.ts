@@ -255,12 +255,15 @@ export async function runTsJsObservedCallGraph(
   if (entryCallSiteRef !== undefined && (request.entryAnchorText === undefined || request.proposeExpansion === undefined)) {
     throw new TypeError("position-root graph requires the retained source and a live expansion");
   }
-  const declaration = await observeTsJsCallGraphEntry({
+  const entry = await observeTsJsCallGraphEntry({
     repo, file: request.entryFile, scope: request.graph.scopeRefs, declarationRef: request.graph.entryDeclarationRef,
     language: isTypeScriptSourceName(request.entryFile) ? "typescript" : "javascript",
     ...(request.entryAnchorText === undefined ? {} : { expectedText: request.entryAnchorText }),
   });
-  if (declaration === null) throw new TypeError("call graph entry caller declaration is not observed");
+  if (entry.status !== "observed") {
+    throw Object.assign(new TypeError("call graph entry caller declaration is not observed"), { entryObservation: entry });
+  }
+  const { declaration } = entry;
   const rootGoal: GraphGoal = { kind: GRAPH_KIND, repo, graph: request.graph };
   const grants = new Set(["read_only"]);
   const trustedScopes = new Map<string, readonly string[]>();

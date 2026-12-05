@@ -3116,24 +3116,41 @@ export async function observeTsJsCallGraphEntry(
   input: Pick<TsJsSymbolTableRequest, "repo" | "language" | "scope"> & {
     file: string; declarationRef: string; expectedText?: string;
   },
-): Promise<TsJsSymbolRecord | null> {
+) {
   const { repo, language, scope, file, declarationRef } = input;
   const validation = validateTsJsSymbolRequest({ repo, language, scope, files: [file] });
-  if (!validation.ok) return null;
+  if (!validation.ok) {
+    return { status: "incomplete" as const, reason: validation.error.reasonCode, file, declarationRef };
+  }
+  const prefix = `decl:${validation.request.files[0]}#top:`;
+  const declarationName = declarationRef.startsWith(prefix) ? declarationRef.slice(prefix.length) : null;
   const result = await processOneFile(path.resolve(validation.request.repo), validation.request.files[0]!,
     input.expectedText === undefined ? undefined : text => {
       if (text !== input.expectedText) {
         throw Object.assign(new Error("call graph entry source changed after anchoring"), { code: "SOURCE_OBSERVATION_CHANGED" });
       }
-    });
-  if (result.kind !== "parsed" || result.extracted.parseErrors.length > 0) return null;
-  const declaration = result.extracted.callGraphEntryDeclarations.find(symbol =>
-    declarationRef === `decl:${symbol.file}#top:${symbol.name}`);
-  if (declaration === undefined) return null;
+    }, declarationName === null ? {} : { declarationName });
+  if (result.kind !== "parsed") {
+    return { status: "incomplete" as const, reason: "MODEL_CALL_ENTRY_READ_UNAVAILABLE", file, declarationRef, detail: result.reason };
+  }
+  const receipt = { file, bytes: result.sourceBytes };
+  if (result.extracted.parseErrors.length > 0) {
+    return { status: "incomplete" as const, reason: "MODEL_CALL_ENTRY_PARSE_ERROR", declarationRef, receipt,
+      parseErrors: result.extracted.parseErrors };
+  }
+  const declaration = result.extracted.callGraphEntryDeclarations.find(symbol => symbol.name === declarationName);
+  if (declaration === undefined) {
+    const declarations = result.extracted.lexicalIndex.namedDeclarations?.map(({ kind, span, nameSpan }) =>
+      ({ kind, declSpan: span, nameSpan })) ?? [];
+    return { status: "incomplete" as const,
+      reason: declarations.length === 0 ? "MODEL_CALL_ENTRY_UNOBSERVED" : "MODEL_CALL_ENTRY_UNSUPPORTED",
+      declarationRef, receipt, declarations };
+  }
   return Object.freeze({
-    ...declaration,
-    symbolId: symbolIdFor(declaration.file, declaration.name, declaration.declSpan),
-    parseStatus: "complete",
+    status: "observed" as const,
+    declaration: Object.freeze({ ...declaration,
+      symbolId: symbolIdFor(declaration.file, declaration.name, declaration.declSpan),
+      parseStatus: "complete" as const }),
   });
 }
 

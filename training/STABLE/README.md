@@ -264,6 +264,12 @@
 - 在外层沙箱中验证原生编译器的子沙箱能否启动。若 `sandbox-exec` 拒绝启动，保留模型选择与原始进程回执，报告 `SWIFT_COMPILER_UNAVAILABLE`。真实类型错误沿 `SWIFT_COMPILER_REJECTED_SOURCE`。两种情形都保留未决。
   [拒绝启动的原始回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/swift-cold-start-20261205/nested-swift-before.json) · [修正后回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/swift-cold-start-20261205/nested-swift-after.json)
 
+### 从实际请求修正查询回执
+
+- 以 RG 完整记录生成公开命中列表。比较每条记录的路径、原始行、换行、偏移和匹配跨度，覆盖目录和明确文件。保持非 UTF-8 原始字节，避免成功回执遗漏命中。
+- 在模型图扩展前保存入口观测事实。Hook 声明、嵌套函数或未观测到的名字按各自原因返回未决，并保留源码读取和已见声明位置。用普通顶层函数作模型执行对照，确认真实候选选择和已核验调用边。
+  [修复前公开入口回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/before.jsonl) · [安装后公开入口回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/installed-after.jsonl)
+
 ## 已完成的本地训练实例
 
 | 能力 | 保存和回载的实例 | 运行目的 |

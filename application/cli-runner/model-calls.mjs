@@ -175,6 +175,11 @@ export async function callsWithModel(repo, scopes, args, continuity) {
       coverage: frame?.cursor?.coverage ?? null, edges: frame?.cursor?.ledgers.edgeOccurrences ?? [],
       stop: frame?.cursor?.stop ?? null, result };
   } catch (error) {
+    if (error.entryObservation !== undefined) {
+      trace.stoppedAt = "entry_observation";
+      trace.entry = error.entryObservation;
+      return { ...base, status: "incomplete", reasonCode: trace.entry.reason, edges: [] };
+    }
     return reject(error.code ?? "MODEL_CALLS_FAILED", error.message);
   }
 }

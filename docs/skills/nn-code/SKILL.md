@@ -54,6 +54,7 @@ rg --no-config --json -n -F --no-follow -e 'loadConfig' -- "$REPO/src"
 ```
 
 模型选择实际搜索、补查和终止，回执中的 `trace.commands` 记录执行过的 RG 和原始退出。
+普通 `matches` 每行一个条目，保留该行的原始换行。非 UTF-8 行用 `text: null` 和 Base64 `textBytes`。非 UTF-8 路径用 `file: null` 和 Base64 `fileBytes`，路径基准见对应命令的 `cwd`。完整匹配跨度和原始载荷见 `rgMatches`。
 对输出可能截断的查询，可加 `--stdout-byte-grant 2420,400000`。给两档递增的字节上限后，模型可在同一命令内针对实际截断补查一次。
 两次仍有覆盖缺口时返回 `incomplete`，已获得的匹配可作为前缀。退出 0 表示完整命中，1 表示完整无匹配。
 正则、忽略大小写、自定义 glob 和多个 search scope 使用相应的 `rg` 命令。文本匹配由实际 RG 提供。
@@ -79,7 +80,8 @@ nn-code value-flow --repo "$REPO" --language "$NN_LANGUAGE" --scope "$NN_FILE" \
   --direction origin --max-depth 1 --model-package "$NN_MODELS/tsjs/values/candidate.json"
 ```
 
-调用也可用 `--anchor-file`、`--anchor-line`、`--anchor-column` 从确切调用点起步。支持的局部值流可从写点用
+具名调用入口使用文件顶层有实现的函数声明。用 `--anchor-file`、`--anchor-line`、`--anchor-column` 可以从该受支持函数体内的确切调用点起步。遇到 `MODEL_CALL_ENTRY_UNSUPPORTED` 或 `MODEL_CALL_ENTRY_UNOBSERVED`，从 `trace.entry` 查源文件回执和同名声明位置。用已核验位置调整请求或保留未知。
+支持的局部值流可从写点用
 `sink` 追后续读取和同文件调用参数。对已支持的同步调用返回来源，从精确读点用 `origin --max-depth 3`，
 并传 `--calls-model-package "$NN_MODELS/tsjs/calls/candidate.json"`。两跳参数流也需该子模型。
 静态属性来源使用 `--property-origin` 和 `tsjs/properties/candidate.json`。
@@ -108,7 +110,7 @@ nn-code value-flow --repo "$REPO" --language python --scope entry.py \
 
 ## Rust
 
-文件版覆盖已支持的普通函数、同文件直接引用和局部读写。下列 `origin` 以准确的读点为锚。
+文件版覆盖已支持的普通函数、同文件直接引用和局部读写。如果文件含宏、属性或其他未评估的作用域，`RUST_CALLER_SCOPE_UNASSESSED` 表示当前请求无法闭合引用或调用范围。保留读取回执并按未知处理。下列 `origin` 以准确的读点为锚。
 
 ```sh
 nn-code symbols --repo "$REPO" --language rust --scope src/lib.rs \

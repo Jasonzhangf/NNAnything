@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { loadCliHybridSearchModel, runCliCommandSearchGoal } from "../../dist/cli-command-search.js";
 import { COMMAND_SEARCH_EVIDENCE_KIND } from "../../dist/adapters/cli/command-search-contract.js";
 import { loadLiteralSearchModel, runUnifiedLiteralSearch } from "../../dist/adapters/cli/unified-literal-search.js";
@@ -86,14 +86,19 @@ export async function searchWithModel(root, scopes, args) {
           }
         }
         trace.stoppedAt = result.status === "incomplete" ? "incomplete" : "completed";
+        const rgMatches = result.rgMatches ?? [];
+        const exactPath = exactFile === undefined ? null : relative(root, exactFile.absolutePath);
         return {
           ...report, status: result.status, coverage: result.coverage, reasons: result.reasons,
           rootFact: result.rootFact, terminalAction: result.terminalAction,
           model: { ...result.modelMetadata, packageRef: model.binding.packageRef },
-          rgMatches: result.rgMatches ?? [],
-          matches: result.matchedLines.map(line => ({
-            file: join(directory.path, line.relPath), line: line.lineNumber,
-            text: line.lineText + (line.matchedLineHasTrailingLF === true ? "\n" : ""),
+          rgMatches,
+          matches: rgMatches.map(match => ({
+            file: exactPath ?? (match.path.text === undefined ? null : join(directory.path, match.path.text)),
+            line: match.line_number,
+            text: match.lines.text ?? null,
+            ...(match.path.bytes === undefined ? {} : { fileBytes: match.path.bytes }),
+            ...(match.lines.bytes === undefined ? {} : { textBytes: match.lines.bytes }),
           })),
         };
       } finally {
