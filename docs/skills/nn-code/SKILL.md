@@ -165,6 +165,7 @@ nn-code value-flow --repo "$REPO" --language swift --scope "$NN_FILE" --anchor-f
 | `partial` / `incomplete`，或覆盖有缺口 | 保留已核验前缀，剩余问题标记未知。用 `reasonCode` 或 `reasons`、范围缺口及 `trace.stoppedAt` 解释停止。 |
 | `rejected` | 报告参数、权限、模型包或工具失败。若在读源前被拒，执行过程只到该关口。 |
 
+先读取最终 `status` 和覆盖，再用 `reasons` 解释过程。补查成功后，`reasons` 仍可能保留首轮截断。
 从 `model`、`modelSelections` 或对应的 `trace` 阶段提取实际加载的包、读源、选择、编译核验和停止原因。
 候选分数用于排序。源码关系以已核验的证据为准。
 上层模型可以据此选择把已核验结论交给用户、在明确授权下补范围或换正确的锚点，或保留未知。
