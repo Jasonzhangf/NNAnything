@@ -1,0 +1,25 @@
+name: CI progress probe
+on:
+  push:
+    branches:
+      - codex/ci-progress-probe-20261205
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: progress-probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify submitted commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Keep an observable in-progress window
+        shell: bash
+        run: sleep 42
+      - name: Check probe input
+        shell: bash
+        run: grep -qx pass fixture.txt
