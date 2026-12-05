@@ -71,13 +71,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_val(&mut self) -> Result<JsonVal, ()> {
+        self.parse_value_at(0)
+    }
+
+    fn parse_value_at(&mut self, depth: usize) -> Result<JsonVal, ()> {
         self.skip_ws();
-        if self.i >= self.b.len() {
+        if self.i >= self.b.len() || depth > 256 {
             return Err(());
         }
         match self.b[self.i] {
-            b'{' => self.parse_obj(),
-            b'[' => self.parse_arr(),
+            b'{' => self.parse_obj(depth),
+            b'[' => self.parse_arr(depth),
             b'"' => self.parse_str().map(JsonVal::Str),
             b't' => {
                 if self.b[self.i..].starts_with(b"true") {
@@ -109,7 +113,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_str(&mut self) -> Result<String, ()> {
-        if self.b[self.i] != b'"' {
+        if self.b.get(self.i) != Some(&b'"') {
             return Err(());
         }
         self.i += 1;
@@ -139,15 +143,23 @@ impl<'a> Parser<'a> {
                         if self.i + 4 > self.b.len() {
                             return Err(());
                         }
-                        let hex = std::str::from_utf8(&self.b[self.i..self.i + 4]).map_err(|_| ())?;
+                        let digits = &self.b[self.i..self.i + 4];
+                        if !digits.iter().all(u8::is_ascii_hexdigit) {
+                            return Err(());
+                        }
+                        let hex = std::str::from_utf8(digits).map_err(|_| ())?;
                         let code = u32::from_str_radix(hex, 16).map_err(|_| ())?;
                         self.i += 4;
                         if let Some(ch) = char::from_u32(code) {
                             s.push(ch);
+                        } else {
+                            s.push('\u{fffd}');
                         }
                     }
                     _ => return Err(()),
                 }
+            } else if c < 0x20 {
+                return Err(());
             } else {
                 let start = self.i - 1;
                 while self.i < self.b.len() && self.b[self.i] >= 0x80 {
@@ -162,66 +174,89 @@ impl<'a> Parser<'a> {
 
     fn parse_num(&mut self) -> Result<JsonVal, ()> {
         let start = self.i;
-        while self.i < self.b.len()
-            && matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-        {
+        if self.b.get(self.i) == Some(&b'-') {
             self.i += 1;
+        }
+        if self.b.get(self.i) == Some(&b'0') {
+            self.i += 1;
+        } else {
+            self.digits()?;
+        }
+        if self.b.get(self.i) == Some(&b'.') {
+            self.i += 1;
+            self.digits()?;
+        }
+        if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            self.digits()?;
         }
         let s = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| ())?;
         s.parse::<f64>().map(JsonVal::Num).map_err(|_| ())
     }
 
-    fn parse_arr(&mut self) -> Result<JsonVal, ()> {
+    fn digits(&mut self) -> Result<(), ()> {
+        let start = self.i;
+        while self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+            self.i += 1;
+        }
+        if self.i == start {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn parse_arr(&mut self, depth: usize) -> Result<JsonVal, ()> {
         self.i += 1;
         let mut arr = Vec::new();
+        self.skip_ws();
+        if self.b.get(self.i) == Some(&b']') {
+            self.i += 1;
+            return Ok(JsonVal::Arr(arr));
+        }
         loop {
+            arr.push(self.parse_value_at(depth + 1)?);
             self.skip_ws();
-            if self.i >= self.b.len() {
-                return Err(());
-            }
-            if self.b[self.i] == b']' {
-                self.i += 1;
-                return Ok(JsonVal::Arr(arr));
-            }
-            arr.push(self.parse_val()?);
-            self.skip_ws();
-            if self.i < self.b.len() && self.b[self.i] == b',' {
-                self.i += 1;
-            } else if self.i < self.b.len() && self.b[self.i] == b']' {
-                continue;
-            } else {
-                return Err(());
+            match self.b.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Ok(JsonVal::Arr(arr));
+                }
+                _ => return Err(()),
             }
         }
     }
 
-    fn parse_obj(&mut self) -> Result<JsonVal, ()> {
+    fn parse_obj(&mut self, depth: usize) -> Result<JsonVal, ()> {
         self.i += 1;
         let mut map = HashMap::new();
+        self.skip_ws();
+        if self.b.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            return Ok(JsonVal::Obj(map));
+        }
         loop {
             self.skip_ws();
-            if self.i >= self.b.len() {
-                return Err(());
-            }
-            if self.b[self.i] == b'}' {
-                self.i += 1;
-                return Ok(JsonVal::Obj(map));
-            }
             let key = self.parse_str()?;
             self.skip_ws();
             if self.i >= self.b.len() || self.b[self.i] != b':' {
                 return Err(());
             }
             self.i += 1;
-            let val = self.parse_val()?;
+            let val = self.parse_value_at(depth + 1)?;
             map.insert(key, val);
             self.skip_ws();
-            if self.i < self.b.len() && self.b[self.i] == b',' {
-                self.i += 1;
-            } else if self.i < self.b.len() && self.b[self.i] == b'}' {
-                continue;
-            } else {
-                return Err(());
+            match self.b.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Ok(JsonVal::Obj(map));
+                }
+                _ => return Err(()),
             }
         }
     }
@@ -233,6 +268,51 @@ pub fn parse_json(input: &str) -> Result<JsonVal, ()> {
         i: 0,
     };
     p.parse_val()
+}
+
+pub fn parse_json_record(input: &str) -> Result<JsonVal, ()> {
+    let mut parser = Parser {
+        b: input.as_bytes(),
+        i: 0,
+    };
+    let value = parser.parse_val()?;
+    parser.skip_ws();
+    if parser.i == parser.b.len() {
+        Ok(value)
+    } else {
+        Err(())
+    }
+}
+
+pub fn object_prefix_string(input: &[u8], wanted: &str) -> Option<String> {
+    let mut parser = Parser { b: input, i: 0 };
+    parser.skip_ws();
+    if parser.b.get(parser.i) != Some(&b'{') {
+        return None;
+    }
+    parser.i += 1;
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_str().ok()?;
+        parser.skip_ws();
+        if parser.b.get(parser.i) != Some(&b':') {
+            return None;
+        }
+        parser.i += 1;
+        let value = parser.parse_val().ok()?;
+        parser.skip_ws();
+        let separator = *parser.b.get(parser.i)?;
+        if !matches!(separator, b',' | b'}') {
+            return None;
+        }
+        if key == wanted {
+            return value.as_str().map(str::to_owned);
+        }
+        if separator == b'}' {
+            return None;
+        }
+        parser.i += 1;
+    }
 }
 
 pub fn escape_json_str(s: &str) -> String {

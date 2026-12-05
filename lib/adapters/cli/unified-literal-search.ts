@@ -88,13 +88,14 @@ export async function runUnifiedLiteralSearch(input: {
     stdoutByteGrant: limits ?? null,
   };
   function decide(observation: LiteralSearchObservation) {
-    const scores = encodeLiteralSearchGroup(observation, binding.encoderVersion).map(({ action, vector }) => ({
+    const candidateInputs = encodeLiteralSearchGroup(observation, binding.encoderVersion);
+    const scores = candidateInputs.map(({ action, vector }) => ({
       action, score: forwardUnifiedScore(vector, binding.tensors),
     }));
     const ordered = [...scores].sort((a, b) => b.score - a.score);
     const finite = scores.every(candidate => Number.isFinite(candidate.score));
     const unique = finite && ordered[0]!.score > ordered[1]!.score;
-    return { observation, scores, selectedAction: unique ? ordered[0]!.action : null,
+    return { observation, scores, candidateInputs, selectedAction: unique ? ordered[0]!.action : null,
       reason: !finite ? "MODEL_SCORE_NONFINITE" : !unique ? "MODEL_SCORE_TIE" : null };
   }
   const pre = decide(LITERAL_SEARCH_INITIAL_OBSERVATION);

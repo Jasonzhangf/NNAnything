@@ -1,11 +1,13 @@
 mod json;
 mod lexer;
+mod replay_log;
 
 use lexer::{tokenize, ImportBinding, RefRec, TokKind, Token};
+use replay_log::ReplayLog;
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -1891,181 +1893,65 @@ fn format_decision_json(dec: &Option<(String, f64, Vec<(String, f64)>)>, use_hea
 }
 
 fn write_log_bundle(
-    log_dir: &Path,
-    run_id: &str,
+    log: &ReplayLog<'_>,
     subcommand: &str,
     language: &str,
     repo: &str,
-    argv: &[String],
     facts_json: &str,
-    response_json: &str,
+    response: impl Fn(&str, &str) -> String,
     candidates: &[(&str, Vec<f64>)],
     decision: &Option<(String, f64, Vec<(String, f64)>)>,
     debug: bool,
-    duration_ms: u128,
-) -> Option<(String, Option<String>)> {
-    let bundle_dir = log_dir.join(run_id);
-    if fs::create_dir_all(&bundle_dir).is_err() {
-        return None;
-    }
-    let argv_json: Vec<String> = argv.iter().map(|a| json_escape(a)).collect();
-    let req_json = format!(
-        "{{\"runId\":{},\"timestampMs\":{},\"argv\":[{}]}}\n",
-        json_escape(run_id),
-        now_ms(),
-        argv_json.join(",")
-    );
-    let _ = fs::write(bundle_dir.join("request.json"), req_json);
-    let _ = fs::write(bundle_dir.join("facts.json"), format!("{facts_json}\n"));
-    let _ = fs::write(bundle_dir.join("response.json"), format!("{response_json}\n"));
-
-    let chosen_ref = decision.as_ref().map(|(c, _, _)| c.as_str()).unwrap_or("");
-    let group_size = match subcommand {
-        "search" => 13usize,
-        "calls" | "value-flow" => 4usize,
-        _ => 3usize,
+    exit: u8,
+) -> ExitCode {
+    let chosen_ref = decision.as_ref().map(|(candidate, _, _)| candidate.as_str());
+    let (route, group_size) = match subcommand {
+        "search" => ("cliA", 13),
+        "calls" => ("callsR", 4),
+        "value-flow" => ("valueFlowR", 4),
+        _ => ("tsjsR", 3),
     };
-    let model_route = match subcommand {
-        "search" => "cliA",
-        "query" => "edgeR",
-        "calls" => "callsR",
-        "value-flow" => "valueFlowR",
-        _ => "tsjsR",
-    };
-    let mut cand_lines = String::new();
-    for (idx, (cref, vec)) in candidates.iter().enumerate() {
-        let score_str = decision
-            .as_ref()
-            .and_then(|(_, _, r)| r.get(idx).map(|(_, s)| format!("{s}")))
-            .unwrap_or_else(|| "null".to_string());
-        let is_chosen = *cref == chosen_ref;
-        let group_idx = idx / group_size;
-        let group_id = format!("{run_id}:g{group_idx}");
-        cand_lines.push_str(&format!(
-            "{{\"schema\":\"nnanything.nn-code.replay-candidate.v1\",\"runId\":{},\"groupId\":{},\"modelRoute\":{},\"language\":{},\"candidateRef\":{},\"x\":{},\"modelScore\":{},\"chosen\":{},\"trainingEligible\":false,\"goldLabel\":null}}\n",
-            json_escape(run_id),
-            json_escape(&group_id),
-            json_escape(model_route),
-            json_escape(language),
-            json_escape(cref),
-            format_vec(vec),
-            score_str,
-            if is_chosen { "true" } else { "false" },
-        ));
-    }
-    let _ = fs::write(bundle_dir.join("candidates.jsonl"), &cand_lines);
-
-    let mut sample_pool_path = None;
-    if debug {
-        let log_root = log_dir.parent().unwrap_or(log_dir);
-        let samples_dir = env::var_os("NN_CODE_SAMPLE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| log_root.join("samples"));
-        let _ = fs::create_dir_all(&samples_dir);
-        let pool = samples_dir.join("candidates.jsonl");
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&pool) {
-            let _ = f.write_all(cand_lines.as_bytes());
-        }
-        let pool_str = pool.to_string_lossy().to_string();
-        sample_pool_path = Some(pool_str.clone());
-        let dbg_line = format!(
-            "{{\"schema\":\"nnanything.nn-code.debug.v1\",\"runId\":{},\"timestampMs\":{},\"subcommand\":{},\"language\":{},\"repo\":{},\"candidateCount\":{},\"hasModelDecision\":{},\"replayLogDir\":{},\"samplePoolPath\":{},\"durationMs\":{}}}\n",
-            json_escape(run_id),
-            now_ms(),
-            json_escape(subcommand),
-            json_escape(language),
-            json_escape(repo),
-            candidates.len(),
-            if decision.is_some() { "true" } else { "false" },
-            json_escape(&bundle_dir.to_string_lossy()),
-            json_escape(&pool_str),
-            duration_ms,
-        );
-        let _ = fs::write(bundle_dir.join("debug.json"), &dbg_line);
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_root.join("debug.jsonl")) {
-            let _ = f.write_all(dbg_line.as_bytes());
-        }
-    }
-    Some((bundle_dir.to_string_lossy().to_string(), sample_pool_path))
+    let scored = candidates.iter().enumerate().map(|(index, (candidate, vector))| ScoredCand {
+        group_id: format!("{}:g{}", log.run_id, index / group_size),
+        model_route: route.to_owned(),
+        candidate_ref: (*candidate).to_owned(),
+        vec: vector.clone(),
+        score: decision.as_ref().and_then(|(_, _, scores)| scores.get(index).map(|(_, score)| *score)),
+        chosen: chosen_ref == Some(*candidate),
+    }).collect::<Vec<_>>();
+    write_scored_log_bundle(log, subcommand, language, repo, facts_json, response, &scored, debug, exit)
 }
 
 fn write_scored_log_bundle(
-    log_dir: &Path,
-    run_id: &str,
+    log: &ReplayLog<'_>,
     subcommand: &str,
     language: &str,
     repo: &str,
-    argv: &[String],
     facts_json: &str,
-    response_json: &str,
-    scored_cands: &[ScoredCand],
+    response: impl Fn(&str, &str) -> String,
+    scored: &[ScoredCand],
     debug: bool,
-    duration_ms: u128,
-) -> Option<(String, Option<String>)> {
-    let bundle_dir = log_dir.join(run_id);
-    if fs::create_dir_all(&bundle_dir).is_err() {
-        return None;
-    }
-    let argv_json: Vec<String> = argv.iter().map(|a| json_escape(a)).collect();
-    let req_json = format!(
-        "{{\"runId\":{},\"timestampMs\":{},\"argv\":[{}]}}\n",
-        json_escape(run_id),
-        now_ms(),
-        argv_json.join(",")
-    );
-    let _ = fs::write(bundle_dir.join("request.json"), req_json);
-    let _ = fs::write(bundle_dir.join("facts.json"), format!("{facts_json}\n"));
-    let _ = fs::write(bundle_dir.join("response.json"), format!("{response_json}\n"));
-
-    let mut cand_lines = String::new();
-    for sc in scored_cands {
-        let score_str = sc.score.map(|v| format!("{v}")).unwrap_or_else(|| "null".to_string());
-        cand_lines.push_str(&format!(
-            "{{\"schema\":\"nnanything.nn-code.replay-candidate.v1\",\"runId\":{},\"groupId\":{},\"modelRoute\":{},\"language\":{},\"candidateRef\":{},\"x\":{},\"modelScore\":{},\"chosen\":{},\"trainingEligible\":false,\"goldLabel\":null}}\n",
-            json_escape(run_id),
-            json_escape(&sc.group_id),
-            json_escape(&sc.model_route),
-            json_escape(language),
-            json_escape(&sc.candidate_ref),
-            format_vec(&sc.vec),
-            score_str,
-            if sc.chosen { "true" } else { "false" },
+    exit: u8,
+) -> ExitCode {
+    let run_id = json_escape(&log.run_id);
+    let language = json_escape(language);
+    let mut candidates = String::new();
+    for candidate in scored {
+        let score = candidate.score.map(|value| value.to_string()).unwrap_or_else(|| "null".to_owned());
+        candidates.push_str(&format!(
+            "{{\"schema\":\"nnanything.nn-code.replay-candidate.v1\",\"runId\":{run_id},\"groupId\":{},\"modelRoute\":{},\"language\":{language},\"candidateRef\":{},\"x\":{},\"modelScore\":{score},\"chosen\":{},\"trainingEligible\":false,\"goldLabel\":null}}\n",
+            json_escape(&candidate.group_id), json_escape(&candidate.model_route),
+            json_escape(&candidate.candidate_ref), format_vec(&candidate.vec), candidate.chosen,
         ));
     }
-    let _ = fs::write(bundle_dir.join("candidates.jsonl"), &cand_lines);
-
-    let mut sample_pool_path = None;
-    if debug {
-        let log_root = log_dir.parent().unwrap_or(log_dir);
-        let samples_dir = env::var_os("NN_CODE_SAMPLE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| log_root.join("samples"));
-        let _ = fs::create_dir_all(&samples_dir);
-        let pool = samples_dir.join("candidates.jsonl");
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&pool) {
-            let _ = f.write_all(cand_lines.as_bytes());
-        }
-        let pool_str = pool.to_string_lossy().to_string();
-        sample_pool_path = Some(pool_str.clone());
-        let dbg_line = format!(
-            "{{\"schema\":\"nnanything.nn-code.debug.v1\",\"runId\":{},\"timestampMs\":{},\"subcommand\":{},\"language\":{},\"repo\":{},\"candidateCount\":{},\"hasModelDecision\":{},\"replayLogDir\":{},\"samplePoolPath\":{},\"durationMs\":{}}}\n",
-            json_escape(run_id),
-            now_ms(),
-            json_escape(subcommand),
-            json_escape(language),
-            json_escape(repo),
-            scored_cands.len(),
-            if scored_cands.iter().any(|c| c.score.is_some()) { "true" } else { "false" },
-            json_escape(&bundle_dir.to_string_lossy()),
-            json_escape(&pool_str),
-            duration_ms,
-        );
-        let _ = fs::write(bundle_dir.join("debug.json"), &dbg_line);
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_root.join("debug.jsonl")) {
-            let _ = f.write_all(dbg_line.as_bytes());
-        }
-    }
-    Some((bundle_dir.to_string_lossy().to_string(), sample_pool_path))
+    let debug_row = debug.then(|| format!(
+        "{{\"schema\":\"nnanything.nn-code.debug.v1\",\"runId\":{run_id},\"timestampMs\":{},\"subcommand\":{},\"language\":{language},\"repo\":{},\"candidateCount\":{},\"hasModelDecision\":{},\"replayLogDir\":{},\"samplePoolPath\":{},\"durationMs\":{}}}\n",
+        now_ms(), json_escape(subcommand), json_escape(repo), scored.len(),
+        scored.iter().any(|row| row.score.is_some()),
+        json_escape(&log.directory.join(&log.run_id).to_string_lossy()),
+        json_escape(&log.sample_pool().to_string_lossy()), log.duration_ms(),
+    ));
+    ExitCode::from(log.publish_legacy(facts_json, &candidates, debug_row.as_deref(), exit, response))
 }
 
 fn print_help() {
@@ -2101,45 +1987,62 @@ fn print_help() {
            --read-file <path>     Add an observed source file to the call-site request\n\
            --evidence-only        Run compiler or rg comparison without a model\n\
            --candidate-view        Run the legacy candidate-scoring path for diagnosis\n\
-           --log-dir <dir>         Override log dir (default: ~/.nn-node/logs)\n\
+           --log-dir <dir>         Override log dir (default: ~/.nn-node/logs, 10 GB store)\n\
            --no-log                Disable logging and sample collection\n\
            --no-debug              Disable debug summary & sample pool append\n\
            --compact               Emit single-line JSON"
     );
 }
 
-fn is_compiler_response(stdout: &[u8]) -> bool {
-    std::str::from_utf8(stdout).ok().is_some_and(|text| {
-        let text = text.trim_end();
-        !text.contains('\n') && text.ends_with('}') && json::parse_json(text).ok().is_some_and(|reply| {
-            reply.field_str("status").is_some() && reply.field("trace").and_then(|trace| trace.as_obj()).is_some()
-        })
-    })
+fn compiler_response(stdout: &[u8]) -> Option<json::JsonVal> {
+    let text = std::str::from_utf8(stdout).ok()?.trim_end();
+    if text.contains('\n') || !text.ends_with('}') {
+        return None;
+    }
+    let reply = json::parse_json(text).ok()?;
+    reply.field_str("status")?;
+    reply.field("trace")?.as_obj()?;
+    Some(reply)
 }
 
-fn run_compiler_backend(argv: &[String]) -> ExitCode {
+fn run_compiler_backend(argv: &[String], log: &ReplayLog<'_>) -> ExitCode {
     let entry = env::current_exe()
         .and_then(fs::canonicalize)
         .and_then(|path| fs::canonicalize(path.with_file_name("../../application/cli-runner/verified-tsjs.mjs")));
-    let response = entry.and_then(|entry| Command::new("node").arg(entry).args(argv).output());
-    let message = match response {
-        Ok(output) if output.status.code().is_some() && is_compiler_response(&output.stdout) => {
-            let _ = std::io::stderr().write_all(&output.stderr);
-            if std::io::stdout().write_all(&output.stdout).is_err() {
-                return ExitCode::from(2);
+    let response = entry.and_then(|entry| Command::new("node").arg(entry).args(log.backend_args()).output());
+    let (message, stderr) = match response {
+        Ok(output) => {
+            if let (Some(exit), Some(report)) = (output.status.code().and_then(|code| u8::try_from(code).ok()),
+                    compiler_response(&output.stdout)) {
+                return ExitCode::from(log.publish(&output.stdout, &output.stderr, exit, Some(&report)));
             }
-            return ExitCode::from(output.status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(2));
+            let message = if !output.stderr.is_empty() { String::from_utf8_lossy(&output.stderr).trim().to_owned() }
+                else if !output.stdout.is_empty() { String::from_utf8_lossy(&output.stdout).trim().to_owned() }
+                else { output.status.to_string() };
+            (message, output.stderr)
         }
-        Ok(output) if !output.stderr.is_empty() => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        Ok(output) if !output.stdout.is_empty() => String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-        Ok(output) => output.status.to_string(),
-        Err(error) => error.to_string(),
+        Err(error) => (error.to_string(), Vec::new()),
     };
-    println!(
-        "{{\"status\":\"rejected\",\"reasonCode\":\"COMPILER_BACKEND_UNAVAILABLE\",\"message\":{},\"trace\":{{\"command\":{},\"stoppedAt\":\"backend_launch\"}}}}",
-        json_escape(&message), json_escape(&argv[0])
+    let reply = format!(
+        "{{\"status\":\"rejected\",\"reasonCode\":\"COMPILER_BACKEND_UNAVAILABLE\",\"message\":{},\"trace\":{{\"command\":{},\"stoppedAt\":\"backend_launch\"}}}}\n",
+        json_escape(&message), json_escape(&argv[0]),
     );
-    ExitCode::from(2)
+    ExitCode::from(log.publish(reply.as_bytes(), &stderr, 2, None))
+}
+
+fn reject_request(log: &ReplayLog<'_>, response: String) -> ExitCode {
+    ExitCode::from(log.publish((response + "\n").as_bytes(), &[], 4, None))
+}
+
+fn takes_operand(flag: &str) -> bool {
+    matches!(flag, "--repo" | "--language" | "--scope" | "--symbol" | "--file" | "--entry-symbol"
+            | "--entry-file" | "--max-depth" | "--anchor-file" | "--anchor-symbol" | "--anchor-lexical-path" | "--anchor-line"
+            | "--anchor-column" | "--direction" | "--tsconfig" | "--rules" | "--pattern" | "--glob" | "--limit" | "--tool"
+            | "--result-mode" | "--log-dir" | "--model" | "--model-server" | "--models-dir" | "--model-package"
+            | "--calls-model-package" | "--handwired-root" | "--call-site" | "--target-file" | "--read-file"
+            | "--stdout-byte-grant" | "--verify-declarations" | "--module-root" | "--alias-model-package"
+            | "--symbols-model-package" | "--property-group" | "--predicate" | "--revision"
+            | "--crate-root" | "--sink-selector-package" | "--module-layout-model-package")
 }
 
 fn main() -> ExitCode {
@@ -2150,25 +2053,25 @@ fn main() -> ExitCode {
         return ExitCode::from(0);
     }
 
+    let log = ReplayLog::new(&argv, started);
     let sub = argv[0].as_str();
     if !matches!(sub, "query" | "symbols" | "calls" | "call-depth" | "value-flow" | "search" | "audit") {
-        println!("{{\"status\":\"rejected\",\"reasonCode\":\"UNSUPPORTED_SUBCOMMAND\",\"message\":{}}}", json_escape(&format!("unsupported subcommand: {sub}")));
-        return ExitCode::from(4);
+        return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"UNSUPPORTED_SUBCOMMAND\",\"message\":{}}}", json_escape(&format!("unsupported subcommand: {sub}"))));
+    }
+    if argv.get(1).is_some_and(|arg| arg == "--help" || arg == "-h") {
+        print_help();
+        return ExitCode::from(0);
     }
     let explicit_rust = argv[1..].windows(2)
         .any(|pair| pair[0] == "--language" && normalize_lang(&pair[1]) == Some("rust"));
     let rust_symbol_profile = sub == "symbols" && argv[1..].iter().any(|arg| matches!(arg.as_str(), "--include-references" | "--module-layout"));
     if explicit_rust && (matches!(sub, "calls" | "call-depth" | "value-flow") || rust_symbol_profile) {
-        return run_compiler_backend(&argv);
+        return run_compiler_backend(&argv, &log);
     }
     let explicit_swift = argv[1..].windows(2)
         .any(|pair| pair[0] == "--language" && normalize_lang(&pair[1]) == Some("swift"));
     if explicit_swift && matches!(sub, "symbols" | "calls" | "call-depth" | "value-flow") {
-        return run_compiler_backend(&argv);
-    }
-    if argv.get(1).is_some_and(|arg| arg == "--help" || arg == "-h") {
-        print_help();
-        return ExitCode::from(0);
+        return run_compiler_backend(&argv, &log);
     }
     let mut typed_language = None;
     let mut candidate_view = false;
@@ -2188,19 +2091,12 @@ fn main() -> ExitCode {
             | "--property-observation" | "--property-origin" | "--compact" | "--no-log" | "--no-debug" | "--debug" | "--full"
             | "--staged" | "--fixed-strings" | "--regex" | "--ignore-case" | "--case-sensitive" | "--hidden"
             | "--no-ignore" | "--unresolved" | "--follow-up-read" | "--include-references" | "--follow-static-import");
-        let has_operand = matches!(flag, "--repo" | "--language" | "--scope" | "--symbol" | "--file" | "--entry-symbol"
-            | "--entry-file" | "--max-depth" | "--anchor-file" | "--anchor-symbol" | "--anchor-lexical-path" | "--anchor-line"
-            | "--anchor-column" | "--direction" | "--tsconfig" | "--rules" | "--pattern" | "--glob" | "--limit" | "--tool"
-            | "--result-mode" | "--log-dir" | "--model" | "--model-server" | "--models-dir" | "--model-package"
-            | "--calls-model-package" | "--handwired-root" | "--call-site" | "--target-file" | "--read-file"
-            | "--stdout-byte-grant" | "--verify-declarations" | "--module-root" | "--alias-model-package"
-            | "--symbols-model-package" | "--property-group" | "--predicate");
+        let has_operand = takes_operand(flag);
         let operand = if has_operand { flags.next().map(String::as_str) } else { None };
         if (!switch && operand.is_none())
             || (flag == "--language" && (typed_language.is_some()
                 || !operand.is_some_and(|value| normalize_lang(value).is_some() || value.eq_ignore_ascii_case("tsjs")))) {
-            println!("{{\"status\":\"rejected\",\"reasonCode\":\"ARGUMENTS_INVALID\",\"trace\":{{\"stoppedAt\":\"arguments\"}}}}");
-            return ExitCode::from(4);
+            return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"ARGUMENTS_INVALID\",\"trace\":{{\"stoppedAt\":\"arguments\"}}}}"));
         }
         arguments.push((flag, operand));
         match flag {
@@ -2218,16 +2114,13 @@ fn main() -> ExitCode {
         }
     }
     if property_observation && (candidate_view || !evidence_only) {
-        println!("{{\"status\":\"rejected\",\"reasonCode\":\"PROPERTY_OBSERVATION_REQUEST_INVALID\",\"message\":\"property observation requires --evidence-only\"}}");
-        return ExitCode::from(4);
+        return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"PROPERTY_OBSERVATION_REQUEST_INVALID\",\"message\":\"property observation requires --evidence-only\"}}"));
     }
     if property_origin && (candidate_view || evidence_only || model_disabled) {
-        println!("{{\"status\":\"rejected\",\"reasonCode\":\"PROPERTY_ORIGIN_REQUEST_INVALID\",\"message\":\"property origin requires a model request\"}}");
-        return ExitCode::from(4);
+        return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"PROPERTY_ORIGIN_REQUEST_INVALID\",\"message\":\"property origin requires a model request\"}}"));
     }
     if candidate_view && (evidence_only || (model_disabled && (has_model_package || has_legacy_model_selector))) {
-        println!("{{\"status\":\"rejected\",\"reasonCode\":\"CONFLICTING_QUERY_MODE\",\"trace\":{{\"backend\":\"candidate_diagnostic\",\"stoppedAt\":\"arguments\"}}}}");
-        return ExitCode::from(4);
+        return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"CONFLICTING_QUERY_MODE\",\"trace\":{{\"backend\":\"candidate_diagnostic\",\"stoppedAt\":\"arguments\"}}}}"));
     }
     let requires_python_model = matches!(sub, "value-flow" | "calls" | "call-depth")
         && typed_language.and_then(normalize_lang) == Some("python");
@@ -2240,8 +2133,7 @@ fn main() -> ExitCode {
             else if requires_cpp_declaration { "CPP_DECLARATION_REQUEST_INVALID" }
             else if requires_cpp_call { "CPP_CALL_REQUEST_INVALID" }
             else if sub == "value-flow" { "PYTHON_VALUE_REQUEST_INVALID" } else { "PYTHON_CALL_REQUEST_INVALID" };
-        println!("{{\"status\":\"rejected\",\"reasonCode\":{},\"trace\":{{\"stoppedAt\":\"request\"}}}}", json_escape(reason));
-        return ExitCode::from(4);
+        return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":{},\"trace\":{{\"stoppedAt\":\"request\"}}}}", json_escape(reason)));
     }
     let uses_compiler = matches!(sub, "query" | "symbols" | "calls" | "call-depth" | "value-flow")
         && match typed_language {
@@ -2256,17 +2148,9 @@ fn main() -> ExitCode {
         || (sub == "search" && (has_pattern || !candidate_view))
         || (uses_compiler && !candidate_view)
     {
-        return run_compiler_backend(&argv);
+        return run_compiler_backend(&argv, &log);
     }
 
-    let nn_node_home = env::var_os("NN_CODE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| resolve_home_dir().map(|h| h.join(".nn-node")))
-        .unwrap_or_else(|| PathBuf::from(".nn-node"));
-    let mut log_dir = env::var_os("NN_CODE_LOG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| nn_node_home.join("logs"));
-    let mut no_log = false;
     let mut debug = env::var("NN_CODE_DEBUG").ok().as_deref() != Some("0");
     let mut no_model = false;
     let mut models_dir = resolve_default_models_dir();
@@ -2293,7 +2177,7 @@ fn main() -> ExitCode {
 
     for (a, operand) in arguments {
         match a {
-            "--no-log" => no_log = true,
+            "--no-log" => {},
             "--no-debug" => debug = false,
             "--debug" => debug = true,
             "--no-model" => { no_model = true; models_dir = None; model_server = None; }
@@ -2320,7 +2204,6 @@ fn main() -> ExitCode {
                     "--models-dir" => if !no_model { models_dir = Some(PathBuf::from(next)); },
                     "--model-server" => if !no_model { model_server = Some(next.to_owned()); },
                     "--model" => model_name = Some(next.to_owned()),
-                    "--log-dir" => log_dir = PathBuf::from(next),
                     "--property-group" => pg = next.to_owned(),
                     "--predicate" => pred = next.to_owned(),
                     "--tool" => tool = next.to_owned(),
@@ -2330,30 +2213,23 @@ fn main() -> ExitCode {
         }
     }
 
-    let run_id = format!("nn-code-{}-{}", now_ms(), std::process::id());
+    let run_id = &log.run_id;
 
     if sub == "search" {
         let m_name = model_name.unwrap_or_else(|| "cli-raw".to_string());
         let cands = encode_search_candidates(&pg, &pred, &tool, unresolved, follow_up);
         let dec = score_candidates(models_dir.as_deref(), model_server.as_deref(), &m_name, &cands);
         let dur = now_ms().saturating_sub(started);
-        let log_info = if no_log { None } else {
-            let facts = format!("{{\"propertyGroup\":{},\"predicate\":{},\"tool\":{}}}", json_escape(&pg), json_escape(&pred), json_escape(&tool));
-            let resp_tmp = format!("{{\"schema\":\"nnanything.nn-code.search.v1\",\"runId\":{},\"status\":\"ok\",\"debug\":{},\"modelDecision\":{},\"durationMs\":{dur}}}", json_escape(&run_id), debug, format_decision_json(&dec, true));
-            write_log_bundle(&log_dir, &run_id, "search", "cli", "", &argv, &facts, &resp_tmp, &cands, &dec, debug, dur)
-        };
-        let replay_str = log_info.as_ref().map(|(d, _)| json_escape(d)).unwrap_or_else(|| "null".to_string());
-        let pool_str = log_info.as_ref().and_then(|(_, p)| p.as_ref()).map(|p| json_escape(p)).unwrap_or_else(|| "null".to_string());
-        println!(
+        let facts = format!("{{\"propertyGroup\":{},\"predicate\":{},\"tool\":{}}}", json_escape(&pg), json_escape(&pred), json_escape(&tool));
+        let response = |replay_str: &str, pool_str: &str| format!(
             "{{\"schema\":\"nnanything.nn-code.search.v1\",\"runId\":{},\"status\":\"ok\",\"diagnostic\":{candidate_view},\"debug\":{},\"modelDecision\":{},\"replayLogDir\":{},\"samplePoolPath\":{},\"durationMs\":{dur}}}",
             json_escape(&run_id), debug, format_decision_json(&dec, true), replay_str, pool_str
         );
-        return ExitCode::from(0);
+        return write_log_bundle(&log, "search", "cli", "", &facts, response, &cands, &dec, debug, 0);
     }
 
     let Some(repo_path) = repo else {
-        println!("{{\"status\":\"rejected\",\"reasonCode\":\"MISSING_REQUIRED_ARGS\",\"message\":\"--repo is required\"}}");
-        return ExitCode::from(4);
+        return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"MISSING_REQUIRED_ARGS\",\"message\":\"--repo is required\"}}"));
     };
     if scopes.is_empty() {
         scopes.push(".".to_string());
@@ -2368,19 +2244,16 @@ fn main() -> ExitCode {
 
     if sub == "query" {
         if symbol_filters.is_empty() {
-            println!("{{\"status\":\"rejected\",\"reasonCode\":\"MISSING_REQUIRED_ARGS\",\"message\":\"--symbol is required for query\"}}");
-            return ExitCode::from(4);
+            return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"MISSING_REQUIRED_ARGS\",\"message\":\"--symbol is required for query\"}}"));
         }
         let lang_opt = typed_language.and_then(normalize_lang);
         if typed_language.is_some() && lang_opt.is_none() {
-            println!("{{\"status\":\"rejected\",\"reasonCode\":\"UNSUPPORTED_LANGUAGE\",\"message\":\"--language must be a supported language\"}}");
-            return ExitCode::from(4);
+            return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"UNSUPPORTED_LANGUAGE\",\"message\":\"--language must be a supported language\"}}"));
         }
         let multi_files = match discover_files_multi(&repo_path, &scopes, lang_opt) {
             Ok(f) => f,
             Err(e) => {
-                println!("{{\"status\":\"rejected\",\"reasonCode\":\"INVALID_SCOPE\",\"message\":{}}}", json_escape(&e));
-                return ExitCode::from(4);
+                return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"INVALID_SCOPE\",\"message\":{}}}", json_escape(&e)));
             }
         };
 
@@ -2618,30 +2491,24 @@ fn main() -> ExitCode {
             read_trace.join(",")
         );
         let facts = format!("{{\"status\":{},\"fileCount\":{},\"results\":[{}],\"trace\":{trace}}}", json_escape(status), file_count, results_json.join(","));
-        let log_info = if no_log || scored_cands.is_empty() { None } else {
-            write_scored_log_bundle(&log_dir, &run_id, "query", "multi", &repo_str, &argv, &facts, &facts, &scored_cands, debug, dur)
-        };
-        let replay_str = log_info.as_ref().map(|(d, _)| json_escape(d)).unwrap_or_else(|| "null".to_string());
-        println!(
+        let response = |replay_str: &str, _pool_str: &str| format!(
             "{{\"schema\":\"nnanything.nn-code.query.v1\",\"runId\":{},\"status\":{},\"diagnostic\":{candidate_view},\"fileCount\":{},\"results\":[{}],\"trace\":{trace},\"replayLogDir\":{},\"durationMs\":{dur}}}",
             json_escape(&run_id), json_escape(status), file_count, results_json.join(","), replay_str
         );
-        return ExitCode::from(0);
+        return write_scored_log_bundle(&log, "query", "multi", &repo_str, &facts, response, &scored_cands, debug, 0);
     }
 
     let lang = match typed_language.and_then(normalize_lang) {
         Some(l) => l,
         None if sub == "calls" || sub == "call-depth" || sub == "value-flow" => "typescript",
         None => {
-            println!("{{\"status\":\"rejected\",\"reasonCode\":\"UNSUPPORTED_LANGUAGE\",\"message\":\"--language is required and must be a supported language\"}}");
-            return ExitCode::from(4);
+            return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"UNSUPPORTED_LANGUAGE\",\"message\":\"--language is required and must be a supported language\"}}"));
         }
     };
     let files = match discover_files(&repo_path, &scopes, lang) {
         Ok(f) => f,
         Err(e) => {
-            println!("{{\"status\":\"rejected\",\"reasonCode\":\"INVALID_SCOPE\",\"message\":{}}}", json_escape(&e));
-            return ExitCode::from(4);
+            return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"INVALID_SCOPE\",\"message\":{}}}", json_escape(&e)));
         }
     };
 
@@ -2664,8 +2531,7 @@ fn main() -> ExitCode {
 
     if sub == "calls" || sub == "call-depth" {
         let Some(entry_sym_name) = entry_symbol else {
-            println!("{{\"status\":\"rejected\",\"reasonCode\":\"MISSING_REQUIRED_ARGS\",\"message\":\"--entry-symbol is required\"}}");
-            return ExitCode::from(4);
+            return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"MISSING_REQUIRED_ARGS\",\"message\":\"--entry-symbol is required\"}}"));
         };
         let entry = symbols.iter().find(|s| s.name == entry_sym_name && (entry_file.as_deref().is_none() || entry_file.as_deref() == Some(s.file.as_str())));
         let mut nodes = Vec::new();
@@ -2749,22 +2615,17 @@ fn main() -> ExitCode {
         }).collect();
         let facts = format!("{{\"status\":{},\"language\":{},\"entrySymbol\":{},\"edgeCount\":{},\"edges\":[{}]}}",
             json_escape(status), json_escape(lang), json_escape(&entry_sym_name), edges.len(), edges_json.join(","));
-        let log_info = if no_log { None } else {
-            write_log_bundle(&log_dir, &run_id, "calls", "calls", &repo_str, &argv, &facts, &facts, &cands, &dec, debug, dur)
-        };
-        let replay_str = log_info.as_ref().map(|(d, _)| json_escape(d)).unwrap_or_else(|| "null".to_string());
-        println!(
+        let response = |replay_str: &str, _pool_str: &str| format!(
             "{{\"schema\":\"nnanything.nn-code.calls.v1\",\"runId\":{},\"status\":{},\"diagnostic\":{candidate_view},\"language\":{},\"entrySymbol\":{},\"maxDepth\":{max_depth},\"nodeCount\":{},\"edgeCount\":{},\"truncated\":{truncated},\"edges\":[{}],\"modelDecision\":{},\"replayLogDir\":{},\"durationMs\":{dur}}}",
             json_escape(&run_id), json_escape(status), json_escape(lang), json_escape(&entry_sym_name),
             nodes.len(), edges.len(), edges_json.join(","), format_decision_json(&dec, false), replay_str
         );
-        return if status != "rejected" { ExitCode::from(0) } else { ExitCode::from(4) };
+        return write_log_bundle(&log, "calls", "calls", &repo_str, &facts, response, &cands, &dec, debug, if status == "rejected" { 4 } else { 0 });
     }
 
     if sub == "value-flow" {
         let Some(asym) = anchor_symbol else {
-            println!("{{\"status\":\"rejected\",\"reasonCode\":\"MISSING_REQUIRED_ARGS\",\"message\":\"--anchor-symbol is required\"}}");
-            return ExitCode::from(4);
+            return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"MISSING_REQUIRED_ARGS\",\"message\":\"--anchor-symbol is required\"}}"));
         };
         let decls: Vec<&SymbolRec> = symbols.iter().filter(|s| s.name == asym).collect();
         let mut matched_nodes = Vec::new();
@@ -2821,16 +2682,12 @@ fn main() -> ExitCode {
         let dur = now_ms().saturating_sub(started);
         let facts = format!("{{\"status\":{},\"language\":{},\"anchorSymbol\":{},\"direction\":{},\"nodeCount\":{},\"nodes\":[{}]}}",
             json_escape(status), json_escape(lang), json_escape(&asym), json_escape(&direction), matched_nodes.len(), matched_nodes.join(","));
-        let log_info = if no_log { None } else {
-            write_log_bundle(&log_dir, &run_id, "value-flow", "value-flow", &repo_str, &argv, &facts, &facts, &cands, &dec, debug, dur)
-        };
-        let replay_str = log_info.as_ref().map(|(d, _)| json_escape(d)).unwrap_or_else(|| "null".to_string());
-        println!(
+        let response = |replay_str: &str, _pool_str: &str| format!(
             "{{\"schema\":\"nnanything.nn-code.value-flow.v1\",\"runId\":{},\"status\":{},\"diagnostic\":{candidate_view},\"language\":{},\"anchorSymbol\":{},\"direction\":{},\"nodeCount\":{},\"nodes\":[{}],\"modelDecision\":{},\"replayLogDir\":{},\"durationMs\":{dur}}}",
             json_escape(&run_id), json_escape(status), json_escape(lang), json_escape(&asym), json_escape(&direction),
             matched_nodes.len(), matched_nodes.join(","), format_decision_json(&dec, false), replay_str
         );
-        return ExitCode::from(0);
+        return write_log_bundle(&log, "value-flow", "value-flow", &repo_str, &facts, response, &cands, &dec, debug, 0);
     }
 
     // sub == "symbols"
@@ -2900,21 +2757,10 @@ fn main() -> ExitCode {
     let imp_count_str = if imports_observed { format!("{}", imports.len()) } else { "null".to_string() };
     let imp_arr_str = if imports_observed { format!("[{}]", imp_json.join(",")) } else { "null".to_string() };
 
-    let log_info = if no_log { None } else {
-        let resp_for_log = format!(
-            "{{\"schema\":\"nnanything.nn-code.result.v1\",\"runId\":{},\"status\":\"ok\",\"debug\":{},\"language\":{},\"repo\":{},\"symbolCount\":{total_symbol_count},\"returnedSymbolCount\":{},\"truncatedByLimit\":{truncated_by_limit},\"importsObserved\":{imports_observed},\"importCount\":{imp_count_str},\"symbols\":[{}],\"unifiedFacts\":{unified_facts_json},\"modelDecision\":{},\"durationMs\":{dur}}}",
-            json_escape(&run_id), debug, json_escape(lang), json_escape(&repo_str),
-            out_symbols.len(), sym_json.join(","), format_decision_json(&dec, false)
-        );
-        write_log_bundle(&log_dir, &run_id, "symbols", lang, &repo_str, &argv, &full_facts_for_log, &resp_for_log, &cands, &dec, debug, dur)
-    };
-    let replay_str = log_info.as_ref().map(|(d, _)| json_escape(d)).unwrap_or_else(|| "null".to_string());
-    let pool_str = log_info.as_ref().and_then(|(_, p)| p.as_ref()).map(|p| json_escape(p)).unwrap_or_else(|| "null".to_string());
-
-    println!(
+    let response = |replay_str: &str, pool_str: &str| format!(
         "{{\"schema\":\"nnanything.nn-code.result.v1\",\"runId\":{},\"status\":\"ok\",\"diagnostic\":{candidate_view},\"debug\":{},\"language\":{},\"repo\":{},\"symbolCount\":{total_symbol_count},\"returnedSymbolCount\":{},\"truncatedByLimit\":{truncated_by_limit},\"importsObserved\":{imports_observed},\"importCount\":{imp_count_str},\"imports\":{imp_arr_str},\"symbols\":[{}]{extra_facts_field},\"modelDecision\":{},\"replayLogDir\":{},\"samplePoolPath\":{},\"durationMs\":{dur}}}",
         json_escape(&run_id), debug, json_escape(lang), json_escape(&repo_str),
         out_symbols.len(), sym_json.join(","), format_decision_json(&dec, false), replay_str, pool_str
     );
-    ExitCode::from(0)
+    write_log_bundle(&log, "symbols", lang, &repo_str, &full_facts_for_log, response, &cands, &dec, debug, 0)
 }

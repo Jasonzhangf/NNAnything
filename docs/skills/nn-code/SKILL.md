@@ -6,13 +6,13 @@ description: 使用全局 nn-code 和显式模型包做单次字面搜索、符�
 # 使用 nn-code
 
 从 PATH 运行 `nn-code`。本机交付入口为 `~/.local/bin/nn-code`，发布包位于
-`~/.local/share/nn-code/releases/swift-20261204`。该目录的 `model-catalog.json` 列出模型包路径、版本和用途。
+`~/.local/share/nn-code/releases/request-logs-20261205`。该目录的 `model-catalog.json` 列出模型包路径、版本和用途。
 以下命令使用显式模型包，便于核对当前请求实际加载的版本。运行需要本机 `node`，搜索需要 `rg`。
 按语言使用本机的 Python、Rust、Clang 或 Xcode Swift 工具链。
 
 ```sh
 export REPO='/absolute/path/to/repo'
-export NN_MODELS="$HOME/.local/share/nn-code/releases/swift-20261204/models"
+export NN_MODELS="$HOME/.local/share/nn-code/releases/request-logs-20261205/models"
 command -v nn-code
 ```
 
@@ -174,3 +174,15 @@ nn-code value-flow --repo "$REPO" --language swift --scope "$NN_FILE" --anchor-f
 
 独立压力套件中的已确认答案逐条对照真值。结论的适用范围是对应包、操作、语言、输入切片和覆盖。
 `uncalibrated` 的模型分数没有概率含义。六语言 CLI 的安装实测与各路由的独立语义压力分别留证。
+
+## 请求历史和样本
+
+每次查询默认在 `~/.nn-node/logs/<runId>/` 写入 `request.json`、`response.json` 和 `candidates.jsonl`。有 stderr 时另外保存 `stderr.log`。
+`request.json` 包含原始参数、工作目录、时间、耗时和实际退出码。新版 `response.json` 保存原始 JSON 回执。
+新版候选行的 `responsePointer` 是指向回执中真实候选组的 JSON Pointer。候选向量保存在回执，分数、选择和核验证据沿同一回执查询。
+没有生成候选的请求保留空候选文件。自动收集的候选用 `trainingEligible: false` 和空 `goldLabel` 标记。复用训练时先核定独立真值，再按对应模型路由准入。
+
+历史、回执和候选共用 10 GB 保留上限（10,000,000,000 字节）。达到上限时，按最旧开始清理完整记录。
+旧候选池 `samples/candidates.jsonl` 和旧诊断索引 `debug.jsonl` 计入同一存储额度。
+使用 `--no-log` 可关闭当次持久化。`NN_CODE_HOME` 可隔离整套日志，`--log-dir` 可指定当次日志目录。
+`NN_CODE_LOG_MAX_BYTES` 可把字节上限设得更低。日志写入或容量异常用 stderr 的 `LOG_WRITE_FAILED` 表示，查询继续返回其实际结果。

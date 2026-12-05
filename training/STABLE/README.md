@@ -250,6 +250,12 @@
 - 具名引用要核查观察到的其它名字调用。顶层存在同名函数时，局部函数值仍可能遮蔽它并调用查询目标。让每个可见调用点实际经模型提议与绑定核验。已证的其它目标可以闭合该位点，未证实的遮蔽保留缺口，同时保留已确认的请求目标调用。 [同名遮蔽红证](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/swift-shadow-boundary-red.jsonl) · [闭合与确认前缀绿证](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/swift-shadow-boundary-green.jsonl)
 - Swift 用户级交付前，先在隔离实体包里实测，再在 PATH 切换后重放同样的跨语言四向命令。两次均使用可搬移的权重和资源。此次独立复审闭合了 caller、引用覆盖及源新鲜度问题，符号方向按原固定分母复验。安装回执保留原链接作为恢复点。 [最终独立复审](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/milestone-scope-review/result.txt) · [最终符号独立压力](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/independent-pressure/symbols-scope-final/collector.jsonl) · [已安装 PATH 实测](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/installed-cli.jsonl) · [切换回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/installed-switch.json)
 
+### nn-code 请求回放与配额
+
+- 模型查询经过 Node worker 时，原生入口须在同一请求归档实收 JSON 和退出码。样本索引指向同一归档中的真实候选向量，保留模型选择和后验核验，初始监督为空。字面搜索保存实际参与打分的候选输入。容量回收以完整请求为单位，旧索引计入共享配额。
+- 日志验收须在已装模型入口开启默认日志，分别验证成功、未决或输入拒绝，并以小容量复现并发抢占与清理。旧入口产生的文件不能作为新版落盘证据。
+  [缺日志的原始回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/logging-audit-20261205.T21BvO/results.jsonl) · [六语言请求与样本验证](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/request-logging-20261205/candidate-cli.jsonl)
+
 ## 已完成的本地训练实例
 
 | 能力 | 保存和回载的实例 | 运行目的 |
