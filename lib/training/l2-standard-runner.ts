@@ -155,6 +155,39 @@ import {
   RUST_PINNED_CALL_STATE_FROZEN_VERSION,
   RUST_PINNED_CALL_STATE_TRAINED_VERSION,
   RUST_PINNED_CALL_TRAINED_VERSION,
+  CPP_DECLARATION_ENCODER_VERSION,
+  CPP_DECLARATION_MODEL_ID,
+  CPP_DECLARATION_REPLAY_VERSION,
+  CPP_DECLARATION_TRAINED_VERSION,
+  CPP_DIRECT_CALL_ENCODER_VERSION,
+  CPP_DIRECT_CALL_MODEL_ID,
+  CPP_DIRECT_CALL_TRAINED_VERSION,
+  CPP_LOCAL_ORIGIN_ENCODER_VERSION,
+  CPP_LOCAL_ORIGIN_MODEL_ID,
+  CPP_LOCAL_ORIGIN_ORDER_ENCODER_VERSION,
+  CPP_LOCAL_ORIGIN_ORDER_TRAINED_VERSION,
+  CPP_LOCAL_ORIGIN_SCOPE_REPLAY_VERSION,
+  CPP_LOCAL_ORIGIN_TEMPORAL_REPLAY_VERSION,
+  CPP_LOCAL_ORIGIN_TRAINED_VERSION,
+  CPP_LOCAL_SINK_BLOCK_ORDER_REPLAY_VERSION,
+  CPP_LOCAL_SINK_COMPETITION_REPLAY_VERSION,
+  CPP_LOCAL_SINK_ENCODER_VERSION,
+  CPP_LOCAL_SINK_INVARIANT_ENCODER_VERSION,
+  CPP_LOCAL_SINK_INVARIANT_TRAINED_VERSION,
+  CPP_LOCAL_SINK_MODEL_ID,
+  CPP_LOCAL_SINK_ORDER_BALANCED_VERSION,
+  CPP_LOCAL_SINK_ORDER_ENCODER_VERSION,
+  CPP_LOCAL_SINK_ORDER_TRAINED_VERSION,
+  CPP_LOCAL_SINK_SCOPE_REPLAY_VERSION,
+  CPP_LOCAL_SINK_TRAINED_VERSION,
+  CPP_NAMED_CALL_REFS_ENCODER_VERSION,
+  CPP_NAMED_CALL_REFS_FROZEN_VERSION,
+  CPP_NAMED_CALL_REFS_MODEL_ID,
+  CPP_NAMED_CALL_REFS_TRAINED_VERSION,
+  CPP_TWO_HOP_ENCODER_VERSION,
+  CPP_TWO_HOP_FROZEN_VERSION,
+  CPP_TWO_HOP_MODEL_ID,
+  CPP_TWO_HOP_TRAINED_VERSION,
   RUST_VALUE_RELATION_COVERAGE_VERSION,
   RUST_VALUE_RELATION_ENCODER_VERSION,
   RUST_VALUE_RELATION_MODEL_ID,
@@ -178,6 +211,13 @@ import { requireRustModuleFitReceipts } from "./rust-module-fit-receipts.js";
 import { requireRustValueFitReceipts } from "./rust-value-fit-receipts.js";
 import { requireRustSinkFitReceipts } from "./rust-sink-fit-receipts.js";
 import { requireRustPinnedCallFitReceipts } from "./rust-pinned-call-fit-receipts.js";
+import { requireCppDeclarationFitReceipts } from "./cpp-declaration-fit-receipts.js";
+import { requireCppDirectCallFitReceipts } from "./cpp-direct-call-fit-receipts.js";
+import { requireCppTwoHopFitReceipts } from "./cpp-two-hop-fit-receipts.js";
+import { requireCppLocalOriginFitReceipts } from "./cpp-local-origin-fit-receipts.js";
+import { requireCppLocalSinkFitReceipts } from "./cpp-local-sink-fit-receipts.js";
+import { requireCppNamedReferenceFitReceipts } from "./cpp-named-call-reference-fit-receipts.js";
+import { scoreTsJsSymbolGroup } from "../adapters/cli/tsjs-symbol-candidate-evidence.js";
 import { requireRustPinnedCallResources } from "../adapters/cli/rust-pinned-call.js";
 import { UNIFIED_ENCODER_VERSION } from "./unified-encoder.js";
 import {
@@ -277,6 +317,27 @@ export interface UnifiedRunnerCorpusConfig {
   readonly rustPinnedCallObservationRowsPath?: string;
   readonly rustPinnedCallDiagnosticPackagePaths?: readonly string[];
   readonly rustPinnedCallPreviousObservationRowsPath?: string;
+  readonly cppDeclarationObservationRowsPath?: string;
+  readonly cppDeclarationSourcePlanPath?: string;
+  readonly cppDeclarationDiagnosticPackagePaths?: readonly string[];
+  readonly cppDirectCallObservationRowsPath?: string;
+  readonly cppDirectCallSourcePlanPath?: string;
+  readonly cppDirectCallDiagnosticPackagePaths?: readonly string[];
+  readonly cppTwoHopSourcePlanPath?: string;
+  readonly cppTwoHopObservationRowsPath?: string;
+  readonly cppTwoHopDiagnosticPackagePaths?: readonly string[];
+  readonly cppLocalOriginSourcePlanPath?: string;
+  readonly cppLocalOriginObservationRowsPath?: string;
+  readonly cppLocalOriginDiagnosticPackagePaths?: readonly string[];
+  readonly cppLocalOriginInterventionPath?: string;
+  readonly cppLocalOriginPriorFitConfigPath?: string;
+  readonly cppLocalOriginScopeFitConfigPath?: string;
+  readonly cppLocalSinkSourcePlanPath?: string;
+  readonly cppLocalSinkObservationRowsPath?: string;
+  readonly cppLocalSinkDiagnosticPackagePaths?: readonly string[];
+  readonly cppNamedReferenceSourcePlanPath?: string;
+  readonly cppNamedReferenceObservationRowsPath?: string;
+  readonly cppNamedReferenceDiagnosticPackagePaths?: readonly string[];
   readonly rustModuleObservationRowsPath?: string;
   readonly rustModuleOracleRowsPath?: string;
   readonly rustModuleDiagnosticPackagePaths?: readonly string[];
@@ -336,6 +397,10 @@ export interface UnifiedRunnerConfig {
   readonly rustPinnedShapeBalance?: {
     readonly baseFitConfigPath: string;
     readonly weights: readonly { groupRef: string; weight: number }[];
+  };
+  readonly cppDeclarationReplay?: {
+    readonly baseFitConfigPath: string;
+    readonly repeatedGroupRefs: readonly string[];
   };
   readonly evaluate?: UnifiedRunnerEvaluateConfig;
   readonly evaluateDev?: UnifiedRunnerEvaluateDevConfig;
@@ -903,17 +968,23 @@ async function requireParentReplay(
   admissions: ReadonlyMap<string, UnifiedFamilyAdmission>,
 ) {
   const rust = config.encoderVersion === RUST_DECLARATION_ENCODER_VERSION;
+  const cppTwoHop = config.encoderVersion === CPP_TWO_HOP_ENCODER_VERSION;
+  const cppNamed = config.encoderVersion === CPP_NAMED_CALL_REFS_ENCODER_VERSION;
+  const cppReplay = cppTwoHop || cppNamed;
   const callFrozen = rustCallRelationFrozenVersion(config.encoderVersion);
   const valueFrozen = rustValueRelationFrozenVersion(config.encoderVersion);
   const rustValue = valueFrozen !== undefined;
   const rustModule = config.encoderVersion === RUST_MODULE_LAYOUT_ENCODER_VERSION;
   const inheritsRustDeclaration = callFrozen !== undefined || rustValue || rustModule;
-  const scope = rust ? "Rust declaration" : callFrozen ? "Rust call relation" : rustValue ? "Rust value" : rustModule ? "Rust module" : "Python symbol";
+  const scope = cppTwoHop ? "C++ two hop" : cppNamed ? "C++ named reference" : rust ? "Rust declaration" : callFrozen ? "Rust call relation"
+    : rustValue ? "Rust value" : rustModule ? "Rust module" : "Python symbol";
   const path = requireUnifiedCorpus(config).parentFitConfigPath;
   if (!path) throw new UnifiedTrainDataError(`${scope} training requires the approved parent fit config`);
   const parent = JSON.parse(await readFile(resolve(path), "utf8")) as UnifiedRunnerConfig;
   const analysis = pythonAnalysisModel(config.encoderVersion);
-  const expected = rust
+  const expected = cppReplay
+    ? { domain: "cpp", encoder: CPP_DIRECT_CALL_ENCODER_VERSION, id: CPP_DIRECT_CALL_MODEL_ID, version: CPP_DIRECT_CALL_TRAINED_VERSION }
+    : rust
     ? { domain: "tsjs", encoder: UNIFIED_ENCODER_VERSION, id: "nn-code.tsjs.symbols.r", version: "0.1.4-tsjs-unknown-warmstart-r1" }
     : inheritsRustDeclaration
     ? { domain: "rust", encoder: RUST_DECLARATION_ENCODER_VERSION, id: RUST_DECLARATION_MODEL_ID,
@@ -942,7 +1013,9 @@ async function requireParentReplay(
   const expectedInitializer = rust ? { id: RUST_DECLARATION_MODEL_ID, initial: RUST_DECLARATION_FROZEN_VERSION }
     : callFrozen ? { id: RUST_CALL_RELATION_MODEL_ID, initial: callFrozen }
     : valueFrozen ? { id: RUST_VALUE_RELATION_MODEL_ID, initial: valueFrozen }
-    : rustModule ? { id: RUST_MODULE_LAYOUT_MODEL_ID, initial: RUST_MODULE_LAYOUT_FROZEN_VERSION } : analysis;
+    : rustModule ? { id: RUST_MODULE_LAYOUT_MODEL_ID, initial: RUST_MODULE_LAYOUT_FROZEN_VERSION }
+    : cppTwoHop ? { id: CPP_TWO_HOP_MODEL_ID, initial: CPP_TWO_HOP_FROZEN_VERSION }
+    : cppNamed ? { id: CPP_NAMED_CALL_REFS_MODEL_ID, initial: CPP_NAMED_CALL_REFS_FROZEN_VERSION } : analysis;
   let initializerTensors: UnifiedModelPackage["tensors"] | undefined;
   if (expectedInitializer) {
     if (!config.warmStart?.sourcePackagePath) throw new UnifiedTrainDataError(`${scope} training requires the frozen initializer`);
@@ -978,6 +1051,28 @@ async function requireParentReplay(
         throw new UnifiedTrainDataError(`${scope} requires the complete approved .23 parent fit and original weights`);
       }
     }
+    if (cppReplay) {
+      const [oldThresholds, newThresholds, oldMissing, newMissing, fitMissing] = await Promise.all([
+        loadFeatureThresholdsFromFile(original.resolvedResources.thresholdsPath, CPP_DIRECT_CALL_ENCODER_VERSION),
+        loadFeatureThresholdsFromFile(initializer.resolvedResources.thresholdsPath, config.encoderVersion),
+        loadMissingModeTableFromFile(original.resolvedResources.missingModeTablePath),
+        loadMissingModeTableFromFile(initializer.resolvedResources.missingModeTablePath),
+        loadMissingModeTableFromFile(resolve(requireUnifiedCorpus(config).missingModeTablePath)),
+      ]);
+      const expectedMissing = cppNamed ? { ...oldMissing, entries: [...oldMissing.entries,
+        { slotIndex: 51, block: "G6", caseRef: "cpp.references.pendingPhysicalPosition", fill: -1, reason: "not_requested" }] } : oldMissing;
+      if (initializer.package.encoderVersion !== config.encoderVersion
+        || !isDeepStrictEqual(newThresholds, { ...oldThresholds, encoderVersion: config.encoderVersion })
+        || !isDeepStrictEqual(expectedMissing, newMissing) || !isDeepStrictEqual(newMissing, fitMissing)
+        || resolve(config.dataGate.thresholdsPath) !== initializer.resolvedResources.thresholdsPath
+        || resolve(parentReport.paths.packagePath ?? "") !== resolve(parentCorpus.packagePath)
+        || resolve(parentReport.paths.studentRowsPath ?? "") !== resolve(parentCorpus.studentRowsPath)
+        || resolve(parentReport.paths.supervisionRowsPath ?? "") !== resolve(parentCorpus.supervisionRowsPath)
+        || parentStudent.length !== 49 || parentReport.counts?.studentRows !== 124 || parentAdmissions.size !== 13
+        || parentReport.counts.optimizationGroupWeights?.length !== 49) {
+        throw new UnifiedTrainDataError(`${scope} requires its qualified one-hop model resources and full replay`);
+      }
+    }
     initializerTensors = initializer.package.tensors;
   }
   const actualStudent = new Map(student.map(group => [group.group_id, group]));
@@ -998,7 +1093,8 @@ async function requireParentReplay(
     }
   }
   return { parentGroups: new Set(parentStudent.map(group => group.group_id)),
-    inheritedWeights: inheritsRustDeclaration ? parent.rustDeclarationPositiveGroupIds : undefined, initializerTensors };
+    inheritedWeights: inheritsRustDeclaration ? parent.rustDeclarationPositiveGroupIds : undefined, initializerTensors,
+    cppParentWeights: cppReplay ? parentReport.counts?.optimizationGroupWeights : undefined };
 }
 
 async function requirePriorRustValueFit(config: UnifiedRunnerConfig, student: readonly StudentGroup[],
@@ -1174,6 +1270,25 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
   const pythonCall = config.encoderVersion === PYTHON_CALL_ENCODER_VERSION;
   const pythonContext = config.encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION || pythonAlias || pythonAnalysis !== undefined;
   const pythonSymbols = config.encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || pythonContext;
+  const cpp = config.encoderVersion === CPP_DECLARATION_ENCODER_VERSION;
+  const cppReplay = cpp && config.training?.version === CPP_DECLARATION_REPLAY_VERSION;
+  const cppCall = config.encoderVersion === CPP_DIRECT_CALL_ENCODER_VERSION;
+  const cppTwoHop = config.encoderVersion === CPP_TWO_HOP_ENCODER_VERSION;
+  const cppOriginOrder = config.encoderVersion === CPP_LOCAL_ORIGIN_ORDER_ENCODER_VERSION;
+  const cppSinkOrder = config.encoderVersion === CPP_LOCAL_SINK_ORDER_ENCODER_VERSION;
+  const cppSinkInvariant = config.encoderVersion === CPP_LOCAL_SINK_INVARIANT_ENCODER_VERSION;
+  const cppSinkBalanced = cppSinkOrder && config.training?.version === CPP_LOCAL_SINK_ORDER_BALANCED_VERSION;
+  const cppSinkReplay = cppSinkOrder && config.training?.version === CPP_LOCAL_SINK_SCOPE_REPLAY_VERSION;
+  const cppSinkCompetition = cppSinkOrder && config.training?.version === CPP_LOCAL_SINK_COMPETITION_REPLAY_VERSION;
+  const cppSinkBlockOrder = cppSinkOrder && config.training?.version === CPP_LOCAL_SINK_BLOCK_ORDER_REPLAY_VERSION;
+  const cppOrigin = cppOriginOrder || config.encoderVersion === CPP_LOCAL_ORIGIN_ENCODER_VERSION;
+  const cppSink = cppSinkOrder || cppSinkInvariant || config.encoderVersion === CPP_LOCAL_SINK_ENCODER_VERSION;
+  const cppValue = cppOrigin || cppSink;
+  const cppOriginTemporal = cppOrigin && !cppOriginOrder && config.training?.version === CPP_LOCAL_ORIGIN_TEMPORAL_REPLAY_VERSION;
+  const cppOriginReplay = cppOriginTemporal
+    || cppOrigin && !cppOriginOrder && config.training?.version === CPP_LOCAL_ORIGIN_SCOPE_REPLAY_VERSION;
+  const cppNamed = config.encoderVersion === CPP_NAMED_CALL_REFS_ENCODER_VERSION;
+  const cppComposition = cppTwoHop || cppNamed;
   const rust = config.encoderVersion === RUST_DECLARATION_ENCODER_VERSION;
   const callFrozen = rustCallRelationFrozenVersion(config.encoderVersion);
   const rustCall = callFrozen !== undefined;
@@ -1198,6 +1313,64 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
   const rustCallPaired = callFrozen === RUST_CALL_RELATION_LEXICAL_FROZEN_VERSION
     && config.training?.version === RUST_CALL_RELATION_PAIRED_VERSION;
   const rustCallReweighted = rustCallBalanced || rustCallPaired;
+  if ((config.training?.modelId === CPP_DECLARATION_MODEL_ID) !== cpp) {
+    throw new UnifiedTrainDataError("C++ declaration encoder and model identity must be paired");
+  }
+  if ((config.training?.modelId === CPP_DIRECT_CALL_MODEL_ID) !== cppCall) {
+    throw new UnifiedTrainDataError("C++ direct call encoder and model identity must be paired");
+  }
+  if ((config.training?.modelId === CPP_TWO_HOP_MODEL_ID) !== cppTwoHop) {
+    throw new UnifiedTrainDataError("C++ two-hop encoder and model identity must be paired");
+  }
+  if ((config.training?.modelId === CPP_LOCAL_ORIGIN_MODEL_ID) !== cppOrigin) {
+    throw new UnifiedTrainDataError("C++ local-origin encoder and model identity must be paired");
+  }
+  if ((config.training?.modelId === CPP_LOCAL_SINK_MODEL_ID) !== cppSink) {
+    throw new UnifiedTrainDataError("C++ local-sink encoder and model identity must be paired");
+  }
+  if ((corpus.cppLocalOriginPriorFitConfigPath !== undefined) !== cppOriginReplay) {
+    throw new UnifiedTrainDataError("C++ local origin replay requires its completed fixed first pretraining");
+  }
+  if ((corpus.cppLocalOriginScopeFitConfigPath !== undefined) !== cppOriginTemporal) {
+    throw new UnifiedTrainDataError("C++ temporal replay requires its original scope-balanced fit evidence");
+  }
+  if ((config.training?.modelId === CPP_NAMED_CALL_REFS_MODEL_ID) !== cppNamed) {
+    throw new UnifiedTrainDataError("C++ named-reference encoder and model identity must be paired");
+  }
+  if ((config.cppDeclarationReplay !== undefined) !== cppReplay) {
+    throw new UnifiedTrainDataError("C++ declaration replay requires its fixed predecessor and repeated groups");
+  }
+  if (cpp || cppCall || cppValue) {
+    const training = config.training!;
+    const version = cppOriginOrder ? CPP_LOCAL_ORIGIN_ORDER_TRAINED_VERSION
+      : cppSinkInvariant ? CPP_LOCAL_SINK_INVARIANT_TRAINED_VERSION
+      : cppSinkBlockOrder ? CPP_LOCAL_SINK_BLOCK_ORDER_REPLAY_VERSION
+      : cppSinkCompetition ? CPP_LOCAL_SINK_COMPETITION_REPLAY_VERSION
+      : cppSinkReplay ? CPP_LOCAL_SINK_SCOPE_REPLAY_VERSION
+      : cppSinkBalanced ? CPP_LOCAL_SINK_ORDER_BALANCED_VERSION
+      : cppSinkOrder ? CPP_LOCAL_SINK_ORDER_TRAINED_VERSION
+      : cppSink ? CPP_LOCAL_SINK_TRAINED_VERSION : cppOriginTemporal ? CPP_LOCAL_ORIGIN_TEMPORAL_REPLAY_VERSION
+      : cppOriginReplay ? CPP_LOCAL_ORIGIN_SCOPE_REPLAY_VERSION : cppOrigin ? CPP_LOCAL_ORIGIN_TRAINED_VERSION : cppCall ? CPP_DIRECT_CALL_TRAINED_VERSION
+      : cppReplay ? CPP_DECLARATION_REPLAY_VERSION : CPP_DECLARATION_TRAINED_VERSION;
+    if ((command !== "validate-data" && command !== "train") || config.command !== "train" || config.phase !== "pretraining" || config.warmStart !== undefined
+      || training.version !== version
+      || training.init !== "xavier_uniform" || training.optimizer !== "full_batch_sgd"
+      || training.learningRate !== 0.025 || training.maxEpochs !== 640 || training.seed !== 20261204
+      || training.epochsThisRun !== undefined || training.ceilingAmendment !== undefined || training.checkpointPath !== undefined) {
+      throw new UnifiedTrainDataError("C++ requires its fixed one-shot pretraining recipe");
+    }
+    await loadMissingModeTableFromFile(resolve(corpus.missingModeTablePath));
+  }
+  if (cppComposition) {
+    const training = config.training!;
+    const version = cppTwoHop ? CPP_TWO_HOP_TRAINED_VERSION : CPP_NAMED_CALL_REFS_TRAINED_VERSION;
+    if ((command !== "validate-data" && command !== "warmstart") || config.command !== "warmstart" || config.phase !== "posttraining"
+      || !config.warmStart || training.version !== version || training.init !== "xavier_uniform"
+      || training.optimizer !== "full_batch_sgd" || training.learningRate !== 0.005 || training.maxEpochs !== 640 || training.seed !== 20261204
+      || training.epochsThisRun !== undefined || training.ceilingAmendment !== undefined || training.checkpointPath !== undefined) {
+      throw new UnifiedTrainDataError("C++ composition requires its fixed one-shot posttraining recipe");
+    }
+  }
   if ((config.training?.modelId === RUST_DECLARATION_MODEL_ID) !== rust) {
     throw new UnifiedTrainDataError("Rust declaration encoder and model identity must be paired");
   }
@@ -1274,7 +1447,8 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
   const namedDeclarations = config.encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || namedReexports || pythonSymbols;
   const symbolSelector = config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION || namedDeclarations;
   const route = `${config.route.domain}/${config.route.decisionKind}`;
-  const expectedRoute = literalSearch ? "cli/A" : pythonSymbols ? "python/R" : rust || retainsRustSource || rustSink || rustPinned ? "rust/R" : "tsjs/R";
+  const expectedRoute = literalSearch ? "cli/A" : pythonSymbols ? "python/R" : cpp || cppCall || cppComposition || cppValue ? "cpp/R"
+    : rust || retainsRustSource || rustSink || rustPinned ? "rust/R" : "tsjs/R";
   if (config.dataGate.encoderVersion !== config.encoderVersion || route !== expectedRoute) {
     throw new UnifiedTrainDataError(`training requires the matching ${expectedRoute} data gate`);
   }
@@ -1372,7 +1546,7 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
     throw new UnifiedTrainDataError("student and supervision groups differ");
   }
   if (rustValueCoverage) await requirePriorRustValueFit(config, student, labels, admissions);
-  const replay = pythonSymbols || rust || retainsRustSource ? await requireParentReplay(config, student, supervision, admissions) : undefined;
+  const replay = pythonSymbols || rust || retainsRustSource || cppComposition ? await requireParentReplay(config, student, supervision, admissions) : undefined;
   const parentGroups = replay?.parentGroups;
   const gateStudent: StudentGroup[] = [];
   const gateSupervision: SupervisionRow[] = [];
@@ -1389,7 +1563,7 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
       gateSupervision.push(label);
       continue;
     }
-    if (rust || retainsRustSource || rustSink || rustPinned) {
+    if (rust || retainsRustSource || rustSink || rustPinned || cpp || cppCall || cppComposition || cppValue) {
       if (rust && !parentGroups?.has(group.group_id)) validateRustDeclarationGroup(group, label);
       gateStudent.push(group);
       gateSupervision.push(label);
@@ -1506,18 +1680,211 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
     await requireRustPinnedCallResources(config.dataGate.thresholdsPath, corpus.missingModeTablePath, config.encoderVersion);
     pinnedOriginalSteps = await requireRustPinnedCallFitReceipts(corpus, student, labels, config.encoderVersion);
   }
-  if (pythonSymbols || rust || retainsRustSource || rustSink || rustPinned) {
+  if (cpp) {
+    await requireCppDeclarationFitReceipts(corpus, student, labels, config.dataGate.thresholdsPath);
+  }
+  if (cppCall) {
+    await requireCppDirectCallFitReceipts(corpus, student, labels, config.dataGate.thresholdsPath);
+  }
+  if (cppTwoHop) {
+    await requireCppTwoHopFitReceipts(corpus, student, labels, config.dataGate.thresholdsPath, parentGroups!);
+  }
+  let retainedOriginGroups: ReadonlySet<string> | undefined;
+  if (cppOriginReplay) {
+    const prior = JSON.parse(await readFile(resolve(corpus.cppLocalOriginPriorFitConfigPath!), "utf8")) as UnifiedRunnerConfig;
+    const priorCorpus = requireUnifiedCorpus(prior);
+    if (prior.command !== "train" || prior.phase !== config.phase || prior.encoderVersion !== config.encoderVersion
+      || prior.warmStart !== undefined || !isDeepStrictEqual(prior.route, config.route)
+      || !isDeepStrictEqual(prior.training, { ...config.training, version: CPP_LOCAL_ORIGIN_TRAINED_VERSION })
+      || prior.dataGate.thresholdsPath !== config.dataGate.thresholdsPath || priorCorpus.missingModeTablePath !== corpus.missingModeTablePath
+      || resolve(prior.outputDir) === resolve(config.outputDir) || resolve(priorCorpus.packagePath) === resolve(corpus.packagePath)) {
+      throw new UnifiedTrainDataError("C++ origin replay requires its first-fit recipe, resources and a new output");
+    }
+    const [priorStudent, priorLabels, priorAdmissions, priorReport] = await Promise.all([
+      loadStudentRowsFile(resolve(priorCorpus.studentRowsPath), { checkGroupMetadata: true }),
+      loadSupervisionRowsFile(resolve(priorCorpus.supervisionRowsPath)),
+      loadUnifiedFamilyAdmissions(priorCorpus.admissionsPath),
+      readFile(resolve(prior.outputDir, "run-report.json"), "utf8").then(text => JSON.parse(text) as UnifiedRunnerReport),
+    ]);
+    if (priorReport.status !== "completed" || priorReport.counts?.trainableGroups !== 42 || priorStudent.length !== 44
+      || priorReport.counts.studentRows !== 97 || priorReport.committedOptimizerSteps !== 640
+      || resolve(priorReport.paths.packagePath ?? "") !== resolve(priorCorpus.packagePath)
+      || priorAdmissions.size !== 13 || admissions.size !== 17) {
+      throw new UnifiedTrainDataError("C++ origin replay must retain the qualified source evidence of the completed first fit");
+    }
+    const oldById = new Map(student.map(group => [group.group_id, group]));
+    if (priorStudent.some(group => !isDeepStrictEqual(oldById.get(group.group_id), group))
+      || priorLabels.some(label => !isDeepStrictEqual(labels.get(label.group_id), label))
+      || [...priorAdmissions].some(([family, admission]) => !isDeepStrictEqual(admissions.get(family), admission))) {
+      throw new UnifiedTrainDataError("C++ origin replay altered the original student, supervision or source admission");
+    }
+    retainedOriginGroups = new Set(priorStudent.map(group => group.group_id));
+    await requireCppLocalOriginFitReceipts(priorCorpus, priorStudent, new Map(priorLabels.map(row => [row.group_id, row])), config.dataGate.thresholdsPath);
+    await requireCppLocalOriginFitReceipts(corpus, student.filter(group => !retainedOriginGroups!.has(group.group_id)), labels,
+      config.dataGate.thresholdsPath, "scope");
+    if (cppOriginTemporal) {
+      const scope = JSON.parse(await readFile(resolve(corpus.cppLocalOriginScopeFitConfigPath!), "utf8")) as UnifiedRunnerConfig;
+      const scopeCorpus = requireUnifiedCorpus(scope);
+      const report = JSON.parse(await readFile(resolve(scope.outputDir, "run-report.json"), "utf8")) as UnifiedRunnerReport;
+      const checkpoint = await loadUnifiedTrainingCheckpointFromFile(`${scopeCorpus.packagePath}.checkpoint.json`);
+      const { cppLocalOriginScopeFitConfigPath: _scopePath, ...replayCorpus } = corpus;
+      if (scope.command !== "train" || scope.phase !== config.phase || scope.encoderVersion !== config.encoderVersion
+        || scope.warmStart || !isDeepStrictEqual(scope.route, config.route) || !isDeepStrictEqual(scope.dataGate, config.dataGate)
+        || !isDeepStrictEqual(scope.training, { ...config.training, version: CPP_LOCAL_ORIGIN_SCOPE_REPLAY_VERSION })
+        || !isDeepStrictEqual(scopeCorpus, { ...replayCorpus, packagePath: scopeCorpus.packagePath })
+        || resolve(scope.outputDir) === resolve(config.outputDir) || resolve(scopeCorpus.packagePath) === resolve(corpus.packagePath)
+        || report.status !== "failed" || report.error?.code !== "CPP_LOCAL_ORIGIN_FIT_INCOMPLETE" || report.committedOptimizerSteps !== 640
+        || checkpoint.completedEpochs !== 640 || checkpoint.version !== CPP_LOCAL_ORIGIN_SCOPE_REPLAY_VERSION) {
+        throw new UnifiedTrainDataError("C++ temporal replay requires the retained fixed-budget scope fit failure and original data");
+      }
+    }
+  } else if (cppOrigin) {
+    await requireCppLocalOriginFitReceipts(corpus, student, labels, config.dataGate.thresholdsPath, cppOriginOrder ? "order" : "initial");
+  }
+  if (cppNamed) {
+    await requireCppNamedReferenceFitReceipts(corpus, student, labels, config.dataGate.thresholdsPath, parentGroups!);
+  }
+  if (cppSink) {
+    await requireCppLocalSinkFitReceipts(corpus, student, labels, config.dataGate.thresholdsPath,
+      cppSinkInvariant ? "invariant" : cppSinkBlockOrder ? "block-order" : cppSinkCompetition ? "competition"
+        : cppSinkReplay ? "scope" : cppSinkOrder ? "order" : "initial");
+  }
+  if (pythonSymbols || rust || retainsRustSource || rustSink || rustPinned || cpp || cppCall || cppComposition || cppValue) {
     requireConsistentRankings(student, labels,
       rust ? "Rust declaration" : rustCall ? "Rust call relation" : rustValue ? "Rust value"
-        : rustModule ? "Rust module" : rustSink ? "Rust sink" : rustPinned ? "Rust pinned call" : "Python symbol");
+        : rustModule ? "Rust module" : rustSink ? "Rust sink" : rustPinned ? "Rust pinned call"
+          : cpp ? "C++ declaration" : cppCall ? "C++ direct call" : cppTwoHop ? "C++ two hop"
+          : cppOrigin ? "C++ local origin" : cppSink ? "C++ local sink" : cppNamed ? "C++ named reference" : "Python symbol");
   }
   const rows = dataGateRowsForRunner(gateStudent, gateSupervision, config.route);
   const observedGroups = buildEncodedGroups(student, supervision);
-  const excludeSingletons = pythonAnalysis !== undefined || rust || retainsRustSource || rustSink || rustPinned;
+  const excludeSingletons = pythonAnalysis !== undefined || rust || retainsRustSource || rustSink || rustPinned || cppValue;
   const competing = excludeSingletons ? observedGroups.filter(group => group.candidates.length > 1) : observedGroups;
   let groups = competing;
   let optimizationWeight: number | undefined;
   let optimizationGroupWeights: UnifiedRunnerCounts["optimizationGroupWeights"];
+  if (cppSinkBalanced) {
+    const weights = competing.map(group =>
+      group.candidates.filter(candidate => candidate.candidateRef.startsWith("read@") && candidate.input[55]! >= 0).length > 1 ? 2 : 1);
+    if (competing.length !== 38 || weights.filter(weight => weight === 2).length !== 5) {
+      throw new UnifiedTrainDataError("C++ sink order balance requires all five observed multi-read groups");
+    }
+    const total = weights.reduce<number>((sum, weight) => sum + weight, 0);
+    groups = competing.map((group, index) => ({ ...group, weight: weights[index]! / total }));
+    optimizationGroupWeights = groups.map(group => ({ groupRef: group.groupRef, weight: group.weight! }));
+    optimizationWeight = optimizationGroupWeights.reduce((sum, group) => sum + group.weight, 0);
+  }
+  if (cppOriginReplay) {
+    if (observedGroups.length !== 63 || competing.length !== 61
+      || competing.filter(group => retainedOriginGroups!.has(group.groupRef)).length !== 42) {
+      throw new UnifiedTrainDataError("C++ origin replay requires its fixed 42 old and 19 new competitive groups");
+    }
+    const temporalGroups = new Set<string>();
+    if (cppOriginTemporal) {
+      const writes = new Set(student.filter(group => group.semanticStratum === "write").map(group => group.group_id));
+      for (const group of competing) {
+        if (retainedOriginGroups!.has(group.groupRef) && writes.has(group.groupRef)
+          && group.candidates.some(item => group.allowedCandidateRefs.includes(item.candidateRef) && item.input[47] === 1)
+          && group.candidates.some(item => !group.allowedCandidateRefs.includes(item.candidateRef) && item.input[47] === 0)) {
+          temporalGroups.add(group.groupRef);
+        }
+      }
+      if (temporalGroups.size !== 3) throw new UnifiedTrainDataError("C++ temporal replay requires all three fixed prior-write contrast groups");
+    }
+    const oldWeight = 42 + 4 * temporalGroups.size;
+    groups = competing.map(group => ({ ...group, weight: retainedOriginGroups!.has(group.groupRef)
+      ? 0.67 * (temporalGroups.has(group.groupRef) ? 5 : 1) / oldWeight : 0.33 / 19 }));
+    optimizationGroupWeights = groups.map(group => ({ groupRef: group.groupRef, weight: group.weight! }));
+    optimizationWeight = optimizationGroupWeights.reduce((sum, group) => sum + group.weight, 0);
+  }
+  if (cppCall) {
+    const shapes = new Map<string, number>();
+    const keys = competing.map(group => {
+      const key = JSON.stringify(group.candidates.map(candidate => JSON.stringify([
+        candidate.input, group.allowedCandidateRefs.includes(candidate.candidateRef),
+      ])).sort());
+      shapes.set(key, (shapes.get(key) ?? 0) + 1);
+      return key;
+    });
+    if (competing.length !== 49 || shapes.size !== 18) {
+      throw new UnifiedTrainDataError("C++ direct call requires the fixed 49 groups and 18 complete vector shapes");
+    }
+    groups = competing.map((group, index) => ({ ...group, weight: 0.15 / competing.length + 0.85 / (shapes.size * shapes.get(keys[index]!)!) }));
+    optimizationGroupWeights = groups.map(group => ({ groupRef: group.groupRef, weight: group.weight! }));
+    optimizationWeight = optimizationGroupWeights.reduce((sum, group) => sum + group.weight, 0);
+  }
+  if (cppComposition) {
+    const retainedWeights = new Map(replay?.cppParentWeights?.map(group => [group.groupRef, group.weight]));
+    const additions = competing.filter(group => !parentGroups!.has(group.groupRef));
+    const key = (group: EncodedGroup) => JSON.stringify(group.candidates.map(candidate => JSON.stringify([
+      candidate.input, group.allowedCandidateRefs.includes(candidate.candidateRef),
+    ])).sort());
+    const shapes = new Map<string, number>();
+    for (const group of additions) {
+      const shape = key(group);
+      shapes.set(shape, (shapes.get(shape) ?? 0) + 1);
+    }
+    const expectedAdded = cppTwoHop ? 43 : 66;
+    const expectedShapes = cppTwoHop ? 16 : 36;
+    if (competing.length !== 49 + expectedAdded || additions.length !== expectedAdded || shapes.size !== expectedShapes || retainedWeights.size !== 49
+      || [...parentGroups!].some(group => !Number.isFinite(retainedWeights.get(group)) || retainedWeights.get(group)! <= 0)
+      || Math.abs([...retainedWeights.values()].reduce((sum, weight) => sum + weight, 0) - 1) > 1e-12) {
+      throw new UnifiedTrainDataError("C++ composition requires the fixed groups and the original one-hop replay weights");
+    }
+    groups = competing.map(group => ({ ...group, weight: parentGroups!.has(group.groupRef) ? 0.75 * retainedWeights.get(group.groupRef)!
+      : 0.25 * (0.15 / additions.length + 0.85 / (shapes.size * shapes.get(key(group))!)) }));
+    optimizationGroupWeights = groups.map(group => ({ groupRef: group.groupRef, weight: group.weight! }));
+    optimizationWeight = optimizationGroupWeights.reduce((sum, group) => sum + group.weight, 0);
+  }
+  if (cppReplay) {
+    const { baseFitConfigPath, repeatedGroupRefs } = config.cppDeclarationReplay!;
+    const base = JSON.parse(await readFile(resolve(baseFitConfigPath), "utf8")) as UnifiedRunnerConfig;
+    const baseCorpus = requireUnifiedCorpus(base);
+    if (base.command !== "train" || base.phase !== config.phase || base.encoderVersion !== config.encoderVersion
+      || base.warmStart !== undefined || base.cppDeclarationReplay !== undefined
+      || !isDeepStrictEqual(base.training, { ...config.training, version: CPP_DECLARATION_TRAINED_VERSION })
+      || !isDeepStrictEqual(base.route, config.route) || !isDeepStrictEqual(base.dataGate, config.dataGate)
+      || !isDeepStrictEqual(baseCorpus, { ...corpus, packagePath: baseCorpus.packagePath })
+      || resolve(base.outputDir) === resolve(config.outputDir)
+      || resolve(baseCorpus.packagePath) === resolve(corpus.packagePath)) {
+      throw new UnifiedTrainDataError("C++ declaration replay must retain its original recipe, sources and resources in a new output");
+    }
+    const report = JSON.parse(await readFile(resolve(base.outputDir, "run-report.json"), "utf8")) as UnifiedRunnerReport;
+    const checkpointPath = unifiedCheckpointPath(base);
+    const checkpoint = await loadUnifiedTrainingCheckpointFromFile(checkpointPath);
+    if (report.command !== "train" || report.status !== "failed" || report.optimizerSteps !== 640
+      || report.committedOptimizerSteps !== 640 || report.counts?.studentRows !== 113 || report.counts.trainableGroups !== 46
+      || report.packageReload !== null || report.checkpointReload?.tensorsMatch !== true
+      || report.paths.checkpointPath !== checkpointPath || !isDeepStrictEqual(report.dataGate?.rows, rows)
+      || !report.error || !("code" in report.error) || report.error.code !== "CPP_DECLARATION_FIT_INCOMPLETE"
+      || checkpoint.version !== CPP_DECLARATION_TRAINED_VERSION || checkpoint.modelId !== CPP_DECLARATION_MODEL_ID
+      || checkpoint.encoderVersion !== config.encoderVersion || !isDeepStrictEqual(checkpoint.route, config.route)
+      || checkpoint.completedEpochs !== 640 || checkpoint.warmStart !== undefined
+      || checkpoint.resources.thresholdsRef !== config.dataGate.thresholdsPath
+      || checkpoint.resources.missingModeTableRef !== corpus.missingModeTablePath
+      || !isDeepStrictEqual(checkpoint.recipe, { optimizer: "full_batch_sgd", momentum: 0, learningRate: 0.025,
+        maxEpochs: 640, seed: 20261204, init: "xavier_uniform" })) {
+      throw new UnifiedTrainDataError("C++ declaration replay must match the first fit's failed checkpoint and original TRAIN rows");
+    }
+    const weighted = competing.map(group => {
+      const gold = group.candidates.find(candidate => group.allowedCandidateRefs.includes(candidate.candidateRef))!;
+      const repeated = gold.optionSemantics === "judge=unknown"
+        || (gold.optionSemantics === "DEFER" && gold.input[31] === 1 && gold.input[22] === 0);
+      return { ...group, weight: repeated ? 5 : 1 };
+    });
+    const repeats = weighted.filter(group => group.weight === 5).map(group => group.groupRef);
+    const failures = competing.filter(group => scoreTsJsSymbolGroup(
+      group.candidates.map(candidate => ({ candidateRef: candidate.candidateRef, vector: candidate.input })), checkpoint.tensors,
+    ).selected?.candidateRef !== group.allowedCandidateRefs[0]).map(group => group.groupRef);
+    optimizationWeight = weighted.reduce((sum, group) => sum + group.weight, 0);
+    if (weighted.length !== 46 || repeats.length !== 2 || optimizationWeight !== 54
+      || !isDeepStrictEqual([...repeats].sort(), [...failures].sort())
+      || !isDeepStrictEqual([...repeats].sort(), [...repeatedGroupRefs].sort())) {
+      throw new UnifiedTrainDataError("C++ declaration replay must repeat the two original failures and retain total weight 54");
+    }
+    optimizationGroupWeights = weighted.map(({ groupRef, weight }) => ({ groupRef, weight }));
+    groups = weighted;
+  }
   if (pinnedStateFit) {
     const { baseFitConfigPath, weights } = config.rustPinnedShapeBalance!;
     const base = JSON.parse(await readFile(resolve(baseFitConfigPath), "utf8")) as UnifiedRunnerConfig;
@@ -3696,6 +4063,14 @@ export async function executeUnifiedRunnerRoute(
   await mkdir(outputDir, { recursive: true });
   const searchVersion = isLiteralSearchEncoder(config.encoderVersion) ? config.encoderVersion : undefined;
   const verifiedInputs = searchVersion !== undefined || config.encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION
+    || config.encoderVersion === CPP_DECLARATION_ENCODER_VERSION || config.training?.modelId === CPP_DECLARATION_MODEL_ID
+    || config.encoderVersion === CPP_DIRECT_CALL_ENCODER_VERSION || config.training?.modelId === CPP_DIRECT_CALL_MODEL_ID
+    || config.encoderVersion === CPP_TWO_HOP_ENCODER_VERSION || config.training?.modelId === CPP_TWO_HOP_MODEL_ID
+    || config.encoderVersion === CPP_LOCAL_ORIGIN_ENCODER_VERSION || config.training?.modelId === CPP_LOCAL_ORIGIN_MODEL_ID
+    || config.encoderVersion === CPP_LOCAL_SINK_ENCODER_VERSION || config.training?.modelId === CPP_LOCAL_SINK_MODEL_ID
+    || config.encoderVersion === CPP_LOCAL_ORIGIN_ORDER_ENCODER_VERSION || config.encoderVersion === CPP_LOCAL_SINK_ORDER_ENCODER_VERSION
+    || config.encoderVersion === CPP_LOCAL_SINK_INVARIANT_ENCODER_VERSION
+    || config.encoderVersion === CPP_NAMED_CALL_REFS_ENCODER_VERSION || config.training?.modelId === CPP_NAMED_CALL_REFS_MODEL_ID
     || config.encoderVersion === RUST_DECLARATION_ENCODER_VERSION || config.training?.modelId === RUST_DECLARATION_MODEL_ID
     || rustCallRelationFrozenVersion(config.encoderVersion) !== undefined || config.training?.modelId === RUST_CALL_RELATION_MODEL_ID
     || rustValueRelationFrozenVersion(config.encoderVersion) !== undefined || config.training?.modelId === RUST_VALUE_RELATION_MODEL_ID
@@ -3806,13 +4181,14 @@ export async function executeUnifiedRunnerRoute(
       },
       cumulative,
       dataGate,
-      ...(boundInputs?.singletonGroupsExcluded === undefined ? {} : { counts: {
+      ...(boundInputs && (boundInputs.singletonGroupsExcluded !== undefined || boundInputs.optimizationWeight !== undefined) ? { counts: {
         studentGroups: boundInputs.student.length,
+        studentRows: studentRowsForRunner(boundInputs.student).length,
         trainableGroups: boundInputs.groups.length,
         singletonGroupsExcluded: boundInputs.singletonGroupsExcluded,
         ...(boundInputs.optimizationWeight === undefined ? {} : { optimizationWeight: boundInputs.optimizationWeight }),
         ...(boundInputs.optimizationGroupWeights === undefined ? {} : { optimizationGroupWeights: boundInputs.optimizationGroupWeights }),
-      } }),
+      } } : {}),
       hybridPackageLoaded: false,
       paths: {
         inputPackagePath: null,
@@ -4144,6 +4520,15 @@ export async function executeUnifiedRunnerRoute(
       error = { code: "non_finite", message: nonFiniteInput };
       return await finalize("failed", 1);
     }
+    const cppOrigin = [CPP_LOCAL_ORIGIN_ENCODER_VERSION, CPP_LOCAL_ORIGIN_ORDER_ENCODER_VERSION].includes(config.encoderVersion);
+    const cppSink = [CPP_LOCAL_SINK_ENCODER_VERSION, CPP_LOCAL_SINK_ORDER_ENCODER_VERSION,
+      CPP_LOCAL_SINK_INVARIANT_ENCODER_VERSION].includes(config.encoderVersion);
+    const cppNamed = config.encoderVersion === CPP_NAMED_CALL_REFS_ENCODER_VERSION;
+    const cppFit = cppOrigin || cppSink || cppNamed
+      || [CPP_DECLARATION_ENCODER_VERSION, CPP_DIRECT_CALL_ENCODER_VERSION, CPP_TWO_HOP_ENCODER_VERSION].includes(config.encoderVersion);
+    if (cppFit && (existsSync(packagePath) || existsSync(checkpointPath))) {
+      throw new UnifiedTrainDataError("C++ refuses to overwrite a saved candidate or checkpoint");
+    }
     let resumeFrom: UnifiedTrainingCheckpoint | undefined;
     if (command === "resume") {
       const checkpointLoadStartedNs = process.hrtime.bigint();
@@ -4305,6 +4690,22 @@ export async function executeUnifiedRunnerRoute(
     notePackageReload(monotonicSeconds(checkpointReloadStartedNs));
     if (result.report.status === "paused") {
       return await finalize("paused", 0);
+    }
+    if (cppFit) {
+      const unresolved = encodedGroups.filter(group => {
+        const candidates = group.candidates.map(candidate => ({ candidateRef: candidate.candidateRef, vector: candidate.input }));
+        const decision = scoreTsJsSymbolGroup(candidates, result.tensors);
+        return !decision.selected || (!cppOrigin && !cppSink && !cppNamed && group.allowedCandidateRefs.length !== 1)
+          || !group.allowedCandidateRefs.includes(decision.selected.candidateRef);
+      });
+      if (completedOptimizerSteps !== trainConfig.maxEpochs || unresolved.length !== 0) {
+        const scope = config.encoderVersion === CPP_DECLARATION_ENCODER_VERSION ? "DECLARATION"
+          : config.encoderVersion === CPP_DIRECT_CALL_ENCODER_VERSION ? "DIRECT_CALL" : cppOrigin ? "LOCAL_ORIGIN"
+            : cppSink ? "LOCAL_SINK" : cppNamed ? "NAMED_REFERENCE" : "TWO_HOP";
+        error = { code: `CPP_${scope}_FIT_INCOMPLETE`,
+          message: `C++ ${scope.toLowerCase().replaceAll("_", " ")} fit did not satisfy the fixed budget and gold groups: ${unresolved.map(group => group.groupRef).join(", ")}` };
+        return await finalize("failed", 1);
+      }
     }
     const packageSaveStartedNs = process.hrtime.bigint();
     let savedPackage: UnifiedModelPackage;

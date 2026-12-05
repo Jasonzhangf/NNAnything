@@ -15,7 +15,10 @@ import { UNIFIED_ENCODER_VERSION } from "./unified-encoder.js";
 import { isValueFlowBranchEncoder } from "./value-flow-branch-encoder.js";
 import { isLiteralSearchEncoder } from "./literal-search-encoder.js";
 import { literalSearchResources } from "./literal-search-package.js";
-import { NAMED_DECLARATION_ENCODER_VERSION, NAMED_REEXPORT_ENCODER_VERSION,
+import { CPP_DECLARATION_ENCODER_VERSION, CPP_DIRECT_CALL_ENCODER_VERSION, CPP_LOCAL_ORIGIN_ENCODER_VERSION, CPP_TWO_HOP_ENCODER_VERSION,
+  CPP_LOCAL_SINK_ENCODER_VERSION, CPP_LOCAL_ORIGIN_ORDER_ENCODER_VERSION, CPP_LOCAL_SINK_ORDER_ENCODER_VERSION,
+  CPP_LOCAL_SINK_INVARIANT_ENCODER_VERSION,
+  CPP_NAMED_CALL_REFS_ENCODER_VERSION, NAMED_DECLARATION_ENCODER_VERSION, NAMED_REEXPORT_ENCODER_VERSION,
   PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION, PYTHON_SYMBOL_ENCODER_VERSION, pythonAnalysisModel,
   RUST_DECLARATION_ENCODER_VERSION, RUST_MODULE_LAYOUT_ENCODER_VERSION, RUST_VALUE_SINK_ENCODER_VERSION,
   RUST_PINNED_CALL_ENCODER_VERSION, RUST_PINNED_CALL_STATE_ENCODER_VERSION, RUST_VALUE_SINK_SCOPE_ENCODER_VERSION, SYMBOL_SELECTOR_ENCODER_VERSION,
@@ -249,6 +252,10 @@ export async function validateUnified64SlotTrainingData(
   const violations: UnifiedDataGateViolation[] = [];
   const version = config.encoderVersion;
   const literalSearch = isLiteralSearchEncoder(version);
+  const cppModel = [CPP_DECLARATION_ENCODER_VERSION, CPP_DIRECT_CALL_ENCODER_VERSION, CPP_LOCAL_ORIGIN_ENCODER_VERSION,
+    CPP_LOCAL_SINK_ENCODER_VERSION, CPP_LOCAL_ORIGIN_ORDER_ENCODER_VERSION, CPP_LOCAL_SINK_ORDER_ENCODER_VERSION,
+    CPP_LOCAL_SINK_INVARIANT_ENCODER_VERSION,
+    CPP_NAMED_CALL_REFS_ENCODER_VERSION, CPP_TWO_HOP_ENCODER_VERSION].includes(version);
   const pythonSymbols = version === PYTHON_SYMBOL_ENCODER_VERSION || version === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION
     || version === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION || pythonAnalysisModel(version) !== undefined;
   const rustModel = version === RUST_DECLARATION_ENCODER_VERSION || rustValueRelationFrozenVersion(version) !== undefined
@@ -260,7 +267,7 @@ export async function validateUnified64SlotTrainingData(
     violations.push(violation("ROW_SCHEMA_INVALID", null, "config schema mismatch"));
   }
   const symbolSelector = version === SYMBOL_SELECTOR_ENCODER_VERSION || version === NAMED_DECLARATION_ENCODER_VERSION
-    || version === NAMED_REEXPORT_ENCODER_VERSION || pythonSymbols || rustModel;
+    || version === NAMED_REEXPORT_ENCODER_VERSION || pythonSymbols || rustModel || cppModel;
   if (version !== UNIFIED_ENCODER_VERSION && !isValueFlowBranchEncoder(version) && !literalSearch && !symbolSelector) {
     violations.push(
       violation("ROW_SCHEMA_INVALID", null, `encoder version ${config.encoderVersion} is incompatible`),
@@ -276,12 +283,13 @@ export async function validateUnified64SlotTrainingData(
       }
       thresholdsRoute = "cli/A";
     } else {
-      const thresholds = await loadFeatureThresholdsFromFile(resolve(config.thresholdsPath), rustModel ? version : undefined);
+      const thresholds = await loadFeatureThresholdsFromFile(resolve(config.thresholdsPath), rustModel || cppModel ? version : undefined);
       thresholdsRoute = thresholds.route;
       if (pythonSymbols && thresholdsRoute !== "python/R") {
         throw new TypeError("Python symbol thresholds use another route");
       }
       if (rustModel && thresholdsRoute !== "rust/R") throw new TypeError("Rust model thresholds use another route");
+      if (cppModel && thresholdsRoute !== "cpp/R") throw new TypeError("C++ thresholds use another route");
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

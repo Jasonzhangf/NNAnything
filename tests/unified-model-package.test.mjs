@@ -62,8 +62,14 @@ test("threshold and missing-mode refs must resolve during package load", async (
 
 test("incompatible schemas and tensor shapes are rejected", () => {
   const pkg = packageFor(createXavierTensors(1));
+  const { modelId, version, encoderVersion, route } = pkg;
+  const hasKnownIdentity = (error) => {
+    assert.equal(error.code, MODEL_INCOMPATIBLE);
+    assert.deepEqual(error.detail.model, { modelId, version, encoderVersion, route });
+    return true;
+  };
   assert.throws(() => validateUnifiedModelPackage({ ...pkg, schema: "cli.hybrid-package.v1" }),
-    (error) => error.code === MODEL_INCOMPATIBLE);
+    (error) => error.code === MODEL_INCOMPATIBLE && error.detail.model === undefined);
   assert.throws(() => validateUnifiedModelPackage({ ...pkg, inputSchema: "old.v0" }),
     (error) => error.code === MODEL_INCOMPATIBLE);
   assert.throws(() => validateUnifiedModelPackage({ ...pkg, encoderVersion: "old.encoder" }),
@@ -71,11 +77,11 @@ test("incompatible schemas and tensor shapes are rejected", () => {
   assert.throws(() => validateUnifiedModelPackage({
     ...pkg,
     architecture: { ...pkg.architecture, hidden: [32, 64] },
-  }), (error) => error.code === MODEL_INCOMPATIBLE);
+  }), hasKnownIdentity);
   assert.throws(() => validateUnifiedModelPackage({
     ...pkg,
     tensors: { ...pkg.tensors, W1: pkg.tensors.W1.slice(1) },
-  }), (error) => error.code === MODEL_INCOMPATIBLE);
+  }), hasKnownIdentity);
 });
 
 test("binding is immutable and a late package change cannot steal a request version", async () => {

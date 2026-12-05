@@ -2227,8 +2227,13 @@ fn main() -> ExitCode {
     let requires_python_model = matches!(sub, "value-flow" | "calls" | "call-depth")
         && typed_language.and_then(normalize_lang) == Some("python");
     let requires_rust_declaration = sub == "symbols" && typed_language.and_then(normalize_lang) == Some("rust");
-    if (requires_python_model || requires_rust_declaration) && candidate_view {
+    let requires_cpp_declaration = sub == "symbols" && typed_language.and_then(normalize_lang) == Some("cpp");
+    let requires_cpp_call = matches!(sub, "calls" | "call-depth") && typed_language.and_then(normalize_lang) == Some("cpp");
+    let requires_cpp_value = sub == "value-flow" && typed_language.and_then(normalize_lang) == Some("cpp");
+    if (requires_python_model || requires_rust_declaration || requires_cpp_declaration || requires_cpp_call) && candidate_view {
         let reason = if requires_rust_declaration { "RUST_DECLARATION_REQUEST_INVALID" }
+            else if requires_cpp_declaration { "CPP_DECLARATION_REQUEST_INVALID" }
+            else if requires_cpp_call { "CPP_CALL_REQUEST_INVALID" }
             else if sub == "value-flow" { "PYTHON_VALUE_REQUEST_INVALID" } else { "PYTHON_CALL_REQUEST_INVALID" };
         println!("{{\"status\":\"rejected\",\"reasonCode\":{},\"trace\":{{\"stoppedAt\":\"request\"}}}}", json_escape(reason));
         return ExitCode::from(4);
@@ -2241,7 +2246,8 @@ fn main() -> ExitCode {
             },
             None => sub != "symbols" || has_anchor,
         };
-    if property_observation || property_origin || evidence_only || has_model_package || requires_python_model || requires_rust_declaration || sub == "audit"
+    if property_observation || property_origin || evidence_only || has_model_package || requires_python_model || requires_rust_declaration
+        || requires_cpp_declaration || requires_cpp_call || requires_cpp_value || sub == "audit"
         || (sub == "search" && (has_pattern || !candidate_view))
         || (uses_compiler && !candidate_view)
     {
