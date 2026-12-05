@@ -210,9 +210,10 @@ export async function withSwiftSource<T>(repo: string, file: string, inspect: (s
     let cached: ReturnType<SwiftSource["proof"]> | undefined;
     const proof = () => cached ??= swiftCompiler(initial.bytes).then(({ output, receipt }) => {
       compiler = receipt;
+      const unavailable = receipt.exit === null || receipt.stderr.startsWith("sandbox-exec:");
       return receipt.exit === 0 && output.startsWith('(source_file "<stdin>"')
         ? { verified: indexCompilerEvidence(initial.bytes, output), reason: null }
-        : { verified: null, reason: receipt.exit === null ? "SWIFT_COMPILER_UNAVAILABLE" : "SWIFT_COMPILER_REJECTED_SOURCE" };
+        : { verified: null, reason: unavailable ? "SWIFT_COMPILER_UNAVAILABLE" : "SWIFT_COMPILER_REJECTED_SOURCE" };
     });
     const result = await inspect({ bytes: initial.bytes, receipt: initial.receipt, inventory, proof });
     const latest = await read();

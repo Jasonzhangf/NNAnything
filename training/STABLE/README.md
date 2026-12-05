@@ -261,6 +261,8 @@
 - 在本机发布包的最终路径先产出 TypeScript 编译结果，再运行 `node scripts/build-swift-query-syntax.mjs "$NN_RELEASE/dist/bin" --prepare-compiler-cache`。用固定的安装输入生成 SDK/Clang 模块缓存。Clang 模块记录绝对路径，移动包和更新 Xcode 后在最终路径重新准备。查询只读复用与当前安装路径和工具链匹配的缓存。缓存缺失时编译器使用本次的隔离缓存。
 - 比较相同模型和查询在独立 CLI 进程的耗时，验证源码修改能改变声明位置，类型错误应保留真实编译器回执且保持未决。安装前后都验收。模型选择、源码读取、类型核验和请求样本仍随每次查询执行。
   [旧入口 16.453 秒](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/request-logging-20261205/four-direction-usage-audit-20261205/call-and-swift-controls.jsonl:3) · [只读缓存对照](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/swift-cold-start-20261205/compiler-cache-probe.jsonl) · [新 PATH 入口](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/swift-cold-start-20261205/installed-public-swift.jsonl)
+- 在外层沙箱中验证原生编译器的子沙箱能否启动。若 `sandbox-exec` 拒绝启动，保留模型选择与原始进程回执，报告 `SWIFT_COMPILER_UNAVAILABLE`。真实类型错误沿 `SWIFT_COMPILER_REJECTED_SOURCE`。两种情形都保留未决。
+  [拒绝启动的原始回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/swift-cold-start-20261205/nested-swift-before.json) · [修正后回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/swift-cold-start-20261205/nested-swift-after.json)
 
 ## 已完成的本地训练实例
 

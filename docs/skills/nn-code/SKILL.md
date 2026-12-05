@@ -171,6 +171,8 @@ nn-code value-flow --repo "$REPO" --language swift --scope "$NN_FILE" --anchor-f
 
 只查声明时省略 `--include-references`。找覆盖写前的首个直接读时改用写点和 `sink`。
 默认实参、动态调用、外部模块及不透明控制流可能使范围保持未决。输出保留仍被核验的直接边。
+若外层执行环境拒绝 Swift 的编译器子沙箱，`SWIFT_COMPILER_UNAVAILABLE` 会保留真实编译器退出和 stderr。
+以 `trace.compiler` 判断这是环境错误还是源码诊断。只有已核验的边可作为结果。
 
 ## 模型如何使用回执
 
