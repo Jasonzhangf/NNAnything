@@ -6,7 +6,7 @@
 
 历史裁定保留：Alice 整体只读符合性审计已获接受；64 维输入、两层、统一格式与固定推理引擎仍是用户直接约束，不因恢复训练交付而重新选择架构。Alice 审计路径与历史结论见 `note.md`。
 
-实验候选沿 `docs/model-evolution.md` 保持 `uncalibrated/not_applied`，权重、gold、threshold、采用状态和正式运行时安装按各自授权处理。已审合同内独立候选可以通过真实 consumer 和引擎验收。新版 `nn-code` 的本机安装授权见下文。
+实验范围仍按既有合同执行。保留既有权重、gold、threshold 和采用状态，正式产品接线和全局运行时安装须另有授权。候选按 `docs/model-evolution.md` 保持 `uncalibrated/not_applied`，已审合同内的独立候选可通过真实 consumer 与引擎验收。用户对新版 `nn-code` 的单独本机安装授权见下文。
 
 旧版确定性 `nn-code` 仅用于待审样本生成、teacher 提案与对照。用户已授权新版模型驱动的全局 `nn-code` 用于本地代码查询。按全局 AGENTS 的工具路由加载 `nn-code` Skill，使用当前安装包的显式模型和查询回执。此授权限于本地工具交付。固定规则、手填权重、解析器或工具结果不得计为模型训练效果。训练产物必须通过负责该语义的公开入口验收。
 
