@@ -90,6 +90,10 @@ impl<'a> ReplayLog<'a> {
         &self.sample_pool
     }
 
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub fn duration_ms(&self) -> u128 {
         now_ms().saturating_sub(self.started)
     }
@@ -99,14 +103,17 @@ impl<'a> ReplayLog<'a> {
         stdout: &[u8],
         stderr: &[u8],
         exit: u8,
-        response: Option<&JsonVal>,
+        response: Option<(&[u8], &JsonVal)>,
     ) -> u8 {
         if self.enabled {
             let mut candidates = String::new();
-            if let Some(response) = response {
+            let archived = if let Some((archived, response)) = response {
                 collect_candidates(response, "", &self.run_id, &mut candidates);
-            }
-            self.save(stdout, stderr, exit, candidates.as_bytes(), None);
+                archived
+            } else {
+                stdout
+            };
+            self.save(archived, stderr, exit, candidates.as_bytes(), None);
         }
         write_output(stdout, stderr, exit)
     }

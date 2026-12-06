@@ -6,6 +6,11 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createXavierTensors } from "../dist/training/unified-forward.js";
+import { defaultThresholds } from "../dist/training/unified-encoder.js";
+import { createUnifiedModelPackage } from "../dist/training/unified-model-package.js";
+import { VALUE_FLOW_LOCAL_PARAMETER_WIDE_ENCODER_VERSION, VALUE_FLOW_LOCAL_PARAMETER_WIDE_EXPERIMENT_ID }
+  from "../dist/training/value-flow-branch-encoder.js";
 
 const execute = promisify(execFile);
 const binary = process.env.NN_CODE_TEST_BINARY ??
@@ -111,6 +116,65 @@ test("diagnostic stdout is archived byte-for-byte, including a zero-candidate re
   assert.equal(await readFile(join(query.result.replayLogDir, "response.json"), "utf8"), query.stdout);
   assert.equal(await readFile(join(query.result.replayLogDir, "candidates.jsonl"), "utf8"), "");
   assert.equal((await readdir(logs)).length, 2);
+});
+
+test("default TS/JS calls and value flow archive actual model samples with compact stdout", async t => {
+  const { root, logs, invoke } = await fixture(t, 1_000_000);
+  const files = new URL("fixtures/unified-64-slot/", import.meta.url);
+  const thresholdsRef = "feature-thresholds-r-unified-step-encoder-v2.json";
+  const missingModeTableRef = "missing-mode-table.json";
+  for (const file of [thresholdsRef, missingModeTableRef]) {
+    await writeFile(join(root, file), await readFile(new URL(file, files)));
+  }
+  await writeFile(join(root, "value-thresholds.json"), JSON.stringify({ ...defaultThresholds(), route: "tsjs/R" }));
+  const writeModel = async (modelId, encoderVersion, thresholds = thresholdsRef) => {
+    const path = join(root, modelId + ".json");
+    await writeFile(path, JSON.stringify(createUnifiedModelPackage({
+      modelId, encoderVersion, version: "1", route: { domain: "tsjs", decisionKind: "R" },
+      tensors: createXavierTensors(11), calibration: "uncalibrated", adoption: "not_applied", resources: {
+        thresholdsRef: thresholds, thresholdsSchema: "nnanything.feature-thresholds.v1",
+        missingModeTableRef, missingModeSchema: "nnanything.unified.missing-mode.v1",
+      },
+    })));
+    return path;
+  };
+  const calls = await writeModel("engineering-only.calls");
+  const values = await writeModel(VALUE_FLOW_LOCAL_PARAMETER_WIDE_EXPERIMENT_ID,
+    VALUE_FLOW_LOCAL_PARAMETER_WIDE_ENCODER_VERSION, "value-thresholds.json");
+  const file = "entry.mjs";
+  await writeFile(join(root, file), "export function leaf() {\n  const value = 7;\n  return value;\n}\n"
+    + "export function entry() { return leaf(); }\n");
+  const common = ["--repo", root, "--language", "js", "--scope", file, "--max-depth", "1"];
+  for (const [command, ...args] of [
+    ["calls", "--entry-file", file, "--entry-symbol", "entry", "--model-package", calls],
+    ["value-flow", "--anchor-file", file, "--anchor-symbol", "value", "--anchor-line", "3",
+      "--anchor-column", "10", "--direction", "origin", "--model-package", values],
+  ]) {
+    await t.test(command, async () => {
+      const before = new Set(await readdir(logs));
+      const compact = await invoke(command, ...common, ...args);
+      assert.ok(compact.result.trace.selections?.length || compact.result.trace.decisions?.length,
+        `${command}: ${compact.result.reasonCode ?? compact.result.reasons ?? ""} ${compact.result.message ?? ""}`);
+      assert.doesNotMatch(compact.stdout, /"candidateInputs"/);
+      const [run] = (await readdir(logs)).filter(id => !before.has(id));
+      const archived = JSON.parse(await readFile(join(logs, run, "response.json"), "utf8"));
+      const index = (await readFile(join(logs, run, "candidates.jsonl"), "utf8"))
+        .trim().split("\n").filter(Boolean).map(JSON.parse);
+      assert.ok(index.length > 0, `${command} scored candidates should be indexed without --full`);
+      for (const group of index) {
+        assert.equal(group.runId, run);
+        assert.equal(group.trainingEligible, false);
+        const vectors = group.responsePointer.slice(1).split("/").reduce((value, key) => value[key], archived);
+        assert.equal(vectors.length, group.candidateCount);
+        assert.ok(vectors.every(candidate => candidate.vector.length === 64));
+      }
+      const full = await invoke(command, ...common, ...args, "--full", "--no-log");
+      assert.equal(full.code, compact.code);
+      assert.match(full.stdout, /"candidateInputs"/);
+      assert.equal((await readdir(logs)).length, before.size + 1);
+      assert.deepEqual(archived.edges, compact.result.edges);
+    });
+  }
 });
 
 test("directory overrides share one quota and protect live, mixed or unrelated locations", async t => {

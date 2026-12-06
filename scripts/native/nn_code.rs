@@ -2009,12 +2009,34 @@ fn run_compiler_backend(argv: &[String], log: &ReplayLog<'_>) -> ExitCode {
     let entry = env::current_exe()
         .and_then(fs::canonicalize)
         .and_then(|path| fs::canonicalize(path.with_file_name("../../application/cli-runner/verified-tsjs.mjs")));
-    let response = entry.and_then(|entry| Command::new("node").arg(entry).args(log.backend_args()).output());
+    let response = entry.and_then(|entry| Command::new("node").arg(entry).args(log.backend_args())
+        .env("NN_CODE_CAPTURE_MODEL_INPUTS", if log.enabled() { "1" } else { "0" })
+        .output());
     let (message, stderr) = match response {
         Ok(output) => {
-            if let (Some(exit), Some(report)) = (output.status.code().and_then(|code| u8::try_from(code).ok()),
-                    compiler_response(&output.stdout)) {
-                return ExitCode::from(log.publish(&output.stdout, &output.stderr, exit, Some(&report)));
+            if let Some(exit) = output.status.code().and_then(|code| u8::try_from(code).ok()) {
+                let mut frames = output.stdout.split_inclusive(|byte| *byte == b'\n');
+                if let Some(public) = frames.next() {
+                    if let Some(report) = compiler_response(public) {
+                        let (archived, replay) = match frames.next() {
+                            Some(frame) if log.enabled() && frames.next().is_none() => {
+                                match compiler_response(frame) {
+                                    Some(replay) if replay.field_str("status") == report.field_str("status") => (frame, replay),
+                                    _ => {
+                                        eprintln!("nn-code: LOG_WRITE_FAILED {}: invalid model replay frame", log.run_id);
+                                        (public, report)
+                                    }
+                                }
+                            }
+                            Some(_) => {
+                                eprintln!("nn-code: LOG_WRITE_FAILED {}: unexpected model replay frames", log.run_id);
+                                (public, report)
+                            }
+                            None => (public, report),
+                        };
+                        return ExitCode::from(log.publish(public, &output.stderr, exit, Some((archived, &replay))));
+                    }
+                }
             }
             let message = if !output.stderr.is_empty() { String::from_utf8_lossy(&output.stderr).trim().to_owned() }
                 else if !output.stdout.is_empty() { String::from_utf8_lossy(&output.stdout).trim().to_owned() }

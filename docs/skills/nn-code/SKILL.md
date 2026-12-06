@@ -205,7 +205,7 @@ nn-code value-flow --repo "$REPO" --language swift --scope "$NN_FILE" --anchor-f
 ## 请求历史和样本
 
 每次查询默认在 `~/.nn-node/logs/<runId>/` 写入 `request.json`、`response.json` 和 `candidates.jsonl`。有 stderr 时另外保存 `stderr.log`。
-`request.json` 包含原始参数、工作目录、时间、耗时和实际退出码。新版 `response.json` 保存原始 JSON 回执。
+`request.json` 包含原始参数、工作目录、时间、耗时和实际退出码。`response.json` 保存 JSON 回执和实际评分所用的候选输入。默认 TS/JS 调用和值流的终端回执保持简洁。需要在终端查看候选输入时，使用 `--full`。
 新版候选行的 `responsePointer` 是指向回执中真实候选组的 JSON Pointer。候选向量保存在回执，分数、选择和核验证据沿同一回执查询。
 没有生成候选的请求保留空候选文件。自动收集的候选用 `trainingEligible: false` 和空 `goldLabel` 标记。复用训练时先核定独立真值，再按对应模型路由准入。
 

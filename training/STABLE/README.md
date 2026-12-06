@@ -277,6 +277,8 @@
   [旧版失败](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/mjs-blackbox-red.log) · [安装后回归](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/mjs-blackbox-installed.log)
 - 两跳调用同时验证目录范围和明确文件范围。模块解析需要核对范围内文件的父目录存在性。文件读取和目录枚举仍以请求范围为准。用相同已训包核对 JS 和 MJS 的两跳边与源证据，省略末端文件时核对缺口。
   [明确文件范围复现](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/mjs-call-scopes-before.jsonl) · [黑盒修复前](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/mjs-call-scope-red.log)
+- 巡检复验样本留存时使用默认参数。TS/JS 调用和值流在同一次推理中产生公开简洁回执与可回放的完整回执。候选索引指向完整回执中的真实输入向量。黑盒核对默认请求、显式 `--full`、`--no-log`、退出结果和容量回归。自动记录仍需独立核定真值才能作为监督。
+  [旧版失败](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-01-sample-red.log) · [安装后黑盒](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-01-sample-installed.log)
 
 ## 已完成的本地训练实例
 

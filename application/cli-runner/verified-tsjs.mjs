@@ -163,6 +163,34 @@ function emit(report, exit) {
   return exit;
 }
 
+function compactModelTrace(trace) {
+  const { candidateInputs, ...compact } = trace;
+  const withoutInputs = ({ inputs, ...decision }) => decision;
+  if (trace.backend === "tsjs.calls.unified-64") {
+    compact.selections = trace.selections.map(({ candidateInputs, ...selection }) => selection);
+  }
+  if (trace.backend === "tsjs.property-origin.unified-64") {
+    compact.decisions = trace.decisions.map(withoutInputs);
+  }
+  if (trace.backend === "tsjs.return-origin.unified-64") {
+    compact.stages = trace.stages.map(stage => stage.decisions === undefined ? stage
+      : { ...stage, decisions: stage.decisions.map(withoutInputs) });
+  }
+  return compact;
+}
+
+async function emitModelWithReplay(args, run) {
+  const capture = process.env.NN_CODE_CAPTURE_MODEL_INPUTS === "1" && !args.has("--full");
+  const report = await run(capture ? { ...args, has: key => key === "--full" || args.has(key) } : args);
+  const exit = report.status === "achieved" ? 0 : 2;
+  if (!capture) return emit(report, exit);
+  // The native caller archives the full second frame and publishes only the first.
+  const publicReport = JSON.stringify({ ...report, trace: compactModelTrace(report.trace) });
+  const replay = JSON.stringify(report);
+  process.stdout.write(publicReport + "\n" + (publicReport === replay ? "" : replay + "\n"));
+  return exit;
+}
+
 async function runPackagedQuery(request, packagePath, reject, run) {
   const packageRef = packagePath ? resolve(packagePath) : null;
   if (packageRef === null) {
@@ -857,8 +885,8 @@ try {
         process.exitCode = emit({ status: "rejected", reasonCode: "MODEL_PACKAGE_REQUIRED", trace }, 2);
       } else {
         const { runUnifiedPropertyOrigin } = await import("../../dist/adapters/cli/unified-property-origin.js");
-        const report = await runUnifiedPropertyOrigin(request, resolve(packagePath), args.has("--full"));
-        process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+        process.exitCode = await emitModelWithReplay(args,
+          options => runUnifiedPropertyOrigin(request, resolve(packagePath), options.has("--full")));
       }
     } else {
       const { observeTsJsPropertyRead } = await import("../../dist/adapters/cli/tsjs-property-observation.js");
@@ -904,8 +932,7 @@ try {
       }
     } else if (sub === "value-flow") {
       const { valueFlowWithModel } = await import("./model-value-flow.mjs");
-      const report = await valueFlowWithModel(root, scopes, args);
-      process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+      process.exitCode = await emitModelWithReplay(args, options => valueFlowWithModel(root, scopes, options));
     } else if (["calls", "call-depth"].includes(sub) && pythonLanguage) {
       const allowed = new Set(["--repo", "--scope", "--language", "--module-root", "--entry-file", "--entry-symbol",
         "--max-depth", "--result-mode", "--model-package", "--symbols-model-package", "--alias-model-package",
@@ -935,8 +962,7 @@ try {
       }
     } else if (sub === "calls") {
       const { callsWithModel } = await import("./model-calls.mjs");
-      const report = await callsWithModel(root, scopes, args);
-      process.exitCode = emit(report, report.status === "achieved" ? 0 : 2);
+      process.exitCode = await emitModelWithReplay(args, options => callsWithModel(root, scopes, options));
     } else {
       throw new RequestError("MODEL_OPERATION_UNAVAILABLE", "no approved model execution is connected for this operation");
     }
