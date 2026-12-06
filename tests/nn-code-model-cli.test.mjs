@@ -36,6 +36,20 @@ function cli(root, ...args) {
   return { exit: run.status, body: JSON.parse(run.stdout) };
 }
 
+function assertSearchDecision(body, terminalAction) {
+  const { backend, steps } = body.trace;
+  if (backend === "cli.literal-search.unified-64") {
+    assert.equal(steps[0].stage, "pre");
+    assert.equal(steps[0].selectedAction, "SEARCH_RG");
+    assert.equal(steps.at(-1).stage, "post");
+    assert.equal(steps.at(-1).selectedAction, terminalAction);
+    assert.equal(body.terminalAction, terminalAction);
+    return;
+  }
+  assert.equal(backend, "cli.hybrid-search");
+  assert.equal(steps[0].A.predictedLabel, "SEARCH_LITERAL");
+}
+
 test("Rust calls report incompatible arguments before reading source or loading weights", async t => {
   const file = "src/lib.rs";
   const nested = "src/child.rs";
@@ -674,7 +688,7 @@ test("a re-export projection failure retains the first blocked stage", {
 });
 
 test("model search follows ripgrep ignore rules inside and outside a Git repository", {
-  skip: !searchPackage && "requires a saved cli hybrid search package and NN_HANDWIRED_ROOT",
+  skip: !searchPackage && "requires a saved CLI search model package",
 }, async t => {
   const root = await fixture(t, {
     "plain/.gitignore": "ignored.ts\n",
@@ -695,13 +709,13 @@ test("model search follows ripgrep ignore rules inside and outside a Git reposit
     const matches = direct.stdout.trim().split("\n").map(line => JSON.parse(line))
       .filter(line => line.type === "match").map(({ data }) => ({ file: data.path.text, line: data.line_number, text: data.lines.text }));
     assert.deepEqual(result.body.matches, matches);
-    assert.equal(result.body.trace.steps[0].A.predictedLabel, "SEARCH_LITERAL");
+    assertSearchDecision(result.body, gitRepository ? "STOP_NO_MATCH" : "STOP_MATCHES");
     assert.equal(result.body.trace.commands.find(command => command.purpose === "search_command").exitCode, direct.status);
   }
 });
 
 test("the search model selects a real rg call and reports matches and no match", {
-  skip: !searchPackage && "requires a saved cli hybrid search package and NN_HANDWIRED_ROOT",
+  skip: !searchPackage && "requires a saved CLI search model package",
 }, async t => {
   const root = await fixture(t, {
     "src/entry.ts": "const value = 'needle';\nconst other = 0;\n",
@@ -711,7 +725,7 @@ test("the search model selects a real rg call and reports matches and no match",
   const args = ["search", "--model-package", searchPackage, "--fixed-strings", "--scope", "src"];
   const hit = cli(root, ...args, "--pattern", "needle");
   assert.equal(hit.exit, 0, JSON.stringify(hit.body));
-  assert.equal(hit.body.trace.steps[0].A.predictedLabel, "SEARCH_LITERAL");
+  assertSearchDecision(hit.body, "STOP_MATCHES");
   assert.equal(hit.body.trace.commands.filter(command => command.purpose === "search_command").length, 1);
   const receipt = hit.body.trace.commands.find(command => command.purpose === "search_command");
   assert.equal(receipt.toolUsed, "rg");
@@ -722,16 +736,18 @@ test("the search model selects a real rg call and reports matches and no match",
   const bySource = (left, right) => left.file.localeCompare(right.file) || left.line - right.line;
   assert.deepEqual([...hit.body.matches].sort(bySource), lines.sort(bySource));
   assert.ok(hit.body.matches.some(row => row.text.length > 4500 && row.text.endsWith("needle\n")));
-  const domain = {
-    coverage: hit.body.coverage, resolution: "matched", stepTrace: hit.body.trace.steps, spawnLedger: hit.body.trace.commands,
-  };
-  assert.equal(modelSearchCompletion(domain), true);
-  assert.equal(modelSearchCompletion({ ...domain, stepTrace: domain.stepTrace.slice(0, -1) }), false);
-  assert.equal(modelSearchCompletion({ ...domain, resolution: "not_found" }), false);
+  if (hit.body.trace.backend === "cli.hybrid-search") {
+    const domain = {
+      coverage: hit.body.coverage, resolution: "matched", stepTrace: hit.body.trace.steps, spawnLedger: hit.body.trace.commands,
+    };
+    assert.equal(modelSearchCompletion(domain), true);
+    assert.equal(modelSearchCompletion({ ...domain, stepTrace: domain.stepTrace.slice(0, -1) }), false);
+    assert.equal(modelSearchCompletion({ ...domain, resolution: "not_found" }), false);
+  }
   const absent = cli(root, ...args, "--pattern", "absent");
   assert.equal(absent.exit, 1, JSON.stringify(absent.body));
   assert.equal(absent.body.status, "not_found");
-  assert.equal(absent.body.trace.steps[0].A.predictedLabel, "SEARCH_LITERAL");
+  assertSearchDecision(absent.body, "STOP_NO_MATCH");
   assert.deepEqual(absent.body.matches, []);
   const configControlled = spawnSync(binary, [...args, "--repo", root, "--pattern", "NEEDLE"], {
     encoding: "utf8", env: { ...process.env, RIPGREP_CONFIG_PATH: join(root, "rg.conf") },
@@ -745,7 +761,7 @@ test("the search model selects a real rg call and reports matches and no match",
 });
 
 test("a model search preserves the rg diagnostic when an ignore rule prevents complete coverage", {
-  skip: !searchPackage && "requires a saved cli hybrid search package and NN_HANDWIRED_ROOT",
+  skip: !searchPackage && "requires a saved CLI search model package",
 }, async t => {
   const root = await fixture(t, { "src/.ignore": "[\n", "src/entry.ts": "export const needle = true;\n" });
   const direct = spawnSync("rg", ["--no-config", "--json", "-n", "-F", "--no-follow", "-e", "needle", "--", "."],
@@ -756,22 +772,25 @@ test("a model search preserves the rg diagnostic when an ignore rule prevents co
   assert.equal(result.exit, 2, JSON.stringify(result.body));
   assert.equal(result.body.status, "incomplete");
   assert.equal(result.body.coverage, "partial");
-  assert.equal(result.body.trace.steps[0].A.predictedLabel, "SEARCH_LITERAL");
+  assertSearchDecision(result.body, "STOP_INCOMPLETE");
   assert.deepEqual(result.body.trace.diagnostics, [{
-    operation: "directory.search.content", exitCode: direct.status, signal: null, stderr: direct.stderr,
+    ...(result.body.trace.backend === "cli.hybrid-search" ? { operation: "directory.search.content" } : {}),
+    exitCode: direct.status, signal: null, stderr: direct.stderr,
   }]);
 });
 
 test("the model CLI preserves valid rg records without confirming a malformed stream", {
-  skip: !searchPackage && "requires a saved cli hybrid search package and NN_HANDWIRED_ROOT",
+  skip: !searchPackage && "requires a saved CLI search model package",
 }, async t => {
   const root = await fixture(t, { "src/entry.ts": "export const needle = true;\n" });
   const bin = join(root, "test-bin");
   await mkdir(bin);
-  const match = JSON.stringify({
-    type: "match",
-    data: { path: { text: "./entry.ts" }, lines: { text: "export const needle = true;\n" }, line_number: 1 },
-  });
+  const direct = spawnSync("rg", ["--no-config", "--json", "-n", "-F", "--no-follow", "-e", "needle", "--", "."],
+    { cwd: join(root, "src"), encoding: "utf8" });
+  assert.equal(direct.status, 0, direct.stderr);
+  const validMatch = direct.stdout.trimEnd().split("\n").map(JSON.parse).find(event => event.type === "match");
+  assert.ok(validMatch);
+  const match = JSON.stringify(validMatch);
   const invalidMatches = [
     '{"type":"match"',
     '{"type":"match","data":null}',
@@ -795,16 +814,19 @@ test("the model CLI preserves valid rg records without confirming a malformed st
     assert.equal(report.status, "incomplete");
     assert.equal(report.coverage, "partial");
     assert.ok(report.reasons.includes("malformed_rg_json_record"));
-    assert.equal(report.trace.steps[0].A.predictedLabel, "SEARCH_LITERAL");
+    assertSearchDecision(report, "STOP_INCOMPLETE");
     assert.equal(report.trace.commands.find(command => command.purpose === "search_command").exitCode, 0);
     assert.deepEqual(report.matches, validLines.length ? [
       { file: "src/entry.ts", line: 1, text: "export const needle = true;\n" },
     ] : []);
+    if (report.trace.backend === "cli.literal-search.unified-64") {
+      assert.deepEqual(report.rgMatches, validLines.length ? [validMatch.data] : []);
+    }
   }
 });
 
 test("the model CLI keeps partial matches when whole rg records are missing", {
-  skip: !searchPackage && "requires a saved cli hybrid search package and NN_HANDWIRED_ROOT",
+  skip: !searchPackage && "requires a saved CLI search model package",
 }, async t => {
   const source = "export const needle = true;\nexport const update = 'needle';\n";
   const root = await fixture(t, { "src/entry.ts": source });
@@ -846,7 +868,7 @@ test("the model CLI keeps partial matches when whole rg records are missing", {
     assert.equal(report.status, "incomplete");
     assert.equal(report.coverage, "partial");
     assert.ok(report.reasons.includes(reason));
-    assert.equal(report.trace.steps[0].A.predictedLabel, "SEARCH_LITERAL");
+    assertSearchDecision(report, "STOP_INCOMPLETE");
     assert.equal(report.trace.commands.find(command => command.purpose === "search_command").exitCode, status);
     assert.deepEqual(report.matches, expected);
   }
