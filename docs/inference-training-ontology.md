@@ -51,15 +51,11 @@ flowchart TD
 | R6 derives | D → T，多对一 | 分区、配方与拟合输入 | 训练/开发/独立验证按来源隔离；不得验证反例仍称未见 |
 | R7 compares | T → E，一对多 | 独立评价、旧能力回归与实际 consumer | 原始失败保留；不得总分遮蔽旧能力退化 |
 
-### 1.1 治理准入机器绑定
+### 1.1 历史机器绑定记录
 
-以下 `ontology-governance` 块只保存 ID、正文定位、授权来源定位、能力 scope、
-真实 `project-design` edge 与证据引用，不复制第一部分的完整语义正文。语义
-定义仍以本文件第一部分为唯一入口。机器只检查结构和可读材料；语义正确性、
-授权适用性和证据可信度仍由现有独立 Reviewer 核对，不将结构通过写成行为
-验证。实际 design/delivery 结果由公开入口
-`npm run gate:ontology -- --stage <design|delivery> --contract <markdown>`
-产生。
+以下 `ontology-governance` 块保留原设计的 ID、正文定位、授权来源、能力 scope、
+`project-design` edge 和证据引用，供查阅历史。当前语义定义以本文件正文为准，
+项目治理和行为验收沿 [项目治理](project-governance.md)。
 
 ```json ontology-governance
 {
@@ -890,13 +886,9 @@ flowchart TD
 
 每次训练报告必须说明：优化的 loss、起始候选及预训练/后训练阶段、各语义头实际耗时、loss 轨迹、停止原因、实际执行训练与回归次数、失败原回执、回载和真实 consumer 的语义效果。轮次不是目标；不能为过关改预算、gold 或阈值。本次不新定 loss 或训练预算。
 
-## 6. Gate 条款与落盘边界
+## 6. 业务约束与验收证据
 
-以下只将已有用户约束映射为 gate。审批来源是本线程明确要求及项目现行合同，不把本次审计当新规则批准。每项均区分约束已批准与检查是否已接入。无可执行证据的项仍是待绑定，不能称运行强制 gate。
-
-治理准入命令为 `npm run gate:ontology -- --stage design|delivery --contract <markdown>`。命令只读一个名为 `json ontology-governance` 的 Markdown 代码块，不执行合同中的命令。合同只保存 ID、正文定位、授权定位、真实 `project-design` edge、Review 和 raw 证据引用。设计阶段要求定义完整、能力 scope 明确、排除了有审查依据、owner/effects/入口存在、clause 已批准、edge 存在且设计 Review 为 `ACCEPT`；允许尚无运行结果。交付阶段额外要求审批和交付 Review 为 `ACCEPT`，每个适用行为的合法/非法 case 都有逐例 raw 和匹配 Review。
-
-Raw 文件接受纯文本记录 `case: <case-id>` 与 `result: PASS|FAIL|UNVERIFIED`。逐例 Review 除 `Decision: ACCEPT|REWORK` 和 `Scope: <scope>` 外，还须写 `Reviewed case: <case-id>` 与 `Raw evidence: <合同解析后的同一 raw 绝对路径>`。汇总 Review 也必须包含 `Decision` 与合同声明的 `Scope`。每个记录字段只能在文件顶层出现一次；重复字段使该记录无效，后续值不能覆盖先前值。脚本只核对文件存在、定位文本、case、结果、路径、重复字段和声明一致性，不证明文件未伪造，也不证明语义结论正确。退出码 `0` 表示当前阶段材料和审查证据可准入，`1` 表示具体治理缺口，`2` 表示参数、读取或语法错误。`behavior_verified` 始终为 `false`；实际行为状态另列 `reviewed_behavior_evidence`，该列表只表示逐例材料通过结构审查。
+以下条款来自用户要求和项目现行合同。设计时核对适用范围、责任方和语义条件。交付时根据约定的公开入口结果确认行为，保留适用的正反例和已有独立证据。
 
 | 条款 / 轴 | 场景、触发及允许→禁止 | before→after / effects | owner、依据 | edge / 检查及正反例 / 状态 |
 | --- | --- | --- | --- | --- |

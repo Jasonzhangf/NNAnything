@@ -413,7 +413,7 @@ node dist/training/l2-standard-runner.js validate-data --config <runner-config.j
 
 ```sh
 git diff --check
-node scripts/check-layout.mjs
+appsdk verify .
 ```
 
 物理语料未生成，因此本任务不运行 `convert-samples` 或 `validate-data` 作为

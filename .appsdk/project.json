@@ -1,0 +1,7 @@
+{
+  "project_id": "nnanything",
+  "skeleton": "lib/workflow",
+  "operators": "lib/nodes",
+  "config": "workflows",
+  "blackbox_test_command": "npm run build && node --test tests/cli-foundation.test.mjs tests/recursive-goal-completion.test.mjs"
+}

@@ -34,42 +34,10 @@
 | `docs/`、`research/` | 架构合同与调研；真实页面资料按现有忽略规则留本地 |
 | `.agents/skills/nnanything-training/` | 本项目训练方法、特征升级与增量策略的操作Skill |
 | `.agents/skills/nnanything-design/` | 本项目语义能力、harness边界、连线图纸、样本及自进化的基础设计方法；不复制全局开发流程 |
+| `.appsdk/` | 项目治理配置与适用的业务需求、目标台账 |
 | `note.md` | 单一项目进度与证据入口；任务过程放仓库外独占run目录 |
 
-根目录条目只允许下列注册名单。Agent写入前先选择既有owner目录；禁止另建平行的src、tmp、output、runs或模型资产根。确需新增根级目录／文件时，先在当前授权方案中说明职责并更新本名单，再创建。子目录沿上表职责管理，不为每个样本文件建立注册表。`npm run build`在编译前执行`scripts/check-layout.mjs`，直接读取本名单；未注册项或登记源缺失会让构建失败，不自动删除或登记文件。目录边界检查只防根级漂移，不宣称是操作系统写权限隔离。
-
-<!-- root-layout:start -->
-```text
-.git
-.gitignore
-.agents
-AGENTS.md
-README.md
-note.md
-package.json
-package-lock.json
-tsconfig.json
-lib
-workflows
-extension
-playground
-application
-scripts
-tests
-docs
-research
-training
-artifacts
-dist
-node_modules
-.claude
-.codex
-.mcp.json
-.agent-collab
-.appsdk-control
-memory
-```
-<!-- root-layout:end -->
+新增文件先选择上表中的职责目录。项目配置声明现有的骨架、算子和配置目录，治理结构用 `appsdk verify .` 检查，业务行为用配置中的公开入口黑盒验收。
 
 `memory` 是 `project-memory` CLI 维护的本地项目记忆目录（含 `index.md`、`L1/`、`L2/`、`L3/`、分类 JSONL 与可重建 SQLite 索引），承载本体锚点、已验收事实与按 AppSDK ontology 治理的规则条目；不作为业务源码、训练权重或交付产物。
 
@@ -198,7 +166,7 @@ ignore的监督目标是“是否需要作为agent独立交互／读取目标”
 
 项目内agent派发只要符合全局派发原则、已有任务范围和文件owner，不需要单独授权。当前授权包括最小离线训练、已有样本试验、跨页评估与明确分区的增量实验，结果见 docs/training-m1-results.md；第二层业务卡片语义、WebUI、Rust 保持在范围外。完整重大实现milestone作者验收后整体Review一次，不逐节点加审批。
 
-采用DAGpipe图治理与AppSDK需求/交付治理原则。有效.appsdk/requirements.json存在时通过正式入口读取适用项；当前未初始化AppSDK，不伪造受管状态、不建需求占位。首次入驻沿既有prepare确认合同，不把它变成日常派发许可。
+采用 DAGpipe 图治理和 [AppSDK 极简项目配置](.appsdk/project.json)。按 `~/.agents/skills/appsdk-project-governance/SKILL.md` 执行治理审查，用 `appsdk verify .` 校验配置，并运行声明的公开入口黑盒。有有效 `.appsdk/requirements.json` 时通过正式入口读取适用的业务需求。
 
 本项目禁止不必要SHA/checksum、哈希清单、候选身份包装、冻结快照和重复校验。保留当前失败模式所需的真实入口、安全及数据正确性检查；有效未变证据直接复用。具体规则只维护于docs/project-governance.md，不新增另一套门禁。
 

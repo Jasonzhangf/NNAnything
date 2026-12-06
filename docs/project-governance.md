@@ -19,13 +19,11 @@ L1-L4表示实现层次。每层开始时明确本轮入口、必需节点、结
 
 每个语义及训练设计统一执行[本地设计标准流程](../.agents/skills/nnanything-design/SKILL.md#按依赖形成设计)，治理拓扑唯一源为 `workflows/project-design.graph.json`（0.2.0-design）。四元素基础合同唯一源为 [design.md 1.1](design.md#11-结构化语义的目标与状态推理)。准入要求为四元素语义闭合、SESE及最小必要性；任一不满足，回执给出具体缺口，只停止受影响下游。DAGpipe 管理持久图与静态校验，不代替语义判断、真实训练或行为验收。此为当前生效标准，不新增冻结快照、自动审核器或治理台账。
 
-第一部分的具体治理准入由 [inference-training-ontology.md](inference-training-ontology.md) 的 `ontology-governance` 块承载。设计阶段在计划完成后运行 `npm run gate:ontology -- --stage design --contract <能力合同.md>`；到交付判断时运行同一命令的 `delivery` 阶段。命令只读合同、真实 `project-design` edge、用户授权材料、Review 和逐例 raw 证据，不执行输入材料中的命令、不训练、不评分，也不接入默认 `build`。`0` 表示当前阶段材料和现有审查证据可用，`1` 表示具体治理缺口，`2` 表示参数、读取或语法错误。`behavior_verified` 始终为 `false`；它只报告材料通过准入，不代替真实行为验收。缺设计或交付审查时保持拒绝。
+推理和训练的语义定义及业务约束见 [推理与训练本体](inference-training-ontology.md)。设计和交付审查使用实际证据与公开入口结果。
 
 DAGpipe管理项目对象流拓扑。任务先读受影响图，确认入口、依赖与结束闭合；缺边先修图。项目图放 workflows/ 顶层，执行配置引用它，不手抄第二套图。改图后validate/inspect一次；未变且证据有效时复用，不因写笔记、派单或改文字重验。L1候选图与基础规则采样图（dom-rule-sampling）及对应算子版本已升级为 0.1.0，并经 dagpipe validate/inspect 静态验证；其余远期图（dom-recognition、node-training、operation-episode）保持设计态（0.1.0-design）。静态通过不等于运行验收。流程清单与状态见 [workflows/README.md](../workflows/README.md)。
 
-AppSDK约束需求、治理资源和适用交付入口，不能替代业务行为验收。项目存在有效.appsdk/requirements.json时，通过正式requirements show读取适用条目并据此设计/验收；不存在或为空则注明跳过，不建占位文件，不伪称已受管。本轮没有初始化AppSDK控制面，也不执行服务安装/重启。
-
-后续确需首次AppSDK入驻时，沿既有prepare→用户确认具体项目边界→init→verify合同。不代用户确认prepare，不用fresh/reset处理普通规则更新；初始化边界确认不扩展为日常agent派发许可。AppSDK和Collab状态分属不同owner，协作未注册不阻断独立开发或质量验收。
+AppSDK 项目治理入口为 [极简配置](../.appsdk/project.json)，复用 `lib/workflow/`、`lib/nodes/` 和 `workflows/`。在根目录执行 `appsdk verify .` 检查项目配置，并执行配置的 `blackbox_test_command` 复验行为。审查沿 `~/.agents/skills/appsdk-project-governance/SKILL.md`。存在有效 `.appsdk/requirements.json` 时，通过正式 requirements 入口读取适用的业务需求。
 
 ## 3. 派发与审批边界
 
@@ -41,7 +39,7 @@ AppSDK约束需求、治理资源和适用交付入口，不能替代业务行�
 
 项目实现沿“受影响图→观察→独立计划→必要红测→唯一owner修改→真实公开入口回归”推进。先独立验证基础，再组合workflow。纯文档只做针对性检查；重大完整实现milestone在作者调试、测试和适用黑盒验收后整体Review一次，内部函数、节点和普通提交不逐次审。
 
-代码使用全局指定的外置独占worktree；同任务先关旧树再开新树。源代码、主树和他人改动不混写。note.md汇总项目事实，过程日志放仓库外独占run目录；记录完成/失败及证据，不把每个命令变成新任务或再次验收。
+工程工作线按 [项目 AGENTS](../AGENTS.md#layerfs-工作线与交付长期有效) 执行。任务改动在独占分支验收。note.md 汇总项目事实，过程日志放仓库外的运行目录。
 
 标准交付为：提交已验收候选→合入main→推送origin/main并接收正常Git回执→移交必要证据→清理自有worktree/资源。远端为https://github.com/Jasonzhangf/NNAnything.git。冲突、push拒绝、CI或必需hook失败时停止受影响集成，保留原错并修对应owner，不强推、不绕hook、不伪造成功。
 
