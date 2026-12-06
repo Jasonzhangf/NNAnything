@@ -59,6 +59,26 @@ test("Rust calls report incompatible arguments before reading source or loading 
   assert.deepEqual(pinned.body.modelSelections, []);
 });
 
+test("Rust named references identify invalid scope and unsupported options before reading source", async t => {
+  const file = "src/lib.rs";
+  const other = "src/other.rs";
+  const root = await fixture(t, { [file]: "fn target() {}\nfn caller() { target(); }\n", [other]: "fn unrelated() {}\n" });
+  for (const [scope, extra, argument] of [
+    [file, ["--scope", other], "--scope"],
+    [`${file},${other}`, [], "--scope"],
+    [file, ["--stdout-byte-grant", "100,200"], "--stdout-byte-grant"],
+  ]) {
+    const { exit, body } = cli(root, "symbols", "--language", "rust", "--scope", scope,
+      "--symbol", "target", "--include-references", "--model-package", "missing.json", ...extra);
+    assert.equal(exit, 4);
+    assert.equal(body.reasonCode, "RUST_CALL_RELATION_REQUEST_INVALID");
+    assert.deepEqual(body.parameterErrors.map(item => item.argument), [argument]);
+    assert.match(body.parameterErrors[0].message, argument === "--scope" ? /one.*\.rs file/ : /unsupported/);
+    assert.deepEqual(body.trace.reads, []);
+    assert.deepEqual(body.modelSelections, []);
+  }
+});
+
 test("TSX and JSX named references report the file type separately from the scope shape", async t => {
   const file = "entry.tsx";
   const root = await fixture(t, namedReferenceFixture({ [file]: "export function Icon() { return <div />; }" }));

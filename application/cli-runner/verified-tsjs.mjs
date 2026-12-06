@@ -837,16 +837,21 @@ try {
       entry: hasPosition ? { position: { line, column } } : { name: name ?? null },
     };
     const parameterErrors = [];
+    if (invalidScope || scopeValues.length !== 1 || requested.length !== 1 || requested[0] !== file
+      || !file?.endsWith(".rs") || isAbsolute(file) || repoRelative(root, resolve(root, file)) !== file) {
+      parameterErrors.push({ argument: "--scope", message: "provide one explicit repository-relative .rs file" });
+    }
     if (!references && !["1", "2"].includes(depth)) {
       parameterErrors.push({ argument: "--max-depth", message: "single-file Rust calls support depth 1 or 2" });
     }
+    for (const argument of args.keys()) {
+      if (!allowed.has(argument)) parameterErrors.push({ argument, message: "unsupported option for this Rust query" });
+    }
     if (sub === "call-depth") {
       process.exitCode = emit(rejectRustCallRelation(request, "MODEL_OPERATION_UNAVAILABLE", "request"), 4);
-    } else if (args.invalid !== undefined || invalidScope || !args.one("--repo") || !rustLanguage
-      || scopeValues.length !== 1 || requested.length !== 1 || requested[0] !== file || !file?.endsWith(".rs")
-      || isAbsolute(file) || repoRelative(root, resolve(root, file)) !== file
+    } else if (args.invalid !== undefined || !args.one("--repo") || !rustLanguage
       || (args.one("--result-mode") ?? "all") !== "all"
-      || args.keys().some(key => !allowed.has(key) || args.many(key).length !== 1)
+      || args.keys().some(key => args.many(key).length !== 1)
       || parameterErrors.length > 0
       || (references ? !isRust2021Identifier(name) : hasNamed === hasPosition
         || (hasNamed ? args.one("--entry-file") !== file || !isRust2021Identifier(name)
