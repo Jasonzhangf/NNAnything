@@ -1,4 +1,5 @@
 import { encodeUnifiedCandidateGroup, type FeatureThresholds } from "../../training/unified-encoder.js";
+import { isPlainJavaScriptSourceName } from "../../filters/tsjs-symbol-table-policy.js";
 import { forwardUnifiedScore, type UnifiedTensors } from "../../training/unified-forward.js";
 import { loadUnifiedModelPackageFromFile, MODEL_INCOMPATIBLE, UnifiedModelPackageError } from "../../training/unified-model-package.js";
 import { relationStepContext } from "../../training/unified-step-context-builder.js";
@@ -46,7 +47,7 @@ function evaluatePropertyWindow(window: PropertyEvidenceWindow, thresholds: Feat
     const relationRef = `reaching_def:${writeRef}->${readRef}`;
     const context = relationStepContext({
       sampleId: relationRef, stepId: relationRef, requestId: receipt.ref, sourceGroup: "property-origin",
-      language: receipt.file.endsWith(".js") ? "js" : "ts", semanticStratum: "value_flow", partition: "runtime",
+      language: isPlainJavaScriptSourceName(receipt.file) ? "js" : "ts", semanticStratum: "value_flow", partition: "runtime",
       derivationFamily: "property-origin", adapterRef: "tsjs.property-origin",
       entryFile: receipt.file, targetRef: relationRef, pendingRelationRef: relationRef, evidenceRefs,
       observedFacts: [writeRef, readRef, "reaching_def"], failureMode: null,

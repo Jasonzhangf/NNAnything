@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { repoRelative } from "../../dist/adapters/cli/source-path.js";
+import { isPlainTsJsImplementationName, isTypeScriptSourceName } from "../../dist/filters/tsjs-symbol-table-policy.js";
 
 const WORD_OPTIONS = new Set([
   "--repo", "--language", "--scope", "--symbol", "--file", "--entry-symbol", "--entry-file",
@@ -841,8 +842,8 @@ try {
     const symbol = args.one("--anchor-symbol");
     const rel = file && !isAbsolute(file) ? repoRelative(root, resolve(root, file)) : null;
     if (sub !== "value-flow" || evidenceOnly === modeling || args.keys().some(key => !allowed.has(key) || args.many(key).length !== 1)
-      || scopeValues.length !== 1 || file !== rel || scopeValues[0] !== rel || !rel || !/\.[jt]s$/.test(rel)
-      || rel.endsWith(".d.ts") || (language !== "tsjs" && !rel.endsWith("." + language))
+      || scopeValues.length !== 1 || file !== rel || scopeValues[0] !== rel || !rel || !isPlainTsJsImplementationName(rel)
+      || (language !== "tsjs" && language !== (isTypeScriptSourceName(rel) ? "ts" : "js"))
       || !symbol || line <= 0 || column <= 0 || (args.one("--direction") ?? "origin") !== "origin"
       || (args.one("--max-depth") ?? "1") !== "1" || (args.one("--result-mode") ?? "all") !== "all") {
       throw new RequestError(modeling ? "PROPERTY_ORIGIN_REQUEST_INVALID" : "PROPERTY_OBSERVATION_REQUEST_INVALID",
@@ -1099,14 +1100,14 @@ try {
     if (aliasScope) {
       const rawScopes = scopeValues.flatMap(value => value.split(","));
       const paths = rawScopes.map(value => isAbsolute(value) ? null : repoRelative(root, resolve(root, value)));
-      explicitSources = paths.filter(file => file !== null && /\.[jt]s$/.test(file) && !file.endsWith(".d.ts"));
+      explicitSources = paths.filter(file => file !== null && isPlainTsJsImplementationName(file));
       metadataFiles = paths.filter(file => !explicitSources.includes(file));
       const unsupportedSources = metadataFiles.filter(file => file !== null && /\.[cm]?[jt]sx?$/.test(file));
       if (unsupportedSources.length > 0) {
         throw new RequestError("REFERENCE_SOURCE_EXTENSION_UNSUPPORTED",
-          `Named re-export references support .ts and .js implementation files. Unsupported files are ${unsupportedSources.join(", ")}`);
+          `Named re-export references support .ts, .js, and .mjs implementation files. Unsupported files are ${unsupportedSources.join(", ")}`);
       }
-      const beyondLanguage = explicitSources.some(file => language !== "tsjs" && !file.endsWith("." + language));
+      const beyondLanguage = explicitSources.some(file => language !== "tsjs" && (language === "ts") !== isTypeScriptSourceName(file));
       if (paths.includes(null) || new Set(paths).size !== paths.length || beyondLanguage
         || explicitSources.length < 3 || explicitSources.length > 4
         || metadataFiles.some(file => !["package.json", "tsconfig.json", "jsconfig.json"].includes(basename(file))

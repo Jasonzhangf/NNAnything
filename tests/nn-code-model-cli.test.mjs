@@ -10,11 +10,13 @@ import { createXavierTensors } from "../dist/training/unified-forward.js";
 import { defaultThresholds } from "../dist/training/unified-encoder.js";
 import {
   createUnifiedModelPackage, NAMED_DECLARATION_ENCODER_VERSION, NAMED_DECLARATION_MODEL_ID,
+  NAMED_REEXPORT_ENCODER_VERSION, NAMED_REEXPORT_MODEL_ID,
 } from "../dist/training/unified-model-package.js";
 
 const binary = process.env.NN_CODE_TEST_BINARY
   ?? fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
 const relationPackage = process.env.NN_CODE_TEST_TSJS_PACKAGE;
+const referencePackage = process.env.NN_CODE_TEST_TSJS_REFERENCES_PACKAGE;
 const searchPackage = process.env.NN_CODE_TEST_SEARCH_PACKAGE;
 
 async function fixture(t, files) {
@@ -57,23 +59,9 @@ test("Rust calls report incompatible arguments before reading source or loading 
   assert.deepEqual(pinned.body.modelSelections, []);
 });
 
-test("TSX and MJS named references report the file type separately from the scope shape", async t => {
-  const thresholds = { ...defaultThresholds(), route: "tsjs/R" };
-  const model = createUnifiedModelPackage({
-    modelId: NAMED_DECLARATION_MODEL_ID, encoderVersion: NAMED_DECLARATION_ENCODER_VERSION,
-    route: { domain: "tsjs", decisionKind: "R" }, version: "1",
-    tensors: createXavierTensors(11), resources: {
-      thresholdsRef: "thresholds.json", thresholdsSchema: thresholds.schema,
-      missingModeTableRef: "missing.json", missingModeSchema: "nnanything.unified.missing-mode.v1",
-    },
-  });
+test("TSX and JSX named references report the file type separately from the scope shape", async t => {
   const file = "entry.tsx";
-  const root = await fixture(t, {
-    [file]: "export function Icon() { return <div />; }",
-    "thresholds.json": JSON.stringify(thresholds),
-    "missing.json": JSON.stringify({ schema: "nnanything.unified.missing-mode.v1", entries: [] }),
-    "model.json": JSON.stringify(model),
-  });
+  const root = await fixture(t, namedReferenceFixture({ [file]: "export function Icon() { return <div />; }" }));
   for (const [scope, reason] of [[file, "REFERENCE_SOURCE_EXTENSION_UNSUPPORTED"], [".", "REFERENCE_SCOPE_REQUIRES_SINGLE_FILE"]]) {
     const result = cli(root, "symbols", "--language", "ts", "--scope", scope, "--symbol", "Icon",
       "--include-references", "--model-package", join(root, "model.json"));
@@ -83,13 +71,71 @@ test("TSX and MJS named references report the file type separately from the scop
     assert.deepEqual(result.body.trace.reads, []);
     assert.deepEqual(result.body.trace.modelSelections, []);
   }
-  const sources = ["entry.mjs", "helper.mjs", "caller.mjs"];
+  const sources = ["entry.jsx", "helper.jsx", "caller.jsx"];
   await Promise.all(sources.map(name => writeFile(join(root, name), "export function Icon() {}")));
   const multi = cli(root, "symbols", "--language", "js", "--symbol", "Icon", "--include-references",
     "--model-package", join(root, "model.json"), ...sources.flatMap(name => ["--scope", name]));
   assert.equal(multi.body.status, "rejected");
   assert.equal(multi.body.reasonCode, "REFERENCE_SOURCE_EXTENSION_UNSUPPORTED");
-  assert.match(multi.body.message, /\.mjs/);
+  assert.match(multi.body.message, /\.jsx/);
+});
+
+function namedReferenceFixture(files, { modelId = NAMED_DECLARATION_MODEL_ID,
+  encoderVersion = NAMED_DECLARATION_ENCODER_VERSION } = {}) {
+  const thresholds = { ...defaultThresholds(), route: "tsjs/R" };
+  const model = createUnifiedModelPackage({
+    modelId, encoderVersion,
+    route: { domain: "tsjs", decisionKind: "R" }, version: "1",
+    tensors: createXavierTensors(11), resources: {
+      thresholdsRef: "thresholds.json", thresholdsSchema: thresholds.schema,
+      missingModeTableRef: "missing.json", missingModeSchema: "nnanything.unified.missing-mode.v1",
+    },
+  });
+  return {
+    ...files,
+    "thresholds.json": JSON.stringify(thresholds),
+    "missing.json": JSON.stringify({ schema: "nnanything.unified.missing-mode.v1", entries: [] }),
+    "model.json": JSON.stringify(model),
+  };
+}
+
+test("MJS named references use the JS model for local and named re-export scopes", async t => {
+  const root = await fixture(t, namedReferenceFixture({
+    "entry.mjs": "export function leaf() {\n  const value = 7;\n  return value;\n}\n"
+      + "export function entry() { return leaf(); }\n",
+    "declaration.mjs": "export function leaf() { return 7; }\n",
+    "bridge.mjs": "export { leaf as via } from './declaration.mjs';\n",
+    "consumer.mjs": "import { via as chosen } from './bridge.mjs';\nexport function entry() { return chosen(); }\n",
+    "plain.mjs": "const value = 7;\nfunction leaf() { return value; }\n",
+    "dynamic.mjs": "export const value = 7;\nexport function entry() { return eval('value'); }\n",
+  }, { modelId: NAMED_REEXPORT_MODEL_ID, encoderVersion: NAMED_REEXPORT_ENCODER_VERSION }));
+  const query = (symbol, files) => cli(root, "symbols", "--language", "js", "--symbol", symbol, "--include-references",
+    "--model-package", referencePackage ?? join(root, "model.json"), ...files.flatMap(file => ["--scope", file]));
+  const local = query("leaf", ["entry.mjs"]);
+  const reexport = query("leaf", ["declaration.mjs", "bridge.mjs", "consumer.mjs"]);
+  const plain = query("value", ["plain.mjs"]);
+  for (const result of [local, reexport, plain]) {
+    assert.ok(result.body.trace.reads?.length > 0, result.body.reason ?? result.body.reasonCode);
+    assert.ok(result.body.trace.modelSelections?.length > 0);
+  }
+  const dynamic = query("value", ["dynamic.mjs"]);
+  assert.equal(dynamic.exit, 2);
+  assert.deepEqual(dynamic.body.references, []);
+  assert.ok(dynamic.body.trace.modelSelections.length > 0);
+  if (referencePackage) {
+    for (const result of [local, reexport, plain]) {
+      assert.equal(result.exit, 0, result.body.reason ?? result.body.reasonCode);
+      assert.equal(result.body.status, "achieved");
+      assert.equal(result.body.coverage, "complete");
+    }
+    const locations = result => result.body.references.map(({ file, span }) => [file, span.startLine, span.startCol]);
+    assert.deepEqual(locations(local), [["entry.mjs", 5, 34]]);
+    assert.deepEqual(locations(reexport), [["consumer.mjs", 2, 34]]);
+    assert.deepEqual(locations(plain), [["plain.mjs", 2, 26]]);
+    assert.deepEqual(reexport.body.references[0].aliasPath.map(hop => [hop.kind, hop.targetFile]),
+      [["import", "bridge.mjs"], ["reexport", "declaration.mjs"]]);
+    assert.equal(dynamic.body.status, "incomplete");
+  }
 });
 
 test("model mode cannot turn into the old compiler path when no model was supplied", async t => {

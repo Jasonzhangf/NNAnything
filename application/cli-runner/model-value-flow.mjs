@@ -2,6 +2,7 @@ import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { recheckRetainedValueFlowSource, runUnifiedValueFlow } from "../../dist/adapters/cli/unified-value-flow.js";
 import { repoRelative } from "../../dist/adapters/cli/source-path.js";
+import { isPlainJavaScriptSourceName, isPlainTsJsImplementationName } from "../../dist/filters/tsjs-symbol-table-policy.js";
 
 const options = new Set([
   "--repo", "--scope", "--language", "--anchor-file", "--anchor-symbol", "--anchor-line", "--anchor-column",
@@ -27,7 +28,7 @@ export async function valueFlowWithModel(repoRoot, scopePaths, args) {
   const returns = maxDepth === "3";
   const callPackage = args.one("--calls-model-package");
   const language = args.one("--language")?.toLowerCase();
-  const javaScript = anchorFile?.endsWith(".js") === true;
+  const javaScript = isPlainJavaScriptSourceName(anchorFile ?? "");
   const languageMatches = language === undefined || language === "tsjs"
     || (javaScript ? language === "js" || language === "javascript" : language === "ts" || language === "typescript");
   if (!anchorFile || !anchorSymbol || resultMode !== "all" || !["origin", "sink"].includes(direction) || !["1", "2", "3"].includes(maxDepth)
@@ -45,7 +46,7 @@ export async function valueFlowWithModel(repoRoot, scopePaths, args) {
     return reject("MODEL_VALUE_PARAMETER_SCOPE_REQUIRED", "depth two requires its anchor file and any explicit ancestor compiler metadata files");
   }
   if (returns && (direction !== "origin" || invocationScopeRequired
-    || !/\.(?:ts|js)$/.test(canonicalAnchor) || canonicalAnchor.endsWith(".d.ts")
+    || !isPlainTsJsImplementationName(canonicalAnchor)
     || canonicalScopes.filter(file => file === canonicalAnchor).length !== 1)) {
     return reject("MODEL_VALUE_RETURN_SCOPE_REQUIRED", "depth three origin requires one explicit TS/JS anchor file and optional ancestor compiler metadata");
   }

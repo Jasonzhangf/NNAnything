@@ -537,6 +537,14 @@ export function isTsJsSourceName(value: string): boolean {
   return isTypeScriptSourceName(value) || isJavaScriptSourceName(value);
 }
 
+export function isPlainJavaScriptSourceName(value: string): boolean {
+  return value.endsWith(".js") || value.endsWith(".mjs");
+}
+
+export function isPlainTsJsImplementationName(value: string): boolean {
+  return isPlainJavaScriptSourceName(value) || (value.endsWith(".ts") && !value.endsWith(".d.ts"));
+}
+
 export function validateTsJsSymbolRequest(raw: unknown): TsJsSymbolValidation {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     return rejected("invalid_request", "request must be an object");

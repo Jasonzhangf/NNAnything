@@ -14,11 +14,17 @@ const { createUnifiedModelPackage } = await import(new URL('training/unified-mod
 const { loadTsJsObservedCallGraphRelations, runTsJsUnifiedDecision } = await import(new URL('adapters/tsjs-unified-recursive.js', base));
 const { createXavierTensors, forwardUnifiedScore } = await import(new URL('training/unified-forward.js', base));
 const { defaultThresholds } = await import(new URL('training/unified-encoder.js', base));
-async function fixture(t, source) {
+const { VALUE_FLOW_LOCAL_PARAMETER_WIDE_ENCODER_VERSION, VALUE_FLOW_LOCAL_PARAMETER_WIDE_EXPERIMENT_ID,
+  VALUE_FLOW_PROPERTY_ORIGIN_ENCODER_VERSION, VALUE_FLOW_PROPERTY_ORIGIN_EXPERIMENT_ID } =
+  await import(new URL('training/value-flow-branch-encoder.js', base));
+const valuePackage = process.env.NN_CODE_TEST_TSJS_VALUES_PACKAGE;
+const callPackage = process.env.NN_CODE_TEST_TSJS_PACKAGE;
+const propertyPackage = process.env.NN_CODE_TEST_TSJS_PROPERTIES_PACKAGE;
+async function fixture(t, source, anchorFile = 'sample.ts') {
   const root = await mkdtemp(join(tmpdir(), 'value-runtime-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  await writeFile(join(root, 'sample.ts'), source);
-  return { repoRoot: root, anchorFile: 'sample.ts', anchorSymbol: 'x', scopePaths: ['sample.ts'], direction: 'origin', maxDepth: 1, resultMode: 'all', satisfactionThreshold: 100 };
+  await writeFile(join(root, anchorFile), source);
+  return { repoRoot: root, anchorFile, anchorSymbol: 'x', scopePaths: [anchorFile], direction: 'origin', maxDepth: 1, resultMode: 'all', satisfactionThreshold: 100 };
 }
 async function model(root, seed = 42, modelId = VALUE_FLOW_EXPERIMENT_ID, encoderVersion) {
   const tensors = createXavierTensors(seed);
@@ -223,4 +229,73 @@ test('local CLI uses the dedicated package and reports the same observed decisio
   assert.deepEqual(actual.trace.decisions, direct.decisions);
   const proofs = direct.decisions.filter(item => item.verification.accepted && item.selected?.option === 'judge=true');
   assert.deepEqual(actual.edges.map(edge => edge.relationRef), proofs.map(item => item.relationRef));
+});
+
+function queryMjsValue(req, path, { symbol = 'value', line, column, direction = 'origin', depth = 1 } = {}, ...flags) {
+  const binary = process.env.NN_CODE_TEST_BINARY ?? resolve('dist/bin/nn-code');
+  const run = spawnSync(binary, ['value-flow', '--repo', req.repoRoot, '--language', 'js',
+    '--scope', req.anchorFile, '--anchor-file', req.anchorFile, '--anchor-symbol', symbol,
+    '--anchor-line', String(line), '--anchor-column', String(column), '--direction', direction,
+    '--max-depth', String(depth), '--model-package', path, '--no-log', ...flags], { encoding: 'utf8' });
+  assert.ifError(run.error);
+  return { exit: run.status, body: JSON.parse(run.stdout) };
+}
+
+test('MJS local value flow scores valid ESM and preserves the read receipt for invalid ESM', async t => {
+  const source = 'export function leaf() {\n  const value = 7;\n  return value;\n}\n';
+  const req = await fixture(t, source, 'sample.mjs');
+  const path = valuePackage ?? (await model(req.repoRoot, 71,
+    VALUE_FLOW_LOCAL_PARAMETER_WIDE_EXPERIMENT_ID, VALUE_FLOW_LOCAL_PARAMETER_WIDE_ENCODER_VERSION)).path;
+  const result = queryMjsValue(req, path, { line: 3, column: 10 });
+  assert.equal(result.body.trace.readReceipt?.bytes, Buffer.byteLength(source), JSON.stringify(result.body.reasons));
+  assert.ok(result.body.trace.decisions.length > 0);
+  if (valuePackage) {
+    assert.equal(result.exit, 0);
+    assert.equal(result.body.coverage, 'complete');
+    assert.deepEqual(result.body.edges.map(({ evidence: { source, sink } }) =>
+      [source.span.startLine, source.span.startColumn, sink.span.startLine, sink.span.startColumn]), [[2, 9, 3, 10]]);
+  }
+
+  const invalid = source + 'export { missing };\n';
+  await writeFile(join(req.repoRoot, req.anchorFile), invalid);
+  const failed = queryMjsValue(req, path, { line: 3, column: 10 });
+  assert.equal(failed.exit, 2);
+  assert.deepEqual(failed.body.reasons, ['javascript_module_syntax_rejected']);
+  assert.equal(failed.body.trace.readReceipt.bytes, Buffer.byteLength(invalid));
+  assert.deepEqual(failed.body.trace.decisions, []);
+  assert.deepEqual(failed.body.edges, []);
+});
+
+test('MJS property origin observes ESM and submits the candidate to the property model', async t => {
+  const source = 'export function entry() {\n  const value = { item: 7 };\n  return value.item;\n}\n';
+  const req = await fixture(t, source, 'sample.mjs');
+  const path = propertyPackage ?? (await model(req.repoRoot, 71,
+    VALUE_FLOW_PROPERTY_ORIGIN_EXPERIMENT_ID, VALUE_FLOW_PROPERTY_ORIGIN_ENCODER_VERSION)).path;
+  const result = queryMjsValue(req, path, { symbol: 'item', line: 3, column: 16 }, '--property-origin');
+  assert.ok(result.body.trace.decisions?.length > 0, JSON.stringify(result.body.reasons));
+  if (propertyPackage) {
+    assert.equal(result.exit, 0);
+    assert.equal(result.body.status, 'achieved');
+  }
+});
+
+test('MJS return and parameter paths use both trained packages in one CLI request', {
+  skip: !(valuePackage && callPackage) && 'requires saved TS/JS value and call model packages',
+}, async t => {
+  const returns = await fixture(t, 'export function leaf() { return 7; }\nexport function entry() {\n'
+    + '  const result = leaf();\n  return result;\n}\n', 'sample.mjs');
+  const result = queryMjsValue(returns, valuePackage, { symbol: 'result', line: 4, column: 10, depth: 3 },
+    '--calls-model-package', callPackage);
+  assert.equal(result.exit, 0, JSON.stringify(result.body.reasons));
+  assert.deepEqual(result.body.edges.map(edge => [edge.kind, edge.depth]),
+    [['reaching_def', 1], ['return_to_call_lhs', 2], ['return_from_fn', 3]]);
+  assert.ok(result.body.trace.stages[0].call.trace.selections.length > 0);
+
+  const parameters = await fixture(t, 'export function leaf(input) { return input; }\nexport function entry() {\n'
+    + '  const value = 7;\n  return leaf(value);\n}\n', 'sample.mjs');
+  const parameter = queryMjsValue(parameters, valuePackage, { line: 3, column: 9, direction: 'sink', depth: 2 },
+    '--calls-model-package', callPackage);
+  assert.equal(parameter.exit, 0, JSON.stringify(parameter.body.reasons));
+  assert.ok(parameter.body.trace.parameterStages[0].calls.trace.selections.length > 0);
+  assert.ok(parameter.body.trace.parameterStages[0].decisions.some(decision => decision.verification.accepted));
 });

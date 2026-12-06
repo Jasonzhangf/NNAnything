@@ -273,6 +273,10 @@
   [原始请求回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/diagnostics-live-before.jsonl) · [安装后回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/diagnostics-live-installed.jsonl)
 - TS/JS 公开调用回执从实际函数体证据报告未纳入的调用位置和不支持的语法边界。每个覆盖缺口绑定源回执。上层可同时读取已核验的边、未决范围以及原始求解器终止事件。多文件重导出先报不支持的源码扩展名，便于区分范围形状和文件种类。
   [旧版黑盒](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/coverage-receipt-red.log) · [全局真实模型回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/coverage-live-installed.jsonl)
+- JavaScript 扩展名覆盖先用同一模型包检查搜索、声明、引用、调用、局部值流及组合查询。若在读取或打分之前拒绝，先核对语言路由、模块模式和语法观察。`.mjs` 按 ES 模块观察，复用现有 JS 模型。回归覆盖局部引用、具名重导出、局部读写、参数和返回值沿调用传播、静态属性来源、动态作用域未决及无效 ESM。原始失败样本进入常规 CLI 黑盒，已知回归保留为后续重放依据。
+  [旧版失败](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/mjs-blackbox-red.log) · [安装后回归](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/mjs-blackbox-installed.log)
+- 两跳调用同时验证目录范围和明确文件范围。模块解析需要核对范围内文件的父目录存在性。文件读取和目录枚举仍以请求范围为准。用相同已训包核对 JS 和 MJS 的两跳边与源证据，省略末端文件时核对缺口。
+  [明确文件范围复现](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/mjs-call-scopes-before.jsonl) · [黑盒修复前](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/mjs-call-scope-red.log)
 
 ## 已完成的本地训练实例
 

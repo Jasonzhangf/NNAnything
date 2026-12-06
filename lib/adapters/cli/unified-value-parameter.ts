@@ -18,7 +18,7 @@ export function observeLocalParameterCall(text: string, file: string, read: Valu
   const argument = observation.sites.find(site => site.kind === "call_arg" && site.executionRef === read.executionRef
     && isDeepStrictEqual(site.span, read.span));
   if (!argument) return null;
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".js") ? ts.ScriptKind.JS : ts.ScriptKind.TS);
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
   const start = source.getPositionOfLineAndCharacter(read.span.startLine - 1, read.span.startColumn - 1);
   function find(node: ts.Node): ts.CallExpression | undefined {
     if (node.pos > start || node.end <= start) return undefined;

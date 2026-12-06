@@ -5,6 +5,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { Script } from "node:vm";
 import { readSourceWithinLimit } from "./source-path.js";
+import { isPlainJavaScriptSourceName, isPlainTsJsImplementationName } from "../../filters/tsjs-symbol-table-policy.js";
 import {
   observeValueFlowSource, enumerateValueFlowCandidates, prepareValueFlowRelationshipContext,
   VALUE_FLOW_EXPERIMENT_ID,
@@ -69,12 +70,14 @@ function contains(a: ValueFlowSpan | null, b: ValueFlowSpan): boolean {
 function rejected(reason: string) { return { status: "rejected" as const, reasons: [reason], groups: [] }; }
 const sourceDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-function checkJavaScriptSyntax(text: string): { reason: string; diagnostic: string } | null {
-  try {
-    new Script(text);
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return { reason: "javascript_script_syntax_rejected", diagnostic: error.message };
+function checkJavaScriptSyntax(text: string, moduleOnly: boolean): { reason: string; diagnostic: string } | null {
+  if (!moduleOnly) {
+    try {
+      new Script(text);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return { reason: "javascript_script_syntax_rejected", diagnostic: error.message };
+    }
   }
   const check = spawnSync(process.execPath, ["--check", "--input-type=module"], {
     input: text, encoding: "utf8", timeout: 5000, env: { ...process.env, NODE_OPTIONS: "" },
@@ -147,9 +150,8 @@ export async function prepareUnifiedValueFlow(
   const singleSource = encoderVersion === VALUE_FLOW_SINGLE_SOURCE_ENCODER_VERSION
     || isValueFlowLocalParameterEncoder(encoderVersion);
   if (forward && !singleSource) return rejected("direction_out_of_slice");
-  const javaScript = request.anchorFile.endsWith(".js");
-  const typeScript = request.anchorFile.endsWith(".ts") && !request.anchorFile.endsWith(".d.ts");
-  if ((!javaScript && !typeScript) || (javaScript && !singleSource)) {
+  const javaScript = isPlainJavaScriptSourceName(request.anchorFile);
+  if (!isPlainTsJsImplementationName(request.anchorFile) || (javaScript && !singleSource)) {
     return rejected("language_out_of_slice");
   }
   if (isAbsolute(request.anchorFile) || request.scopePaths.length === 0 || request.scopePaths.some(isAbsolute)) return rejected("scope_out_of_slice");
@@ -175,7 +177,7 @@ export async function prepareUnifiedValueFlow(
     return { status: "failed" as const, reasons: ["source_encoding_invalid"], readReceipt, groups: [] };
   }
   if (javaScript) {
-    const syntax = checkJavaScriptSyntax(sourceText);
+    const syntax = checkJavaScriptSyntax(sourceText, request.anchorFile.endsWith(".mjs"));
     if (syntax !== null) return { status: "failed" as const, reasons: [syntax.reason],
       diagnostic: syntax.diagnostic, readReceipt, groups: [] };
   }

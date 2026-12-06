@@ -1245,6 +1245,39 @@ test("a TypeScript traversal admits the unique runtime body behind an overload",
   skip: !relationPackage && "requires a saved TS/JS model package",
 }, t => verifySavedModelGraph(t, "typescript", " export function root(): number;"));
 
+test("the native calls CLI resolves two JS and MJS imports with explicit file scopes", {
+  skip: !relationPackage && "requires a saved TS/JS call model package",
+}, async t => {
+  const repo = await mkdtemp(join(tmpdir(), "nn-code-ecmascript-call-scope-"));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const binary = process.env.NN_CODE_TEST_BINARY
+    ?? fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
+  for (const extension of ["js", "mjs"]) {
+    const [entry, middle, leaf] = ["entry", "middle", "leaf"].map(name => `${name}.${extension}`);
+    await writeFile(join(repo, entry), `import { middle } from './${middle}';\nexport function entry() { return middle(); }\n`);
+    await writeFile(join(repo, middle), `import { leaf } from './${leaf}';\nexport function middle() { return leaf(); }\n`);
+    await writeFile(join(repo, leaf), "export function leaf() { return 7; }\n");
+    const query = (...scopes) => {
+      const run = spawnSync(binary, ["calls", "--repo", repo, "--language", "js", "--no-log",
+        "--entry-file", entry, "--entry-symbol", "entry", "--max-depth", "2", "--model-package", relationPackage,
+        ...scopes.flatMap(file => ["--scope", file])], { encoding: "utf8" });
+      assert.ifError(run.error);
+      return { exit: run.status, body: JSON.parse(run.stdout) };
+    };
+    const complete = query(entry, middle, leaf);
+    const open = query(entry, middle);
+    assert.equal(complete.exit, 0, JSON.stringify(complete.body.gaps));
+    assert.equal(complete.body.status, "achieved");
+    assert.deepEqual(complete.body.edges.map(edge => [edge.reachedDepth, edge.calleeDeclarationRef]),
+      [[1, `decl:${middle}#top:middle`], [2, `decl:${leaf}#top:leaf`]]);
+    assert.ok(complete.body.edges.every(edge => edge.evidenceRefs.some(ref => ref.includes('"confirmation"'))));
+    assert.ok(complete.body.trace.selections.length > 0);
+    assert.equal(open.exit, 2);
+    assert.ok(open.body.coverage.openGapRefs.length > 0);
+    assert.ok(open.body.edges.every(edge => edge.reachedDepth === 1 && edge.calleeDeclarationRef === `decl:${middle}#top:middle`));
+  }
+});
+
 test("the native calls CLI preserves entry and body coverage gaps with source evidence", async t => {
   const repo = await mkdtemp(join(tmpdir(), "nn-code-call-entry-"));
   t.after(() => rm(repo, { recursive: true, force: true }));

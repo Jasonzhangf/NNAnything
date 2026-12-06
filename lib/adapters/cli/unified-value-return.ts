@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { isPlainJavaScriptSourceName } from "../../filters/tsjs-symbol-table-policy.js";
 import { encodeUnifiedCandidateGroup, type FeatureThresholds } from "../../training/unified-encoder.js";
 import { forwardUnifiedScore, type UnifiedTensors } from "../../training/unified-forward.js";
 import { relationStepContext } from "../../training/unified-step-context-builder.js";
@@ -164,7 +165,7 @@ function scoreRelation(
   const roles = known({ roleIndex: fromOperand ? 4 : 3, ordinalIndex: 0 });
   const context = relationStepContext({
     sampleId: relationRef, stepId: relationRef, requestId: scoring.sourceReceiptRef, sourceGroup: "local-return-origin",
-    language: ast.fileName.endsWith(".js") ? "js" : "ts", semanticStratum: "value_flow", partition: "runtime",
+    language: isPlainJavaScriptSourceName(ast.fileName) ? "js" : "ts", semanticStratum: "value_flow", partition: "runtime",
     derivationFamily: "local-return-origin", adapterRef: "tsjs.local-return-origin",
     entryFile: ast.fileName, targetRef: relationRef, pendingRelationRef: relationRef, evidenceRefs,
     observedFacts: [sourceRef, sinkRef, kind], failureMode: null,

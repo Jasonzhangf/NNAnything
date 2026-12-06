@@ -61,9 +61,9 @@ rg --no-config --json -n -F --no-follow -e 'loadConfig' -- "$REPO/src"
 
 ## TypeScript 和 JavaScript
 
-同一组模型包用于两种语言。JS 设置 `NN_LANGUAGE=js`，并将示例文件和证据范围改为 JS 项目的实际路径。
-单文件具名引用支持 `.ts` 和 `.js` 实现文件。`REFERENCE_SOURCE_EXTENSION_UNSUPPORTED` 表示文件种类超出该路由的支持域。`REFERENCE_SCOPE_REQUIRES_SINGLE_FILE` 表示该请求须改用明确文件。
-跨文件具名重导出使用三或四个 `.ts` 或 `.js` 实现文件。把使用位置、目标声明、重导出链条及实际需要的项目配置列入 scope。遇到扩展名不受支持时，回执给出具体文件。
+同一组模型包用于两种语言。`.js` 和 `.mjs` 均设置 `NN_LANGUAGE=js`，并传入源文件的实际路径。工具按 ES 模块观察 `.mjs`，包括没有显式 import 或 export 的文件。
+单文件具名引用支持 `.ts`、`.js` 和 `.mjs` 实现文件。`REFERENCE_SOURCE_EXTENSION_UNSUPPORTED` 表示文件种类超出该路由的支持域。`REFERENCE_SCOPE_REQUIRES_SINGLE_FILE` 表示该请求须改用明确文件。
+跨文件具名重导出使用三或四个受支持的实现文件。把使用位置、目标声明、重导出链条及实际需要的项目配置列入 scope。遇到扩展名不受支持时，回执给出具体文件。
 
 ```sh
 NN_LANGUAGE=ts
@@ -82,11 +82,13 @@ nn-code value-flow --repo "$REPO" --language "$NN_LANGUAGE" --scope "$NN_FILE" \
 ```
 
 具名调用入口使用文件顶层有实现的函数声明。用 `--anchor-file`、`--anchor-line`、`--anchor-column` 可以从该受支持函数体内的确切调用点起步。遇到 `MODEL_CALL_ENTRY_UNSUPPORTED` 或 `MODEL_CALL_ENTRY_UNOBSERVED`，从 `trace.entry` 查源文件回执和同名声明位置。用已核验位置调整请求或保留未知。
+对 `.js` 或 `.mjs` 的有界静态调用链，可逐个传入入口、中间文件和目标文件作为 scope，并在同一次请求内设置所需深度。
 调用链返回 `MODEL_CALL_COVERAGE_INCOMPLETE` 时，用 `coverage.openGapRefs` 对照顶层 `gaps`。缺口记录包含观察位置和源回执，`trace.observations` 保留候选无法纳入的具体原因。已核验的边仍在 `edges`。
 支持的局部值流可从写点用
 `sink` 追后续读取和同文件调用参数。对已支持的同步调用返回来源，从精确读点用 `origin --max-depth 3`，
 并传 `--calls-model-package "$NN_MODELS/tsjs/calls/candidate.json"`。两跳参数流也需该子模型。
 静态属性来源使用 `--property-origin` 和 `tsjs/properties/candidate.json`。
+这些局部值流入口接受 `.mjs`。发现无效的 ES 模块语法时，回执保留读取证据与失败原因。动态绑定等无法核验的语义返回未决。
 
 ## Python
 

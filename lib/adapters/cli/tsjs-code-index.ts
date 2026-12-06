@@ -790,7 +790,15 @@ function relationSourceView(
       texts.set(file, text);
       return text;
     },
-    directoryExists: dir => contained(dir) && lstatSync(dir).isDirectory(),
+    directoryExists(dir) {
+      // Module resolution visits parent directories before testing the scoped file.
+      const absolute = resolve(dir);
+      const scopeAncestor = repoRelative(canonicalRoot, absolute) !== null
+        && scopeRoots?.some(scope => repoRelative(absolute, scope) !== null);
+      if (!scopeAncestor) return contained(dir) && lstatSync(dir).isDirectory();
+      return lstatSync(absolute, { throwIfNoEntry: false })?.isDirectory() === true
+        && realpathSync(absolute) === absolute;
+    },
     getDirectories: dir => contained(dir) && lstatSync(dir).isDirectory()
       ? readdirSync(dir, { withFileTypes: true }).filter(child => child.isDirectory()).map(child => child.name) : [],
     realpath: file => contained(file) ? realpathSync(file) : file,
