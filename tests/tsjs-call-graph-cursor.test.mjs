@@ -1335,6 +1335,64 @@ test("the native calls CLI verifies scoped imports with explicitly authorized co
   }
 });
 
+test("one native calls request verifies two hops using explicitly read type dependencies", {
+  skip: !relationPackage && "requires a saved TS/JS call model package",
+}, async t => {
+  const repo = await mkdtemp(join(tmpdir(), "nn-code-call-verification-dependency-"));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const binary = process.env.NN_CODE_TEST_BINARY
+    ?? fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
+  await writeFile(join(repo, "entry.ts"), [
+    "import type { Output } from './output';",
+    "import { middle } from './middle';",
+    "export function entry(): Output { return middle(); }",
+  ].join("\n"));
+  await writeFile(join(repo, "middle.ts"),
+    "import { leaf } from './leaf';\nexport function middle() { return leaf(); }\n");
+  await writeFile(join(repo, "leaf.ts"), "export function leaf() { return 7; }\n");
+  await writeFile(join(repo, "output.ts"), "import type { Base } from './base';\nexport type Output = Base;\n");
+  await writeFile(join(repo, "base.ts"), "export type Base = number;\n");
+  const query = (scopes, ...options) => {
+    const run = spawnSync(binary, ["calls", "--repo", repo, "--language", "ts", "--no-log", "--full",
+      "--entry-file", "entry.ts", "--entry-symbol", "entry", "--max-depth", "2",
+      "--result-mode", "all", "--model-package", relationPackage,
+      ...scopes.flatMap(file => ["--scope", file]), ...options], { encoding: "utf8" });
+    assert.ifError(run.error);
+    return { exit: run.status, body: JSON.parse(run.stdout) };
+  };
+  const directScope = ["entry.ts", "middle.ts", "leaf.ts"];
+  const scopes = [...directScope, "output.ts", "base.ts"];
+  const unobserved = query(scopes);
+  assert.equal(unobserved.exit, 2);
+  assert.deepEqual(unobserved.body.edges, []);
+  assert.ok(JSON.stringify(unobserved.body.result).includes("SOURCE_NOT_IN_OBSERVED_SET"));
+  const completed = query(scopes, "--read-file", "output.ts", "--read-file", "base.ts");
+  assert.equal(completed.exit, 0, JSON.stringify(completed.body));
+  assert.deepEqual(completed.body.edges.map(edge => [edge.reachedDepth, edge.calleeDeclarationRef]),
+    [[1, "decl:middle.ts#top:middle"], [2, "decl:leaf.ts#top:leaf"]]);
+  assert.deepEqual(completed.body.trace.selections[0], unobserved.body.trace.selections[0]);
+  const confirmations = completed.body.result.report.evidence.filter(row => row.payload.kind === "confirmation");
+  assert.ok(confirmations.every(row => row.payload.confirmation.reason === null));
+  assert.ok(confirmations.some(row => ["output.ts", "base.ts"].every(file =>
+    row.payload.confirmation.reads.some(read => read.file === file && read.outcome === "read"))));
+  assert.deepEqual(completed.body.trace.verificationFiles, ["output.ts", "base.ts"]);
+
+  await writeFile(join(repo, "base.ts"), Buffer.from([0xff]));
+  const unreadable = query(scopes, "--read-file", "output.ts", "--read-file", "base.ts");
+  assert.equal(unreadable.exit, 2);
+  assert.equal(unreadable.body.reasonCode, "MODEL_CALL_COVERAGE_INCOMPLETE");
+  assert.deepEqual(unreadable.body.edges, []);
+  assert.deepEqual(unreadable.body.trace.selections[0], unobserved.body.trace.selections[0]);
+  assert.ok(unreadable.body.result.report.evidence.some(row => row.payload.kind === "confirmation"
+    && row.payload.confirmation.reads.some(read => read.file === "base.ts" && read.outcome === "failed")));
+
+  const outside = query(directScope, "--read-file", "output.ts");
+  assert.equal(outside.exit, 2);
+  assert.equal(outside.body.reasonCode, "SOURCE_OUTSIDE_SCOPE");
+  assert.deepEqual(outside.body.trace.selections, []);
+  assert.deepEqual(outside.body.trace.observations, []);
+});
+
 test("the native calls CLI preserves a verified first hop when an import has no observed declaration", {
   skip: !relationPackage && "requires a saved TS/JS call model package",
 }, async t => {

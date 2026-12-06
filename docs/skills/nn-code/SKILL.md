@@ -83,6 +83,8 @@ nn-code value-flow --repo "$REPO" --language "$NN_LANGUAGE" --scope "$NN_FILE" \
 
 具名调用入口使用文件顶层有实现的函数声明。用 `--anchor-file`、`--anchor-line`、`--anchor-column` 可以从该受支持函数体内的确切调用点起步。遇到 `MODEL_CALL_ENTRY_UNSUPPORTED` 或 `MODEL_CALL_ENTRY_UNOBSERVED`，从 `trace.entry` 查源文件回执和同名声明位置。用已核验位置调整请求或保留未知。
 对 `.js` 或 `.mjs` 的有界静态调用链，可逐个传入入口、中间文件和目标文件作为 scope，并在同一次请求内设置所需深度。
+编译核验需要项目配置时，为每个实际需要的 `package.json`、`tsconfig.json` 或 `jsconfig.json` 追加一个仓库相对的 `--scope`。例如 `--scope packages/cli/tsconfig.json`。同时列出所需源码的范围。配置会供编译器核验调用关系。编译器仍无法绑定时，用回执中的读取与诊断说明哪些位置未决。
+如果同语言调用的编译回执指出必要源码依赖为 `SOURCE_NOT_IN_OBSERVED_SET`，同时把该文件加入 `--scope` 和 `--read-file`，例如 `--scope src/types.ts --read-file src/types.ts`。多个依赖重复传入。模型按原调用证据选择，编译器才读取这些依赖作核验。读取结果见核验收据。依赖无法读取或编译器仍无法绑定时，相关调用返回未决。
 调用链返回 `MODEL_CALL_COVERAGE_INCOMPLETE` 时，用 `coverage.openGapRefs` 对照顶层 `gaps`。缺口记录包含观察位置和源回执，`trace.observations` 保留候选无法纳入的具体原因。已核验的边仍在 `edges`。
 支持的局部值流可从写点用
 `sink` 追后续读取和同文件调用参数。对已支持的同步调用返回来源，从精确读点用 `origin --max-depth 3`，
@@ -208,6 +210,8 @@ nn-code value-flow --repo "$REPO" --language swift --scope "$NN_FILE" --anchor-f
 `request.json` 包含原始参数、工作目录、时间、耗时和实际退出码。`response.json` 保存 JSON 回执和实际评分所用的候选输入。默认 TS/JS 调用和值流的终端回执保持简洁。需要在终端查看候选输入时，使用 `--full`。
 新版候选行的 `responsePointer` 是指向回执中真实候选组的 JSON Pointer。候选向量保存在回执，分数、选择和核验证据沿同一回执查询。
 没有生成候选的请求保留空候选文件。自动收集的候选用 `trainingEligible: false` 和空 `goldLabel` 标记。复用训练时先核定独立真值，再按对应模型路由准入。
+
+在本机运行 `nn-code-archive-samples`，一键扫描默认及已登记的日志目录，把可回放样本去重存入 NNAnything 的 `training/samples/nn-code-usage/`。保留每次出现的原始回执。仅剩候选行的记录也会保存，供补回上下文。用 `nn-code-archive-samples --verify` 仅从样本库检查归档和索引。需要指定扫描范围时可重复传 `--log-dir <目录>`。
 
 历史、回执和候选共用 10 GB 保留上限（10,000,000,000 字节）。达到上限时，按最旧开始清理完整记录。
 旧候选池 `samples/candidates.jsonl` 和旧诊断索引 `debug.jsonl` 计入同一存储额度。

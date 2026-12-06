@@ -13,7 +13,7 @@ import { isTypeScriptSourceName } from "../../dist/filters/tsjs-symbol-table-pol
 
 const options = new Set([
   "--repo", "--scope", "--language", "--entry-file", "--entry-symbol", "--max-depth", "--result-mode",
-  "--anchor-file", "--anchor-line", "--anchor-column",
+  "--anchor-file", "--anchor-line", "--anchor-column", "--read-file",
   "--model-package", "--compact", "--no-log", "--no-model", "--full",
 ]);
 
@@ -93,6 +93,15 @@ export async function callsWithModel(repo, scopes, args, continuity) {
     })));
     const sourceFiles = new Set(scopeProofs.flatMap(scope => scope.enumeratedRefs));
     if (!sourceFiles.has(entryFile)) return reject("SOURCE_OUTSIDE_SCOPE", "entry file is outside the observed TS/JS scopes");
+    const verificationFiles = new Set();
+    for (const rawFile of args.many("--read-file")) {
+      const file = isAbsolute(rawFile) ? null : repoRelative(repo, resolve(repo, rawFile));
+      if (!sourceFiles.has(file)) {
+        return reject("SOURCE_OUTSIDE_SCOPE", `--read-file is not an authorized TS/JS source file: ${rawFile}`);
+      }
+      verificationFiles.add(file);
+    }
+    if (verificationFiles.size > 0) trace.verificationFiles = [...verificationFiles];
     const entryAnchor = positional
       ? await observeTsJsCallGraphAnchor({ repo, scope: sourceScopes, file: entryFile, position: { line, column } })
       : null;
@@ -186,7 +195,7 @@ export async function callsWithModel(repo, scopes, args, continuity) {
       ...(entryAnchor === null ? {} : { entryAnchorText: entryAnchor.text }),
       ...(continuity?.onConfigurationObserved === undefined ? {} : { onConfigurationObserved: continuity.onConfigurationObserved }),
       ...(initialConfiguration === undefined ? {} : { initialConfiguration }),
-      scopeProofs, proposeExpansion,
+      scopeProofs, proposeExpansion, verificationFiles: [...verificationFiles],
       entryWitness: { stateRef, witnessPathRef: `entry:${requestId}`, evidenceRefs: [`source:${requestId}:entry`] },
       onStepSelection(capture) {
         trace.selections.push({ sequence: ++sequence, stepId: capture.stepId, ...capture.chosen,

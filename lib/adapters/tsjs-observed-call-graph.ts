@@ -71,6 +71,7 @@ export interface TsJsObservedCallGraphRequest {
     reusedEntryCallSiteRef?: string;
   }) => Promise<ObservedExpansion>;
   readonly scopeProofs: readonly { readonly scopeRef: string; readonly enumeratedRefs: readonly string[] }[];
+  readonly verificationFiles?: readonly string[];
   readonly limits?: RecursiveGoalLimits;
   readonly signal?: AbortSignal;
   readonly trace?: RecursiveGoalTraceOptions<GraphGoal, GraphState, GraphBindings, GraphEvidence, ModelEffect, ModelPayload, CallGraphCursor>;
@@ -439,7 +440,7 @@ export async function runTsJsObservedCallGraph(
           };
         }
         prepared.set(pending, { relation, targetRef: requested.declarationRef, local: localCall !== undefined, confirm: judgement => confirmTsJsModelRelation({
-          root: repo, coveredFiles: [...confirmedReadFiles],
+          root: repo, coveredFiles: [...new Set([...confirmedReadFiles, ...(request.verificationFiles ?? [])])],
           callerFile: source.rawObservation.callerFile, callerDeclarationRef: observation.declarationRef,
           observedCallerText: proof.text, observedFileTexts, configuration, scopes: compilerScopes,
           onConfirmedSource: (file, text) => { observedFileTexts.set(file, text); },
