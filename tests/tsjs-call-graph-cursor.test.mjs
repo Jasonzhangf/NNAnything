@@ -1331,6 +1331,38 @@ test("the native calls CLI verifies scoped imports with explicitly authorized co
   }
 });
 
+test("the native calls CLI preserves a verified first hop when an import has no observed declaration", {
+  skip: !relationPackage && "requires a saved TS/JS call model package",
+}, async t => {
+  const repo = await mkdtemp(join(tmpdir(), "nn-code-call-unobserved-import-"));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const binary = process.env.NN_CODE_TEST_BINARY
+    ?? fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
+  await writeFile(join(repo, "entry.ts"),
+    "import { middle } from './middle';\nexport function entry() { return middle(); }\n");
+  await writeFile(join(repo, "middle.ts"),
+    "import { indirect } from './barrel';\nexport function middle() { return indirect(); }\n");
+  await writeFile(join(repo, "barrel.ts"), "export { indirect } from './leaf';\n");
+  await writeFile(join(repo, "leaf.ts"), "export function indirect() { return 7; }\n");
+  const run = spawnSync(binary, ["calls", "--repo", repo, "--language", "ts", "--no-log",
+    "--scope", "entry.ts", "--scope", "middle.ts", "--scope", "barrel.ts", "--scope", "leaf.ts",
+    "--entry-file", "entry.ts", "--entry-symbol", "entry", "--max-depth", "2",
+    "--result-mode", "all", "--model-package", relationPackage], { encoding: "utf8" });
+  assert.ifError(run.error);
+  const result = JSON.parse(run.stdout);
+  assert.equal(run.status, 2, run.stderr);
+  assert.equal(result.reasonCode, "MODEL_CALL_COVERAGE_INCOMPLETE", JSON.stringify(result.result?.report.errors));
+  assert.equal(result.trace.stoppedAt, "coverage_incomplete");
+  assert.deepEqual(result.edges.map(edge => [edge.reachedDepth, edge.calleeDeclarationRef]),
+    [[1, "decl:middle.ts#top:middle"]]);
+  assert.ok(result.trace.selections.some(selection => selection.candidateScores.length > 1));
+  const unavailable = result.trace.observations.find(row =>
+    row.kind === "candidate_source" && row.status === "unavailable");
+  assert.ok(unavailable?.reasons.some(reason => reason.includes("barrel.ts") && reason.includes("indirect")));
+  assert.deepEqual(unavailable.reads.map(receipt => receipt.modules[0].file), ["middle.ts", "barrel.ts"]);
+  assert.ok(result.gaps.some(gap => gap.observationRef === unavailable.site));
+});
+
 test("the native calls CLI preserves entry and body coverage gaps with source evidence", async t => {
   const repo = await mkdtemp(join(tmpdir(), "nn-code-call-entry-"));
   t.after(() => rm(repo, { recursive: true, force: true }));

@@ -666,7 +666,7 @@ test("a model mismatch needs the requested declaration identity before confirmat
   assert.equal(namedExport.body.trace.confirmation.requestedTarget.file, "other.ts");
 });
 
-test("a re-export projection failure retains the first blocked stage", {
+test("an anchored re-export without an observed declaration retains both source reads", {
   skip: !relationPackage && "requires a saved nn-code TS/JS model package",
 }, async t => {
   const root = await fixture(t, {
@@ -678,7 +678,9 @@ test("a re-export projection failure retains the first blocked stage", {
   const result = cli(root, "query", "--model-package", relationPackage, "--symbol", "mapRecord",
     "--target-file", "origin.ts", "--read-file", "barrel.ts", "--call-site", "call:entry.ts@2:32-2:45");
   assert.equal(result.exit, 2);
-  assert.equal(result.body.reasonCode, "DATA_INVALID");
+  assert.equal(result.body.status, "incomplete");
+  assert.equal(result.body.reasonCode, "SOURCE_OBSERVATION_UNAVAILABLE");
+  assert.equal(result.body.message, "barrel.ts: no declaration observed for import exposed");
   assert.equal(result.body.trace.stoppedAt, "source_observation");
   assert.deepEqual(result.body.trace.requestedFiles, ["entry.ts", "origin.ts", "barrel.ts"]);
   assert.deepEqual(result.body.trace.reads.map(read => [read.outcome, read.targetRef]),

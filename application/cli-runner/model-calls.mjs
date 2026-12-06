@@ -206,9 +206,9 @@ export async function callsWithModel(repo, scopes, args, continuity) {
     };
     const achieved = report.control.outcome === "completed" && report.control.stopReason === "root_evaluation"
       && report.rootEvaluation.result === "satisfied";
-    trace.stoppedAt = report.control.stopReason;
     const primaryError = report.errors.find(error => error.errorId === report.primaryErrorId);
     const coverageStopped = primaryError?.code === "evidence_unavailable" && (coverage?.openGapRefs.length ?? 0) > 0;
+    trace.stoppedAt = coverageStopped ? "coverage_incomplete" : report.control.stopReason;
     return { ...base, status: achieved ? "achieved" : "incomplete", model: acceptedRoot.rootBindings,
       ...(coverageStopped ? { reasonCode: "MODEL_CALL_COVERAGE_INCOMPLETE" } : {}),
       coverage, edges: cursor?.ledgers.edgeOccurrences ?? [], gaps: [...(cursor?.gaps ?? []), ...bodyGaps],

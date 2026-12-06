@@ -1582,8 +1582,8 @@ function projectTsJsLexicalBindingToStepwiseRecord(
   input: TsJsStepwiseBridgeInput,
   result: TsJsSymbolTableResult,
   observation: TsJsLexicalCallSiteBindingObservation,
+  producerSource: TsJsLexicalProducerSourceBinding,
 ): Record<string, unknown> {
-  const producerSource = lexicalProducerSourceBinding(input, result, observation);
   if (observation.bindingKind === "unresolved") {
     return {
       schemaVersion: STEPWISE_STUDENT_OBSERVATION_SCHEMA,
@@ -1627,7 +1627,7 @@ function projectTsJsLexicalBindingToStepwiseRecord(
     };
   }
 
-  const { edge, declaration } = projectTsJsLexicalBindingEdge(result, observation);
+  const { edge, declaration } = projectTsJsLexicalBindingEdge(observation, producerSource.sourceSymbols);
   return {
     schemaVersion: STEPWISE_STUDENT_OBSERVATION_SCHEMA,
     sampleId: input.sampleId,
@@ -1671,8 +1671,8 @@ function projectTsJsLexicalBindingToStepwiseRecord(
 }
 
 function projectTsJsLexicalBindingEdge(
-  result: TsJsSymbolTableResult,
   observation: TsJsLexicalCallSiteBindingObservation,
+  sourceSymbols: TsJsLexicalProducerSourceBinding["sourceSymbols"],
 ): { edge: BindingEdge | null; declaration: DeclarationIdentity | null } {
   if (observation.bindingKind === "unresolved") {
     return { edge: null, declaration: null };
@@ -1724,13 +1724,10 @@ function projectTsJsLexicalBindingEdge(
     return { edge, declaration: null };
   }
   const sourceName = observation.sourceName ?? observation.calleeName;
-  const matches = result.symbols.filter(
-    symbol => symbol.file === observation.sourceModuleFile && symbol.name === sourceName,
-  );
-  if (matches.length !== 1) {
+  if (sourceSymbols.length !== 1) {
     return { edge, declaration: null };
   }
-  const symbol = matches[0]!;
+  const symbol = sourceSymbols[0]!;
   // Adapt proven top-level declaration structure to the shared request identity.
   // Raw span identities remain in producer output and in declaration evidence.
   const isTopLevelFunction = symbol.kind === "function"
@@ -2297,11 +2294,22 @@ options?: TsJsSymbolTableAdapterOptions): Promise<
 function lexicalBridgeOutcome(
   input: TsJsStepwiseBridgeInput, result: TsJsSymbolTableResult, observation: TsJsLexicalCallSiteBindingObservation,
 ): TsJsStepwiseBridgeOutcome {
+  const producerSource = lexicalProducerSourceBinding(input, result, observation);
+  const sourceReads = [observation.callerReadReceipt, observation.sourceModuleReadReceipt]
+    .filter(receipt => receipt !== null);
+  if (observation.bindingKind === "import" && producerSource.sourceSymbols.length === 0) {
+    return {
+      record: null,
+      reasons: [`${observation.sourceModuleFile}: no declaration observed for import ${observation.sourceName}`],
+      sourceCoverage: result.coverage,
+      sourceReads,
+    };
+  }
   return {
-    record: projectTsJsLexicalBindingToStepwiseRecord(input, result, observation),
+    record: projectTsJsLexicalBindingToStepwiseRecord(input, result, observation, producerSource),
     reasons: [],
     sourceCoverage: result.coverage,
-    sourceReads: [observation.callerReadReceipt, observation.sourceModuleReadReceipt].filter(receipt => receipt !== null),
+    sourceReads,
   };
 }
 
