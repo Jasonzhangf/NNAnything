@@ -201,17 +201,22 @@ export async function callsWithModel(repo, scopes, args, continuity) {
     const frame = report.frames.find(item => item.frameId === acceptedRoot.rootFrameId);
     const cursor = frame?.cursor;
     const bodyGaps = bodyCoverageGaps(cursor, report.evidence);
-    const coverage = cursor == null ? null : {
-      ...cursor.coverage, openGapRefs: [...cursor.coverage.openGapRefs, ...bodyGaps.map(gap => gap.gapRef)],
-    };
+    const gaps = [...(cursor?.gaps ?? []), ...bodyGaps];
     const achieved = report.control.outcome === "completed" && report.control.stopReason === "root_evaluation"
       && report.rootEvaluation.result === "satisfied";
     const primaryError = report.errors.find(error => error.errorId === report.primaryErrorId);
-    const coverageStopped = primaryError?.code === "evidence_unavailable" && (coverage?.openGapRefs.length ?? 0) > 0;
+    const coverageStopped = primaryError?.code === "evidence_unavailable" && gaps.length > 0;
+    const coverage = cursor == null ? null : {
+      ...cursor.coverage,
+      status: coverageStopped ? "partial" : cursor.coverage.status,
+      openGapRefs: coverageStopped
+        ? gaps.map(gap => gap.gapRef)
+        : [...cursor.coverage.openGapRefs, ...bodyGaps.map(gap => gap.gapRef)],
+    };
     trace.stoppedAt = coverageStopped ? "coverage_incomplete" : report.control.stopReason;
     return { ...base, status: achieved ? "achieved" : "incomplete", model: acceptedRoot.rootBindings,
       ...(coverageStopped ? { reasonCode: "MODEL_CALL_COVERAGE_INCOMPLETE" } : {}),
-      coverage, edges: cursor?.ledgers.edgeOccurrences ?? [], gaps: [...(cursor?.gaps ?? []), ...bodyGaps],
+      coverage, edges: cursor?.ledgers.edgeOccurrences ?? [], gaps,
       stop: cursor?.stop ?? null, result };
   } catch (error) {
     if (error.entryObservation !== undefined) {

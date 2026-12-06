@@ -1306,6 +1306,10 @@ test("the native calls CLI verifies scoped imports with explicitly authorized co
     const unauthorized = query(entry, leaf);
     assert.equal(unauthorized.exit, 2);
     assert.deepEqual(unauthorized.body.edges, []);
+    assert.equal(unauthorized.body.reasonCode, "MODEL_CALL_COVERAGE_INCOMPLETE");
+    assert.equal(unauthorized.body.trace.stoppedAt, "coverage_incomplete");
+    assert.equal(unauthorized.body.coverage.status, "partial");
+    assert.deepEqual(unauthorized.body.coverage.openGapRefs, unauthorized.body.gaps.map(gap => gap.gapRef));
     assert.ok(unauthorized.body.trace.selections.length > 0);
     assert.ok(JSON.stringify(unauthorized.body.result).includes(
       `compiler configuration lies outside the accepted source scope: ${config}`));
