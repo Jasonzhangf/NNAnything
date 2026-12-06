@@ -21,6 +21,10 @@ _Empty._
 
 ## Level 3 — new or unreviewed
 
+### NNAnything AppSDK 0.1.0016 治理入口
+- tags: `appsdk`, `governance`
+- details: [L3/nnanything-appsdk-governance-20261206.md](L3/nnanything-appsdk-governance-20261206.md)
+
 ### NNAnything Evidence Separation & Governance Pitfalls
 - tags: `governance`, `lesson`, `ontology`, `verification`
 - details: [L3/nnanything-audit-lessons-20261127.md](L3/nnanything-audit-lessons-20261127.md)
@@ -66,11 +70,11 @@ _Empty._
 Base budget: 8 lines. Copy the compact lines into the project Skill `description` after manual architecture deduplication. Fill level 1 first; use level 2, then level 3, only for remaining slots.
 
 - L1: NNAnything Ontology Core (Objects, Behaviors, Relations) (plan) [architecture,governance,l1-anchor,ontology] -> L1/nnanything-ontology-core.md
+- L3: NNAnything AppSDK 0.1.0016 治理入口 (plan) [appsdk,governance] -> L3/nnanything-appsdk-governance-20261206.md
 - L3: NNAnything Evidence Separation & Governance Pitfalls (lesson) [governance,lesson,ontology,verification] -> L3/nnanything-audit-lessons-20261127.md
 - L3: NNAnything MVP Baseline Status (2026-11-27) (plan) [audit,baseline,browser,cli,mvp,tsjs] -> L3/nnanything-mvp-baseline-20261127.md
 - L3: Browser B-A1 Prioritizes Common Social Media Sites Over PostgreSQL Docs (plan) [b-a1,behavior-B6,browser,ontology-clause,rule] -> L3/rule-browser-ba1-social-sites-first.md
 - L3: Browser MVP Requires Both B-R Focus Retention Fix and B-A1 Autonomous Search (plan) [b-a1,b-r,behavior-B5,browser,mvp,ontology-clause,rule] -> L3/rule-browser-br-and-ba1-both-required.md
 - L3: Browser Element Retention and Classification Follow Human Habits and Observability (plan) [b-r,behavior-B2,behavior-B3,browser,object-C,ontology-clause,rule] -> L3/rule-browser-human-observability-standard.md
 - L3: Browser Post-Action Observation Scores Multiple Observable Semantic-Change Anchors (plan) [b-a1,behavior-B4,behavior-B5,browser,ontology-clause,relation-R4,rule] -> L3/rule-browser-multi-anchor-scoring.md
-- L3: Selectors and Source Families Are Dataset/Test Partitions Only, Never Model Features (plan) [b-a1,browser,object-D,ontology-clause,relation-R6,rule] -> L3/rule-browser-no-selector-family-features.md
 
