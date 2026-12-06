@@ -1245,7 +1245,7 @@ test("a TypeScript traversal admits the unique runtime body behind an overload",
   skip: !relationPackage && "requires a saved TS/JS model package",
 }, t => verifySavedModelGraph(t, "typescript", " export function root(): number;"));
 
-test("the native calls CLI preserves named TSX and JS entry failures with source evidence", async t => {
+test("the native calls CLI preserves entry and body coverage gaps with source evidence", async t => {
   const repo = await mkdtemp(join(tmpdir(), "nn-code-call-entry-"));
   t.after(() => rm(repo, { recursive: true, force: true }));
   const binary = process.env.NN_CODE_TEST_BINARY
@@ -1291,6 +1291,24 @@ test("the native calls CLI preserves named TSX and JS entry failures with source
     if (declarations > 0) assert.equal(result.trace.entry.declarations[0].nameSpan.startLine, 2);
     assert.deepEqual(result.trace.selections, []);
   }
+  const bodyFile = "body.js";
+  await writeFile(join(repo, bodyFile), "function entry() { console.log('value'); }\n");
+  const run = spawnSync(binary, ["calls", "--repo", repo, "--scope", bodyFile, "--language", "js",
+    "--entry-file", bodyFile, "--entry-symbol", "entry", "--model-package", packagePath, "--no-log"], { encoding: "utf8" });
+  assert.ifError(run.error);
+  assert.equal(run.status, 2, run.stderr);
+  const report = JSON.parse(run.stdout);
+  assert.equal(report.status, "incomplete");
+  assert.equal(report.reasonCode, "MODEL_CALL_COVERAGE_INCOMPLETE");
+  assert.deepEqual(report.edges, []);
+  const observed = report.trace.observations.find(row => row.kind === "body_expansion");
+  assert.equal(observed.unadmittedSites.length, 1);
+  const [gap] = report.gaps;
+  assert.equal(gap.kind, "unsupported");
+  assert.equal(gap.observationRef, observed.unadmittedSites[0].callSiteRef);
+  assert.deepEqual(report.coverage.openGapRefs, [gap.gapRef]);
+  assert.ok(gap.receiptRef);
+  assert.ok(report.result.report.evidence.some(row => row.id === gap.receiptRef && row.payload.kind === "coverage"));
 });
 
 test("a traversal preserves the model decision but does not visit an edge with a different direct import", {

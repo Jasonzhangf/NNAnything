@@ -271,6 +271,8 @@
   [修复前公开入口回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/before.jsonl) · [安装后公开入口回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/installed-after.jsonl)
 - 参数拒绝回执应给出已定位的参数与允许值。Rust 固定版本调用可在同一回执说明多个独立参数问题。TS/JS 单文件引用先区分范围形状和文件种类。通过公开 CLI 检查拒绝阶段的真实退出码、原因及空读取和模型选择。
   [原始请求回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/diagnostics-live-before.jsonl) · [安装后回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/diagnostics-live-installed.jsonl)
+- TS/JS 公开调用回执从实际函数体证据报告未纳入的调用位置和不支持的语法边界。每个覆盖缺口绑定源回执。上层可同时读取已核验的边、未决范围以及原始求解器终止事件。多文件重导出先报不支持的源码扩展名，便于区分范围形状和文件种类。
+  [旧版黑盒](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/coverage-receipt-red.log) · [全局真实模型回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/coverage-live-installed.jsonl)
 
 ## 已完成的本地训练实例
 

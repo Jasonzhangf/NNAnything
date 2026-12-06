@@ -1101,6 +1101,11 @@ try {
       const paths = rawScopes.map(value => isAbsolute(value) ? null : repoRelative(root, resolve(root, value)));
       explicitSources = paths.filter(file => file !== null && /\.[jt]s$/.test(file) && !file.endsWith(".d.ts"));
       metadataFiles = paths.filter(file => !explicitSources.includes(file));
+      const unsupportedSources = metadataFiles.filter(file => file !== null && /\.[cm]?[jt]sx?$/.test(file));
+      if (unsupportedSources.length > 0) {
+        throw new RequestError("REFERENCE_SOURCE_EXTENSION_UNSUPPORTED",
+          `Named re-export references support .ts and .js implementation files. Unsupported files are ${unsupportedSources.join(", ")}`);
+      }
       const beyondLanguage = explicitSources.some(file => language !== "tsjs" && !file.endsWith("." + language));
       if (paths.includes(null) || new Set(paths).size !== paths.length || beyondLanguage
         || explicitSources.length < 3 || explicitSources.length > 4

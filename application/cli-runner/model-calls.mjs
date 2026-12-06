@@ -17,6 +17,25 @@ const options = new Set([
   "--model-package", "--compact", "--no-log", "--no-model", "--full",
 ]);
 
+function bodyCoverageGaps(cursor, evidence) {
+  const receipts = new Map(evidence.filter(item => item.validity === "valid" && item.payload.kind === "coverage")
+    .map(item => [item.id, item]));
+  return (cursor?.ledgers.expansions ?? []).flatMap(expansion => {
+    const observation = receipts.get(expansion.receiptRefs[0]);
+    if (observation === undefined) return [];
+    const { proof, sites } = observation.payload;
+    const admitted = new Set(sites.map(site => site.callSiteRelationRef));
+    const unsupported = new Set(proof.unsupported);
+    const missing = new Set([...unsupported, ...proof.callSiteRefs.filter(ref => !admitted.has(ref))]);
+    return [...missing].map(observationRef => ({
+      gapRef: `${expansion.expansionRef}:coverage:${observationRef}`,
+      kind: unsupported.has(observationRef) ? "unsupported" : "not_observed",
+      ownerRef: expansion.expansionRef, observationRef, declarationRef: expansion.declarationRef,
+      reachedDepth: expansion.reachedDepth, stateRef: observation.stateRef, receiptRef: observation.id,
+    }));
+  });
+}
+
 export async function callsWithModel(repo, scopes, args, continuity) {
   const trace = { backend: "tsjs.calls.unified-64", stoppedAt: "request", scopes, observations: [], selections: [] };
   let sequence = 0;
@@ -168,12 +187,20 @@ export async function callsWithModel(repo, scopes, args, continuity) {
     const { acceptedRoot, report } = result;
     trace.bodyReceipts = report.evidence.filter(item => item.payload.kind === "body_receipt");
     const frame = report.frames.find(item => item.frameId === acceptedRoot.rootFrameId);
+    const cursor = frame?.cursor;
+    const bodyGaps = bodyCoverageGaps(cursor, report.evidence);
+    const coverage = cursor == null ? null : {
+      ...cursor.coverage, openGapRefs: [...cursor.coverage.openGapRefs, ...bodyGaps.map(gap => gap.gapRef)],
+    };
     const achieved = report.control.outcome === "completed" && report.control.stopReason === "root_evaluation"
       && report.rootEvaluation.result === "satisfied";
     trace.stoppedAt = report.control.stopReason;
+    const primaryError = report.errors.find(error => error.errorId === report.primaryErrorId);
+    const coverageStopped = primaryError?.code === "evidence_unavailable" && (coverage?.openGapRefs.length ?? 0) > 0;
     return { ...base, status: achieved ? "achieved" : "incomplete", model: acceptedRoot.rootBindings,
-      coverage: frame?.cursor?.coverage ?? null, edges: frame?.cursor?.ledgers.edgeOccurrences ?? [],
-      stop: frame?.cursor?.stop ?? null, result };
+      ...(coverageStopped ? { reasonCode: "MODEL_CALL_COVERAGE_INCOMPLETE" } : {}),
+      coverage, edges: cursor?.ledgers.edgeOccurrences ?? [], gaps: [...(cursor?.gaps ?? []), ...bodyGaps],
+      stop: cursor?.stop ?? null, result };
   } catch (error) {
     if (error.entryObservation !== undefined) {
       trace.stoppedAt = "entry_observation";

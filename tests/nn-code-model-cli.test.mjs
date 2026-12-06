@@ -57,7 +57,7 @@ test("Rust calls report incompatible arguments before reading source or loading 
   assert.deepEqual(pinned.body.modelSelections, []);
 });
 
-test("TSX named references report the file type separately from the scope shape", async t => {
+test("TSX and MJS named references report the file type separately from the scope shape", async t => {
   const thresholds = { ...defaultThresholds(), route: "tsjs/R" };
   const model = createUnifiedModelPackage({
     modelId: NAMED_DECLARATION_MODEL_ID, encoderVersion: NAMED_DECLARATION_ENCODER_VERSION,
@@ -83,6 +83,13 @@ test("TSX named references report the file type separately from the scope shape"
     assert.deepEqual(result.body.trace.reads, []);
     assert.deepEqual(result.body.trace.modelSelections, []);
   }
+  const sources = ["entry.mjs", "helper.mjs", "caller.mjs"];
+  await Promise.all(sources.map(name => writeFile(join(root, name), "export function Icon() {}")));
+  const multi = cli(root, "symbols", "--language", "js", "--symbol", "Icon", "--include-references",
+    "--model-package", join(root, "model.json"), ...sources.flatMap(name => ["--scope", name]));
+  assert.equal(multi.body.status, "rejected");
+  assert.equal(multi.body.reasonCode, "REFERENCE_SOURCE_EXTENSION_UNSUPPORTED");
+  assert.match(multi.body.message, /\.mjs/);
 });
 
 test("model mode cannot turn into the old compiler path when no model was supplied", async t => {
