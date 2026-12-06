@@ -60,9 +60,10 @@ export async function observeTsJsNamedDeclarationEvidence(request: NameEvidenceR
   const scopeReceiptRef = JSON.stringify([requestRef, "scope", scope]);
   const loaded = request.packagePath === undefined ? null
     : await loadTsJsSymbolSelector(request.packagePath, explicitSources === undefined ? "name" : "reexport");
+  const requiresFileScope = loaded !== null && includeReferences && explicitSources === undefined;
   const sourceScopes = explicitSources ?? [scope];
   const pageGrant = explicitSources === undefined ? pageLimit : 4;
-  const scopeObservation = explicitSources === undefined ? await enumerateTsJsSourceScope(repo, scope, entryLimit)
+  const scopeObservation = explicitSources === undefined ? await enumerateTsJsSourceScope(repo, scope, requiresFileScope ? 0 : entryLimit)
     : { kind: "explicit_files" as const, files: [...explicitSources].sort(), complete: true, entriesVisited: explicitSources.length };
   const files = scopeObservation.files.filter(file => language === "tsjs"
     || (language === "ts") === isTypeScriptSourceName(file));
@@ -79,7 +80,7 @@ export async function observeTsJsNamedDeclarationEvidence(request: NameEvidenceR
     groupIndex: number; scores: { candidateRef: string; score: number }[]; selected: Action | null; candidateRef: string | null;
   }[] = [];
   const freshness: { receiptRef: string; file: string; status: "current" | "changed" | "unavailable" }[] = [];
-  const gaps = scopeObservation.complete ? [] : ["scope_entry_limit_reached"];
+  const gaps = scopeObservation.complete || requiresFileScope ? [] : ["scope_entry_limit_reached"];
   let scopeFreshness: "current" | "changed" | "unavailable" | null = null;
 
   function scopeReadsComplete() {
@@ -178,7 +179,7 @@ export async function observeTsJsNamedDeclarationEvidence(request: NameEvidenceR
   });
 
   if (loaded !== null) {
-    if (includeReferences && explicitSources === undefined) {
+    if (requiresFileScope) {
       if (scopeObservation.kind !== "file") return result("rejected", "REFERENCE_SCOPE_REQUIRES_SINGLE_FILE");
       if (!isPlainTsJsImplementationName(scope)) return result("rejected", "REFERENCE_SOURCE_EXTENSION_UNSUPPORTED");
     }

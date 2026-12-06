@@ -279,6 +279,8 @@
   [明确文件范围复现](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/mjs-call-scopes-before.jsonl) · [黑盒修复前](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/mjs-call-scope-red.log)
 - 巡检复验样本留存时使用默认参数。TS/JS 调用和值流在同一次推理中产生公开简洁回执与可回放的完整回执。候选索引指向完整回执中的真实输入向量。黑盒核对默认请求、显式 `--full`、`--no-log`、退出结果和容量回归。自动记录仍需独立核定真值才能作为监督。
   [旧版失败](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-01-sample-red.log) · [安装后黑盒](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-01-sample-installed.log)
+- 单文件具名引用先确认范围形状。目录请求返回明确的文件要求，目录中的符号链接无需枚举。用目录内符号链接的公开 CLI 回归核对退出码、诊断与零源码读取。用普通文件和具名重导出复验实际模型选择。
+  [原始请求修复前](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-02-live-before.jsonl) · [安装后回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-02-live-installed.jsonl)
 
 ## 已完成的本地训练实例
 

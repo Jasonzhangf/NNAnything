@@ -3077,9 +3077,13 @@ export async function enumerateTsJsSourceScope(repo: string, scope: string, maxE
     current = path.join(current, part);
     if ((await lstat(current)).isSymbolicLink()) throw new TypeError("SOURCE_OUTSIDE_SCOPE: symbolic scope");
   }
-  if ((await lstat(directory)).isFile()) {
+  const scopeType = await lstat(directory);
+  if (scopeType.isFile()) {
     if (!/\.[cm]?[jt]sx?$/.test(relativeDirectory)) throw new TypeError("source scope must be a TS/JS file or directory");
     return { files: [relativeDirectory.split(path.sep).join("/")], complete: true, kind: "file" as const, entriesVisited: 1 };
+  }
+  if (maxEntries === 0 && scopeType.isDirectory()) {
+    return { files: [], complete: false, kind: "directory" as const, entriesVisited: 0 };
   }
   const pending = [directory];
   const files: string[] = [];

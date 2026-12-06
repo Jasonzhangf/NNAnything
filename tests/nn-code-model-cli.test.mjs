@@ -80,6 +80,23 @@ test("TSX and JSX named references report the file type separately from the scop
   assert.match(multi.body.message, /\.jsx/);
 });
 
+test("named references reject a directory scope before walking its children", async t => {
+  const root = await fixture(t, namedReferenceFixture({
+    "src/entry.ts": "export function leaf() {}\n",
+    "target/outside.ts": "export function leaf() {}\n",
+  }));
+  await symlink(join(root, "target"), join(root, "src", "linked"));
+  const result = cli(root, "symbols", "--language", "ts", "--scope", "src", "--symbol", "leaf",
+    "--include-references", "--model-package", join(root, "model.json"));
+  assert.equal(result.exit, 2);
+  assert.equal(result.body.status, "rejected");
+  assert.equal(result.body.reason ?? result.body.reasonCode, "REFERENCE_SCOPE_REQUIRES_SINGLE_FILE");
+  assert.deepEqual(result.body.scopes, { kind: "directory", files: [], complete: false, entriesVisited: 0 });
+  assert.deepEqual(result.body.trace.reads, []);
+  assert.deepEqual(result.body.trace.modelSelections, []);
+  assert.deepEqual(result.body.gaps, []);
+});
+
 function namedReferenceFixture(files, { modelId = NAMED_DECLARATION_MODEL_ID,
   encoderVersion = NAMED_DECLARATION_ENCODER_VERSION } = {}) {
   const thresholds = { ...defaultThresholds(), route: "tsjs/R" };
