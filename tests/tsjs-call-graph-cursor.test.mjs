@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -1275,6 +1275,59 @@ test("the native calls CLI resolves two JS and MJS imports with explicit file sc
     assert.equal(open.exit, 2);
     assert.ok(open.body.coverage.openGapRefs.length > 0);
     assert.ok(open.body.edges.every(edge => edge.reachedDepth === 1 && edge.calleeDeclarationRef === `decl:${middle}#top:middle`));
+  }
+});
+
+test("the native calls CLI verifies scoped imports with explicitly authorized compiler metadata", {
+  skip: !relationPackage && "requires a saved TS/JS call model package",
+}, async t => {
+  const repo = await mkdtemp(join(tmpdir(), "nn-code-call-metadata-"));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const binary = process.env.NN_CODE_TEST_BINARY
+    ?? fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
+  for (const [extension, metadata, content] of [
+    ["js", "package.json", '{"type":"module"}'],
+    ["ts", "tsconfig.json", '{"compilerOptions":{"module":"NodeNext"},"files":["entry.ts","leaf.ts"]}'],
+  ]) {
+    const entry = `${extension}/entry.${extension}`;
+    const leaf = `${extension}/leaf.${extension}`;
+    const config = `${extension}/${metadata}`;
+    await mkdir(join(repo, extension));
+    await writeFile(join(repo, entry), "import { leaf } from './leaf.js';\nexport function entry() { return leaf(); }\n");
+    await writeFile(join(repo, leaf), "export function leaf() { return 7; }\n");
+    await writeFile(join(repo, config), content);
+    const query = (...scopes) => {
+      const run = spawnSync(binary, ["calls", "--repo", repo, "--language", extension, "--no-log",
+        "--entry-file", entry, "--entry-symbol", "entry", "--max-depth", "1", "--model-package", relationPackage,
+        ...scopes.flatMap(file => ["--scope", file])], { encoding: "utf8" });
+      assert.ifError(run.error);
+      return { exit: run.status, body: JSON.parse(run.stdout) };
+    };
+    const unauthorized = query(entry, leaf);
+    assert.equal(unauthorized.exit, 2);
+    assert.deepEqual(unauthorized.body.edges, []);
+    assert.ok(unauthorized.body.trace.selections.length > 0);
+    assert.ok(JSON.stringify(unauthorized.body.result).includes(
+      `compiler configuration lies outside the accepted source scope: ${config}`));
+
+    const complete = query(entry, leaf, config);
+    assert.equal(complete.exit, 0, JSON.stringify(complete.body));
+    assert.equal(complete.body.status, "achieved");
+    assert.deepEqual(complete.body.edges.map(edge => edge.calleeDeclarationRef), [`decl:${leaf}#top:leaf`]);
+    assert.ok(complete.body.trace.selections.some(selection => selection.candidateScores.length > 1));
+    assert.deepEqual(complete.body.trace.selections, unauthorized.body.trace.selections);
+
+    const missingLeaf = query(entry, config);
+    assert.equal(missingLeaf.exit, 2);
+    assert.deepEqual(missingLeaf.body.edges, []);
+    assert.ok(missingLeaf.body.coverage.openGapRefs.length > 0);
+
+    await rename(join(repo, config), join(repo, extension, "real-config.json"));
+    await symlink("real-config.json", join(repo, config));
+    const symbolicConfig = query(entry, leaf, config);
+    assert.equal(symbolicConfig.exit, 2);
+    assert.deepEqual(symbolicConfig.body.edges, []);
+    assert.ok(JSON.stringify(symbolicConfig.body.result).includes(`compiler configuration is not a regular file: ${config}`));
   }
 });
 

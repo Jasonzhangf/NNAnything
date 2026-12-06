@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { runTsJsObservedCallGraph } from "../../dist/adapters/tsjs-observed-call-graph.js";
 import {
   observeTsJsCallGraphAnchor, observeTsJsCallGraphScope, resolveLexicalModuleSpecifier,
@@ -76,13 +76,25 @@ export async function callsWithModel(repo, scopes, args, continuity) {
   const stateRef = `state:${requestId}:entry`;
   try {
     trace.stoppedAt = "source_observation";
-    const scopeProofs = await Promise.all(scopes.map(async scopeRef => ({
+    const metadataFiles = [...(continuity?.initialConfiguration?.metadataFiles ?? [])];
+    const sourceScopes = scopes.filter(scope => {
+      if (!["package.json", "tsconfig.json", "jsconfig.json"].includes(basename(scope))) return true;
+      const file = repoRelative(repo, resolve(repo, scope));
+      if (file === null) throw new TypeError("SOURCE_OUTSIDE_SCOPE: compiler configuration");
+      metadataFiles.push(file);
+      return false;
+    });
+    const initialConfiguration = metadataFiles.length === 0 ? continuity?.initialConfiguration : {
+      snapshot: continuity?.initialConfiguration?.snapshot ?? { texts: new Map(), presence: new Map() },
+      metadataFiles,
+    };
+    const scopeProofs = await Promise.all(sourceScopes.map(async scopeRef => ({
       scopeRef, enumeratedRefs: await observeTsJsCallGraphScope(repo, scopeRef),
     })));
     const sourceFiles = new Set(scopeProofs.flatMap(scope => scope.enumeratedRefs));
     if (!sourceFiles.has(entryFile)) return reject("SOURCE_OUTSIDE_SCOPE", "entry file is outside the observed TS/JS scopes");
     const entryAnchor = positional
-      ? await observeTsJsCallGraphAnchor({ repo, scope: scopes, file: entryFile, position: { line, column } })
+      ? await observeTsJsCallGraphAnchor({ repo, scope: sourceScopes, file: entryFile, position: { line, column } })
       : null;
     if (entryAnchor !== null) {
       const { text: _text, ...observedAnchor } = entryAnchor;
@@ -130,7 +142,7 @@ export async function callsWithModel(repo, scopes, args, continuity) {
             declarationRef: targetRef, moduleRef: `module:${target.file}`, name: site.importedName,
             role: local ? "local" : "export", kind: "function", evidenceRefs: [],
           }, relationObligation: { requestRef: relationRef, pendingRelationRef: relationRef, callSiteRef: site.callSiteRef, calleeName: null } },
-          producerRequest: { repo, language: family.language, scope: scopes, files: [file, target.file],
+          producerRequest: { repo, language: family.language, scope: sourceScopes, files: [file, target.file],
             ...(mixed ? { mixedSourcePair: [file, target.file] } : {}) },
           remainingObligations: [], localCandidateCursor: { pendingRelationRef: relationRef, state: "closed", evidenceRefs: [] },
         }, { captureSource(file, text) { sourceTexts.set(file, text); } });
@@ -169,11 +181,11 @@ export async function callsWithModel(repo, scopes, args, continuity) {
     trace.stoppedAt = "inference";
     const result = await runTsJsObservedCallGraph({
       requestId, repo, entryFile, packagePath: resolve(packagePath),
-      graph: { entryDeclarationRef, maxDepth, outcome, scopeRefs: scopes,
+      graph: { entryDeclarationRef, maxDepth, outcome, scopeRefs: sourceScopes,
         ...(entryAnchor === null ? {} : { entryCallSiteRef: entryAnchor.callSiteRef }) },
       ...(entryAnchor === null ? {} : { entryAnchorText: entryAnchor.text }),
       ...(continuity?.onConfigurationObserved === undefined ? {} : { onConfigurationObserved: continuity.onConfigurationObserved }),
-      ...(continuity?.initialConfiguration === undefined ? {} : { initialConfiguration: continuity.initialConfiguration }),
+      ...(initialConfiguration === undefined ? {} : { initialConfiguration }),
       scopeProofs, proposeExpansion,
       entryWitness: { stateRef, witnessPathRef: `entry:${requestId}`, evidenceRefs: [`source:${requestId}:entry`] },
       onStepSelection(capture) {
