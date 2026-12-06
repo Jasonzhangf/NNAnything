@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 RUN_NAME = re.compile(r"nn-code-\d+-[a-f0-9]+")
-FILES = ("request.json", "response.json", "facts.json", "debug.json", "candidates.jsonl")
+FILES = ("request.json", "response.json", "facts.json", "debug.json", "stderr.log", "candidates.jsonl")
 GROUP = "nnanything.nn-code.replay-group.v1"
 INLINE = "nnanything.nn-code.replay-candidate.v1"
 SCHEMA = """
@@ -30,6 +30,10 @@ CREATE TABLE IF NOT EXISTS occurrences (
 CREATE TABLE IF NOT EXISTS screened (
     run_id TEXT NOT NULL REFERENCES runs, line INTEGER NOT NULL, reason TEXT NOT NULL,
     PRIMARY KEY (run_id, line)
+);
+CREATE TABLE IF NOT EXISTS pending_context (
+    source_pool TEXT NOT NULL, run_id TEXT, raw_record TEXT NOT NULL,
+    PRIMARY KEY (source_pool, raw_record)
 );
 """
 
@@ -161,10 +165,36 @@ def inventory(db):
         "samples": db.execute("SELECT COUNT(*) FROM samples").fetchone()[0],
         "occurrences": db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0],
         "screened": db.execute("SELECT COUNT(*) FROM screened").fetchone()[0],
+        "pendingContext": db.execute("""
+            SELECT COUNT(*) FROM pending_context p
+            WHERE NOT EXISTS (SELECT 1 FROM runs WHERE run_id = p.run_id)
+        """).fetchone()[0],
     }
 
 
-def run_archive(archive, log_dirs, verify):
+def retain_pool_records(db, pools, errors):
+    for pool in pools:
+        try:
+            with pool.open() as stream, db:
+                for line in stream:
+                    raw = line.rstrip("\n")
+                    if not raw.strip():
+                        continue
+                    try:
+                        run_id = json.loads(raw)["runId"]
+                    except (ValueError, KeyError, TypeError):
+                        run_id = None
+                    if not isinstance(run_id, str):
+                        run_id = None
+                    db.execute("""
+                        INSERT OR IGNORE INTO pending_context
+                        SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM runs WHERE run_id = ?)
+                    """, (str(pool), run_id, raw, run_id))
+        except (OSError, UnicodeError) as error:
+            errors[str(pool)] = str(error)
+
+
+def run_archive(archive, log_dirs, pools, verify):
     runs = archive / "runs"
     index = archive / "samples.sqlite3"
     if any(directory.resolve() in {runs.resolve(), archive.resolve()} for directory in log_dirs):
@@ -203,10 +233,30 @@ def run_archive(archive, log_dirs, verify):
                     report["indexedRuns"] += int(add_run(db, path.stem, rows))
             except (OSError, ValueError, KeyError, TypeError, AttributeError, BadZipFile) as error:
                 report["errors"][path.stem] = str(error)
+        retain_pool_records(db, pools, report["errors"])
         report["inventory"] = inventory(db)
         if verify and report["verifiedRuns"] != report["inventory"]["runs"]:
             report["errors"]["inventory"] = "archived runs and index disagree"
     return report
+
+
+def default_log_inputs():
+    home = Path(os.environ.get("NN_CODE_HOME", Path.home() / ".nn-node"))
+    default = home / "logs"
+    registry = home / ".nn-code-log-locations.jsonl"
+    directories = {default}
+    pools = {home / "samples/candidates.jsonl"}
+    if registry.is_file():
+        for line in registry.read_text().splitlines():
+            location = json.loads(line)
+            directories.add(Path(location["directory"]))
+            if "samplePool" in location:
+                pools.add(Path(location["samplePool"]))
+    available = {path.resolve() for path in directories if path.is_dir()}
+    override = os.environ.get("NN_CODE_LOG_DIR")
+    if override:
+        available.add(Path(override).resolve())
+    return sorted(available) or [default], sorted(path.resolve() for path in pools if path.is_file())
 
 
 def main():
@@ -218,8 +268,10 @@ def main():
     mode.add_argument("--verify", action="store_true", help="verify against only the archive")
     args = parser.parse_args()
     os.umask(0o077)
-    logs = [] if args.verify else args.log_dir or [Path.home() / ".nn-node/logs"]
-    report = run_archive(args.archive_dir, logs, args.verify)
+    logs, pools = args.log_dir or [], []
+    if not args.verify and not logs:
+        logs, pools = default_log_inputs()
+    report = run_archive(args.archive_dir, logs, pools, args.verify)
     print(json.dumps(report, ensure_ascii=False))
     return 1 if report["errors"] else 0
 

@@ -48,9 +48,11 @@
 
 ### nn-code 现场样本
 
-在仓库根目录执行 `npm run archive:nn-code-samples`。默认从 `~/.nn-node/logs` 读取，保存到 `training/samples/nn-code-usage/`。指定其他日志目录时传 `-- --log-dir <目录>`，可传多次。用 `-- --verify` 可以离线核对归档和索引。自定义库位置用 `-- --archive-dir <目录>`。
+在仓库根目录执行 `npm run archive:nn-code-samples`。默认读取 `~/.nn-node/logs` 及 nn-code 已登记、仍存在的自定义日志目录，保存到 `training/samples/nn-code-usage/`。采用 `NN_CODE_HOME` 或 `NN_CODE_LOG_DIR` 时，归档沿用对应配置。需要限定扫描目录时可传一个或多个 `-- --log-dir <目录>`。用 `-- --verify` 可以离线核对归档和索引。自定义库位置用 `-- --archive-dir <目录>`。
 
 带候选样本的请求按原 run ID 存入 `runs/*.zip`。包内保留原请求、候选行以及日志实际提供的完整响应、事实和诊断。SQLite 索引 `samples.sqlite3` 按查询、模型版本、决策阶段、候选顺序、向量及缺测信息去重。每次出现保留原 run 和候选行号，历史无版本的记录限制在同一 run 内归并。筛检异常保留原包，在 `screened` 里记录原因。归档库可在滚动日志清理后继续读取和核验。候选用于回放和待复核，独立核定监督及训练数据分区通过后才能用于拟合。
+
+默认扫描也检查已登记的候选汇总文件。匹配不到已归档原请求的记录会去重保存到 `pending_context`，保留来源和原行供补证。补回原请求后，该记录退出待补证统计。
 
 ## 3. Git 忽略
 
