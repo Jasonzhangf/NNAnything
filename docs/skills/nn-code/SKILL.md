@@ -63,6 +63,7 @@ rg --no-config --json -n -F --no-follow -e 'loadConfig' -- "$REPO/src"
 
 同一组模型包用于两种语言。`.js` 和 `.mjs` 均设置 `NN_LANGUAGE=js`，并传入源文件的实际路径。工具按 ES 模块观察 `.mjs`，包括没有显式 import 或 export 的文件。
 单文件具名引用支持 `.ts`、`.js` 和 `.mjs` 实现文件。`REFERENCE_SOURCE_EXTENSION_UNSUPPORTED` 表示文件种类超出该路由的支持域。`REFERENCE_SCOPE_REQUIRES_SINGLE_FILE` 表示该请求须改用明确文件。
+查询单个 `.mjs` 的本地声明及引用时，无关静态导入可以保留在原文件中。导入声明中出现查询名称、动态导入或模块语法无法核实时，读取 `trace.referencePhase` 了解未决范围。
 跨文件具名重导出使用三或四个受支持的实现文件。把使用位置、目标声明、重导出链条及实际需要的项目配置列入 scope。遇到扩展名不受支持时，回执给出具体文件。
 
 ```sh

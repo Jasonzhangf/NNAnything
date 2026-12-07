@@ -19,7 +19,7 @@ export function runLocalNamedReferences(input: {
   text: string; source: SourceEvidence; declarations: readonly Declaration[]; tensors: UnifiedTensors;
 }) {
   const { repo, file, name, mode, receiptRef, text, source, declarations, tensors } = input;
-  const verifier = localNamedReferenceVerifier(resolve(repo, file), text, name);
+  const verifier = localNamedReferenceVerifier(resolve(repo, file), text, name, declarations.length > 0);
   const declarationsByName = new Map(declarations.map(declaration => [spanKey(declaration.nameSpan), declaration]));
   const tokens = [...source.lexicalIndex.namedReferenceTokens ?? []].sort((a, b) => a.start - b.start);
   const independent = new Map(verifier?.census.map(token => [token.start, token]));

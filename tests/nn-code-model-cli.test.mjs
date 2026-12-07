@@ -198,12 +198,26 @@ test("MJS named references use the JS model for local and named re-export scopes
     "consumer.mjs": "import { via as chosen } from './bridge.mjs';\nexport function entry() { return chosen(); }\n",
     "plain.mjs": "const value = 7;\nfunction leaf() { return value; }\n",
     "dynamic.mjs": "export const value = 7;\nexport function entry() { return eval('value'); }\n",
+    "static-import.mjs": "import { basename } from 'node:path';\nexport function leaf() { return 7; }\n"
+      + "export function entry() { return leaf(); }\n",
+    "invalid-module.mjs": "import { basename } from 'node:path';\nconst marker = 1;\nconst marker = 2;\n"
+      + "export function leaf() { return 7; }\nexport function entry() { return leaf(); }\n",
+    "same-import-token.mjs": "import { leaf as other } from './declaration.mjs';\n"
+      + "export function leaf() { return 7; }\nexport function entry() { return leaf(); }\n",
+    "quoted-import-token.mjs": "import { \"leaf\" as other } from './declaration.mjs';\n"
+      + "export function leaf() { return 7; }\nexport function entry() { return leaf(); }\n",
+    "outside-binding.mjs": "import { leaf } from './declaration.mjs';\nexport function entry() { return leaf(); }\n",
+    "dynamic-import.mjs": "export function later() { return import('./declaration.mjs'); }\n"
+      + "export function leaf() { return 7; }\nexport function entry() { return leaf(); }\n",
+    "foreign-export.mjs": "export { leaf as other } from './declaration.mjs';\n"
+      + "export function leaf() { return 7; }\nexport function entry() { return leaf(); }\n",
   }, { modelId: NAMED_REEXPORT_MODEL_ID, encoderVersion: NAMED_REEXPORT_ENCODER_VERSION }));
   const query = (symbol, files) => cli(root, "symbols", "--language", "js", "--symbol", symbol, "--include-references",
     "--model-package", referencePackage ?? join(root, "model.json"), ...files.flatMap(file => ["--scope", file]));
   const local = query("leaf", ["entry.mjs"]);
   const reexport = query("leaf", ["declaration.mjs", "bridge.mjs", "consumer.mjs"]);
   const plain = query("value", ["plain.mjs"]);
+  const staticImport = query("leaf", ["static-import.mjs"]);
   for (const result of [local, reexport, plain]) {
     assert.ok(result.body.trace.reads?.length > 0, result.body.reason ?? result.body.reasonCode);
     assert.ok(result.body.trace.modelSelections?.length > 0);
@@ -212,8 +226,14 @@ test("MJS named references use the JS model for local and named re-export scopes
   assert.equal(dynamic.exit, 2);
   assert.deepEqual(dynamic.body.references, []);
   assert.ok(dynamic.body.trace.modelSelections.length > 0);
+  for (const file of ["invalid-module.mjs", "same-import-token.mjs", "quoted-import-token.mjs", "outside-binding.mjs",
+    "dynamic-import.mjs", "foreign-export.mjs"]) {
+    const result = query("leaf", [file]);
+    assert.equal(result.exit, 2, file);
+    assert.deepEqual(result.body.references, [], file);
+  }
   if (referencePackage) {
-    for (const result of [local, reexport, plain]) {
+    for (const result of [local, reexport, plain, staticImport]) {
       assert.equal(result.exit, 0, result.body.reason ?? result.body.reasonCode);
       assert.equal(result.body.status, "achieved");
       assert.equal(result.body.coverage, "complete");
@@ -222,6 +242,10 @@ test("MJS named references use the JS model for local and named re-export scopes
     assert.deepEqual(locations(local), [["entry.mjs", 5, 34]]);
     assert.deepEqual(locations(reexport), [["consumer.mjs", 2, 34]]);
     assert.deepEqual(locations(plain), [["plain.mjs", 2, 26]]);
+    assert.deepEqual(locations(staticImport), [["static-import.mjs", 3, 34]]);
+    const phase = staticImport.body.trace.referencePhase;
+    assert.equal(phase.ledger.filter(item => item.decision?.verified).length, 1);
+    assert.deepEqual(staticImport.body.trace.reads.map(read => read.file), ["static-import.mjs"]);
     assert.deepEqual(reexport.body.references[0].aliasPath.map(hop => [hop.kind, hop.targetFile]),
       [["import", "bridge.mjs"], ["reexport", "declaration.mjs"]]);
     assert.equal(dynamic.body.status, "incomplete");

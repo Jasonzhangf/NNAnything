@@ -2,8 +2,7 @@
 // This is also the sole source-to-runtime preparation path for converters.
 import { readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { spawnSync } from "node:child_process";
-import { Script } from "node:vm";
+import { checkJavaScriptSyntax } from "./javascript-source-syntax.js";
 import { readSourceWithinLimit } from "./source-path.js";
 import { isPlainJavaScriptSourceName, isPlainTsJsImplementationName } from "../../filters/tsjs-symbol-table-policy.js";
 import {
@@ -69,23 +68,6 @@ function contains(a: ValueFlowSpan | null, b: ValueFlowSpan): boolean {
 }
 function rejected(reason: string) { return { status: "rejected" as const, reasons: [reason], groups: [] }; }
 const sourceDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-
-function checkJavaScriptSyntax(text: string, moduleOnly: boolean): { reason: string; diagnostic: string } | null {
-  if (!moduleOnly) {
-    try {
-      new Script(text);
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      return { reason: "javascript_script_syntax_rejected", diagnostic: error.message };
-    }
-  }
-  const check = spawnSync(process.execPath, ["--check", "--input-type=module"], {
-    input: text, encoding: "utf8", timeout: 5000, env: { ...process.env, NODE_OPTIONS: "" },
-  });
-  if (check.error) return { reason: "javascript_syntax_check_unavailable", diagnostic: check.error.message };
-  return check.status === 0 ? null
-    : { reason: "javascript_module_syntax_rejected", diagnostic: check.stderr.trim() || String(check.signal) };
-}
 
 function readContextIssue(observation: ValueFlowRawObservation, anchor: ValueFlowRawSite) {
   if (anchor.insideLoop) return "control_flow_out_of_slice";

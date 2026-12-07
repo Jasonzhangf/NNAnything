@@ -1,6 +1,7 @@
 import ts from "typescript";
 import { isDeepStrictEqual } from "node:util";
 import type { TsJsSpan } from "../../filters/tsjs-symbol-table-policy.js";
+import { checkJavaScriptSyntax } from "./javascript-source-syntax.js";
 import { isTsJsPositionWrite, tsJsCodePointOffsets, type TsJsNamedReferenceToken } from "./tsjs-symbol-table-adapter.js";
 
 type DeclarationClaim = Readonly<{
@@ -82,26 +83,35 @@ export function verifyRetainedNamedDeclarations(file: string, text: string, clai
 }
 
 /** Build the census and a verifier over one isolated module receipt. */
-export function localNamedReferenceVerifier(file: string, text: string, name: string) {
+export function localNamedReferenceVerifier(file: string, text: string, name: string, hasLocalDeclaration: boolean) {
   const program = retainedProgram(file, text);
   const source = program.getSourceFile(file);
   if (source === undefined || !ts.isExternalModule(source) || source.referencedFiles.length > 0
     || source.typeReferenceDirectives.length > 0 || source.libReferenceDirectives.length > 0
     || program.getSyntacticDiagnostics(source).length > 0) return null;
   const tokens = new Map<number, ts.Identifier>();
+  const sourceFile = source;
+  const allowStaticImports = hasLocalDeclaration && file.endsWith(".mjs");
   let externalContext = false;
-  function observe(node: ts.Node) {
-    if (ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node) || ts.isModuleDeclaration(node)
+  let hasStaticImports = false;
+  function observe(node: ts.Node, inStaticImport = false) {
+    const staticImport = ts.isImportDeclaration(node);
+    hasStaticImports ||= staticImport;
+    const importContext = inStaticImport || staticImport;
+    if ((staticImport && !allowStaticImports) || ts.isImportEqualsDeclaration(node) || ts.isModuleDeclaration(node)
+      || (ts.isImportSpecifier(node) && node.propertyName?.text === name)
       || (ts.isExportDeclaration(node) && node.moduleSpecifier !== undefined)
       || ts.isWithStatement(node) || ts.isImportTypeNode(node)
       || (ts.isIdentifier(node) && node.text === "eval")
       || node.kind === ts.SyntaxKind.ImportKeyword) externalContext = true;
-    if (ts.isIdentifier(node) && node.text === name) tokens.set(node.getStart(source!), node);
-    ts.forEachChild(node, observe);
+    if (ts.isIdentifier(node) && node.text === name) {
+      if (importContext) externalContext = true;
+      tokens.set(node.getStart(sourceFile), node);
+    }
+    ts.forEachChild(node, child => observe(child, importContext));
   }
   observe(source);
-  if (externalContext) return null;
-  const sourceFile = source;
+  if (externalContext || (hasStaticImports && checkJavaScriptSyntax(text, true) !== null)) return null;
   const census = [...tokens.values()].map(token => {
     const { parent } = token;
     const owner = declarationOwner(parent);
