@@ -9,6 +9,7 @@ import {
 } from "../../dist/training/unified-student-converter.js";
 import { relationStepContext } from "../../dist/training/unified-step-context-builder.js";
 import { repoRelative } from "../../dist/adapters/cli/source-path.js";
+import { checkTsJsRelationConfiguration, observeTsJsWorkspaceExport } from "../../dist/adapters/cli/tsjs-code-index.js";
 import { isTypeScriptSourceName } from "../../dist/filters/tsjs-symbol-table-policy.js";
 
 const options = new Set([
@@ -88,6 +89,7 @@ export async function callsWithModel(repo, scopes, args, continuity) {
       snapshot: continuity?.initialConfiguration?.snapshot ?? { texts: new Map(), presence: new Map() },
       metadataFiles,
     };
+    const workspaceSources = new Map();
     const scopeProofs = await Promise.all(sourceScopes.map(async scopeRef => ({
       scopeRef, enumeratedRefs: await observeTsJsCallGraphScope(repo, scopeRef),
     })));
@@ -130,10 +132,22 @@ export async function callsWithModel(repo, scopes, args, continuity) {
           continue;
         }
         const local = site.moduleSpecifier === null;
-        const target = local ? { kind: "resolved", file } : resolveLexicalModuleSpecifier(file, site.moduleSpecifier, sourceFiles);
+        const workspace = !local && !site.moduleSpecifier.startsWith(".") && !fileIsJavaScript && maxDepth === 1
+          && continuity?.allowWorkspaceExports && initialConfiguration !== undefined
+          ? observeTsJsWorkspaceExport({ root: repo, scopes: [...sourceScopes, ...metadataFiles], metadataFiles,
+            files: sourceFiles, caller: file, specifier: site.moduleSpecifier, configuration: initialConfiguration.snapshot })
+          : undefined;
+        const target = workspace ?? (local ? { kind: "resolved", file }
+          : resolveLexicalModuleSpecifier(file, site.moduleSpecifier, sourceFiles));
         if (target.kind !== "resolved" || (!local && target.file === file)) {
-          unadmittedSites.set(site.callSiteRef, target.kind === "resolved" ? "same_file_import_unsupported" : target.kind);
+          unadmittedSites.set(site.callSiteRef, target.kind === "resolved" ? "same_file_import_unsupported"
+            : target.kind === "unavailable" ? target.reason : target.kind);
           continue;
+        }
+        if (workspace?.kind === "resolved") {
+          trace.observations.push({ sequence: ++sequence, kind: "workspace_export", callSiteRef: site.callSiteRef,
+            specifier: site.moduleSpecifier, file: workspace.file, link: workspace.link, manifest: workspace.manifest,
+            config: workspace.config });
         }
         const mixed = isTypeScriptSourceName(file) !== isTypeScriptSourceName(target.file);
         if (mixed && repoRelative(repo, resolve(repo, dirname(file), site.moduleSpecifier)) !== target.file) {
@@ -154,7 +168,12 @@ export async function callsWithModel(repo, scopes, args, continuity) {
           producerRequest: { repo, language: family.language, scope: sourceScopes, files: [file, target.file],
             ...(mixed ? { mixedSourcePair: [file, target.file] } : {}) },
           remainingObligations: [], localCandidateCursor: { pendingRelationRef: relationRef, state: "closed", evidenceRefs: [] },
-        }, { captureSource(file, text) { sourceTexts.set(file, text); } });
+        }, {
+          captureSource(file, text) { sourceTexts.set(file, text); },
+          ...(workspace?.kind === "resolved" ? { workspaceImport: {
+            callerFile: file, callSiteRef: site.callSiteRef, specifier: site.moduleSpecifier, targetFile: target.file,
+          } } : {}),
+        });
         if (!bridge.record) {
           unadmittedSites.set(site.callSiteRef, "candidate_source_unavailable");
           trace.observations.push({ sequence: ++sequence, kind: "candidate_source", file, declarationRef,
@@ -175,6 +194,7 @@ export async function callsWithModel(repo, scopes, args, continuity) {
           unadmittedSites.set(site.callSiteRef, "model_candidate_unavailable");
           continue;
         }
+        if (workspace?.kind === "resolved") workspaceSources.set(site.callSiteRef, sourceTexts);
         receiptRef ??= receipt?.receiptId;
         sites.push({ callSiteRelationRef: site.callSiteRef, candidates: [{ episode, bindingCandidateRef, sourceTexts }] });
         unadmittedSites.delete(site.callSiteRef);
@@ -211,11 +231,27 @@ export async function callsWithModel(repo, scopes, args, continuity) {
     const frame = report.frames.find(item => item.frameId === acceptedRoot.rootFrameId);
     const cursor = frame?.cursor;
     const bodyGaps = bodyCoverageGaps(cursor, report.evidence);
-    const gaps = [...(cursor?.gaps ?? []), ...bodyGaps];
-    const achieved = report.control.outcome === "completed" && report.control.stopReason === "root_evaluation"
+    const workspaceGaps = [];
+    const invalidatedEdges = new Set();
+    if (workspaceSources.size > 0) {
+      const interrupted = trace.bodyReceipts.find(item => item.payload.purpose === "freshness" && item.payload.result !== "current");
+      for (const relation of cursor?.ledgers.relations ?? []) {
+        const sources = workspaceSources.get(relation.callSiteRelationRef);
+        if (!sources || relation.confirmedEdgeRef === null) continue;
+        const reason = interrupted?.payload.reason ?? checkTsJsRelationConfiguration(repo,
+          [...sourceScopes, ...metadataFiles], initialConfiguration.snapshot, sources);
+        if (reason === null) continue;
+        invalidatedEdges.add(relation.confirmedEdgeRef);
+        workspaceGaps.push({ gapRef: `${relation.pendingRelationRef}:workspace_freshness`, kind: "evidence_insufficient",
+          ownerRef: relation.callSiteRelationRef, pendingRelationRef: relation.pendingRelationRef,
+          evidenceRefs: relation.evidenceRefs, receiptRef: interrupted?.id ?? relation.receiptRef, reason });
+      }
+    }
+    const gaps = [...(cursor?.gaps ?? []), ...bodyGaps, ...workspaceGaps];
+    const achieved = workspaceGaps.length === 0 && report.control.outcome === "completed" && report.control.stopReason === "root_evaluation"
       && report.rootEvaluation.result === "satisfied";
     const primaryError = report.errors.find(error => error.errorId === report.primaryErrorId);
-    const coverageStopped = primaryError?.code === "evidence_unavailable" && gaps.length > 0;
+    const coverageStopped = workspaceGaps.length > 0 || (primaryError?.code === "evidence_unavailable" && gaps.length > 0);
     const coverage = cursor == null ? null : {
       ...cursor.coverage,
       status: coverageStopped ? "partial" : cursor.coverage.status,
@@ -226,7 +262,7 @@ export async function callsWithModel(repo, scopes, args, continuity) {
     trace.stoppedAt = coverageStopped ? "coverage_incomplete" : report.control.stopReason;
     return { ...base, status: achieved ? "achieved" : "incomplete", model: acceptedRoot.rootBindings,
       ...(coverageStopped ? { reasonCode: "MODEL_CALL_COVERAGE_INCOMPLETE" } : {}),
-      coverage, edges: cursor?.ledgers.edgeOccurrences ?? [], gaps,
+      coverage, edges: (cursor?.ledgers.edgeOccurrences ?? []).filter(edge => !invalidatedEdges.has(edge.confirmedEdgeRef)), gaps,
       stop: cursor?.stop ?? null, result };
   } catch (error) {
     if (error.entryObservation !== undefined) {

@@ -1,6 +1,7 @@
 mod json;
 mod lexer;
 mod replay_log;
+mod confined_source;
 
 use lexer::{tokenize, ImportBinding, RefRec, TokKind, Token};
 use replay_log::ReplayLog;
@@ -2070,6 +2071,9 @@ fn takes_operand(flag: &str) -> bool {
 fn main() -> ExitCode {
     let started = now_ms();
     let argv: Vec<String> = env::args().skip(1).collect();
+    if argv.first().is_some_and(|arg| arg == "__read_confined_source") {
+        return confined_source::run(&argv[1..]);
+    }
     if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" {
         print_help();
         return ExitCode::from(0);

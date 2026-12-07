@@ -968,7 +968,7 @@ try {
     } else if (sub === "calls") {
       const { callsWithModel } = await import("./model-calls.mjs");
       process.exitCode = await emitModelWithReplay(args, options => callsWithModel(root, scopes, options,
-        { allowIsolatedLocalDiagnostics: true }));
+        { allowIsolatedLocalDiagnostics: true, allowWorkspaceExports: true }));
     } else {
       throw new RequestError("MODEL_OPERATION_UNAVAILABLE", "no approved model execution is connected for this operation");
     }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -148,6 +148,227 @@ test("JS calls confirm an exact local edge with an isolated sibling diagnostic",
   assert.equal(missingTypes.exit, 2);
   assert.deepEqual(missingTypes.body.edges, []);
   assert.match(JSON.stringify(missingTypes.body), /Cannot find type definition file/);
+});
+
+test("TS calls verify a scoped workspace package export in one compiler project", {
+  skip: !relationPackage && "requires a saved TS/JS relation model package",
+}, async t => {
+  const entry = "src/entry.ts";
+  const config = "tsconfig.json";
+  const manifest = "packages/shared/package.json";
+  const target = "packages/shared/src/traversal.ts";
+  const compilerOptions = { target: "ES2020", module: "ESNext", moduleResolution: "bundler", types: [] };
+  const compilerConfig = JSON.stringify({ compilerOptions });
+  const packageConfig = JSON.stringify({ name: "@workspace/shared", exports: { "./traversal": "./src/traversal.ts" } });
+  const template = module => `import { leaf } from "${module}";\nexport function entry() { return leaf(); }\n`;
+  const root = await fixture(t, {
+    [entry]: template("@workspace/shared/traversal"),
+    [target]: "export function leaf() { return 7; }\n",
+    [manifest]: packageConfig,
+    [config]: compilerConfig,
+  });
+  const moduleLink = join(root, "node_modules/@workspace/shared");
+  await mkdir(join(moduleLink, ".."), { recursive: true });
+  await symlink("../../packages/shared", moduleLink);
+  const normalScopes = [entry, config, manifest, target];
+  const args = scopes => ["calls", "--language", "ts",
+    ...scopes.flatMap(file => ["--scope", file]), "--entry-file", entry, "--entry-symbol", "entry",
+    "--max-depth", "1", "--result-mode", "all", "--model-package", relationPackage, "--full"];
+  const query = (scopes = normalScopes) => cli(root, ...args(scopes));
+  const queryWithPreload = (preload, env = {}) => {
+    const run = spawnSync(binary, [...args(normalScopes), "--repo", root, "--no-log"], {
+      encoding: "utf8", env: { ...process.env, ...env, NODE_OPTIONS: `--require=${JSON.stringify(preload)}` },
+    });
+    assert.ifError(run.error);
+    return { exit: run.status, body: JSON.parse(run.stdout) };
+  };
+  const result = query();
+  assert.equal(result.exit, 0, JSON.stringify({ status: result.body.status, gaps: result.body.gaps,
+    observations: result.body.trace.observations, selections: result.body.trace.selections }));
+  assert.deepEqual(result.body.edges.map(edge => edge.calleeDeclarationRef), [`decl:${target}#top:leaf`]);
+  assert.ok(result.body.trace.selections.some(step => step.candidateRef === "c:judge:true"));
+  const observed = result.body.trace.observations.find(item => item.kind === "workspace_export");
+  assert.deepEqual([observed.link, observed.manifest, observed.config], ["node_modules/@workspace/shared", manifest, config]);
+  const confirmation = result.body.result.report.evidence.find(item => item.payload.confirmation)?.payload.confirmation;
+  assert.equal(confirmation.directImport.moduleSpecifier, "@workspace/shared/traversal");
+  assert.equal(confirmation.directImport.moduleFile, target);
+  assert.deepEqual([confirmation.target.file, confirmation.target.line, confirmation.target.col], [target, 1, 17]);
+
+  const assertUnknown = (result, condition) => {
+    assert.equal(result.exit, 2, condition);
+    assert.deepEqual(result.body.edges, [], condition);
+    assert.deepEqual(result.body.trace.selections, [], condition);
+  };
+  assertUnknown(query([entry, config, manifest]), "physical source absent from scope");
+  assertUnknown(query([entry, config, target]), "physical metadata absent from scope");
+
+  const nearer = join(root, "src/node_modules/@workspace/shared");
+  await mkdir(join(nearer, ".."), { recursive: true });
+  await symlink("../../../packages/shared", nearer);
+  assertUnknown(query(), "competing nearer package link");
+  await rm(nearer);
+
+  const outside = await fixture(t, {
+    "package.json": packageConfig,
+    "src/traversal.ts": "export function leaf() { return 999; }\n",
+    "entry.ts": "// outside caller sentinel\n",
+  });
+  await rm(moduleLink);
+  await symlink(outside, moduleLink);
+  const watchOutside = join(root, "watch-outside.cjs");
+  const readMarker = join(root, "outside-read");
+  await writeFile(watchOutside, `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const outside = fs.realpathSync(${JSON.stringify(outside)});
+    function check(file) {
+      if (typeof file !== "string") return;
+      let physical;
+      try { physical = fs.realpathSync(file); } catch { return; }
+      if (physical.startsWith(outside + path.sep)) fs.appendFileSync(${JSON.stringify(readMarker)}, "read\\n");
+    }
+    for (const name of ["readFileSync", "createReadStream"]) {
+      const read = fs[name];
+      fs[name] = function (file, ...options) {
+        check(file);
+        return read.call(this, file, ...options);
+      };
+    }
+    const read = fs.promises.readFile;
+    fs.promises.readFile = function (file, ...options) {
+      check(file);
+      return read.call(this, file, ...options);
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  assertUnknown(queryWithPreload(watchOutside), "package link outside the repository");
+  await assert.rejects(access(readMarker), { code: "ENOENT" });
+  await rm(moduleLink);
+  await symlink("../../packages/shared", moduleLink);
+
+  const redirect = join(root, "redirect-physical-package.cjs");
+  await writeFile(redirect, `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const child = require("node:child_process");
+    const spawn = child.spawnSync;
+    const workspace = fs.realpathSync(__dirname);
+    const folder = path.join(workspace, "packages/shared");
+    let changed = false;
+    child.spawnSync = function (command, argv, ...options) {
+      if (!changed && argv?.[0] === "__read_confined_source" && argv[2] === ${JSON.stringify(manifest)}) {
+        changed = true;
+        fs.renameSync(folder, folder + "-before-redirect");
+        fs.symlinkSync(${JSON.stringify(outside)}, folder);
+        fs.appendFileSync(path.join(workspace, "redirected"), "yes");
+        const result = spawn.call(this, command, argv, ...options);
+        if (result.stdout?.length) fs.appendFileSync(${JSON.stringify(readMarker)}, "read\\n");
+        return result;
+      }
+      return spawn.call(this, command, argv, ...options);
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  assertUnknown(queryWithPreload(redirect), "physical directory redirected just before opening the manifest");
+  await access(join(root, "redirected"));
+  await assert.rejects(access(readMarker), { code: "ENOENT" });
+  await rm(join(root, "packages/shared"));
+  await rename(join(root, "packages/shared-before-redirect"), join(root, "packages/shared"));
+
+  const otherConfig = "packages/shared/tsconfig.json";
+  await writeFile(join(root, otherConfig), compilerConfig);
+  assertUnknown(query([entry, config, manifest, target, otherConfig]), "target belongs to a different compiler project");
+  await rm(join(root, otherConfig));
+
+  const otherTarget = "packages/shared/src/other.ts";
+  await writeFile(join(root, otherTarget), "export function leaf() { return 99; }\n");
+  await writeFile(join(root, config), JSON.stringify({ compilerOptions: {
+    ...compilerOptions, baseUrl: ".", paths: { "@workspace/shared/traversal": [otherTarget] },
+  } }));
+  assertUnknown(query([...normalScopes, otherTarget]), "compiler override differs from the package export");
+  assertUnknown(query(), "the compiler override target is outside the authorized scopes");
+  await writeFile(join(root, config), JSON.stringify({ compilerOptions: {
+    ...compilerOptions, types: ["nn-code-missing-workspace-type-library"],
+  } }));
+  const missingTypes = query();
+  assert.equal(missingTypes.exit, 2);
+  assert.deepEqual(missingTypes.body.edges, []);
+  assert.ok(missingTypes.body.trace.selections.some(step => step.candidateRef === "c:judge:true"));
+  assert.match(JSON.stringify(missingTypes.body), /Cannot find type definition file/);
+  await writeFile(join(root, config), compilerConfig);
+
+  const preload = join(root, "change-package.cjs");
+  await writeFile(preload, `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const child = require("node:child_process");
+    const manifest = path.join(fs.realpathSync(__dirname), ${JSON.stringify(manifest)});
+    const read = child.spawnSync;
+    let changed = false;
+    child.spawnSync = function (command, argv, ...options) {
+      const value = read.call(this, command, argv, ...options);
+      if (!changed && argv?.[0] === "__read_confined_source" && argv[2] === ${JSON.stringify(manifest)} && value.status === 0) {
+        changed = true;
+        fs.appendFileSync(manifest, "\\n");
+      }
+      return value;
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  const late = queryWithPreload(preload);
+  assert.equal(late.exit, 2);
+  assert.deepEqual(late.body.edges, []);
+  assert.ok(late.body.trace.selections.some(step => step.candidateRef === "c:judge:true"));
+  assert.match(JSON.stringify(late.body), /compiler configuration changed during traversal/);
+  await writeFile(join(root, manifest), packageConfig);
+
+  const afterConfirmation = join(root, "change-before-final-read.cjs");
+  await writeFile(afterConfirmation, `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const child = require("node:child_process");
+    const workspace = fs.realpathSync(__dirname);
+    const manifest = path.join(workspace, ${JSON.stringify(manifest)});
+    const spawn = child.spawnSync;
+    let sourceReads = 0;
+    child.spawnSync = function (command, argv, ...options) {
+      if (argv?.[0] === "__read_confined_source" && argv[2] === ${JSON.stringify(entry)} && ++sourceReads === 4) {
+        if (process.env.NN_CODE_TEST_REDIRECT_CALLER) {
+          const sourceDir = path.join(workspace, "src");
+          fs.renameSync(sourceDir, sourceDir + "-before-redirect");
+          fs.symlinkSync(${JSON.stringify(outside)}, sourceDir);
+          fs.appendFileSync(path.join(workspace, "caller-redirected"), "yes");
+          const result = spawn.call(this, command, argv, ...options);
+          if (result.stdout?.length) fs.appendFileSync(${JSON.stringify(readMarker)}, "read\\n");
+          return result;
+        }
+        fs.appendFileSync(manifest, "\\n");
+      }
+      return spawn.call(this, command, argv, ...options);
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  const stale = queryWithPreload(afterConfirmation);
+  assert.equal(stale.exit, 2);
+  assert.deepEqual(stale.body.edges, []);
+  assert.ok(stale.body.result.report.evidence.some(item => item.payload.confirmation?.reason === null));
+  assert.ok(stale.body.gaps.some(gap => gap.reason?.includes("compiler configuration changed")));
+  await writeFile(join(root, manifest), packageConfig);
+
+  const redirectedCaller = queryWithPreload(afterConfirmation, { NN_CODE_TEST_REDIRECT_CALLER: "1" });
+  assert.equal(redirectedCaller.exit, 2);
+  assert.deepEqual(redirectedCaller.body.edges, []);
+  assert.ok(redirectedCaller.body.result.report.evidence.some(item => item.payload.confirmation?.reason === null));
+  assert.ok(redirectedCaller.body.gaps.some(gap => gap.reason?.includes("confined source read failed")));
+  await access(join(root, "caller-redirected"));
+  await assert.rejects(access(readMarker), { code: "ENOENT" });
+  await rm(join(root, "src"));
+  await rename(join(root, "src-before-redirect"), join(root, "src"));
+
+  await writeFile(join(root, entry), template("../packages/shared/src/traversal"));
+  const relative = query();
+  assert.equal(relative.exit, 0);
+  assert.deepEqual(relative.body.edges.map(edge => edge.calleeDeclarationRef), [`decl:${target}#top:leaf`]);
 });
 
 const rustDeclarationPackage = process.env.NN_CODE_TEST_RUST_DECLARATION_PACKAGE;

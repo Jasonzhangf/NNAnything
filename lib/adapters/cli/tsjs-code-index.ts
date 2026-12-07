@@ -3,9 +3,9 @@ import { isBuiltin } from "node:module";
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import ts from "typescript";
 import { isDeepStrictEqual } from "node:util";
-import type { TsJsSpan } from "../../filters/tsjs-symbol-table-policy.js";
+import { isTypeScriptSourceName, type TsJsSpan } from "../../filters/tsjs-symbol-table-policy.js";
 import type { TsJsLexicalProducerSourceBinding } from "../../training/unified-step-context-builder.js";
-import { repoRelative } from "./source-path.js";
+import { readConfinedSource, repoRelative } from "./source-path.js";
 import { tsJsCodePointOffsets, type TsJsLocalCallObservation } from "./tsjs-symbol-table-adapter.js";
 import { namedAliasDraft, type TsJsAliasHop } from "./tsjs-named-alias-syntax.js";
 
@@ -357,6 +357,7 @@ type TsJsIndexInput = {
   requireValueEvidenceFor?: string;
   mixedProjectOptions?: ts.CompilerOptions;
   localCallWithIsolatedDiagnostics?: TsJsLocalCallObservation;
+  requireWorkspaceProgramEvidence?: boolean;
 };
 
 function diagnosticReceipt(root: string, diagnostic: ts.DiagnosticRelatedInformation) {
@@ -488,8 +489,10 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
     },
   };
   const program = ts.createProgram(files.map(file => resolve(root, file)), options, host);
-  if (input.mixedProjectOptions !== undefined) {
-    const errors = program.getOptionsDiagnostics().filter(error => error.category === ts.DiagnosticCategory.Error);
+  if (input.mixedProjectOptions !== undefined || input.requireWorkspaceProgramEvidence === true) {
+    const errors = [...program.getOptionsDiagnostics(),
+      ...(input.requireWorkspaceProgramEvidence ? program.getGlobalDiagnostics() : [])]
+      .filter(error => error.category === ts.DiagnosticCategory.Error);
     if (errors.length) throw new CompilerConfigError(errors.map(error =>
       `TS${error.code}: ${ts.flattenDiagnosticMessageText(error.messageText, "\n")}`).join("\n"));
   }
@@ -508,12 +511,12 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
   });
   for (const source of sources) {
     const errors = parseDiagnostics(source);
-    if (input.mixedProjectOptions !== undefined) {
+    if (input.mixedProjectOptions !== undefined || input.requireWorkspaceProgramEvidence === true) {
       for (const error of program.getSyntacticDiagnostics(source)) {
         const diagnostic = `TS${error.code}: ${ts.flattenDiagnosticMessageText(error.messageText, "\n")}`;
         if (!errors.includes(diagnostic)) errors.push(diagnostic);
       }
-      if (repoRelative(root, source.fileName) === input.requireValueEvidenceFor
+      if (input.mixedProjectOptions !== undefined && repoRelative(root, source.fileName) === input.requireValueEvidenceFor
         && (source.typeReferenceDirectives.length > 0
           || source.referencedFiles.some(reference => !sourceReadSet!.has(resolve(dirname(source.fileName), reference.fileName)))
           || source.libReferenceDirectives.some(reference => {
@@ -829,15 +832,56 @@ function sourceIoDiagnostic(error: unknown): string | null {
   return typeof code === "string" && typeof syscall === "string" ? error.message : null;
 }
 
+type WorkspaceLink = { caller: string; packageName: string; logical: string; physical: string };
+
+export interface TsJsRelationConfiguration {
+  texts: Map<string, string>;
+  presence: Map<string, boolean>;
+  workspaceLinks?: Map<string, WorkspaceLink>;
+}
+
+function observedWorkspaceLink(root: string, caller: string, packageName: string): WorkspaceLink | null {
+  const links: string[] = [];
+  for (let dir = dirname(resolve(root, caller)); repoRelative(root, dir) !== null; dir = dirname(dir)) {
+    const logical = join(dir, "node_modules", packageName);
+    const parent = dirname(logical);
+    if (existsSync(parent) && realpathSync(parent) !== parent) {
+      throw new CompilerConfigError("workspace package ancestor is not a physical directory");
+    }
+    if (lstatSync(logical, { throwIfNoEntry: false }) !== undefined) links.push(logical);
+    if (dir === root) break;
+  }
+  if (links.length > 1) throw new CompilerConfigError("workspace package has more than one visible entry");
+  const logical = links[0];
+  if (logical === undefined || !lstatSync(logical).isSymbolicLink()) return null;
+  const physical = realpathSync(logical);
+  if (repoRelative(root, physical) === null || !lstatSync(physical).isDirectory()) return null;
+  return { caller, packageName, logical, physical };
+}
+
 function relationSourceView(
   root: string, scopes?: readonly string[],
-  configuration?: { texts: Map<string, string>; presence: Map<string, boolean> },
+  configuration?: TsJsRelationConfiguration,
 ): { view: TsJsSourceView; failures: ReadonlyMap<string, string> } {
   const canonicalRoot = realpathSync(root);
   const texts = new Map<string, string | undefined>();
   const failures = new Map<string, string>();
   const scopeRoots = scopes?.map(scope => resolve(canonicalRoot, scope));
   const permitted = (file: string) => scopeRoots === undefined || scopeRoots.some(scope => repoRelative(scope, file) !== null);
+  const workspaceLinks = [...(configuration?.workspaceLinks?.values() ?? [])];
+  for (const link of workspaceLinks) {
+    const current = observedWorkspaceLink(canonicalRoot, link.caller, link.packageName);
+    if (current?.logical !== link.logical || current.physical !== link.physical) {
+      throw new CompilerConfigError("workspace package link changed during traversal");
+    }
+  }
+  function compilerPath(file: string) {
+    for (const link of workspaceLinks) {
+      const relativeFile = repoRelative(link.logical, file);
+      if (relativeFile !== null) return resolve(link.physical, relativeFile);
+    }
+    return file;
+  }
   function contained(file: string) {
     const relativeFile = repoRelative(root, file) ?? repoRelative(canonicalRoot, file);
     if (relativeFile === null) return false;
@@ -865,15 +909,20 @@ function relationSourceView(
     return repoRelative(canonicalRoot, physical) !== null && permitted(physical);
   }
   const view: TsJsSourceView = {
-    fileExists: file => contained(file) && lstatSync(file).isFile(),
+    fileExists(file) {
+      const physical = compilerPath(file);
+      return contained(physical) && lstatSync(physical).isFile();
+    },
     readFile(file) {
+      file = compilerPath(file);
       if (texts.has(file)) return texts.get(file);
       let text: string | undefined;
       const relativeFile = repoRelative(root, file);
       if (relativeFile !== null) {
         try {
           if (contained(file) && realpathSync(file) === resolve(canonicalRoot, relativeFile)) {
-            text = sourceDecoder.decode(readFileSync(file));
+            text = sourceDecoder.decode(workspaceLinks.length === 0
+              ? readFileSync(file) : readConfinedSource(canonicalRoot, relativeFile));
           }
         } catch (error) {
           const diagnostic = error instanceof TypeError ? error.message : sourceIoDiagnostic(error);
@@ -893,16 +942,23 @@ function relationSourceView(
     },
     directoryExists(dir) {
       // Module resolution visits parent directories before testing the scoped file.
-      const absolute = resolve(dir);
+      const absolute = compilerPath(resolve(dir));
       const scopeAncestor = repoRelative(canonicalRoot, absolute) !== null
-        && scopeRoots?.some(scope => repoRelative(absolute, scope) !== null);
-      if (!scopeAncestor) return contained(dir) && lstatSync(dir).isDirectory();
+        && (scopeRoots?.some(scope => repoRelative(absolute, scope) !== null)
+          || workspaceLinks.some(link => repoRelative(absolute, link.logical) !== null));
+      if (!scopeAncestor) return contained(absolute) && lstatSync(absolute).isDirectory();
       return lstatSync(absolute, { throwIfNoEntry: false })?.isDirectory() === true
         && realpathSync(absolute) === absolute;
     },
-    getDirectories: dir => contained(dir) && lstatSync(dir).isDirectory()
-      ? readdirSync(dir, { withFileTypes: true }).filter(child => child.isDirectory()).map(child => child.name) : [],
-    realpath: file => contained(file) ? realpathSync(file) : file,
+    getDirectories(dir) {
+      const physical = compilerPath(dir);
+      return contained(physical) && lstatSync(physical).isDirectory()
+        ? readdirSync(physical, { withFileTypes: true }).filter(child => child.isDirectory()).map(child => child.name) : [];
+    },
+    realpath(file) {
+      const physical = compilerPath(file);
+      return contained(physical) ? realpathSync(physical) : file;
+    },
   };
   if (configuration !== undefined) {
     for (const file of configuration.presence.keys()) contained(resolve(root, file));
@@ -911,11 +967,79 @@ function relationSourceView(
   return { view, failures };
 }
 
+/** Observe one explicit workspace export through the scoped compiler host before scoring. */
+export function observeTsJsWorkspaceExport(input: {
+  root: string;
+  scopes: readonly string[];
+  metadataFiles: readonly string[];
+  files: ReadonlySet<string>;
+  caller: string;
+  specifier: string;
+  configuration: TsJsRelationConfiguration;
+}): { kind: "resolved"; file: string; link: string; manifest: string; config: string } | { kind: "unavailable"; reason: string } {
+  const { scopes, metadataFiles, files, caller, specifier, configuration } = input;
+  const missing = (reason: string) => ({ kind: "unavailable" as const, reason });
+  const components = specifier.split("/");
+  const packageLength = components[0]?.startsWith("@") ? 2 : 1;
+  const packageSegment = (part: string) => /^[a-z0-9_][a-z0-9_.-]*$/i.test(part);
+  if (components.length <= packageLength || !components.every((part, index) =>
+    packageSegment(index === 0 && packageLength === 2 ? part.slice(1) : part))) {
+    return missing("module_not_in_read_set");
+  }
+  const packageName = components.slice(0, packageLength).join("/");
+  const subpath = "./" + components.slice(packageLength).join("/");
+  try {
+    const root = realpathSync(input.root);
+    const link = observedWorkspaceLink(root, caller, packageName);
+    if (link === null) return missing("workspace_package_link_unavailable");
+    const manifest = join(link.physical, "package.json");
+    const manifestRef = repoRelative(root, manifest);
+    if (manifestRef === null || !metadataFiles.includes(manifestRef)) return missing("workspace_package_metadata_not_in_scope");
+    const workspaceLinks = new Map(configuration.workspaceLinks);
+    workspaceLinks.set(`${caller}\0${packageName}`, link);
+    const pending = { texts: new Map(configuration.texts), presence: new Map(configuration.presence), workspaceLinks };
+    const { view } = relationSourceView(root, scopes, pending);
+    const metadata = view.readFile(manifest);
+    if (metadata === undefined) return missing("workspace_package_metadata_unreadable");
+    const pkg = JSON.parse(metadata);
+    const entry = pkg?.exports?.[subpath];
+    if (pkg?.name !== packageName || typeof entry !== "string" || !entry.startsWith("./")) {
+      return missing("workspace_package_export_not_declared");
+    }
+    const callerPath = resolve(root, caller);
+    const config = configPathFor(root, view, callerPath);
+    if (config === null) return missing("workspace_package_compiler_config_unavailable");
+    const options = optionsFor(view, config);
+    if (options.preserveSymlinks) return missing("workspace_package_physical_identity_unavailable");
+    if (options.baseUrl !== undefined || options.paths !== undefined || options.moduleSuffixes !== undefined) {
+      return missing("workspace_package_compiler_resolution_override");
+    }
+    const resolved = ts.resolveModuleName(specifier, callerPath, options, view).resolvedModule?.resolvedFileName;
+    if (resolved === undefined || resolved !== resolve(link.physical, entry)
+      || repoRelative(link.physical, resolved) === null) return missing("module_not_in_read_set");
+    const file = repoRelative(root, resolved);
+    if (file === null || !files.has(file) || !isTypeScriptSourceName(file)) return missing("module_not_in_read_set");
+    if (configPathFor(root, view, resolved) !== config) return missing("workspace_package_crosses_compiler_projects");
+    configuration.texts = pending.texts;
+    configuration.presence = pending.presence;
+    configuration.workspaceLinks = pending.workspaceLinks;
+    return { kind: "resolved", file, link: relative(root, link.logical), manifest: manifestRef, config: relative(root, config) };
+  } catch (error) {
+    const diagnostic = error instanceof CompilerConfigError || error instanceof SyntaxError ? error.message : sourceIoDiagnostic(error);
+    if (diagnostic === null) throw error;
+    return missing(diagnostic);
+  }
+}
+
 export function checkTsJsRelationConfiguration(
-  root: string, scopes: readonly string[], configuration: { texts: Map<string, string>; presence: Map<string, boolean> },
+  root: string, scopes: readonly string[], configuration: TsJsRelationConfiguration,
+  sources?: ReadonlyMap<string, string>,
 ): string | null {
   try {
-    relationSourceView(root, scopes, configuration);
+    const { view } = relationSourceView(root, scopes, configuration);
+    for (const [file, expected] of sources ?? []) {
+      if (view.readFile(resolve(root, file)) !== expected) return `workspace package source changed: ${file}`;
+    }
     return null;
   } catch (error) {
     const reason = error instanceof CompilerConfigError ? error.message : sourceIoDiagnostic(error);
@@ -1230,10 +1354,13 @@ export function confirmTsJsModelRelation(input: {
   observedFileTexts?: ReadonlyMap<string, string>;
   onConfirmedSource?: (file: string, text: string) => void;
   mixedSourcePair?: readonly [caller: string, target: string];
-  configuration?: { texts: Map<string, string>; presence: Map<string, boolean> };
+  configuration?: TsJsRelationConfiguration;
   scopes?: readonly string[];
 }) {
   const { root, coveredFiles, callerFile, targetFile, symbol, observed, judgement } = input;
+  const specifier = observed?.rawObservation.moduleSpecifierRaw;
+  const workspaceImport = typeof specifier === "string" && [...(input.configuration?.workspaceLinks?.values() ?? [])]
+    .some(link => link.caller === callerFile && specifier.startsWith(link.packageName + "/"));
   let sourceView: ReturnType<typeof relationSourceView>;
   let index: ReturnType<typeof indexTsJsCode>;
   let mixedProject: ReturnType<typeof inspectMixedCallProject> | undefined;
@@ -1253,6 +1380,7 @@ export function confirmTsJsModelRelation(input: {
       && input.localCall !== undefined && callerFile === targetFile && coveredFiles.length === 1
       && /\.[cm]?js$/i.test(callerFile) ? input.localCall : undefined;
     index = indexTsJsCode({ root, files: pair ?? coveredFiles, requireValueEvidenceFor: callerFile, view: sourceView.view,
+      ...(workspaceImport ? { requireWorkspaceProgramEvidence: true } : {}),
       ...(localWithDiagnostics === undefined ? {} : { localCallWithIsolatedDiagnostics: localWithDiagnostics }),
       ...(mixedProject === undefined ? {} : { tsconfig: mixedProject.path, mixedProjectOptions: mixedProject.options }) });
   } catch (error) {
@@ -1302,7 +1430,7 @@ export function confirmTsJsModelRelation(input: {
       && view.readFile(resolve(root, file)) !== observedText ? [file] : [];
   });
   let freshnessIssue: string | undefined;
-  if (local !== undefined && localSpansMatch && changedSources.length === 0) {
+  if (((local !== undefined && localSpansMatch) || workspaceImport) && changedSources.length === 0) {
     try {
       const current = relationSourceView(root, input.scopes, input.configuration);
       for (const { file, outcome } of reads) {

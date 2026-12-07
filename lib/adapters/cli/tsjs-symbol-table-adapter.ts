@@ -14,7 +14,7 @@
 //    empty table as success.
 
 import { lstat, opendir, readFile, readdir, realpath } from "node:fs/promises";
-import { readSourceWithinLimit } from "./source-path.js";
+import { readConfinedSource, readSourceWithinLimit } from "./source-path.js";
 import path from "node:path";
 
 import ts from "typescript";
@@ -1661,6 +1661,7 @@ function makeLexicalReadReceipt(
 function linkLexicalCallSiteBindings(
   indexes: readonly LexicalFileIndex[],
   readSet: ReadonlySet<string>,
+  workspaceImport?: TsJsSymbolTableAdapterOptions["workspaceImport"],
 ): readonly TsJsLexicalCallSiteBindingObservation[] {
   const indexByFile = new Map<string, LexicalFileIndex>();
   for (const index of indexes) indexByFile.set(index.file, index);
@@ -1748,7 +1749,10 @@ function linkLexicalCallSiteBindings(
       }
 
       const imported = matchingImports[0]!;
-      const resolution = resolveLexicalModuleSpecifier(file, imported.moduleSpecifierRaw, readSet);
+      const resolution = workspaceImport?.callerFile === file && workspaceImport.callSiteRef === callSiteRef
+        && workspaceImport.specifier === imported.moduleSpecifierRaw && readSet.has(workspaceImport.targetFile)
+        ? { kind: "resolved" as const, file: workspaceImport.targetFile }
+        : resolveLexicalModuleSpecifier(file, imported.moduleSpecifierRaw, readSet);
       if (resolution.kind !== "resolved") {
         emitUnresolved(resolution.kind === "ambiguous_module" ? "ambiguous_module" : "module_not_in_read_set");
         continue;
@@ -2815,6 +2819,7 @@ export type TsJsSymbolTableAdapterOptions = Readonly<{
   compilerVersionLabel?: string;
   /** Give a position consumer the same admitted text used for lexical observation. */
   captureSource?: (file: string, text: string) => void;
+  workspaceImport?: Readonly<{ callerFile: string; callSiteRef: string; specifier: string; targetFile: string }>;
 }>;
 
 type FileOutcome =
@@ -2868,6 +2873,7 @@ async function checkPathBoundary(
 async function processOneFile(
   repoAbs: string, relFile: string, receiveSource?: (text: string) => void,
   evidence?: { position?: { line: number; column: number }; declarationName?: string; maxBytes?: number; referenceCensus?: boolean },
+  confined = false,
 ): Promise<FileOutcome> {
   const absFile = resolveInRepo(repoAbs, relFile);
   if (!isContained(repoAbs, absFile)) return { kind: "failed", reason: "path_escape" };
@@ -2887,7 +2893,11 @@ async function processOneFile(
   let sourceText: string;
   let sourceBytes: number | undefined;
   try {
-    if (evidence === undefined) {
+    if (confined) {
+      const bytes = readConfinedSource(repoReal, relFile);
+      sourceText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      sourceBytes = bytes.length;
+    } else if (evidence === undefined) {
       sourceText = await readFile(absFile, "utf8");
     } else {
       const bytes = evidence.maxBytes === undefined ? await readFile(absFile)
@@ -2986,14 +2996,17 @@ export async function observeTsJsCallGraphAnchor(input: {
 /** Verify an explicit caller and call-site pair without supplying candidates to the model. */
 export async function observeTsJsCallGraphCoverage(input: {
   repo: string; scope: readonly string[]; file: string; declarationRef: string;
+  confined?: boolean;
 }) {
   let text = "";
-  const validation = validateTsJsSymbolRequest({ ...input,
+  const validation = validateTsJsSymbolRequest({ repo: input.repo, scope: input.scope,
     language: /\.[cm]?tsx?$/.test(input.file) ? "typescript" : "javascript", files: [input.file] });
   if (!validation.ok) throw new TypeError("call graph source receipt: invalid source request");
-  const result = await processOneFile(path.resolve(input.repo), input.file, value => { text = value; });
-  if (result.kind !== "parsed" || result.extracted.parseErrors.length > 0) {
-    throw new TypeError("call graph source receipt: read or parse failed");
+  const result = await processOneFile(path.resolve(input.repo), input.file, value => { text = value; },
+    undefined, input.confined === true);
+  if (result.kind !== "parsed") throw new TypeError(`call graph source receipt: ${result.reason}`);
+  if (result.extracted.parseErrors.length > 0) {
+    throw new TypeError("call graph source receipt: parse failed");
   }
   const declaration = result.extracted.callGraphEntryDeclarations.find(item =>
     input.declarationRef === `decl:${item.file}#top:${item.name}`);
@@ -3984,7 +3997,8 @@ export async function runTsJsSymbolTable(
 
   for (const relFile of uniqueFiles) {
     const capture = options.captureSource;
-    const outcome = await processOneFile(repoAbs, relFile, capture === undefined ? undefined : text => capture(relFile, text));
+    const outcome = await processOneFile(repoAbs, relFile, capture === undefined ? undefined : text => capture(relFile, text),
+      undefined, options.workspaceImport !== undefined);
     if (outcome.kind === "failed") {
       runtimeSelectorStatus.set(relFile, "failed");
       failed.push({ file: relFile, reason: outcome.reason });
@@ -4064,6 +4078,7 @@ export async function runTsJsSymbolTable(
   const lexicalCallSiteBindings = linkLexicalCallSiteBindings(
     [...lexicalIndexes.values()],
     new Set(lexicalIndexes.keys()),
+    options.workspaceImport,
   );
   const constantComputedProperty = linkConstantComputedPropertyObservations(
     uniqueFiles,

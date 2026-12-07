@@ -12,7 +12,7 @@ import {
   canonicalRepoFileFromModuleRef, isTypeScriptSourceName, type TsJsSymbolRecord,
 } from "../filters/tsjs-symbol-table-policy.js";
 import { observeTsJsCallGraphEntry, observeTsJsCallGraphCoverage, observeTsJsCallGraphScope } from "./cli/tsjs-symbol-table-adapter.js";
-import { checkTsJsRelationConfiguration, confirmTsJsModelRelation } from "./cli/tsjs-code-index.js";
+import { checkTsJsRelationConfiguration, confirmTsJsModelRelation, type TsJsRelationConfiguration } from "./cli/tsjs-code-index.js";
 import {
   callGraphBodyCondition, callGraphCompletionCondition, callGraphStepCondition, closeCallGraphExpansion,
   createCallGraphCursor, nextCallGraphExpansion, nextCallGraphRelation,
@@ -79,7 +79,7 @@ export interface TsJsObservedCallGraphRequest {
   readonly onStepSelection?: TsJsStepSelectionObserver;
   readonly onConfigurationObserved?: (recheck: () => ReturnType<typeof checkTsJsRelationConfiguration>) => void;
   readonly initialConfiguration?: {
-    readonly snapshot: { texts: Map<string, string>; presence: Map<string, boolean> };
+    readonly snapshot: TsJsRelationConfiguration;
     readonly metadataFiles: readonly string[];
   };
 }
@@ -305,7 +305,8 @@ export async function runTsJsObservedCallGraph(
   const observedFileTexts = new Map<string, string>();
   if (request.entryAnchorText !== undefined) observedFileTexts.set(request.entryFile, request.entryAnchorText);
   const confirmedReadFiles = new Set<string>();
-  const configuration = request.initialConfiguration?.snapshot ?? { texts: new Map<string, string>(), presence: new Map<string, boolean>() };
+  const configuration: TsJsRelationConfiguration = request.initialConfiguration?.snapshot
+    ?? { texts: new Map<string, string>(), presence: new Map<string, boolean>() };
   const compilerScopes = [...request.graph.scopeRefs, ...(request.initialConfiguration?.metadataFiles ?? [])];
   request.onConfigurationObserved?.(() => checkTsJsRelationConfiguration(repo, compilerScopes, configuration));
   const prepared = new Map<string, { relation: Prepared; targetRef: string; local: boolean; confirm: (judgement: boolean) => Confirmation }>();
@@ -743,7 +744,8 @@ export async function runTsJsObservedCallGraph(
         let reason: string | null = null;
         try {
           const proof = await observeTsJsCallGraphCoverage({ repo, scope: request.graph.scopeRefs,
-            file, declarationRef: expansion.declarationRef });
+            file, declarationRef: expansion.declarationRef,
+            confined: purpose === "freshness" && [...(configuration.workspaceLinks?.values() ?? [])].some(link => link.caller === file) });
           const knownText = observedFileTexts.get(file);
           const configurationIssue = checkTsJsRelationConfiguration(repo, compilerScopes, configuration);
           if (knownText !== undefined && proof.text !== knownText) {
