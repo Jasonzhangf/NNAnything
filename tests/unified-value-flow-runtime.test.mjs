@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, writeFile, rm, symlink } from 'node:fs/promises';
+import { appendFile, mkdtemp, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -298,4 +298,17 @@ test('MJS return and parameter paths use both trained packages in one CLI reques
   assert.equal(parameter.exit, 0, JSON.stringify(parameter.body.reasons));
   assert.ok(parameter.body.trace.parameterStages[0].calls.trace.selections.length > 0);
   assert.ok(parameter.body.trace.parameterStages[0].decisions.some(decision => decision.verification.accepted));
+
+  const diagnostic = 'export function platform() { return wx.getSystemInfoSync(); }\n';
+  await appendFile(join(returns.repoRoot, returns.anchorFile), diagnostic);
+  const uncertainReturn = queryMjsValue(returns, valuePackage, { symbol: 'result', line: 4, column: 10, depth: 3 },
+    '--calls-model-package', callPackage);
+  assert.equal(uncertainReturn.exit, 2);
+  assert.deepEqual(uncertainReturn.body.trace.stages[0].call.edges, []);
+
+  await appendFile(join(parameters.repoRoot, parameters.anchorFile), diagnostic);
+  const uncertainParameter = queryMjsValue(parameters, valuePackage, { line: 3, column: 9, direction: 'sink', depth: 2 },
+    '--calls-model-package', callPackage);
+  assert.equal(uncertainParameter.exit, 2);
+  assert.deepEqual(uncertainParameter.body.trace.parameterStages[0].calls.edges, []);
 });

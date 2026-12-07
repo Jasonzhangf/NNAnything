@@ -109,7 +109,7 @@ export async function callsWithModel(repo, scopes, args, continuity) {
       const { text: _text, ...observedAnchor } = entryAnchor;
       trace.entryAnchor = { ...observedAnchor, position: { line, column } };
       if (entryAnchor.status !== "observed") return reject(entryAnchor.reason, "the source position has no unique supported caller");
-      if (continuity !== undefined && entryAnchor.text !== continuity.expectedText) {
+      if (continuity?.expectedText !== undefined && entryAnchor.text !== continuity.expectedText) {
         return reject("SOURCE_OBSERVATION_CHANGED", "the observed call source differs from the retained value source");
       }
     }
@@ -190,6 +190,7 @@ export async function callsWithModel(repo, scopes, args, continuity) {
     trace.stoppedAt = "inference";
     const result = await runTsJsObservedCallGraph({
       requestId, repo, entryFile, packagePath: resolve(packagePath),
+      allowIsolatedLocalDiagnostics: continuity?.allowIsolatedLocalDiagnostics === true,
       graph: { entryDeclarationRef, maxDepth, outcome, scopeRefs: sourceScopes,
         ...(entryAnchor === null ? {} : { entryCallSiteRef: entryAnchor.callSiteRef }) },
       ...(entryAnchor === null ? {} : { entryAnchorText: entryAnchor.text }),

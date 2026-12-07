@@ -72,6 +72,7 @@ export interface TsJsObservedCallGraphRequest {
   }) => Promise<ObservedExpansion>;
   readonly scopeProofs: readonly { readonly scopeRef: string; readonly enumeratedRefs: readonly string[] }[];
   readonly verificationFiles?: readonly string[];
+  readonly allowIsolatedLocalDiagnostics?: boolean;
   readonly limits?: RecursiveGoalLimits;
   readonly signal?: AbortSignal;
   readonly trace?: RecursiveGoalTraceOptions<GraphGoal, GraphState, GraphBindings, GraphEvidence, ModelEffect, ModelPayload, CallGraphCursor>;
@@ -446,6 +447,7 @@ export async function runTsJsObservedCallGraph(
           onConfirmedSource: (file, text) => { observedFileTexts.set(file, text); },
           ...(producer.mixedSourcePair === undefined ? {} : { mixedSourcePair: producer.mixedSourcePair }),
           ...(localCall === undefined ? {} : { localCall }),
+          allowIsolatedLocalDiagnostics: request.allowIsolatedLocalDiagnostics === true,
           targetFile, symbol: requested.name, observed: source, judgement,
           allowLocal: requested.role === "local" || requested.role === "shadow",
         }) });

@@ -356,7 +356,93 @@ type TsJsIndexInput = {
   tsconfig?: string;
   requireValueEvidenceFor?: string;
   mixedProjectOptions?: ts.CompilerOptions;
+  localCallWithIsolatedDiagnostics?: TsJsLocalCallObservation;
 };
+
+function diagnosticReceipt(root: string, diagnostic: ts.DiagnosticRelatedInformation) {
+  const { file, start, length } = diagnostic;
+  const first = file === undefined || start === undefined ? undefined : file.getLineAndCharacterOfPosition(start);
+  const end = file === undefined || start === undefined || length === undefined
+    ? undefined : file.getLineAndCharacterOfPosition(start + length);
+  return {
+    code: diagnostic.code,
+    message: ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"),
+    file: file === undefined ? null : repoRelative(root, file.fileName),
+    line: first === undefined ? null : first.line + 1, col: first === undefined ? null : first.character + 1,
+    endLine: end === undefined ? null : end.line + 1, endCol: end === undefined ? null : end.character + 1,
+  };
+}
+
+function valueSymbolAt(checker: ts.TypeChecker, node: ts.Node) {
+  return ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+    ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+}
+
+function independentLocalBinding(
+  root: string, source: ts.SourceFile, checker: ts.TypeChecker, call: TsJsLocalCallObservation, errors: readonly ts.Diagnostic[],
+) {
+  if (!ts.isExternalModule(source) || dynamicScope(source) !== undefined) return null;
+  const spanMatches = (node: ts.Node, span: TsJsSpan) => {
+    const offset = sourceOffsets(source.text, span);
+    return offset !== null && node.getStart(source) === offset.offset && node.getEnd() === offset.endOffset;
+  };
+  const siblings = source.statements.filter(ts.isFunctionDeclaration);
+  const caller = siblings.find(node => spanMatches(node, call.callerSpan));
+  const target = siblings.find(node => spanMatches(node, call.declarationSpan));
+  if (!caller?.body || !caller.name || !target?.body || !target.name || !spanMatches(target.name, call.nameSpan)) return null;
+  const callerSymbol = checker.getSymbolAtLocation(caller.name);
+  const targetSymbol = checker.getSymbolAtLocation(target.name);
+  if (callerSymbol?.declarations?.length !== 1 || callerSymbol.declarations[0] !== caller
+    || targetSymbol?.declarations?.length !== 1 || targetSymbol.declarations[0] !== target) return null;
+
+  const invocation = ts.forEachChild(caller.body, function find(node): ts.CallExpression | undefined {
+    if (ts.isCallExpression(node) && spanMatches(node, call.callSpan)) return node;
+    return ts.forEachChild(node, find);
+  });
+  if (invocation === undefined || invocation.questionDotToken || !ts.isIdentifier(invocation.expression)
+    || invocation.arguments.length !== 0) return null;
+  const signature = checker.getResolvedSignature(invocation)?.declaration;
+  if (checker.getSymbolAtLocation(invocation.expression) !== targetSymbol || signature !== target) return null;
+
+  const independentSiblings = new Map<ts.Symbol, ts.Block>();
+  for (const node of siblings) {
+    if (node === caller || node === target || node.name === undefined || node.body === undefined) continue;
+    const sibling = checker.getSymbolAtLocation(node.name);
+    if (sibling?.declarations?.length === 1 && sibling.declarations[0] === node) independentSiblings.set(sibling, node.body);
+  }
+  for (const statement of source.statements) {
+    const owner = ts.isFunctionDeclaration(statement) && statement.name !== undefined
+      ? checker.getSymbolAtLocation(statement.name) : undefined;
+    function removeDependencies(node: ts.Node, includeDocs: boolean): void {
+      if (ts.isIdentifier(node)) {
+        const symbol = valueSymbolAt(checker, node);
+        if (symbol !== undefined && symbol !== owner) independentSiblings.delete(symbol);
+        if (owner !== undefined && (symbol === callerSymbol || symbol === targetSymbol)) independentSiblings.delete(owner);
+      }
+      ts.forEachChild(node, child => removeDependencies(child, includeDocs));
+      if (includeDocs) {
+        for (const comment of ts.getJSDocCommentsAndTags(node)) {
+          if (comment.parent === node) removeDependencies(comment, false);
+        }
+      }
+    }
+    removeDependencies(statement, true);
+  }
+  const independentBodies = [...independentSiblings.values()];
+  const isolated = errors.every(function insideIndependentBody(error): boolean {
+    const { start, length } = error;
+    return error.file === source && start !== undefined && length !== undefined && length > 0
+      && independentBodies.some(body => body.getStart(source) < start && start + length < body.getEnd())
+      && (error.relatedInformation?.every(insideIndependentBody) ?? true);
+  });
+  if (!isolated) return null;
+  return {
+    symbolDeclaration: location(root, targetSymbol.declarations[0]),
+    signatureDeclaration: location(root, signature),
+    diagnostics: errors.map(error => ({ ...diagnosticReceipt(root, error),
+      related: (error.relatedInformation ?? []).map(item => diagnosticReceipt(root, item)) })),
+  };
+}
 
 function indexProject(input: TsJsIndexInput, config: string | null) {
   const { root, files, view } = input;
@@ -409,6 +495,10 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
   }
   const checker = program.getTypeChecker();
   const dynamicSources = new Map<string, Location>();
+  const isolatedDiagnostics = new Map<string, {
+    messages: readonly string[];
+    binding: NonNullable<ReturnType<typeof independentLocalBinding>>;
+  }>();
   const libraryProgram = program as ts.Program & {
     getLibFileFromReference?(reference: ts.FileReference): ts.SourceFile | undefined;
   };
@@ -435,10 +525,18 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
     }
     if (errors.length === 0 && input.requireValueEvidenceFor !== undefined
       && repoRelative(root, source.fileName) === input.requireValueEvidenceFor) {
-      for (const error of program.getSemanticDiagnostics(source)) {
-        if (error.category === ts.DiagnosticCategory.Error) {
-          errors.push(`TS${error.code}: ${ts.flattenDiagnosticMessageText(error.messageText, "\n")}`);
-        }
+      const semanticErrors = program.getSemanticDiagnostics(source).filter(error => error.category === ts.DiagnosticCategory.Error);
+      const diagnostics = semanticErrors.map(error => `TS${error.code}: ${ts.flattenDiagnosticMessageText(error.messageText, "\n")}`);
+      const local = input.localCallWithIsolatedDiagnostics;
+      const programErrors = semanticErrors.length === 0 || local === undefined ? []
+        : [...program.getOptionsDiagnostics(), ...program.getGlobalDiagnostics(), ...program.getSyntacticDiagnostics(source)]
+          .filter(error => error.category === ts.DiagnosticCategory.Error);
+      const binding = semanticErrors.length > 0 && local !== undefined && programErrors.length === 0
+        ? independentLocalBinding(root, source, checker, local, semanticErrors) : null;
+      if (binding !== null) {
+        isolatedDiagnostics.set(source.fileName, { messages: diagnostics, binding });
+      } else {
+        errors.push(...diagnostics, ...programErrors.map(error => `TS${error.code}: ${ts.flattenDiagnosticMessageText(error.messageText, "\n")}`));
       }
     }
     if (errors.length) failed.set(source.fileName, errors);
@@ -453,8 +551,7 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
     if (!scanned.has(absolute)) failed.set(absolute, ["SOURCE_UNREADABLE"]);
   }
   function directSymbol(node: ts.Node) {
-    return ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
-      ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+    return valueSymbolAt(checker, node);
   }
   function symbolOf(node: ts.Node) {
     let symbol = directSymbol(node);
@@ -666,9 +763,13 @@ function indexProject(input: TsJsIndexInput, config: string | null) {
     dynamicScopes: [...dynamicSources.values()],
     capturedWrites,
     reads: [
-      ...sources.filter(source => !failed.has(source.fileName)).map(source => ({
-        file: repoRelative(root, source.fileName), outcome: "read",
-      })),
+      ...sources.filter(source => !failed.has(source.fileName)).map(source => {
+        const isolated = isolatedDiagnostics.get(source.fileName);
+        return {
+          file: repoRelative(root, source.fileName), outcome: "read",
+          ...(isolated === undefined ? {} : { diagnostics: isolated.messages, isolatedLocalBinding: isolated.binding }),
+        };
+      }),
       ...[...failed].map(([file, diagnostics]) => ({ file: repoRelative(root, file), outcome: "failed", diagnostics })),
     ],
   };
@@ -1122,6 +1223,7 @@ export function confirmTsJsModelRelation(input: {
   observed?: TsJsLexicalProducerSourceBinding;
   judgement: boolean;
   allowLocal?: boolean;
+  allowIsolatedLocalDiagnostics?: boolean;
   localCall?: TsJsLocalCallObservation;
   callerDeclarationRef?: string;
   observedCallerText?: string;
@@ -1147,7 +1249,11 @@ export function confirmTsJsModelRelation(input: {
       }
       mixedProject = inspectMixedCallProject(root, sourceView.view, callerFile, targetFile);
     }
+    const localWithDiagnostics = input.allowIsolatedLocalDiagnostics === true && judgement && pair === undefined
+      && input.localCall !== undefined && callerFile === targetFile && coveredFiles.length === 1
+      && /\.[cm]?js$/i.test(callerFile) ? input.localCall : undefined;
     index = indexTsJsCode({ root, files: pair ?? coveredFiles, requireValueEvidenceFor: callerFile, view: sourceView.view,
+      ...(localWithDiagnostics === undefined ? {} : { localCallWithIsolatedDiagnostics: localWithDiagnostics }),
       ...(mixedProject === undefined ? {} : { tsconfig: mixedProject.path, mixedProjectOptions: mixedProject.options }) });
   } catch (error) {
     const diagnostic = error instanceof CompilerConfigError ? error.message : sourceIoDiagnostic(error);

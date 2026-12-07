@@ -50,6 +50,106 @@ function assertSearchDecision(body, terminalAction) {
   assert.equal(steps[0].A.predictedLabel, "SEARCH_LITERAL");
 }
 
+test("JS calls confirm an exact local edge with an isolated sibling diagnostic", {
+  skip: !relationPackage && "requires a saved TS/JS relation model package",
+}, async t => {
+  const target = 'function makeUrl() { return "/"; }';
+  const call = "export function entry() { return makeUrl(); }";
+  const unrelated = "export function platform() { return wx.getSystemInfoSync(); }";
+  const compilerOptions = { checkJs: true, allowJs: true, noEmit: true, types: [],
+    target: "ES2020", module: "ESNext", moduleResolution: "bundler" };
+  const root = await fixture(t, {
+    "package.json": JSON.stringify({ type: "module" }),
+    "jsconfig.json": JSON.stringify({ compilerOptions }),
+    "entry.js": [target, call, unrelated, ""].join("\n"),
+  });
+  const args = ["calls", "--language", "js", "--scope", "entry.js", "--scope", "package.json",
+    "--scope", "jsconfig.json", "--entry-file", "entry.js", "--entry-symbol", "entry", "--max-depth", "1",
+    "--result-mode", "all", "--model-package", relationPackage, "--full"];
+  const query = () => cli(root, ...args);
+  const confirmationOf = body => body.result.report.evidence.find(evidence => evidence.payload.confirmation)?.payload.confirmation;
+  const result = query();
+  assert.equal(result.exit, 0, JSON.stringify({ status: result.body.status, gaps: result.body.gaps,
+    selections: result.body.trace.selections.map(selection => selection.candidateRef) }));
+  assert.equal(result.body.edges.length, 1);
+  assert.equal(result.body.edges[0].calleeDeclarationRef, "decl:entry.js#top:makeUrl");
+  assert.ok(result.body.trace.selections.some(selection => selection.candidateRef === "c:judge:true"));
+  const confirmation = confirmationOf(result.body);
+  assert.deepEqual([confirmation.source.line, confirmation.source.col], [2, 34]);
+  assert.deepEqual([confirmation.target.line, confirmation.target.col], [1, 10]);
+  const isolated = confirmation.reads.find(read => read.file === "entry.js").isolatedLocalBinding;
+  assert.deepEqual(isolated.symbolDeclaration, isolated.signatureDeclaration);
+  assert.deepEqual([isolated.symbolDeclaration.file, isolated.symbolDeclaration.line, isolated.symbolDeclaration.col],
+    ["entry.js", 1, 1]);
+  assert.deepEqual(isolated.diagnostics.map(({ file, line, col, endLine, endCol, related }) =>
+    [file, line, col, endLine, endCol, related]), [["entry.js", 3, 37, 3, 39, []]]);
+
+  const preload = join(root, "observe-change.cjs");
+  await writeFile(preload, `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const entry = path.join(fs.realpathSync(__dirname), "entry.js");
+    const read = fs.readFileSync;
+    let changed = false;
+    fs.readFileSync = function (file, ...options) {
+      if (!changed && file === entry) {
+        changed = true;
+        fs.appendFileSync(entry, "// changed after model observation\\n");
+      }
+      return read.call(this, file, ...options);
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  const mutated = spawnSync(binary, [...args, "--repo", root, "--no-log"], {
+    encoding: "utf8", env: { ...process.env, NODE_OPTIONS: `--require=${JSON.stringify(preload)}` },
+  });
+  assert.ifError(mutated.error);
+  const changed = JSON.parse(mutated.stdout);
+  assert.equal(mutated.status, 2);
+  assert.deepEqual(changed.edges, []);
+  const changedConfirmation = confirmationOf(changed);
+  assert.equal(changedConfirmation.reason, "observed_caller_source_changed");
+  assert.ok(changedConfirmation.reads.some(read => read.isolatedLocalBinding !== undefined));
+
+  await writeFile(join(root, "entry.js"),
+    [target, "export function entry() { new Map(); return makeUrl(); }", unrelated, ""].join("\n"));
+  const partial = query();
+  assert.equal(partial.exit, 2);
+  assert.deepEqual(partial.body.edges.map(edge => edge.calleeDeclarationRef), ["decl:entry.js#top:makeUrl"]);
+  assert.ok(partial.body.gaps.some(gap => gap.kind === "unsupported"));
+
+  for (const [source, expectation, expectsScoring] of [
+    [[target, "export function entry() { wx.getSystemInfoSync(); return makeUrl(); }"], "caller diagnostic"],
+    [[target, call, "export function platform() { makeUrl = wx.getSystemInfoSync; }"], "sibling rebinding"],
+    [[target, "export function entry(makeUrl) { return makeUrl(); }", unrelated], "parameter shadowing"],
+    [["function otherUrl() { return '/'; }", call, unrelated], "unbound target"],
+    [["/** @param {string} path */", "function makeUrl(path) { return path; }",
+      "export function entry() { return makeUrl(platform()); }", unrelated], "diagnostic affects the argument type"],
+    [["/** @param {{platform: () => string}} arg */", "function makeUrl(arg) { return arg.platform; }",
+      "export function entry() { return makeUrl({platform}); }", unrelated], "shorthand argument depends on the diagnostic", true],
+    [["/** @param {{platform: () => string}} arg */", "function makeUrl(arg) { return arg.platform; }",
+      "export function entry() { return makeUrl({platform: platform}); }", unrelated], "explicit argument depends on the diagnostic", true],
+    [[target, call, "export function platform( { return wx.getSystemInfoSync(); }"], "malformed source"],
+  ]) {
+    await writeFile(join(root, "entry.js"), [...source, ""].join("\n"));
+    const rejected = query();
+    assert.equal(rejected.exit, 2, expectation);
+    assert.deepEqual(rejected.body.edges, [], expectation);
+    if (expectsScoring) {
+      assert.ok(rejected.body.trace.selections.some(selection => selection.candidateRef === "c:judge:true"));
+      assert.match(JSON.stringify(rejected.body), /Cannot find name 'wx'/);
+    }
+  }
+  await writeFile(join(root, "entry.js"), [target, call, unrelated, ""].join("\n"));
+  await writeFile(join(root, "jsconfig.json"), JSON.stringify({
+    compilerOptions: { ...compilerOptions, types: ["nn-code-missing-fixture"] },
+  }));
+  const missingTypes = query();
+  assert.equal(missingTypes.exit, 2);
+  assert.deepEqual(missingTypes.body.edges, []);
+  assert.match(JSON.stringify(missingTypes.body), /Cannot find type definition file/);
+});
+
 const rustDeclarationPackage = process.env.NN_CODE_TEST_RUST_DECLARATION_PACKAGE;
 
 test("Rust declarations confirm outer doc comments and preserve attribute uncertainty", {

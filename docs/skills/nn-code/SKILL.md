@@ -84,6 +84,7 @@ nn-code value-flow --repo "$REPO" --language "$NN_LANGUAGE" --scope "$NN_FILE" \
 
 具名调用入口使用文件顶层有实现的函数声明。用 `--anchor-file`、`--anchor-line`、`--anchor-column` 可以从该受支持函数体内的确切调用点起步。遇到 `MODEL_CALL_ENTRY_UNSUPPORTED` 或 `MODEL_CALL_ENTRY_UNOBSERVED`，从 `trace.entry` 查源文件回执和同名声明位置。用已核验位置调整请求或保留未知。
 对 `.js` 或 `.mjs` 的有界静态调用链，可逐个传入入口、中间文件和目标文件作为 scope，并在同一次请求内设置所需深度。
+如果 JavaScript 同文件无实参调用的语义诊断只涉及独立函数，`calls` 可返回通过模型选择和编译器绑定核对的调用边。用 `--full` 查看保留的诊断及证据。影响绑定的诊断仍会使该调用未决。
 编译核验需要项目配置时，为每个实际需要的 `package.json`、`tsconfig.json` 或 `jsconfig.json` 追加一个仓库相对的 `--scope`。例如 `--scope packages/cli/tsconfig.json`。同时列出所需源码的范围。配置会供编译器核验调用关系。编译器仍无法绑定时，用回执中的读取与诊断说明哪些位置未决。
 如果同语言调用的编译回执指出必要源码依赖为 `SOURCE_NOT_IN_OBSERVED_SET`，同时把该文件加入 `--scope` 和 `--read-file`，例如 `--scope src/types.ts --read-file src/types.ts`。多个依赖重复传入。模型按原调用证据选择，编译器才读取这些依赖作核验。读取结果见核验收据。依赖无法读取或编译器仍无法绑定时，相关调用返回未决。
 调用链返回 `MODEL_CALL_COVERAGE_INCOMPLETE` 时，用 `coverage.openGapRefs` 对照顶层 `gaps`。缺口记录包含观察位置和源回执，`trace.observations` 保留候选无法纳入的具体原因。已核验的边仍在 `edges`。
