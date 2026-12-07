@@ -131,6 +131,7 @@ export const RUST_DECLARATION_BALANCED_VERSION = "0.2.2-rust-declarations-candid
 export const RUST_DECLARATION_HEADER_CONTRAST_VERSION = "0.2.3-rust-declarations-candidate";
 export const RUST_DECLARATION_DOC_FROZEN_VERSION = "0.2.3-rust-declarations-doc-frozen-candidate";
 export const RUST_DECLARATION_DOC_TRAINED_VERSION = "0.2.4-rust-declarations-doc-candidate";
+export const RUST_DECLARATION_MACRO_REPLAY_VERSION = "0.2.5-rust-declarations-macro-candidate";
 export const RUST_DECLARATION_TRAINED_VERSIONS: readonly string[] = [
   "0.2.0-rust-declarations-candidate", "0.2.1-rust-declarations-candidate",
   RUST_DECLARATION_BALANCED_VERSION, RUST_DECLARATION_HEADER_CONTRAST_VERSION,

@@ -144,6 +144,7 @@ import {
   RUST_DECLARATION_DOC_ENCODER_VERSION,
   RUST_DECLARATION_DOC_FROZEN_VERSION,
   RUST_DECLARATION_DOC_TRAINED_VERSION,
+  RUST_DECLARATION_MACRO_REPLAY_VERSION,
   RUST_MODULE_LAYOUT_BALANCED_VERSION,
   RUST_MODULE_LAYOUT_ENCODER_VERSION,
   RUST_MODULE_LAYOUT_FROZEN_VERSION,
@@ -981,6 +982,7 @@ async function requireParentReplay(
 ) {
   const rust = config.encoderVersion === RUST_DECLARATION_ENCODER_VERSION;
   const rustDoc = config.encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION;
+  const rustMacro = rustDoc && config.training?.version === RUST_DECLARATION_MACRO_REPLAY_VERSION;
   const cppTwoHop = config.encoderVersion === CPP_TWO_HOP_ENCODER_VERSION;
   const cppNamed = config.encoderVersion === CPP_NAMED_CALL_REFS_ENCODER_VERSION;
   const cppReplay = cppTwoHop || cppNamed;
@@ -999,6 +1001,9 @@ async function requireParentReplay(
     ? { domain: "cpp", encoder: CPP_DIRECT_CALL_ENCODER_VERSION, id: CPP_DIRECT_CALL_MODEL_ID, version: CPP_DIRECT_CALL_TRAINED_VERSION }
     : rust
     ? { domain: "tsjs", encoder: UNIFIED_ENCODER_VERSION, id: "nn-code.tsjs.symbols.r", version: "0.1.4-tsjs-unknown-warmstart-r1" }
+    : rustMacro
+    ? { domain: "rust", encoder: RUST_DECLARATION_DOC_ENCODER_VERSION, id: RUST_DECLARATION_MODEL_ID,
+      version: RUST_DECLARATION_DOC_TRAINED_VERSION }
     : inheritsRustDeclaration
     ? { domain: "rust", encoder: RUST_DECLARATION_ENCODER_VERSION, id: RUST_DECLARATION_MODEL_ID,
       version: RUST_DECLARATION_HEADER_CONTRAST_VERSION }
@@ -1024,6 +1029,7 @@ async function requireParentReplay(
     throw new UnifiedTrainDataError(`${scope} parent replay differs from the completed parent fit`);
   }
   const expectedInitializer = rust ? { id: RUST_DECLARATION_MODEL_ID, initial: RUST_DECLARATION_FROZEN_VERSION }
+    : rustMacro ? { id: RUST_DECLARATION_MODEL_ID, initial: RUST_DECLARATION_DOC_TRAINED_VERSION }
     : rustDoc ? { id: RUST_DECLARATION_MODEL_ID, initial: RUST_DECLARATION_DOC_FROZEN_VERSION }
     : callFrozen ? { id: RUST_CALL_RELATION_MODEL_ID, initial: callFrozen }
     : valueFrozen ? { id: RUST_VALUE_RELATION_MODEL_ID, initial: valueFrozen }
@@ -1031,6 +1037,7 @@ async function requireParentReplay(
     : cppTwoHop ? { id: CPP_TWO_HOP_MODEL_ID, initial: CPP_TWO_HOP_FROZEN_VERSION }
     : cppNamed ? { id: CPP_NAMED_CALL_REFS_MODEL_ID, initial: CPP_NAMED_CALL_REFS_FROZEN_VERSION } : analysis;
   let initializerTensors: UnifiedModelPackage["tensors"] | undefined;
+  let inheritedWeights: UnifiedRunnerConfig["rustDeclarationPositiveGroupIds"];
   if (expectedInitializer) {
     if (!config.warmStart?.sourcePackagePath) throw new UnifiedTrainDataError(`${scope} training requires the frozen initializer`);
     const [original, initializer] = await Promise.all([
@@ -1050,19 +1057,35 @@ async function requireParentReplay(
       throw new UnifiedTrainDataError("Rust declaration requires the complete qualified parent fit and matching frozen encoder");
     }
     if (inheritsRustDeclaration) {
-      const priorFit = parent.rustDeclarationBalanceParentConfigPath;
+      let inheritedRecipe = parent;
+      if (rustMacro) {
+        if (!parentCorpus.parentFitConfigPath) {
+          throw new UnifiedTrainDataError("Rust macro replay needs the original weighted Rust declaration lineage");
+        }
+        inheritedRecipe = JSON.parse(await readFile(resolve(parentCorpus.parentFitConfigPath), "utf8")) as UnifiedRunnerConfig;
+        if (inheritedRecipe.encoderVersion !== RUST_DECLARATION_ENCODER_VERSION
+          || inheritedRecipe.training?.modelId !== RUST_DECLARATION_MODEL_ID
+          || inheritedRecipe.training.version !== RUST_DECLARATION_HEADER_CONTRAST_VERSION
+          || parentReport.committedOptimizerSteps !== parent.training.maxEpochs) {
+          throw new UnifiedTrainDataError("Rust macro replay requires the completed declaration v2 fit and its v1 lineage");
+        }
+      }
+      const priorFit = inheritedRecipe.rustDeclarationBalanceParentConfigPath;
       if (!priorFit) throw new UnifiedTrainDataError(`${scope} requires the original weighted parent recipe`);
       const weighted = JSON.parse(await readFile(resolve(priorFit), "utf8")) as UnifiedRunnerConfig;
+      const expectedCounts = rustMacro ? { groups: 78, rows: 211, sources: 19, weight: 70 }
+        : { groups: 60, rows: 172, sources: 16, weight: 55 };
+      inheritedWeights = inheritedRecipe.rustDeclarationPositiveGroupIds;
       if (initializer.package.encoderVersion !== config.encoderVersion
         || resolve(parentReport.paths.packagePath ?? "") !== resolve(parentCorpus.packagePath)
         || resolve(parentReport.paths.studentRowsPath ?? "") !== resolve(parentCorpus.studentRowsPath)
         || resolve(parentReport.paths.supervisionRowsPath ?? "") !== resolve(parentCorpus.supervisionRowsPath)
-        || parentStudent.length !== 60 || parentReport.counts?.studentRows !== 172 || parentAdmissions.size !== 16
-        || parentReport.counts.optimizationWeight !== 55 || weighted.training?.version !== RUST_DECLARATION_BALANCED_VERSION
-        || !Array.isArray(parent.rustDeclarationPositiveGroupIds) || parent.rustDeclarationPositiveGroupIds.length !== 2
-        || new Set(parent.rustDeclarationPositiveGroupIds).size !== 2
-        || !isDeepStrictEqual([...parent.rustDeclarationPositiveGroupIds].sort(), [...weighted.rustDeclarationPositiveGroupIds ?? []].sort())) {
-        throw new UnifiedTrainDataError(`${scope} requires the complete approved .23 parent fit and original weights`);
+        || parentStudent.length !== expectedCounts.groups || parentReport.counts?.studentRows !== expectedCounts.rows
+        || parentAdmissions.size !== expectedCounts.sources || parentReport.counts.optimizationWeight !== expectedCounts.weight
+        || weighted.training?.version !== RUST_DECLARATION_BALANCED_VERSION
+        || !Array.isArray(inheritedWeights) || inheritedWeights.length !== 2 || new Set(inheritedWeights).size !== 2
+        || !isDeepStrictEqual([...inheritedWeights].sort(), [...weighted.rustDeclarationPositiveGroupIds ?? []].sort())) {
+        throw new UnifiedTrainDataError(`${scope} requires the complete approved parent fit and original weights`);
       }
     }
     if (rustDoc) {
@@ -1076,7 +1099,8 @@ async function requireParentReplay(
       if (!isDeepStrictEqual(newThresholds, { ...oldThresholds, encoderVersion: config.encoderVersion })
         || !isDeepStrictEqual(oldMissing, newMissing) || !isDeepStrictEqual(newMissing, fitMissing)
         || resolve(config.dataGate.thresholdsPath) !== initializer.resolvedResources.thresholdsPath
-        || !isDeepStrictEqual(config.training, { ...parent.training, version: RUST_DECLARATION_DOC_TRAINED_VERSION })) {
+        || !isDeepStrictEqual(config.training, { ...parent.training,
+          version: rustMacro ? RUST_DECLARATION_MACRO_REPLAY_VERSION : RUST_DECLARATION_DOC_TRAINED_VERSION })) {
         throw new UnifiedTrainDataError("Rust declaration doc training requires the parent resources and fixed optimization recipe");
       }
     }
@@ -1122,7 +1146,7 @@ async function requireParentReplay(
     }
   }
   return { parentGroups: new Set(parentStudent.map(group => group.group_id)),
-    inheritedWeights: inheritsRustDeclaration ? parent.rustDeclarationPositiveGroupIds : undefined, initializerTensors,
+    inheritedWeights, initializerTensors,
     cppParentWeights: cppReplay ? parentReport.counts?.optimizationGroupWeights : undefined };
 }
 
@@ -1539,7 +1563,7 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
   if (rust) {
     if ((command !== "validate-data" && command !== "warmstart") || config.phase !== "posttraining"
       || config.training?.modelId !== RUST_DECLARATION_MODEL_ID
-      || !(rustDoc ? config.training.version === RUST_DECLARATION_DOC_TRAINED_VERSION
+      || !(rustDoc ? [RUST_DECLARATION_DOC_TRAINED_VERSION, RUST_DECLARATION_MACRO_REPLAY_VERSION].includes(config.training.version)
         : RUST_DECLARATION_TRAINED_VERSIONS.includes(config.training.version))) {
       throw new UnifiedTrainDataError("Rust declaration fitting requires the dedicated warmstart candidate identity");
     }
