@@ -138,6 +138,7 @@ nn-code value-flow --repo "$REPO" --language rust --scope src/lib.rs \
 
 `sink` 改用写点并同时传 `--sink-selector-package "$NN_MODELS/rust/rust-sink/candidate.json"`，
 保留 `rust/rust-origin/candidate.json` 作为主模型包。跨一级外部模块的固定 Git 树调用从 crate root 进入，深度为 2。scope 使用一个逗号分隔参数，包含 crate root 及最多两个候选文件。revision 使用 `HEAD`、完整提交 ID 或完整的 `refs/heads/`、`refs/tags/` 引用。
+固定树路由的入口是 crate root 文件中的普通顶层函数。root 须符合单外部模块和单显式导入的范围。遇到 `RUST_AST_OUTPUT_LIMIT`，从 `trace.astObservations` 读取停止文件，并在固定版本核对入口文件与范围。结果在此处保持未决。
 
 ```sh
 nn-code calls --repo "$REPO" --language rust --revision HEAD --crate-root src/lib.rs \
