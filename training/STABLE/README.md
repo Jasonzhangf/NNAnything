@@ -336,7 +336,7 @@ Python 两跳调用与局部值流各有 4 个支持场景、4 个预期未决�
 
 ## 覆盖与可辨性对照
 
-- Rust 文件中无关导入或常量与同名冲突可产生完全相同的声明模型输入。用真实 `rustc` consumer 配对核定，保留输入、实际评分和公开停止。现有库存核验在两侧均返回未决。扩大范围前先让 AST 观察保留实际引入名和价值命名空间，按已知、冲突及缺测生成可辨输入，再决定是否训练。 [源码与编译真值](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-35-rust-root-namespace.json) · [AST 字段证据](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-35-rust-namespace-fields.json)
+- Rust 文件中无关导入或常量与同名冲突可产生完全相同的声明模型输入。用真实 `rustc` consumer 配对核定，保留输入、实际评分和公开停止。现有库存核验在两侧均返回未决。扩大范围前先让 AST 观察保留实际引入名和值命名空间，按已知、冲突及缺测生成可辨输入，再决定是否训练。 [源码与编译真值](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-35-rust-root-namespace.json) · [AST 字段证据](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-35-rust-namespace-fields.json)
 - 跨 TypeScript 编译项目观察调用时，分别保留 caller 的符号和签名绑定、target 按自身配置建立的物理声明。两个受限 Program 可在五份授权文件内取得一致证据。目标项目的 TS7030 会在 caller 无诊断且取得相同声明时阻断核验。缺文件、配置或越界链接继续未决。 [受限双 Program 与公开启动回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-35-windows-bounded-programs.json)
 - 固定 Git 树的 Rust 根 AST 达到读取上限时，先用同一 blob 复核实际大小，再核对入口和顶层形状。实测 149121 字节的根文件生成 18722655 字节 AST，且查询的函数实际位于另一个文件的 impl。扩大读取上限仍不足以满足当前根调用合同。 [固定树 AST 证据](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-35-pinned-ast-budget.json) · [实际入口对照](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-35-rust-pinned-owner.json)
 
