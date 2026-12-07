@@ -108,6 +108,16 @@ class SourceText {
 type AttrMode = "none" | "attrs" | "attribute";
 type CaptureKind = "implTrait" | "ownerType" | "macroPath";
 
+type RustItemAttribute = {
+  kind: "DocComment" | "Normal" | null;
+  style: "Outer" | "Inner" | null;
+};
+
+type RustItemAttributes = {
+  entries: RustItemAttribute[];
+  complete: boolean;
+};
+
 type Frame = {
   indent: number;
   lexicalScope: string[];
@@ -124,6 +134,8 @@ type Frame = {
   visKind: RustVisibility;
   kindType: string | null;
   hasAttributes: boolean | null;
+  declarationAttributes?: RustItemAttributes;
+  attributeFields?: { kind: string[]; style: string[] };
   functionHeaderFields: string[];
   capture: CaptureKind | null;
   implTraitText: string | null;
@@ -152,6 +164,7 @@ class RustAstTreeStreamParser {
   readonly topLevelItems: {
     kind: string | null; name: string | null; span: RustSpan | null; hasAttributes: boolean | null;
     functionHeaderFields: readonly string[];
+    declarationAttributes?: RustItemAttributes;
   }[] = [];
   private readonly stack: Frame[] = [];
   private readonly source: SourceText;
@@ -161,7 +174,7 @@ class RustAstTreeStreamParser {
     return this.topLevelList === "closed" && this.stack.length === 0;
   }
 
-  constructor(source: SourceText, relFile: string) {
+  constructor(source: SourceText, relFile: string, private readonly captureDeclarationAttributes = false) {
     this.source = source;
     this.relFile = relFile;
   }
@@ -197,7 +210,8 @@ class RustAstTreeStreamParser {
     if (trimmed === "}," && indent === top.indent) {
       if (top.indent === 8) {
         this.topLevelItems.push({ kind: top.kindType, name: top.name, span: top.declSpan, hasAttributes: top.hasAttributes,
-          functionHeaderFields: top.functionHeaderFields });
+          functionHeaderFields: top.functionHeaderFields,
+          ...(top.declarationAttributes && { declarationAttributes: top.declarationAttributes }) });
       }
       this.finalize(top);
       this.stack.pop();
@@ -287,7 +301,14 @@ class RustAstTreeStreamParser {
 
   private onField(frame: Frame, indent: number, trimmed: string): void {
     const fieldIndent = frame.indent + 4;
-    if (indent === fieldIndent && trimmed.startsWith("attrs: ")) frame.hasAttributes = trimmed !== "attrs: [],";
+    if (indent === fieldIndent && trimmed.startsWith("attrs: ")) {
+      if (this.captureDeclarationAttributes && frame.indent === 8) {
+        frame.declarationAttributes ??= { entries: [], complete: false };
+        if (frame.hasAttributes !== null) frame.declarationAttributes.entries.push({ kind: null, style: null });
+        frame.declarationAttributes.complete = frame.hasAttributes === null && trimmed === "attrs: [],";
+      }
+      frame.hasAttributes = trimmed !== "attrs: [],";
+    }
     if (frame.kindType === "Fn" && indent === frame.indent + 20
       && ["constness:", "coroutine_kind:", "safety:", "ext:"].some(field => trimmed.startsWith(field))) {
       frame.functionHeaderFields.push(trimmed);
@@ -298,8 +319,13 @@ class RustAstTreeStreamParser {
         frame.attrMode = "attribute";
         frame.attributeCfg = false;
         frame.attributeSpan = null;
+        if (frame.declarationAttributes) frame.attributeFields = { kind: [], style: [] };
       } else if (indent === fieldIndent && trimmed === "],") {
+        const attributes = frame.declarationAttributes;
+        if (attributes && attributes.entries.length > 0 && !frame.attributeFields) attributes.complete = true;
         frame.attrMode = "none";
+      } else if (frame.declarationAttributes && indent <= fieldIndent + 4) {
+        frame.declarationAttributes.entries.push({ kind: null, style: null });
       }
       return;
     }
@@ -310,6 +336,10 @@ class RustAstTreeStreamParser {
         return;
       }
       if (indent === fieldIndent + 8) {
+        if (frame.attributeFields) {
+          if (trimmed.startsWith("kind: ")) frame.attributeFields.kind.push(trimmed);
+          if (trimmed.startsWith("style: ")) frame.attributeFields.style.push(trimmed);
+        }
         const span = parseSpanLine(trimmed);
         if (span !== null) {
           frame.attributeSpan = span;
@@ -317,6 +347,18 @@ class RustAstTreeStreamParser {
         return;
       }
       if (indent === fieldIndent + 4 && trimmed === "},") {
+        const fields = frame.attributeFields;
+        if (fields && frame.declarationAttributes) {
+          const [kind] = fields.kind;
+          const [style] = fields.style;
+          frame.declarationAttributes.entries.push({
+            kind: fields.kind.length !== 1 ? null
+              : kind === "kind: DocComment(" ? "DocComment" : kind === "kind: Normal(" ? "Normal" : null,
+            style: fields.style.length !== 1 ? null
+              : style === "style: Outer," ? "Outer" : style === "style: Inner," ? "Inner" : null,
+          });
+          delete frame.attributeFields;
+        }
         if (frame.attributeCfg && frame.attributeSpan !== null) {
           frame.cfgSpans.push(frame.attributeSpan);
         }
@@ -652,9 +694,9 @@ function runRustcAst(
 }
 
 export async function observeRetainedRustSyntax(file: string, source: Buffer, edition: RustEdition,
-  options?: { rustcBin: string; observeLine: (line: string) => void }) {
+  options?: { rustcBin?: string; observeLine?: (line: string) => void; captureDeclarationAttributes?: boolean }) {
   const sourceText = new TextDecoder("utf-8", { fatal: true }).decode(source);
-  const parser = new RustAstTreeStreamParser(new SourceText(sourceText), file);
+  const parser = new RustAstTreeStreamParser(new SourceText(sourceText), file, options?.captureDeclarationAttributes);
   const rustcBin = options?.rustcBin ?? DEFAULT_RUSTC;
   const run = await runRustcAst(rustcBin, file, edition, parser, 10000, source, options?.observeLine);
   if (run.exitCode !== 0 || run.spawnError !== null) {

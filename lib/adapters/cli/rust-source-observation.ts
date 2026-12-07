@@ -7,6 +7,7 @@ import { observeRetainedRustSyntax } from "./rust-symbol-table-adapter.js";
 const sourceByteLimit = 1024 * 1024;
 
 export type RustSyntaxObservation = Extract<Awaited<ReturnType<typeof observeRetainedRustSyntax>>, { status: "observed" }>;
+export type RustTopLevelItem = RustSyntaxObservation["sourceLayout"]["topLevelItems"][number];
 
 export function rustIdentifierName(spelling: string): string {
   return (spelling.startsWith("r#") ? spelling.slice(2) : spelling).normalize("NFC");
@@ -20,12 +21,16 @@ export function otherFunctionHeader(fields: readonly string[]): boolean | null {
   return !isDeepStrictEqual(fields, plainHeader);
 }
 
-export function isOrdinaryRustItem(item: RustSyntaxObservation["sourceLayout"]["topLevelItems"][number]): boolean {
-  return item.kind === "Fn" && item.hasAttributes === false && item.span !== null
+export function hasOrdinaryRustFunctionHeader(item: RustTopLevelItem): boolean {
+  return item.kind === "Fn" && item.span !== null
     && otherFunctionHeader(item.functionHeaderFields) === false;
 }
 
-export function rustRootInventory(source: RustSyntaxObservation) {
+export function isOrdinaryRustItem(item: RustTopLevelItem): boolean {
+  return item.hasAttributes === false && hasOrdinaryRustFunctionHeader(item);
+}
+
+export function rustRootInventory(source: RustSyntaxObservation, eligibleItem = isOrdinaryRustItem) {
   const { crateHasAttributes, topLevelItems, topLevelListComplete } = source.sourceLayout;
   const rootSymbols = source.symbols.filter(symbol => symbol.lexicalScope.length === 1 && symbol.lexicalScope[0] === "crate");
   const rootSymbolsBySpan = new Map(rootSymbols.map(symbol => [JSON.stringify(symbol.declSpan), symbol]));
@@ -35,7 +40,7 @@ export function rustRootInventory(source: RustSyntaxObservation) {
     return item.name === null || symbol?.kind !== "function" || rustIdentifierName(item.name) !== rustIdentifierName(symbol.name);
   });
   const ordinaryRootScope = !missingIdentity && crateHasAttributes === false
-    && topLevelItems.length === rootSymbols.length && topLevelItems.every(isOrdinaryRustItem);
+    && topLevelItems.length === rootSymbols.length && topLevelItems.every(eligibleItem);
   return { rootSymbols, missingIdentity, ordinaryRootScope, closedScope: ordinaryRootScope && source.macroBoundaries.length === 0 };
 }
 

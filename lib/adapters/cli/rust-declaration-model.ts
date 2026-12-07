@@ -7,19 +7,23 @@ import {
 import {
   loadUnifiedModelPackageFromFile, MODEL_INCOMPATIBLE, RUST_DECLARATION_ENCODER_VERSION, UnifiedModelPackageError,
   RUST_DECLARATION_MODEL_ID, RUST_DECLARATION_FROZEN_VERSION, RUST_DECLARATION_TRAINED_VERSIONS,
+  RUST_DECLARATION_DOC_ENCODER_VERSION, RUST_DECLARATION_DOC_FROZEN_VERSION, RUST_DECLARATION_DOC_TRAINED_VERSION,
 } from "../../training/unified-model-package.js";
 import {
   loadFeatureThresholdsFromFile, loadMissingModeTableFromFile,
   UNIFIED_FEATURE_THRESHOLDS_SCHEMA, UNIFIED_MISSING_MODE_SCHEMA,
 } from "../../training/unified-thresholds.js";
 import { scoreTsJsSymbolGroup } from "./tsjs-symbol-candidate-evidence.js";
-import { isOrdinaryRustItem, observeRustSource, otherFunctionHeader, rustIdentifierName, rustRootInventory } from "./rust-source-observation.js";
+import {
+  hasOrdinaryRustFunctionHeader, isOrdinaryRustItem, observeRustSource, otherFunctionHeader, rustIdentifierName,
+  rustRootInventory, type RustTopLevelItem,
+} from "./rust-source-observation.js";
 import type { RustSymbolRecord } from "../../filters/rust-symbol-table-policy.js";
 
 const skillRef = "rust:observe-declaration";
 type Choice = "observe" | "RETURN" | "DEFER" | "judge=true" | "judge=false" | "judge=unknown";
 type RustStepContext = StepContext<DeclarationRequest>;
-type SyntaxSlot = Pick<EncoderMissingMode, "slotIndex" | "block" | "fieldRef"> & { value: boolean | null };
+type SyntaxSlot = Pick<EncoderMissingMode, "slotIndex" | "block" | "fieldRef"> & { value: boolean | AttributeShape };
 type StepObservation = {
   receipt: string;
   slots: readonly SyntaxSlot[];
@@ -30,6 +34,30 @@ type StepObservation = {
 function observedAny(values: readonly (boolean | null)[], complete: boolean): boolean | null {
   if (values.includes(true)) return true;
   return complete && values.every(value => value === false) ? false : null;
+}
+
+type AttributeShape = 0 | 0.5 | 1 | null;
+
+function itemAttributeShape(item: RustTopLevelItem | undefined): AttributeShape {
+  const attributes = item?.declarationAttributes;
+  if (!attributes) return null;
+  const { entries, complete } = attributes;
+  if (entries.some(attribute => attribute.kind === "Normal" || attribute.style === "Inner")) return 1;
+  if (!complete) return null;
+  if (entries.length === 0) return 0;
+  return entries.every(attribute => attribute.kind === "DocComment" && attribute.style === "Outer") ? 0.5 : null;
+}
+
+function inventoryAttributeShape(items: readonly RustTopLevelItem[], complete: boolean): AttributeShape {
+  const shapes = items.map(itemAttributeShape);
+  if (shapes.includes(1)) return 1;
+  if (!complete || shapes.includes(null)) return null;
+  return shapes.includes(0.5) ? 0.5 : 0;
+}
+
+function isDocumentableRustItem(item: RustTopLevelItem): boolean {
+  const attributes = itemAttributeShape(item);
+  return hasOrdinaryRustFunctionHeader(item) && (attributes === 0 || attributes === 0.5);
 }
 
 function projectRustSyntax(row: EncoderResult, requested: DeclarationRequest, observation: StepObservation | null): EncoderResult {
@@ -63,8 +91,11 @@ function projectRustSyntax(row: EncoderResult, requested: DeclarationRequest, ob
 async function loadRustDeclarationPackage(file: string) {
   const loaded = await loadUnifiedModelPackageFromFile(file);
   const { route, version, encoderVersion, calibration, adoption, resources } = loaded.package;
-  if (loaded.package.modelId !== RUST_DECLARATION_MODEL_ID || encoderVersion !== RUST_DECLARATION_ENCODER_VERSION
-    || (version !== RUST_DECLARATION_FROZEN_VERSION && !RUST_DECLARATION_TRAINED_VERSIONS.includes(version))
+  const supportedVersion = encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION
+    ? version === RUST_DECLARATION_DOC_FROZEN_VERSION || version === RUST_DECLARATION_DOC_TRAINED_VERSION
+    : encoderVersion === RUST_DECLARATION_ENCODER_VERSION
+      && (version === RUST_DECLARATION_FROZEN_VERSION || RUST_DECLARATION_TRAINED_VERSIONS.includes(version));
+  if (loaded.package.modelId !== RUST_DECLARATION_MODEL_ID || !supportedVersion
     || resources.thresholdsSchema !== UNIFIED_FEATURE_THRESHOLDS_SCHEMA || resources.missingModeSchema !== UNIFIED_MISSING_MODE_SCHEMA
     || route.domain !== "rust" || route.decisionKind !== "R" || calibration !== "uncalibrated" || adoption !== "not_applied") {
     throw new UnifiedModelPackageError(MODEL_INCOMPATIBLE, "expected a qualified Rust declaration package");
@@ -84,6 +115,8 @@ export async function runRustDeclarationModel(request: { repo: string; file: str
   const { repo, file } = request;
   const name = rustIdentifierName(request.name);
   const { model, thresholds, tensors } = await loadRustDeclarationPackage(packagePath);
+  const captureDeclarationAttributes = model.encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION;
+  const eligibleItem = captureDeclarationAttributes ? isDocumentableRustItem : isOrdinaryRustItem;
   const requestRef = randomUUID();
   const goalRef = `${requestRef}:goal`;
   const requestedScope = JSON.stringify([file, ["crate"]]);
@@ -150,10 +183,11 @@ export async function runRustDeclarationModel(request: { repo: string; file: str
   if (first === "observe") {
     observation = await observeRustSource(repo, file, (source, receipt) => {
       const { crateHasAttributes, topLevelItems, topLevelListComplete } = source.sourceLayout;
-      const { rootSymbols, missingIdentity, closedScope } = rustRootInventory(source);
+      const { rootSymbols, missingIdentity, closedScope } = rustRootInventory(source, eligibleItem);
       const fileSlots: SyntaxSlot[] = [
         { slotIndex: 14, block: "G1", fieldRef: "rust.top-level-item-attributes",
-          value: observedAny(topLevelItems.map(item => item.hasAttributes), topLevelListComplete) },
+          value: captureDeclarationAttributes ? inventoryAttributeShape(topLevelItems, topLevelListComplete)
+            : observedAny(topLevelItems.map(item => item.hasAttributes), topLevelListComplete) },
         { slotIndex: 15, block: "G1", fieldRef: "rust.crate-attributes", value: crateHasAttributes },
         { slotIndex: 31, block: "G3", fieldRef: "rust.top-level-non-function-item",
           value: observedAny(topLevelItems.map(item => item.kind === null ? null : item.kind !== "Fn"), topLevelListComplete) },
@@ -173,11 +207,12 @@ export async function runRustDeclarationModel(request: { repo: string; file: str
           kind: symbol.kind, evidenceRefs: [receipt] };
         const selection = choose(["judge=true", "judge=false", "judge=unknown"], { receipt, conflicts, declaration, slots: [
           ...fileSlots,
-          { slotIndex: 23, block: "G2", fieldRef: "rust.current-item-attributes", value: item?.hasAttributes ?? null },
+          { slotIndex: 23, block: "G2", fieldRef: "rust.current-item-attributes",
+            value: captureDeclarationAttributes ? itemAttributeShape(item) : item?.hasAttributes ?? null },
           { slotIndex: 51, block: "G6", fieldRef: "rust.current-other-function-header",
             value: item?.kind === "Fn" ? otherFunctionHeader(item.functionHeaderFields) : null },
         ] });
-        const supportedCandidate = closedScope && !conflicting && item !== undefined && isOrdinaryRustItem(item) && symbol.kind === "function";
+        const supportedCandidate = closedScope && !conflicting && item !== undefined && eligibleItem(item) && symbol.kind === "function";
         const accepted = supportedCandidate && selection === "judge=true";
         const cause = supportedCandidate ? null : conflicting ? "RUST_SAME_SCOPE_DECLARATION_CONFLICT"
           : symbol.cfgConditional ? "RUST_CFG_ELIGIBILITY_UNRESOLVED"
@@ -191,7 +226,7 @@ export async function runRustDeclarationModel(request: { repo: string; file: str
       covered = closedScope && matches.length === anchors.length;
       if (!covered) reasonCode ??= missingIdentity ? "RUST_DECLARATION_INVENTORY_INCOMPLETE" : "RUST_SCOPE_UNASSESSED";
       terminal = choose(covered ? ["RETURN", "DEFER"] : ["DEFER"], { receipt, conflicts, slots: fileSlots }) ?? null;
-    });
+    }, { captureDeclarationAttributes });
     if (observation.status !== "observed") reasonCode = observation.reasonCode ?? "RUST_OBSERVATION_FAILED";
   } else {
     reasonCode ??= "RUST_MODEL_STOPPED_BEFORE_OBSERVATION";

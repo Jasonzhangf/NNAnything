@@ -50,6 +50,45 @@ function assertSearchDecision(body, terminalAction) {
   assert.equal(steps[0].A.predictedLabel, "SEARCH_LITERAL");
 }
 
+const rustDeclarationPackage = process.env.NN_CODE_TEST_RUST_DECLARATION_PACKAGE;
+
+test("Rust declarations confirm outer doc comments and preserve attribute uncertainty", {
+  skip: !rustDeclarationPackage && "requires an explicit Rust declaration model package",
+}, async t => {
+  const root = await fixture(t, {
+    "plain.rs": "pub fn target() {}\n",
+    "documented.rs": "/// A documented declaration.\n/** A second comment. */\npub fn target() {}\n",
+    "static-attribute.rs": "#[doc = \"An explicit attribute.\"]\npub fn target() {}\n",
+    "conditional.rs": "/// A documented conditional declaration.\n#[cfg(any())]\npub fn target() {}\n",
+  });
+  const query = (file, symbol = "target") => cli(root, "symbols", "--language", "rust",
+    "--scope", file, "--symbol", symbol, "--result-mode", "all", "--model-package", rustDeclarationPackage);
+  const plain = query("plain.rs");
+  assert.equal(plain.exit, 0, JSON.stringify(plain.body));
+  assert.equal(plain.body.outcome, "witnessed_match");
+  const documented = query("documented.rs");
+  assert.equal(documented.exit, 0, JSON.stringify({
+    model: documented.body.model, reason: documented.body.reasonCode, outcomes: documented.body.trace.outcomes,
+  }));
+  assert.equal(documented.body.outcome, "witnessed_match");
+  assert.equal(documented.body.declarations.length, 1);
+  assert.equal(documented.body.declarations[0].name, "target");
+  assert.equal(documented.body.modelSelections[1].selected, "judge=true");
+  assert.equal(documented.body.modelSelections.at(-1).selected, "RETURN");
+  for (const row of documented.body.modelSelections[1].vectors) {
+    assert.equal(row.vector[14], 0.5);
+    assert.equal(row.vector[23], 0.5);
+  }
+
+  for (const file of ["static-attribute.rs", "conditional.rs"]) {
+    const unknown = query(file);
+    assert.equal(unknown.exit, 2);
+    assert.equal(unknown.body.status, "incomplete");
+    assert.deepEqual(unknown.body.declarations, []);
+    assert.equal(unknown.body.coverage.complete, false);
+  }
+});
+
 test("Rust calls report incompatible arguments before reading source or loading weights", async t => {
   const file = "src/lib.rs";
   const nested = "src/child.rs";
