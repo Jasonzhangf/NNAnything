@@ -169,14 +169,21 @@ class RustAstTreeStreamParser {
   private readonly stack: Frame[] = [];
   private readonly source: SourceText;
   private readonly relFile: string;
+  private readonly rootAttributeFrame: Frame | undefined;
 
   get topLevelListComplete(): boolean {
     return this.topLevelList === "closed" && this.stack.length === 0;
   }
 
-  constructor(source: SourceText, relFile: string, private readonly captureDeclarationAttributes = false) {
+  constructor(source: SourceText, relFile: string, private readonly captureDeclarationAttributes = false,
+    captureRootAttributes = false) {
     this.source = source;
     this.relFile = relFile;
+    this.rootAttributeFrame = captureRootAttributes ? this.newFrame(0, null) : undefined;
+  }
+
+  get crateAttributes(): RustItemAttributes | undefined {
+    return this.rootAttributeFrame?.declarationAttributes;
   }
 
   pushLine(rawLine: string): void {
@@ -199,6 +206,11 @@ class RustAstTreeStreamParser {
 
     if (this.stack.length === 0) {
       if (indent === 4 && trimmed.startsWith("attrs: ")) this.crateHasAttributes = trimmed !== "attrs: [],";
+      const root = this.rootAttributeFrame;
+      if (root && this.topLevelList === "unseen"
+        && (root.attrMode !== "none" || indent === 4 && trimmed.startsWith("attrs: "))) {
+        this.onField(root, indent, trimmed);
+      }
       if (indent === 4 && trimmed === "items: [") this.topLevelList = "open";
       if (indent === 4 && (trimmed === "items: []," || trimmed === "]," && this.topLevelList === "open")) {
         this.topLevelList = "closed";
@@ -302,7 +314,7 @@ class RustAstTreeStreamParser {
   private onField(frame: Frame, indent: number, trimmed: string): void {
     const fieldIndent = frame.indent + 4;
     if (indent === fieldIndent && trimmed.startsWith("attrs: ")) {
-      if (this.captureDeclarationAttributes && frame.indent === 8) {
+      if (frame === this.rootAttributeFrame || this.captureDeclarationAttributes && frame.indent === 8) {
         frame.declarationAttributes ??= { entries: [], complete: false };
         if (frame.hasAttributes !== null) frame.declarationAttributes.entries.push({ kind: null, style: null });
         frame.declarationAttributes.complete = frame.hasAttributes === null && trimmed === "attrs: [],";
@@ -694,9 +706,11 @@ function runRustcAst(
 }
 
 export async function observeRetainedRustSyntax(file: string, source: Buffer, edition: RustEdition,
-  options?: { rustcBin?: string; observeLine?: (line: string) => void; captureDeclarationAttributes?: boolean }) {
+  options?: { rustcBin?: string; observeLine?: (line: string) => void; captureDeclarationAttributes?: boolean;
+    captureRootAttributes?: boolean }) {
   const sourceText = new TextDecoder("utf-8", { fatal: true }).decode(source);
-  const parser = new RustAstTreeStreamParser(new SourceText(sourceText), file, options?.captureDeclarationAttributes);
+  const parser = new RustAstTreeStreamParser(new SourceText(sourceText), file,
+    options?.captureDeclarationAttributes, options?.captureRootAttributes);
   const rustcBin = options?.rustcBin ?? DEFAULT_RUSTC;
   const run = await runRustcAst(rustcBin, file, edition, parser, 10000, source, options?.observeLine);
   if (run.exitCode !== 0 || run.spawnError !== null) {
@@ -705,6 +719,7 @@ export async function observeRetainedRustSyntax(file: string, source: Buffer, ed
   }
   return { status: "observed" as const, symbols: parser.symbols, macroBoundaries: parser.macroBoundaries,
     sourceLayout: { crateHasAttributes: parser.crateHasAttributes, topLevelItems: parser.topLevelItems,
+      ...(parser.crateAttributes && { crateAttributes: parser.crateAttributes }),
       topLevelListComplete: parser.topLevelListComplete },
     parser: { backend: "rustc_ast_unpretty", toolchain: await detectToolchain(rustcBin), edition,
       invocation: `RUSTC_BOOTSTRAP=1 ${rustcBin} -Z unpretty=ast-tree --edition=${edition} --crate-name nn_code_source -`,

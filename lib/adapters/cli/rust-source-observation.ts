@@ -30,8 +30,9 @@ export function isOrdinaryRustItem(item: RustTopLevelItem): boolean {
   return item.hasAttributes === false && hasOrdinaryRustFunctionHeader(item);
 }
 
-export function rustRootInventory(source: RustSyntaxObservation, eligibleItem = isOrdinaryRustItem) {
-  const { crateHasAttributes, topLevelItems, topLevelListComplete } = source.sourceLayout;
+export function rustRootInventory(source: RustSyntaxObservation, eligibleItem = isOrdinaryRustItem,
+  eligibleRoot = source.sourceLayout.crateHasAttributes === false) {
+  const { topLevelItems, topLevelListComplete } = source.sourceLayout;
   const rootSymbols = source.symbols.filter(symbol => symbol.lexicalScope.length === 1 && symbol.lexicalScope[0] === "crate");
   const rootSymbolsBySpan = new Map(rootSymbols.map(symbol => [JSON.stringify(symbol.declSpan), symbol]));
   const missingIdentity = !topLevelListComplete || topLevelItems.some(item => {
@@ -39,7 +40,7 @@ export function rustRootInventory(source: RustSyntaxObservation, eligibleItem = 
     const symbol = item.span === null ? undefined : rootSymbolsBySpan.get(JSON.stringify(item.span));
     return item.name === null || symbol?.kind !== "function" || rustIdentifierName(item.name) !== rustIdentifierName(symbol.name);
   });
-  const ordinaryRootScope = !missingIdentity && crateHasAttributes === false
+  const ordinaryRootScope = !missingIdentity && eligibleRoot
     && topLevelItems.length === rootSymbols.length && topLevelItems.every(eligibleItem);
   return { rootSymbols, missingIdentity, ordinaryRootScope, closedScope: ordinaryRootScope && source.macroBoundaries.length === 0 };
 }

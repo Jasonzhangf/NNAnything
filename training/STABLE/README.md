@@ -328,6 +328,12 @@ Python 两跳调用与局部值流各有 4 个支持场景、4 个预期未决�
 
 上表指实验候选。具体配置、版本、分区、评价和采用状态以各候选所在运行报告为准。已证实方法可以复用，试验参数只用于其对应配方。较新的状态沿本页证据入口取得。
 
+## Rust 内层文档修复与模型回放
+
+- 触发条件是具名 Rust 声明查询碰到文件级 `//!` 或 `/*! … */`。先用 rustc 的实际 consumer 区分文档与配置。旧包给可引用的纯文档与被 cfg 禁用的同名声明相同输入，二者均未决。新版仅用完整的 Rust AST 根属性区分四种观察状态。只有原范围仍闭合，并且实际模型选择确认及完成，才返回声明。见 [编译真值与旧入口](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-34-rust-inner-attributes.json)。
+- 冻结父包在纯内层文档上已能确认，但在内外文档组合上仍误选。等权温启动降低 loss 后仍错，保留原失败。复用同批真实候选和 0.2.5 的父权重。固定配方仅提高已独立确认错误的组合关系训练组权重。320 步后同一个关系组实际改选，比分间隔从 −0.559478 到 +0.699702。留出组合源也由未决转为正确确认。停在误选处的实际 `DEFER` 照录，监督保留当次真实候选集合。见 [训练报告](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/rust-inner-declaration-repair/training/balanced/run-report.md) · [三包逐例复验](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/rust-inner-declaration-repair/balanced-public-paired.jsonl) · [源码样本](../samples/neural-cli/rust/declaration-inner-docs/README.md)。
+- 保持配置或宏可能改变范围时的未决和源读取回执。真实 NovelMobile 大文件还含额外顶层项，继续沿独立库存范围覆盖行动项推进。见 [现场复验](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/rust-inner-declaration-repair/novelmobile-replay.json)。
+
 ## 继续写入 STABLE
 
 每次有新发现就在对应条目补下列信息。可复用方法更新本页，逐例原始证据继续链接原 run。

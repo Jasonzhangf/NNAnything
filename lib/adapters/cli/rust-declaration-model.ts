@@ -9,6 +9,9 @@ import {
   RUST_DECLARATION_MODEL_ID, RUST_DECLARATION_FROZEN_VERSION, RUST_DECLARATION_TRAINED_VERSIONS,
   RUST_DECLARATION_DOC_ENCODER_VERSION, RUST_DECLARATION_DOC_FROZEN_VERSION, RUST_DECLARATION_DOC_TRAINED_VERSION,
   RUST_DECLARATION_MACRO_REPLAY_VERSION,
+  RUST_DECLARATION_INNER_DOC_ENCODER_VERSION, RUST_DECLARATION_INNER_DOC_FROZEN_VERSION,
+  RUST_DECLARATION_INNER_DOC_TRAINED_VERSION,
+  RUST_DECLARATION_INNER_DOC_BALANCED_VERSION,
 } from "../../training/unified-model-package.js";
 import {
   loadFeatureThresholdsFromFile, loadMissingModeTableFromFile,
@@ -39,14 +42,18 @@ function observedAny(values: readonly (boolean | null)[], complete: boolean): bo
 
 type AttributeShape = 0 | 0.5 | 1 | null;
 
-function itemAttributeShape(item: RustTopLevelItem | undefined): AttributeShape {
-  const attributes = item?.declarationAttributes;
+function attributeShape(attributes: RustTopLevelItem["declarationAttributes"], docStyle: "Inner" | "Outer"): AttributeShape {
   if (!attributes) return null;
   const { entries, complete } = attributes;
-  if (entries.some(attribute => attribute.kind === "Normal" || attribute.style === "Inner")) return 1;
+  if (entries.some(attribute => attribute.kind === "Normal"
+    || attribute.style !== null && attribute.style !== docStyle)) return 1;
   if (!complete) return null;
   if (entries.length === 0) return 0;
-  return entries.every(attribute => attribute.kind === "DocComment" && attribute.style === "Outer") ? 0.5 : null;
+  return entries.every(attribute => attribute.kind === "DocComment" && attribute.style === docStyle) ? 0.5 : null;
+}
+
+function itemAttributeShape(item: RustTopLevelItem | undefined): AttributeShape {
+  return attributeShape(item?.declarationAttributes, "Outer");
 }
 
 function inventoryAttributeShape(items: readonly RustTopLevelItem[], complete: boolean): AttributeShape {
@@ -92,7 +99,10 @@ function projectRustSyntax(row: EncoderResult, requested: DeclarationRequest, ob
 async function loadRustDeclarationPackage(file: string) {
   const loaded = await loadUnifiedModelPackageFromFile(file);
   const { route, version, encoderVersion, calibration, adoption, resources } = loaded.package;
-  const supportedVersion = encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION
+  const supportedVersion = encoderVersion === RUST_DECLARATION_INNER_DOC_ENCODER_VERSION
+    ? [RUST_DECLARATION_INNER_DOC_FROZEN_VERSION, RUST_DECLARATION_INNER_DOC_TRAINED_VERSION,
+      RUST_DECLARATION_INNER_DOC_BALANCED_VERSION].includes(version)
+    : encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION
     ? [RUST_DECLARATION_DOC_FROZEN_VERSION, RUST_DECLARATION_DOC_TRAINED_VERSION,
       RUST_DECLARATION_MACRO_REPLAY_VERSION].includes(version)
     : encoderVersion === RUST_DECLARATION_ENCODER_VERSION
@@ -117,7 +127,8 @@ export async function runRustDeclarationModel(request: { repo: string; file: str
   const { repo, file } = request;
   const name = rustIdentifierName(request.name);
   const { model, thresholds, tensors } = await loadRustDeclarationPackage(packagePath);
-  const captureDeclarationAttributes = model.encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION;
+  const captureRootAttributes = model.encoderVersion === RUST_DECLARATION_INNER_DOC_ENCODER_VERSION;
+  const captureDeclarationAttributes = captureRootAttributes || model.encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION;
   const eligibleItem = captureDeclarationAttributes ? isDocumentableRustItem : isOrdinaryRustItem;
   const requestRef = randomUUID();
   const goalRef = `${requestRef}:goal`;
@@ -184,13 +195,16 @@ export async function runRustDeclarationModel(request: { repo: string; file: str
   const first = choose(["observe", "RETURN"], null);
   if (first === "observe") {
     observation = await observeRustSource(repo, file, (source, receipt) => {
-      const { crateHasAttributes, topLevelItems, topLevelListComplete } = source.sourceLayout;
-      const { rootSymbols, missingIdentity, closedScope } = rustRootInventory(source, eligibleItem);
+      const { crateHasAttributes, crateAttributes, topLevelItems, topLevelListComplete } = source.sourceLayout;
+      const rootAttributeShape = captureRootAttributes ? attributeShape(crateAttributes, "Inner") : crateHasAttributes;
+      const eligibleRoot = rootAttributeShape === false || rootAttributeShape === 0 || rootAttributeShape === 0.5;
+      const rootAttributeUnresolved = captureRootAttributes ? !eligibleRoot : crateHasAttributes === true;
+      const { rootSymbols, missingIdentity, closedScope } = rustRootInventory(source, eligibleItem, eligibleRoot);
       const fileSlots: SyntaxSlot[] = [
         { slotIndex: 14, block: "G1", fieldRef: "rust.top-level-item-attributes",
           value: captureDeclarationAttributes ? inventoryAttributeShape(topLevelItems, topLevelListComplete)
             : observedAny(topLevelItems.map(item => item.hasAttributes), topLevelListComplete) },
-        { slotIndex: 15, block: "G1", fieldRef: "rust.crate-attributes", value: crateHasAttributes },
+        { slotIndex: 15, block: "G1", fieldRef: "rust.crate-attributes", value: rootAttributeShape },
         { slotIndex: 31, block: "G3", fieldRef: "rust.top-level-non-function-item",
           value: observedAny(topLevelItems.map(item => item.kind === null ? null : item.kind !== "Fn"), topLevelListComplete) },
         { slotIndex: 42, block: "G5", fieldRef: "rust.macro-boundary",
@@ -205,12 +219,15 @@ export async function runRustDeclarationModel(request: { repo: string; file: str
       for (const symbol of matches) {
         const moduleRef = JSON.stringify([file, symbol.lexicalScope]);
         const item = topLevelItems.find(row => isDeepStrictEqual(row.span, symbol.declSpan));
+        const itemShape = captureDeclarationAttributes ? itemAttributeShape(item) : item?.hasAttributes ?? null;
+        const itemAttributeUnresolved = rootAttributeShape === 0.5
+          ? itemShape === 1 || itemShape === null : item?.hasAttributes === true;
         const declaration = { declarationRef: symbol.symbolId, moduleRef, name: rustIdentifierName(symbol.name), role: "local" as const,
           kind: symbol.kind, evidenceRefs: [receipt] };
         const selection = choose(["judge=true", "judge=false", "judge=unknown"], { receipt, conflicts, declaration, slots: [
           ...fileSlots,
           { slotIndex: 23, block: "G2", fieldRef: "rust.current-item-attributes",
-            value: captureDeclarationAttributes ? itemAttributeShape(item) : item?.hasAttributes ?? null },
+            value: itemShape },
           { slotIndex: 51, block: "G6", fieldRef: "rust.current-other-function-header",
             value: item?.kind === "Fn" ? otherFunctionHeader(item.functionHeaderFields) : null },
         ] });
@@ -219,7 +236,7 @@ export async function runRustDeclarationModel(request: { repo: string; file: str
         const cause = supportedCandidate ? null : conflicting ? "RUST_SAME_SCOPE_DECLARATION_CONFLICT"
           : symbol.cfgConditional ? "RUST_CFG_ELIGIBILITY_UNRESOLVED"
           : missingIdentity ? "RUST_DECLARATION_INVENTORY_INCOMPLETE"
-          : crateHasAttributes === true || item?.hasAttributes === true ? "RUST_ATTRIBUTE_ELIGIBILITY_UNRESOLVED"
+          : rootAttributeUnresolved || itemAttributeUnresolved ? "RUST_ATTRIBUTE_ELIGIBILITY_UNRESOLVED"
           : "RUST_DECLARATION_ELIGIBILITY_UNRESOLVED";
         outcomes.push({ symbol: symbol.symbolId, selection: selection ?? null, accepted, cause });
         if (accepted) anchors.push(symbol);
@@ -228,7 +245,7 @@ export async function runRustDeclarationModel(request: { repo: string; file: str
       covered = closedScope && matches.length === anchors.length;
       if (!covered) reasonCode ??= missingIdentity ? "RUST_DECLARATION_INVENTORY_INCOMPLETE" : "RUST_SCOPE_UNASSESSED";
       terminal = choose(covered ? ["RETURN", "DEFER"] : ["DEFER"], { receipt, conflicts, slots: fileSlots }) ?? null;
-    }, { captureDeclarationAttributes });
+    }, { captureDeclarationAttributes, captureRootAttributes });
     if (observation.status !== "observed") reasonCode = observation.reasonCode ?? "RUST_OBSERVATION_FAILED";
   } else {
     reasonCode ??= "RUST_MODEL_STOPPED_BEFORE_OBSERVATION";

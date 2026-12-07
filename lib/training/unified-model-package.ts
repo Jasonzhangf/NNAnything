@@ -23,6 +23,7 @@ export const NAMED_REEXPORT_ENCODER_VERSION = "nnanything.tsjs.symbol-selector.n
 export const NAMED_REEXPORT_MODEL_ID = "tsjs.symbol-selector.named-reexport.v3";
 export const RUST_DECLARATION_ENCODER_VERSION = "nnanything.rust.declaration.encoder.v1";
 export const RUST_DECLARATION_DOC_ENCODER_VERSION = "nnanything.rust.declaration.encoder.v2";
+export const RUST_DECLARATION_INNER_DOC_ENCODER_VERSION = "nnanything.rust.declaration.encoder.v3";
 export const RUST_DECLARATION_MODEL_ID = "nn-code.rust.declarations.r";
 export const CPP_DECLARATION_ENCODER_VERSION = "nnanything.cpp.declaration.encoder.v1";
 export const CPP_DECLARATION_MODEL_ID = "nn-code.cpp.declarations.r";
@@ -132,6 +133,9 @@ export const RUST_DECLARATION_HEADER_CONTRAST_VERSION = "0.2.3-rust-declarations
 export const RUST_DECLARATION_DOC_FROZEN_VERSION = "0.2.3-rust-declarations-doc-frozen-candidate";
 export const RUST_DECLARATION_DOC_TRAINED_VERSION = "0.2.4-rust-declarations-doc-candidate";
 export const RUST_DECLARATION_MACRO_REPLAY_VERSION = "0.2.5-rust-declarations-macro-candidate";
+export const RUST_DECLARATION_INNER_DOC_FROZEN_VERSION = "0.2.6-rust-declarations-inner-doc-frozen";
+export const RUST_DECLARATION_INNER_DOC_TRAINED_VERSION = "0.2.6-rust-declarations-inner-doc-candidate";
+export const RUST_DECLARATION_INNER_DOC_BALANCED_VERSION = "0.2.7-rust-declarations-inner-doc-balanced-candidate";
 export const RUST_DECLARATION_TRAINED_VERSIONS: readonly string[] = [
   "0.2.0-rust-declarations-candidate", "0.2.1-rust-declarations-candidate",
   RUST_DECLARATION_BALANCED_VERSION, RUST_DECLARATION_HEADER_CONTRAST_VERSION,
@@ -382,6 +386,7 @@ function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): vo
     CPP_LOCAL_SINK_INVARIANT_ENCODER_VERSION].includes(encoderVersion)
     && route.domain === "cpp" && route.decisionKind === "R") return;
   if ((encoderVersion === RUST_DECLARATION_ENCODER_VERSION || encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION
+    || encoderVersion === RUST_DECLARATION_INNER_DOC_ENCODER_VERSION
     || rustCallRelationFrozenVersion(encoderVersion)
     || rustValueRelationFrozenVersion(encoderVersion) || encoderVersion === RUST_MODULE_LAYOUT_ENCODER_VERSION
     || encoderVersion === RUST_VALUE_SINK_ENCODER_VERSION || encoderVersion === RUST_VALUE_SINK_SCOPE_ENCODER_VERSION

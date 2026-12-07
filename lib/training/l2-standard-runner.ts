@@ -142,6 +142,10 @@ import {
   RUST_DECLARATION_BALANCED_VERSION,
   RUST_DECLARATION_HEADER_CONTRAST_VERSION,
   RUST_DECLARATION_DOC_ENCODER_VERSION,
+  RUST_DECLARATION_INNER_DOC_ENCODER_VERSION,
+  RUST_DECLARATION_INNER_DOC_FROZEN_VERSION,
+  RUST_DECLARATION_INNER_DOC_TRAINED_VERSION,
+  RUST_DECLARATION_INNER_DOC_BALANCED_VERSION,
   RUST_DECLARATION_DOC_FROZEN_VERSION,
   RUST_DECLARATION_DOC_TRAINED_VERSION,
   RUST_DECLARATION_MACRO_REPLAY_VERSION,
@@ -981,7 +985,8 @@ async function requireParentReplay(
   admissions: ReadonlyMap<string, UnifiedFamilyAdmission>,
 ) {
   const rust = config.encoderVersion === RUST_DECLARATION_ENCODER_VERSION;
-  const rustDoc = config.encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION;
+  const rustInnerDoc = config.encoderVersion === RUST_DECLARATION_INNER_DOC_ENCODER_VERSION;
+  const rustDoc = rustInnerDoc || config.encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION;
   const rustMacro = rustDoc && config.training?.version === RUST_DECLARATION_MACRO_REPLAY_VERSION;
   const cppTwoHop = config.encoderVersion === CPP_TWO_HOP_ENCODER_VERSION;
   const cppNamed = config.encoderVersion === CPP_NAMED_CALL_REFS_ENCODER_VERSION;
@@ -1001,9 +1006,9 @@ async function requireParentReplay(
     ? { domain: "cpp", encoder: CPP_DIRECT_CALL_ENCODER_VERSION, id: CPP_DIRECT_CALL_MODEL_ID, version: CPP_DIRECT_CALL_TRAINED_VERSION }
     : rust
     ? { domain: "tsjs", encoder: UNIFIED_ENCODER_VERSION, id: "nn-code.tsjs.symbols.r", version: "0.1.4-tsjs-unknown-warmstart-r1" }
-    : rustMacro
+    : rustMacro || rustInnerDoc
     ? { domain: "rust", encoder: RUST_DECLARATION_DOC_ENCODER_VERSION, id: RUST_DECLARATION_MODEL_ID,
-      version: RUST_DECLARATION_DOC_TRAINED_VERSION }
+      version: rustInnerDoc ? RUST_DECLARATION_MACRO_REPLAY_VERSION : RUST_DECLARATION_DOC_TRAINED_VERSION }
     : inheritsRustDeclaration
     ? { domain: "rust", encoder: RUST_DECLARATION_ENCODER_VERSION, id: RUST_DECLARATION_MODEL_ID,
       version: RUST_DECLARATION_HEADER_CONTRAST_VERSION }
@@ -1029,6 +1034,7 @@ async function requireParentReplay(
     throw new UnifiedTrainDataError(`${scope} parent replay differs from the completed parent fit`);
   }
   const expectedInitializer = rust ? { id: RUST_DECLARATION_MODEL_ID, initial: RUST_DECLARATION_FROZEN_VERSION }
+    : rustInnerDoc ? { id: RUST_DECLARATION_MODEL_ID, initial: RUST_DECLARATION_INNER_DOC_FROZEN_VERSION }
     : rustMacro ? { id: RUST_DECLARATION_MODEL_ID, initial: RUST_DECLARATION_DOC_TRAINED_VERSION }
     : rustDoc ? { id: RUST_DECLARATION_MODEL_ID, initial: RUST_DECLARATION_DOC_FROZEN_VERSION }
     : callFrozen ? { id: RUST_CALL_RELATION_MODEL_ID, initial: callFrozen }
@@ -1058,11 +1064,21 @@ async function requireParentReplay(
     }
     if (inheritsRustDeclaration) {
       let inheritedRecipe = parent;
-      if (rustMacro) {
-        if (!parentCorpus.parentFitConfigPath) {
-          throw new UnifiedTrainDataError("Rust macro replay needs the original weighted Rust declaration lineage");
+      if (rustMacro || rustInnerDoc) {
+        async function predecessor(recipe: UnifiedRunnerConfig) {
+          const path = requireUnifiedCorpus(recipe).parentFitConfigPath;
+          if (!path) throw new UnifiedTrainDataError("Rust declaration replay needs the original weighted lineage");
+          return JSON.parse(await readFile(resolve(path), "utf8")) as UnifiedRunnerConfig;
         }
-        inheritedRecipe = JSON.parse(await readFile(resolve(parentCorpus.parentFitConfigPath), "utf8")) as UnifiedRunnerConfig;
+        inheritedRecipe = await predecessor(parent);
+        if (rustInnerDoc) {
+          if (inheritedRecipe.encoderVersion !== RUST_DECLARATION_DOC_ENCODER_VERSION
+            || inheritedRecipe.training?.modelId !== RUST_DECLARATION_MODEL_ID
+            || inheritedRecipe.training.version !== RUST_DECLARATION_DOC_TRAINED_VERSION) {
+            throw new UnifiedTrainDataError("Rust inner documentation replay requires the original documentation fit lineage");
+          }
+          inheritedRecipe = await predecessor(inheritedRecipe);
+        }
         if (inheritedRecipe.encoderVersion !== RUST_DECLARATION_ENCODER_VERSION
           || inheritedRecipe.training?.modelId !== RUST_DECLARATION_MODEL_ID
           || inheritedRecipe.training.version !== RUST_DECLARATION_HEADER_CONTRAST_VERSION
@@ -1073,7 +1089,8 @@ async function requireParentReplay(
       const priorFit = inheritedRecipe.rustDeclarationBalanceParentConfigPath;
       if (!priorFit) throw new UnifiedTrainDataError(`${scope} requires the original weighted parent recipe`);
       const weighted = JSON.parse(await readFile(resolve(priorFit), "utf8")) as UnifiedRunnerConfig;
-      const expectedCounts = rustMacro ? { groups: 78, rows: 211, sources: 19, weight: 70 }
+      const expectedCounts = rustInnerDoc ? { groups: 90, rows: 237, sources: 21, weight: 80 }
+        : rustMacro ? { groups: 78, rows: 211, sources: 19, weight: 70 }
         : { groups: 60, rows: 172, sources: 16, weight: 55 };
       inheritedWeights = inheritedRecipe.rustDeclarationPositiveGroupIds;
       if (initializer.package.encoderVersion !== config.encoderVersion
@@ -1100,7 +1117,8 @@ async function requireParentReplay(
         || !isDeepStrictEqual(oldMissing, newMissing) || !isDeepStrictEqual(newMissing, fitMissing)
         || resolve(config.dataGate.thresholdsPath) !== initializer.resolvedResources.thresholdsPath
         || !isDeepStrictEqual(config.training, { ...parent.training,
-          version: rustMacro ? RUST_DECLARATION_MACRO_REPLAY_VERSION : RUST_DECLARATION_DOC_TRAINED_VERSION })) {
+          version: rustInnerDoc ? config.training?.version
+            : rustMacro ? RUST_DECLARATION_MACRO_REPLAY_VERSION : RUST_DECLARATION_DOC_TRAINED_VERSION })) {
         throw new UnifiedTrainDataError("Rust declaration doc training requires the parent resources and fixed optimization recipe");
       }
     }
@@ -1216,7 +1234,7 @@ function requireConsistentRankings(student: readonly StudentGroup[], labels: Rea
   }
 }
 
-function validateRustDeclarationGroup(group: StudentGroup, label: SupervisionRow, rustDoc: boolean): void {
+function validateRustDeclarationGroup(group: StudentGroup, label: SupervisionRow, rustDoc: boolean, rustInnerDoc: boolean): void {
   const fail = () => { throw new UnifiedTrainDataError(`invalid Rust declaration group ${group.group_id}`); };
   if (group.partition !== "TRAIN" || label.partition !== "TRAIN" || label.labelMissing
     || group.language !== "rust" || !("requestRef" in label) || !("stepId" in label)
@@ -1247,7 +1265,8 @@ function validateRustDeclarationGroup(group: StudentGroup, label: SupervisionRow
       || input[38] !== Number(optionSemantics === "judge=unknown") || input[49] !== Number(optionSemantics === "RETURN")
       || input[52] !== Number(expectKind === "control") || input[53] !== Number(expectKind === "action")
       || (relation && (input[44] !== 1 || input[61] !== 1 || input[62] !== -1))
-      || (terminal && options === "DEFER|RETURN" && ([15, 31, 42, 55].some(slot => input[slot] !== 0)
+      || (terminal && options === "DEFER|RETURN" && ([31, 42, 55].some(slot => input[slot] !== 0)
+        || (input[15] !== 0 && !(rustInnerDoc && input[15] === 0.5))
         || (input[14] !== 0 && !(rustDoc && input[14] === 0.5))))) fail();
   }
 }
@@ -1362,7 +1381,9 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
     || cppOrigin && !cppOriginOrder && config.training?.version === CPP_LOCAL_ORIGIN_SCOPE_REPLAY_VERSION;
   const cppNamed = config.encoderVersion === CPP_NAMED_CALL_REFS_ENCODER_VERSION;
   const cppComposition = cppTwoHop || cppNamed;
-  const rustDoc = config.encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION;
+  const rustInnerDoc = config.encoderVersion === RUST_DECLARATION_INNER_DOC_ENCODER_VERSION;
+  const rustInnerDocBalanced = rustInnerDoc && config.training?.version === RUST_DECLARATION_INNER_DOC_BALANCED_VERSION;
+  const rustDoc = rustInnerDoc || config.encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION;
   const rust = rustDoc || config.encoderVersion === RUST_DECLARATION_ENCODER_VERSION;
   const callFrozen = rustCallRelationFrozenVersion(config.encoderVersion);
   const rustCall = callFrozen !== undefined;
@@ -1512,7 +1533,7 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
   }
   const headerContrast = rust && config.training?.version === RUST_DECLARATION_HEADER_CONTRAST_VERSION;
   const balanced = headerContrast || rust && config.training?.version === RUST_DECLARATION_BALANCED_VERSION;
-  if ((config.rustDeclarationPositiveGroupIds !== undefined) !== balanced) {
+  if ((config.rustDeclarationPositiveGroupIds !== undefined) !== (balanced || rustInnerDocBalanced)) {
     throw new UnifiedTrainDataError("Rust declaration group weights require the dedicated balanced candidate version");
   }
   if ((config.rustDeclarationBalanceParentConfigPath !== undefined) !== headerContrast) {
@@ -1563,7 +1584,8 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
   if (rust) {
     if ((command !== "validate-data" && command !== "warmstart") || config.phase !== "posttraining"
       || config.training?.modelId !== RUST_DECLARATION_MODEL_ID
-      || !(rustDoc ? [RUST_DECLARATION_DOC_TRAINED_VERSION, RUST_DECLARATION_MACRO_REPLAY_VERSION].includes(config.training.version)
+      || !(rustInnerDoc ? [RUST_DECLARATION_INNER_DOC_TRAINED_VERSION, RUST_DECLARATION_INNER_DOC_BALANCED_VERSION].includes(config.training.version)
+        : rustDoc ? [RUST_DECLARATION_DOC_TRAINED_VERSION, RUST_DECLARATION_MACRO_REPLAY_VERSION].includes(config.training.version)
         : RUST_DECLARATION_TRAINED_VERSIONS.includes(config.training.version))) {
       throw new UnifiedTrainDataError("Rust declaration fitting requires the dedicated warmstart candidate identity");
     }
@@ -1640,7 +1662,7 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
       continue;
     }
     if (rust || retainsRustSource || rustSink || rustPinned || cpp || cppCall || cppComposition || cppValue) {
-      if (rust && !parentGroups?.has(group.group_id)) validateRustDeclarationGroup(group, label, rustDoc);
+      if (rust && !parentGroups?.has(group.group_id)) validateRustDeclarationGroup(group, label, rustDoc, rustInnerDoc);
       gateStudent.push(group);
       gateSupervision.push(label);
       continue;
@@ -2159,6 +2181,17 @@ async function loadVerifiedFitInputs(command: StandardRunnerCommand, config: Uni
     if (!competing.every(group => !weighted.has(group.groupRef) || parentGroups?.has(group.groupRef))
       || competing.filter(group => weighted.has(group.groupRef)).length !== weighted.size) {
       throw new UnifiedTrainDataError("Rust retained-source training requires all inherited weighted competition groups");
+    }
+    if (rustInnerDocBalanced) {
+      const combinedDocs = competing.filter(group => !parentGroups?.has(group.groupRef)
+        && group.candidates.some(candidate => candidate.optionSemantics === "judge=true"
+          && group.allowedCandidateRefs.includes(candidate.candidateRef)
+          && [14, 15, 23].every(slot => candidate.input[slot] === 0.5)));
+      const refs = combinedDocs.map(group => group.groupRef);
+      if (refs.length !== 1 || !isDeepStrictEqual(config.rustDeclarationPositiveGroupIds, refs)) {
+        throw new UnifiedTrainDataError("Rust inner documentation balance requires the one supervised combined-documentation group");
+      }
+      weighted.set(refs[0]!, 8);
     }
     if (rustCallReweighted) {
       const first = JSON.parse(await readFile(resolve(config.rustCallFirstFitConfigPath!), "utf8")) as UnifiedRunnerConfig;
@@ -4178,6 +4211,7 @@ export async function executeUnifiedRunnerRoute(
     || config.encoderVersion === CPP_LOCAL_SINK_INVARIANT_ENCODER_VERSION
     || config.encoderVersion === CPP_NAMED_CALL_REFS_ENCODER_VERSION || config.training?.modelId === CPP_NAMED_CALL_REFS_MODEL_ID
     || config.encoderVersion === RUST_DECLARATION_ENCODER_VERSION || config.encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION
+    || config.encoderVersion === RUST_DECLARATION_INNER_DOC_ENCODER_VERSION
     || config.training?.modelId === RUST_DECLARATION_MODEL_ID
     || rustCallRelationFrozenVersion(config.encoderVersion) !== undefined || config.training?.modelId === RUST_CALL_RELATION_MODEL_ID
     || rustValueRelationFrozenVersion(config.encoderVersion) !== undefined || config.training?.modelId === RUST_VALUE_RELATION_MODEL_ID
