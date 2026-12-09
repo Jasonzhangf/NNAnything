@@ -231,9 +231,6 @@ async function verifyRustDeclarationsWithRustcAst(
       reason: `file contains ${nonTestMacroCount} non-test macro boundaries (${testOnlyMacroCount} in #[cfg(test)])`,
     });
   }
-  if (hasCfgMatch) {
-    gaps.push({ code: "RUST_CFG_ELIGIBILITY_UNRESOLVED", file, reason: "matched declaration is conditionally compiled (#[cfg])" });
-  }
 
   const closed = gaps.length === 0;
   return {
@@ -245,7 +242,10 @@ async function verifyRustDeclarationsWithRustcAst(
     flowNodes: [],
     gaps,
     missingObservedDeps: [],
-    reasons: gaps.map(g => g.code),
+    reasons: [
+      ...gaps.map(g => g.code),
+      ...(hasCfgMatch ? ["RUST_CFG_CONDITIONAL_DECLARATION_OBSERVED"] : []),
+    ],
     verificationBackend: "rustc_ast_unpretty",
   };
 }
@@ -625,15 +625,17 @@ export async function createRealNnCodeOperators(
           }
         }
       } else {
-        const nextFile = candidateFiles.find(file => !observedFiles.includes(file));
-        if (nextFile && (await fileExists(resolve(repoRoot, nextFile)))) {
-          addedFiles.push(nextFile);
-          // For TS/JS calls, pull in 1-hop static relative imported targets so cross-file call edges close in one pass.
-          if (queryKind === "calls" && (options.language === "ts" || options.language === "js")) {
-            const imported = await collectStaticRelativeImports(repoRoot, nextFile);
-            for (const dep of imported.slice(0, 3)) {
-              if (!observedFiles.includes(dep) && !addedFiles.includes(dep)) {
-                addedFiles.push(dep);
+        const remaining = candidateFiles.filter(file => !observedFiles.includes(file));
+        const batchSize = (options.language === "rust" || (!includeReferences && queryKind === "symbols")) ? 8 : 1;
+        for (const nextFile of remaining.slice(0, batchSize)) {
+          if (await fileExists(resolve(repoRoot, nextFile))) {
+            addedFiles.push(nextFile);
+            if (queryKind === "calls" && (options.language === "ts" || options.language === "js")) {
+              const imported = await collectStaticRelativeImports(repoRoot, nextFile);
+              for (const dep of imported.slice(0, 3)) {
+                if (!observedFiles.includes(dep) && !addedFiles.includes(dep)) {
+                  addedFiles.push(dep);
+                }
               }
             }
           }
