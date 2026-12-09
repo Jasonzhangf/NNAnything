@@ -1,4 +1,12 @@
 import { randomUUID } from "node:crypto";
+import {
+  applyDiscoverVerifyReceipt,
+  createInitialDiscoverVerifyState,
+  evaluateDiscoverVerifyTransition,
+  projectDiscoverVerifyObservation,
+  type DiscoverVerifyCandidateHit,
+  type DiscoverVerifyGap,
+} from "../../filters/discover-verify-fsm-op.js";
 import { forwardUnifiedScore, type UnifiedTensors } from "../../training/unified-forward.js";
 import {
   DISCOVER_VERIFY_ENCODER_VERSION,
@@ -7,12 +15,7 @@ import {
   type DiscoverVerifyObservation,
 } from "../../training/literal-search-encoder.js";
 
-export type BridgeCandidateHit = Readonly<{
-  file: string;
-  line: number;
-  column: number;
-  snippet?: string;
-}>;
+export type BridgeCandidateHit = DiscoverVerifyCandidateHit;
 
 export type BridgeSearchReceipt = Readonly<{
   receiptRef: string;
@@ -43,7 +46,7 @@ export type BridgeVerifyReceipt = Readonly<{
   status: "achieved" | "incomplete";
   outcome?: "found" | "not_found" | "unknown";
   verifiedEntities: readonly unknown[];
-  gaps: readonly Readonly<{ code: string; file?: string; reason: string }>[];
+  gaps: readonly DiscoverVerifyGap[];
   missingObservedDeps: readonly string[];
   unrecoverableGap: boolean;
   scopeClosureComplete: boolean;
@@ -118,7 +121,7 @@ export type DiscoverVerifyResult = Readonly<{
   discoveryCoverage: "complete" | "partial" | "not_run";
   terminalAction: DiscoverVerifyAction | null;
   verifiedEntities: readonly unknown[];
-  gaps: readonly Readonly<{ code: string; file?: string; reason: string }>[];
+  gaps: readonly DiscoverVerifyGap[];
   unverifiedCandidates: readonly BridgeCandidateHit[];
   observedFiles: readonly string[];
   configFiles: readonly string[];
@@ -127,77 +130,11 @@ export type DiscoverVerifyResult = Readonly<{
   steps: readonly BridgeStepRecord[];
 }>;
 
-function uniqueStrings(items: readonly string[]): string[] {
-  return [...new Set(items)];
-}
-
-function isEntityRecord(value: unknown): value is {
-  files?: readonly string[];
-  declarations?: readonly unknown[];
-  references?: readonly unknown[];
-} {
-  return typeof value === "object" && value !== null;
-}
-
-function entityKey(item: unknown): string {
-  if (typeof item === "object" && item !== null) {
-    const rec = item as { ref?: unknown; file?: unknown; span?: unknown; declarationRef?: unknown; kind?: unknown };
-    if (typeof rec.ref === "string") return rec.ref;
-    if (typeof rec.file === "string" && rec.span !== undefined) {
-      return JSON.stringify([rec.file, rec.span, rec.declarationRef ?? rec.kind ?? null]);
-    }
-  }
-  return JSON.stringify(item);
-}
-
-function mergeVerifiedEntities(existing: readonly unknown[], incoming: readonly unknown[]): unknown[] {
-  if (incoming.length === 0) return [...existing];
-  const incomingFileSets = incoming
-    .filter(isEntityRecord)
-    .map(entry => new Set(Array.isArray(entry.files) ? entry.files : []));
-
-  // Drop earlier entity snapshots whose observed file set is subsumed by an incoming wider verification.
-  const retained = existing.filter(entry => {
-    if (!isEntityRecord(entry) || !Array.isArray(entry.files) || entry.files.length === 0) return true;
-    return !incomingFileSets.some(fileSet => fileSet.size >= entry.files!.length && entry.files!.every(f => fileSet.has(f)));
-  });
-
-  const seenDecls = new Set<string>();
-  const seenRefs = new Set<string>();
-  const merged: unknown[] = [];
-
-  for (const entry of [...retained, ...incoming]) {
-    if (!isEntityRecord(entry) || (!Array.isArray(entry.declarations) && !Array.isArray(entry.references))) {
-      merged.push(entry);
-      continue;
-    }
-    const decls = Array.isArray(entry.declarations)
-      ? entry.declarations.filter(d => {
-        const key = entityKey(d);
-        if (seenDecls.has(key)) return false;
-        seenDecls.add(key);
-        return true;
-      })
-      : [];
-    const refs = Array.isArray(entry.references)
-      ? entry.references.filter(r => {
-        const key = entityKey(r);
-        if (seenRefs.has(key)) return false;
-        seenRefs.add(key);
-        return true;
-      })
-      : [];
-    if (decls.length > 0 || refs.length > 0) {
-      merged.push({ ...entry, declarations: decls, references: refs });
-    }
-  }
-  return merged;
-}
-
 /**
- * Executes a single-request discover -> expand -> verify reasoning chain.
- * Every step decision is produced by the 64-dim unified A-head model; the harness
- * only executes the selected operator and enforces hard safety/closure invariants.
+ * Thin FSM skeleton:
+ *   project state -> encode enabled ops (Table 2) -> score with 64-dim A-head MLP (Table 4)
+ *   -> evaluate transition guard (Table 2) -> dispatch behavior operator (Table 3)
+ *   -> fold receipt into immutable state (Table 1) -> single finalize exit.
  */
 export async function runUnifiedDiscoverVerify(request: DiscoverVerifyRequest): Promise<DiscoverVerifyResult> {
   const {
@@ -223,54 +160,36 @@ export async function runUnifiedDiscoverVerify(request: DiscoverVerifyRequest): 
   }
 
   const requestId = randomUUID();
-  let coverage: "complete" | "partial" | "unknown" = "unknown";
-  let matches: "none" | "some" | "unknown" = "unknown";
-  let recheckEligible = false;
-  let lastSearchReceiptRef: string | null = null;
-  let anchorKnown = initialAnchorKnown;
-  let scopeReadyForVerify = initialScopeReadyForVerify && !(scopeIsDirectory && resultMode === "all");
-  let observedFiles = uniqueStrings(initialObservedFiles);
-  let configFiles = uniqueStrings(initialConfigFiles);
-  let candidateFiles: string[] = [];
-  let unverifiedCandidates: BridgeCandidateHit[] = [];
-  let remainingCandidateFiles: string[] = [];
-  let missingObservedDeps: string[] = [];
-  let verifyStatus: "none" | "achieved" | "incomplete" = "none";
-  let verifyUnrecoverableGap = false;
-  let verifyScopeClosureComplete = false;
-  let verifiedEntities: unknown[] = [];
-  let gaps: Readonly<{ code: string; file?: string; reason: string }>[] = [];
-  let bindingStable = true;
-  let moreExpandableCandidates = false;
-  let stepsExecuted = 0;
-
-  const reasons: string[] = [];
+  let state = createInitialDiscoverVerifyState({
+    semanticVerify,
+    resultMode,
+    scopeIsDirectory,
+    initialAnchorKnown,
+    initialObservedFiles,
+    initialConfigFiles,
+    initialScopeReadyForVerify,
+    maxBridgeSteps,
+  });
   const steps: BridgeStepRecord[] = [];
 
-  const currentObservation = (): DiscoverVerifyObservation => {
-    const bridgeStepRemaining = bindingStable && stepsExecuted < maxBridgeSteps;
-    const scopeExpandableCandidate = bindingStable && (
-      moreExpandableCandidates
-      || missingObservedDeps.length > 0
-      || remainingCandidateFiles.some(file => !observedFiles.includes(file))
-    );
-    return {
-      coverage,
-      matches,
-      ...(recheckEligible ? { recheck: "stdout_limit_with_grant" as const } : {}),
-      semanticVerify,
-      resultModeAll: resultMode === "all",
-      anchorKnown,
-      scopeReadyForVerify,
-      scopeExpandableCandidate,
-      verifyStatus,
-      verifyMissingObservedDep: missingObservedDeps.length > 0,
-      verifyUnrecoverableGap,
-      verifyScopeClosureComplete,
-      verifyRemainingCandidates: remainingCandidateFiles.length > 0,
-      bridgeStepRemaining,
-    };
-  };
+  const finalize = (
+    status: DiscoverVerifyResult["status"],
+    terminalAction: DiscoverVerifyAction | null,
+    extraReason?: string,
+  ): DiscoverVerifyResult => ({
+    requestId,
+    status,
+    discoveryCoverage: state.coverage === "unknown" ? "not_run" : state.coverage,
+    terminalAction,
+    verifiedEntities: state.verifiedEntities,
+    gaps: state.gaps,
+    unverifiedCandidates: state.unverifiedCandidates,
+    observedFiles: state.observedFiles,
+    configFiles: state.configFiles,
+    remainingCandidateFiles: state.remainingCandidateFiles,
+    reasons: extraReason ? [...state.reasons, extraReason] : [...state.reasons],
+    steps,
+  });
 
   const decide = (observation: DiscoverVerifyObservation) => {
     const encoded = encodeDiscoverVerifyGroup(observation);
@@ -289,28 +208,8 @@ export async function runUnifiedDiscoverVerify(request: DiscoverVerifyRequest): 
     };
   };
 
-  const finish = (
-    status: DiscoverVerifyResult["status"],
-    terminalAction: DiscoverVerifyAction | null,
-    extraReason?: string,
-  ): DiscoverVerifyResult => ({
-    requestId,
-    status,
-    discoveryCoverage: coverage === "unknown" ? "not_run" : coverage,
-    terminalAction,
-    verifiedEntities,
-    gaps,
-    unverifiedCandidates,
-    observedFiles,
-    configFiles,
-    remainingCandidateFiles,
-    reasons: extraReason ? [...reasons, extraReason] : [...reasons],
-    steps,
-  });
-
-  // Allow up to maxBridgeSteps dispatches plus one final terminal decision.
   for (let stepIndex = 0; stepIndex <= maxBridgeSteps; stepIndex += 1) {
-    const observation = currentObservation();
+    const observation = projectDiscoverVerifyObservation(state);
     const decision = decide(observation);
 
     if (decision.selectedAction === null) {
@@ -323,126 +222,75 @@ export async function runUnifiedDiscoverVerify(request: DiscoverVerifyRequest): 
         selectionReason: decision.selectionReason,
         receiptRef: null,
       });
-      return finish("incomplete", null, decision.selectionReason ?? "MODEL_SELECTION_FAILED");
+      return finalize("incomplete", null, decision.selectionReason ?? "MODEL_SELECTION_FAILED");
     }
 
     const action = decision.selectedAction;
-
-    if (action === "STOP_ACHIEVED") {
-      steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: null });
-      if (semanticVerify && verifyStatus === "achieved" && verifyScopeClosureComplete && bindingStable) {
-        return finish("achieved", action);
-      }
-      return finish("incomplete", action, "MODEL_PREMATURE_ACHIEVED_REJECTED");
+    const transition = evaluateDiscoverVerifyTransition(state, action);
+    if (!transition.ok) {
+      steps.push({
+        stepIndex,
+        observation,
+        scores: decision.scores,
+        vectors: decision.vectors,
+        selectedAction: action,
+        selectionReason: null,
+        receiptRef: null,
+      });
+      return finalize("incomplete", action, transition.refusalCode);
     }
 
-    if (action === "STOP_NO_MATCH") {
-      steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: null });
-      if (coverage === "complete" && matches === "none" && bindingStable) {
-        return finish("not_found", action);
-      }
-      return finish("incomplete", action, "MODEL_PREMATURE_NO_MATCH_REJECTED");
+    if (transition.plan.kind === "terminate") {
+      steps.push({
+        stepIndex,
+        observation,
+        scores: decision.scores,
+        vectors: decision.vectors,
+        selectedAction: action,
+        selectionReason: null,
+        receiptRef: null,
+      });
+      return finalize(transition.plan.status, action, transition.plan.reason);
     }
 
-    if (action === "STOP_MATCHES") {
-      steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: null });
-      if (!semanticVerify && coverage === "complete" && matches === "some" && bindingStable) {
-        return finish("matches", action);
-      }
-      return finish("incomplete", action, "MODEL_PREMATURE_MATCHES_REJECTED");
-    }
-
-    if (action === "STOP_INCOMPLETE") {
-      steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: null });
-      return finish("incomplete", action, reasons.length === 0 ? "MODEL_STOPPED_INCOMPLETE" : undefined);
-    }
-
-    if (stepsExecuted >= maxBridgeSteps || !bindingStable) {
-      steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: null });
-      return finish("incomplete", action, !bindingStable ? "SCOPE_BINDING_CHANGED" : "BRIDGE_STEP_BUDGET_EXHAUSTED");
-    }
-
-    stepsExecuted += 1;
-
-    if (action === "SEARCH_RG" || action === "RECHECK_RG") {
-      const receipt: BridgeSearchReceipt | undefined = action === "RECHECK_RG"
-        ? await operators.recheckSearch?.({ authorizedScope, symbol, priorReceiptRef: lastSearchReceiptRef ?? "" })
+    const dispatchAction = transition.plan.action;
+    if (dispatchAction === "SEARCH_RG" || dispatchAction === "RECHECK_RG") {
+      const receipt: BridgeSearchReceipt | undefined = dispatchAction === "RECHECK_RG"
+        ? await operators.recheckSearch?.({ authorizedScope, symbol, priorReceiptRef: state.lastSearchReceiptRef ?? "" })
         : await operators.search({ authorizedScope, symbol });
       if (!receipt) {
         steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: null });
-        return finish("incomplete", action, "RECHECK_OPERATOR_UNAVAILABLE");
+        return finalize("incomplete", action, "RECHECK_OPERATOR_UNAVAILABLE");
       }
-      lastSearchReceiptRef = receipt.receiptRef;
-      bindingStable = bindingStable && (receipt.bindingStable ?? true);
-      coverage = bindingStable ? receipt.coverage : "partial";
-      matches = receipt.matches;
-      recheckEligible = bindingStable
-        && action === "SEARCH_RG"
-        && coverage === "partial"
-        && receipt.stdoutLimitHit === true
-        && receipt.recheckGrantRemaining === true;
-      candidateFiles = uniqueStrings([...candidateFiles, ...receipt.candidateFiles]);
-      unverifiedCandidates = [...receipt.candidateHits];
-      remainingCandidateFiles = candidateFiles.filter(file => !observedFiles.includes(file));
-      anchorKnown = anchorKnown || receipt.candidateHits.length > 0;
-      moreExpandableCandidates = remainingCandidateFiles.length > 0;
-      if (receipt.reasons) reasons.push(...receipt.reasons);
+      state = applyDiscoverVerifyReceipt(state, { kind: "search", action: dispatchAction, ...receipt });
       steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: receipt.receiptRef });
       continue;
     }
 
-    if (action === "EXPAND_SCOPE") {
+    if (dispatchAction === "EXPAND_SCOPE") {
       const receipt = await operators.expandScope({
         authorizedScope,
         symbol,
-        observedFiles,
-        configFiles,
-        candidateFiles,
-        missingObservedDeps,
+        observedFiles: state.observedFiles,
+        configFiles: state.configFiles,
+        candidateFiles: state.candidateFiles,
+        missingObservedDeps: state.missingObservedDeps,
       });
-      bindingStable = bindingStable && (receipt.bindingStable ?? true);
-      observedFiles = uniqueStrings([...observedFiles, ...receipt.addedFiles]);
-      configFiles = uniqueStrings([...configFiles, ...receipt.addedConfigFiles]);
-      anchorKnown = anchorKnown || receipt.anchorKnown;
-      scopeReadyForVerify = receipt.scopeReadyForVerify;
-      moreExpandableCandidates = receipt.moreExpandableCandidates;
-      remainingCandidateFiles = uniqueStrings(receipt.remainingCandidateFiles);
-      missingObservedDeps = [];
-      verifyStatus = "none";
-      verifyUnrecoverableGap = false;
-      verifyScopeClosureComplete = false;
-      if (receipt.reasons) reasons.push(...receipt.reasons);
+      state = applyDiscoverVerifyReceipt(state, { kind: "expand", ...receipt });
       steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: receipt.receiptRef });
       continue;
     }
 
-    if (action === "DISPATCH_VERIFY") {
-      const receipt = await operators.verify({
-        authorizedScope,
-        symbol,
-        resultMode,
-        observedFiles,
-        configFiles,
-      });
-      const unverifiedCandidateFiles = candidateFiles.filter(file => !observedFiles.includes(file));
-      remainingCandidateFiles = uniqueStrings([...unverifiedCandidateFiles, ...receipt.remainingCandidateFiles]);
-      bindingStable = bindingStable && (receipt.bindingStable ?? true);
-      verifyStatus = bindingStable ? receipt.status : "incomplete";
-      verifiedEntities = mergeVerifiedEntities(verifiedEntities, receipt.verifiedEntities);
-      gaps = [...receipt.gaps];
-      missingObservedDeps = uniqueStrings(receipt.missingObservedDeps);
-      verifyUnrecoverableGap = receipt.unrecoverableGap;
-      const directoryDiscoveryClosed = !scopeIsDirectory || resultMode === "one" || coverage === "complete";
-      verifyScopeClosureComplete = bindingStable
-        && receipt.scopeClosureComplete
-        && directoryDiscoveryClosed
-        && (resultMode === "one" || remainingCandidateFiles.length === 0);
-      moreExpandableCandidates = missingObservedDeps.length > 0 || remainingCandidateFiles.length > 0;
-      if (receipt.reasons) reasons.push(...receipt.reasons);
-      steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: receipt.receiptRef });
-      continue;
-    }
+    const receipt = await operators.verify({
+      authorizedScope,
+      symbol,
+      resultMode,
+      observedFiles: state.observedFiles,
+      configFiles: state.configFiles,
+    });
+    state = applyDiscoverVerifyReceipt(state, { kind: "verify", ...receipt });
+    steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: receipt.receiptRef });
   }
 
-  return finish("incomplete", null, "BRIDGE_STEP_BUDGET_EXHAUSTED");
+  return finalize("incomplete", null, "BRIDGE_STEP_BUDGET_EXHAUSTED");
 }

@@ -1,4 +1,5 @@
 import { UNIFIED_INPUT_SIZE } from "./unified-forward.js";
+import { enabledDiscoverVerifyOperations } from "../filters/discover-verify-fsm-op.js";
 
 export const LITERAL_SEARCH_ENCODER_VERSION = "nnanything.cli.literal-search.encoder.v1";
 export const LITERAL_SEARCH_RECHECK_ENCODER_VERSION = "nnanything.cli.literal-search.recheck.encoder.v1";
@@ -142,17 +143,7 @@ export function legalDiscoverVerifyActions(observation: DiscoverVerifyObservatio
   if (!observation.semanticVerify) {
     return encodeLiteralSearchGroup(observation, DISCOVER_VERIFY_ENCODER_VERSION).map(entry => entry.action);
   }
-  const {
-    coverage,
-    matches,
-    recheck,
-    anchorKnown = false,
-    scopeReadyForVerify = false,
-    scopeExpandableCandidate = false,
-    verifyStatus = "none",
-    verifyUnrecoverableGap = false,
-    bridgeStepRemaining = false,
-  } = observation;
+  const { coverage, matches, recheck, verifyStatus = "none", verifyUnrecoverableGap = false } = observation;
   if (!Object.hasOwn(coverageSlots, coverage) || !Object.hasOwn(matchSlots, matches)
     || (coverage === "unknown") !== (matches === "unknown")) {
     throw new TypeError("discover-verify observation has inconsistent coverage and matches");
@@ -163,42 +154,10 @@ export function legalDiscoverVerifyActions(observation: DiscoverVerifyObservatio
   if (verifyStatus === "achieved" && verifyUnrecoverableGap) {
     throw new TypeError("discover-verify observation cannot be both achieved and unrecoverable");
   }
-  if (verifyStatus === "none") {
-    if (coverage === "unknown") {
-      return [
-        "SEARCH_RG",
-        ...(anchorKnown && scopeReadyForVerify && bridgeStepRemaining ? ["DISPATCH_VERIFY" as const] : []),
-        "STOP_INCOMPLETE",
-      ];
-    }
-    if (coverage === "complete" && matches === "none") {
-      return ["STOP_NO_MATCH", "STOP_INCOMPLETE"];
-    }
-    const actions: DiscoverVerifyAction[] = [];
-    if (recheck) actions.push("RECHECK_RG");
-    if (scopeExpandableCandidate && bridgeStepRemaining) actions.push("EXPAND_SCOPE");
-    if (anchorKnown && scopeReadyForVerify && bridgeStepRemaining) actions.push("DISPATCH_VERIFY");
-    actions.push("STOP_NO_MATCH", "STOP_INCOMPLETE");
-    return actions;
-  }
-  if (verifyStatus === "achieved") {
-    const actions: DiscoverVerifyAction[] = ["STOP_ACHIEVED"];
-    if (scopeExpandableCandidate && bridgeStepRemaining) actions.push("EXPAND_SCOPE");
-    actions.push("STOP_INCOMPLETE");
-    return actions;
-  }
-  const actions: DiscoverVerifyAction[] = ["STOP_ACHIEVED"];
-  if (coverage === "unknown" && bridgeStepRemaining) {
-    actions.push("SEARCH_RG");
-  }
-  if (scopeExpandableCandidate && bridgeStepRemaining && !verifyUnrecoverableGap) {
-    actions.push("EXPAND_SCOPE");
-  }
-  if (anchorKnown && scopeReadyForVerify && bridgeStepRemaining && !verifyUnrecoverableGap && !observation.verifyMissingObservedDep) {
-    actions.push("DISPATCH_VERIFY");
-  }
-  actions.push("STOP_INCOMPLETE");
-  return actions;
+  // Delegate directly to the unique FSM enabled-operations table (single source of truth).
+  return enabledDiscoverVerifyOperations(observation)
+    .filter(item => item.enabled)
+    .map(item => item.op);
 }
 
 export function encodeDiscoverVerifyGroup(observation: DiscoverVerifyObservation) {

@@ -1,5 +1,12 @@
 import type { UnifiedTensors } from "../../training/unified-forward.js";
 import {
+  applyBrowserSearchReceipt,
+  createInitialBrowserSearchFsmState,
+  evaluateBrowserSearchTransition,
+  type BrowserSearchFsmAction,
+  type BrowserSearchFsmState,
+} from "../../filters/browser-search-fsm-op.js";
+import {
   decideL2SearchPageAction,
   DEFAULT_L2_HUMAN_PACING_CONFIG,
   evaluateL2CountSatisfaction,
@@ -152,84 +159,99 @@ export async function runL2SearchToJson(
   driver: L2SearchBrowserDriver,
   models: L2SearchJsonModels,
 ): Promise<L2SearchJsonOutput> {
-  if (!isUrlSafeToVisit(input.pageUrl)) {
-    return buildErrorOutput(input, "navigation_error", input.pageUrl, "invalid_page_url");
-  }
-  if (!input.keyword || input.keyword.trim().length === 0) {
-    return buildErrorOutput(input, "unsearchable_page", input.pageUrl, "empty_keyword");
-  }
-  if (!Number.isInteger(input.targetLinkCount) || input.targetLinkCount <= 0) {
-    return buildErrorOutput(input, "unsearchable_page", input.pageUrl, "invalid_target_link_count");
-  }
-
   const pacing = input.pacingConfig ?? DEFAULT_L2_HUMAN_PACING_CONFIG;
   const maxSteps = input.maxSteps ?? 15;
+  let fsmState: BrowserSearchFsmState = createInitialBrowserSearchFsmState({
+    pageUrl: input.pageUrl,
+    targetLinkCount: input.targetLinkCount,
+    maxSteps,
+  });
+  const collected: { readonly href: string; readonly text: string; readonly cardId: string | null; readonly score: number }[] = [];
 
-  const nav = await driver.goto(input.pageUrl);
-  if (!nav.ok) {
-    return buildErrorOutput(input, "navigation_error", nav.url || input.pageUrl, nav.error ?? "navigation_failed");
+  const finalize = (status: L2SearchJsonStatus, reason?: string): L2SearchJsonOutput => ({
+    schema: "nnanything.l2-search-result-links.v1",
+    status,
+    input: {
+      pageUrl: input.pageUrl,
+      keyword: input.keyword,
+      targetLinkCount: input.targetLinkCount,
+    },
+    finalUrl: fsmState.finalUrl,
+    collectedCount: collected.length,
+    targetLinkCount: input.targetLinkCount,
+    links: collected.map((l, idx) => ({
+      rank: idx + 1,
+      href: l.href,
+      text: l.text,
+      score: Number(l.score.toFixed(4)),
+    })),
+    progress: {
+      stepsVisited: fsmState.stepsVisited,
+      arrivedNewPageCount: fsmState.arrivedNewPageCount,
+      canReturnToPreviousPageCount: fsmState.canReturnToPreviousPageCount,
+    },
+    obstacle: status === "blocked_obstacle"
+      ? { detected: true, reason: reason ?? fsmState.obstacleReason ?? "obstacle_detected" }
+      : { detected: false },
+    ...(reason ? { reason } : {}),
+  });
+
+  if (!isUrlSafeToVisit(input.pageUrl)) return finalize("navigation_error", "invalid_page_url");
+  if (!input.keyword || input.keyword.trim().length === 0) return finalize("unsearchable_page", "empty_keyword");
+  if (!Number.isInteger(input.targetLinkCount) || input.targetLinkCount <= 0) {
+    return finalize("unsearchable_page", "invalid_target_link_count");
   }
+
+  const navGate = evaluateBrowserSearchTransition(fsmState, "NAVIGATE");
+  if (!navGate.ok) return finalize("navigation_error", navGate.refusalCode);
+  const nav = await driver.goto(input.pageUrl);
+  fsmState = applyBrowserSearchReceipt(fsmState, { kind: "navigated", ok: nav.ok, url: nav.url || input.pageUrl, error: nav.error });
+  if (!nav.ok) return finalize("navigation_error", fsmState.reason);
 
   const initialSnap = await driver.observe(input.keyword);
-  if (initialSnap.isErrorPage || (typeof initialSnap.httpStatus === "number" && initialSnap.httpStatus >= 400)) {
-    return buildErrorOutput(
-      input,
-      "unsearchable_page",
-      initialSnap.url,
-      `error_page_http_${initialSnap.httpStatus ?? "unknown"}`,
-    );
-  }
-  if (initialSnap.obstacleDetected) {
-    return buildErrorOutput(
-      input,
-      "blocked_obstacle",
-      initialSnap.url,
-      initialSnap.obstacleReason ?? "obstacle_detected_on_entry",
-      true,
-    );
-  }
-
   const visibleInputs = initialSnap.searchInputs.filter((s) => s.foregroundVisible);
-  if (visibleInputs.length === 0) {
-    return buildErrorOutput(
-      input,
-      "unsearchable_page",
-      initialSnap.url,
-      "no_searchable_input_on_current_page",
-    );
+  fsmState = applyBrowserSearchReceipt(fsmState, {
+    kind: "entry_observed",
+    url: initialSnap.url,
+    httpStatus: initialSnap.httpStatus ?? null,
+    isErrorPage: Boolean(initialSnap.isErrorPage),
+    obstacleDetected: initialSnap.obstacleDetected,
+    obstacleReason: initialSnap.obstacleReason,
+    hasVisibleSearchInput: visibleInputs.length > 0,
+  });
+
+  const submitGate = evaluateBrowserSearchTransition(fsmState, "SUBMIT_SEARCH");
+  if (!submitGate.ok) {
+    if (fsmState.obstacleDetected) return finalize("blocked_obstacle", fsmState.reason);
+    return finalize("unsearchable_page", fsmState.reason ?? submitGate.refusalCode);
   }
 
   const scoreFn = models.scoreSearchInput ?? ((c: L2SearchInputCandidate) => c.scoreHint ?? 0);
   const bestInput = [...visibleInputs].sort((a, b) => scoreFn(b) - scoreFn(a))[0]!;
   const submitRes = await driver.submitSearch(bestInput.inputRef, input.keyword, pacing);
-  if (!submitRes.ok) {
-    return buildErrorOutput(
-      input,
-      "unsearchable_page",
-      initialSnap.url,
-      submitRes.error ?? "search_submit_failed",
-    );
-  }
+  fsmState = applyBrowserSearchReceipt(fsmState, { kind: "search_submitted", ok: submitRes.ok, error: submitRes.error });
+  if (!submitRes.ok) return finalize("unsearchable_page", fsmState.reason);
 
-  const collected: { readonly href: string; readonly text: string; readonly cardId: string | null; readonly score: number }[] = [];
   let prevUrl: string | null = null;
   let seenRefs = new Set<string>();
-  let stepsVisited = 0;
-  let arrivedNewPageCount = 0;
-  let canReturnToPreviousPageCount = 0;
-  let finalUrl = initialSnap.url;
-  let finalStatus: L2SearchJsonStatus = "reached_end";
-  let obstacleReason: string | undefined;
 
   for (let step = 0; step < maxSteps; step += 1) {
-    stepsVisited += 1;
     const snap = await driver.observe(input.keyword);
-    finalUrl = snap.url;
-
     if (snap.obstacleDetected) {
-      finalStatus = "blocked_obstacle";
-      obstacleReason = snap.obstacleReason ?? "obstacle_detected_during_collection";
-      break;
+      fsmState = applyBrowserSearchReceipt(fsmState, {
+        kind: "page_collected",
+        url: snap.url,
+        collectedCount: collected.length,
+        obstacleDetected: true,
+        obstacleReason: snap.obstacleReason ?? "obstacle_detected_during_collection",
+        hasNextPage: false,
+        nextControlRef: null,
+        atBottom: false,
+        heightGrew: false,
+        arrivedNewPage: false,
+        canReturnToPreviousPage: false,
+      });
+      return finalize("blocked_obstacle", fsmState.obstacleReason);
     }
 
     const selection = snap.links.length > 0
@@ -290,7 +312,6 @@ export async function runL2SearchToJson(
     await driver.scrollBy(Math.max(500, distToBottom + pStep.scrollJitterPx), pStep.actionDelayMs);
 
     const postSnap = await driver.observe(input.keyword);
-    finalUrl = postSnap.url;
     const heightGrew = postSnap.scrollHeight > snap.scrollHeight + 40;
 
     const bottomEval = evaluateL2PageBottom(
@@ -319,8 +340,20 @@ export async function runL2SearchToJson(
       models.paginationTensors,
       prevUrl ? { url: prevUrl, seenResultHrefs: seenRefs } : undefined,
     );
-    if (pagEval.arrivedNewPage) arrivedNewPageCount += 1;
-    if (pagEval.canReturnToPreviousPage) canReturnToPreviousPageCount += 1;
+
+    fsmState = applyBrowserSearchReceipt(fsmState, {
+      kind: "page_collected",
+      url: postSnap.url,
+      collectedCount: collected.length,
+      obstacleDetected: postSnap.obstacleDetected,
+      obstacleReason: postSnap.obstacleReason,
+      hasNextPage: pagEval.hasNextPage,
+      nextControlRef: pagEval.nextControlRef ?? null,
+      atBottom: bottomEval.atBottom,
+      heightGrew,
+      arrivedNewPage: pagEval.arrivedNewPage,
+      canReturnToPreviousPage: pagEval.canReturnToPreviousPage,
+    });
 
     const targetReached = collected.length >= input.targetLinkCount;
     const validScoreMean = selection.selectedLinks.length > 0
@@ -355,54 +388,36 @@ export async function runL2SearchToJson(
       models.pageActionTensors,
     );
 
-    if (targetReached || actionEval.action === "stop_satisfied" || countEval.state === "satisfied") {
-      finalStatus = targetReached ? "satisfied" : "reached_end";
-      break;
+    const proposedAction: BrowserSearchFsmAction = postSnap.obstacleDetected || actionEval.action === "stop_obstacle"
+      ? "STOP_OBSTACLE"
+      : targetReached
+        ? "STOP_SATISFIED"
+        : actionEval.action === "stop_satisfied" || countEval.state === "satisfied"
+          ? "STOP_REACHED_END"
+          : actionEval.action === "seek_next_page"
+            ? "SEEK_NEXT_PAGE"
+            : actionEval.action === "scroll_current_page"
+              ? "SCROLL_CURRENT_PAGE"
+              : "STOP_REACHED_END";
+
+    const transition = evaluateBrowserSearchTransition(fsmState, proposedAction);
+    if (!transition.ok) {
+      return finalize("reached_end", transition.refusalCode);
     }
-    if (actionEval.action === "stop_obstacle" || postSnap.obstacleDetected) {
-      finalStatus = "blocked_obstacle";
-      obstacleReason = postSnap.obstacleReason ?? "obstacle_detected";
-      break;
+    if (transition.plan.kind === "terminate") {
+      return finalize(transition.plan.status, transition.plan.reason);
     }
-    if (actionEval.action === "seek_next_page" && pagEval.nextControlRef) {
+    if (transition.plan.action === "SEEK_NEXT_PAGE" && fsmState.nextControlRef) {
       prevUrl = postSnap.url;
       seenRefs = new Set(postSnap.links.map((l) => l.href));
-      const clicked = await driver.clickPagination(pagEval.nextControlRef, pacing);
-      if (!clicked) {
-        finalStatus = "reached_end";
-        break;
-      }
+      const clicked = await driver.clickPagination(fsmState.nextControlRef, pacing);
+      if (!clicked) return finalize("reached_end");
       continue;
     }
-    if (actionEval.action === "scroll_current_page" && (heightGrew || !bottomEval.atBottom)) {
+    if (transition.plan.action === "SCROLL_CURRENT_PAGE") {
       continue;
     }
-    finalStatus = "reached_end";
-    break;
   }
 
-  return {
-    schema: "nnanything.l2-search-result-links.v1",
-    status: finalStatus,
-    input: {
-      pageUrl: input.pageUrl,
-      keyword: input.keyword,
-      targetLinkCount: input.targetLinkCount,
-    },
-    finalUrl,
-    collectedCount: collected.length,
-    targetLinkCount: input.targetLinkCount,
-    links: collected.map((l, idx) => ({
-      rank: idx + 1,
-      href: l.href,
-      text: l.text,
-      score: Number(l.score.toFixed(4)),
-    })),
-    progress: {
-      stepsVisited,
-      arrivedNewPageCount,
-      canReturnToPreviousPageCount,
-    },
-    obstacle: obstacleReason ? { detected: true, reason: obstacleReason } : { detected: false },
-  };
+  return finalize("reached_end");
 }
