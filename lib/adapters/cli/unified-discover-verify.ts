@@ -102,7 +102,7 @@ export type DiscoverVerifyRequest = Readonly<{
   readonly initialConfigFiles?: readonly string[];
   readonly initialScopeReadyForVerify?: boolean;
   readonly scopeIsDirectory?: boolean;
-  readonly maxBridgeSteps?: number;
+  readonly maxBridgeSteps?: number | null;
 }>;
 
 export type BridgeStepRecord = Readonly<{
@@ -149,14 +149,14 @@ export async function runUnifiedDiscoverVerify(request: DiscoverVerifyRequest): 
     initialConfigFiles = [],
     initialScopeReadyForVerify = false,
     scopeIsDirectory = false,
-    maxBridgeSteps = 8,
+    maxBridgeSteps = null,
   } = request;
 
   if (!authorizedScope || !symbol) {
     throw new TypeError("discover-verify requires nonempty authorizedScope and symbol");
   }
-  if (!Number.isSafeInteger(maxBridgeSteps) || maxBridgeSteps < 1) {
-    throw new TypeError("maxBridgeSteps must be a positive safe integer");
+  if (maxBridgeSteps !== null && (!Number.isSafeInteger(maxBridgeSteps) || maxBridgeSteps < 1)) {
+    throw new TypeError("maxBridgeSteps must be null or a positive safe integer");
   }
 
   const requestId = randomUUID();
@@ -208,7 +208,10 @@ export async function runUnifiedDiscoverVerify(request: DiscoverVerifyRequest): 
     };
   };
 
-  for (let stepIndex = 0; stepIndex <= maxBridgeSteps; stepIndex += 1) {
+  const HARD_ANTI_SPIN_LIMIT = 1024;
+  const seenProgressKeys = new Set<string>();
+
+  for (let stepIndex = 0; stepIndex < HARD_ANTI_SPIN_LIMIT; stepIndex += 1) {
     const observation = projectDiscoverVerifyObservation(state);
     const decision = decide(observation);
 
@@ -254,6 +257,19 @@ export async function runUnifiedDiscoverVerify(request: DiscoverVerifyRequest): 
     }
 
     const dispatchAction = transition.plan.action;
+    const progressKey = JSON.stringify([
+      dispatchAction,
+      state.coverage,
+      state.verifyStatus,
+      state.observedFiles,
+      state.missingObservedDeps,
+      state.remainingCandidateFiles,
+    ]);
+    if (seenProgressKeys.has(progressKey)) {
+      steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: null });
+      return finalize("incomplete", action, "BRIDGE_NO_PROGRESS_LOOP_DETECTED");
+    }
+    seenProgressKeys.add(progressKey);
     if (dispatchAction === "SEARCH_RG" || dispatchAction === "RECHECK_RG") {
       const receipt: BridgeSearchReceipt | undefined = dispatchAction === "RECHECK_RG"
         ? await operators.recheckSearch?.({ authorizedScope, symbol, priorReceiptRef: state.lastSearchReceiptRef ?? "" })

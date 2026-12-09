@@ -626,13 +626,15 @@ export async function createRealNnCodeOperators(
         }
       } else {
         const remaining = candidateFiles.filter(file => !observedFiles.includes(file));
-        const batchSize = (options.language === "rust" || (!includeReferences && queryKind === "symbols")) ? 8 : 1;
-        for (const nextFile of remaining.slice(0, batchSize)) {
+        const toAdd = (options.language === "rust" || (!includeReferences && queryKind === "symbols"))
+          ? remaining
+          : remaining.slice(0, 1);
+        for (const nextFile of toAdd) {
           if (await fileExists(resolve(repoRoot, nextFile))) {
             addedFiles.push(nextFile);
             if (queryKind === "calls" && (options.language === "ts" || options.language === "js")) {
               const imported = await collectStaticRelativeImports(repoRoot, nextFile);
-              for (const dep of imported.slice(0, 3)) {
+              for (const dep of imported) {
                 if (!observedFiles.includes(dep) && !addedFiles.includes(dep)) {
                   addedFiles.push(dep);
                 }

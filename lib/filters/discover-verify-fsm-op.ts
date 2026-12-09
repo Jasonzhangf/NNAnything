@@ -28,7 +28,7 @@ export type DiscoverVerifyFsmState = Readonly<{
   semanticVerify: boolean;
   resultMode: "one" | "all";
   scopeIsDirectory: boolean;
-  maxBridgeSteps: number;
+  maxBridgeSteps: number | null;
   stepsExecuted: number;
   bindingStable: boolean;
   // DiscoveryIndex
@@ -63,7 +63,7 @@ export type DiscoverVerifyInitParams = Readonly<{
   initialObservedFiles?: readonly string[];
   initialConfigFiles?: readonly string[];
   initialScopeReadyForVerify?: boolean;
-  maxBridgeSteps?: number;
+  maxBridgeSteps?: number | null;
 }>;
 
 export type DiscoverVerifyReceiptEvent =
@@ -149,7 +149,7 @@ export function createInitialDiscoverVerifyState(params: DiscoverVerifyInitParam
     semanticVerify: params.semanticVerify,
     resultMode,
     scopeIsDirectory,
-    maxBridgeSteps: params.maxBridgeSteps ?? 8,
+    maxBridgeSteps: params.maxBridgeSteps ?? null,
     stepsExecuted: 0,
     bindingStable: true,
     coverage: "unknown",
@@ -175,7 +175,8 @@ export function createInitialDiscoverVerifyState(params: DiscoverVerifyInitParam
 }
 
 export function projectDiscoverVerifyObservation(state: DiscoverVerifyFsmState): DiscoverVerifyObservation {
-  const bridgeStepRemaining = state.bindingStable && state.stepsExecuted < state.maxBridgeSteps;
+  const bridgeStepRemaining = state.bindingStable
+    && (state.maxBridgeSteps === null || state.stepsExecuted < state.maxBridgeSteps);
   const scopeExpandableCandidate = state.bindingStable && (
     state.moreExpandableCandidates
     || state.missingObservedDeps.length > 0
@@ -334,7 +335,7 @@ export function evaluateDiscoverVerifyTransition(
   if (!state.bindingStable) {
     return { ok: false, refusalCode: "SCOPE_BINDING_CHANGED", reason: "scope identity changed during episode" };
   }
-  if (state.stepsExecuted >= state.maxBridgeSteps) {
+  if (state.maxBridgeSteps !== null && state.stepsExecuted >= state.maxBridgeSteps) {
     return { ok: false, refusalCode: "BRIDGE_STEP_BUDGET_EXHAUSTED", reason: "bridge step budget exhausted" };
   }
 
