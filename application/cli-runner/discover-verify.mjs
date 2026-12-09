@@ -66,14 +66,25 @@ async function finalize(exitCode, payload, modelSelections, includeSelectionsOnS
   process.exitCode = exitCode;
 }
 
+const LANGUAGE_ALIAS_TABLE = Object.freeze({
+  js: "js", javascript: "js",
+  ts: "ts", typescript: "ts",
+  rust: "rust", rs: "rust",
+  python: "python", py: "python",
+  cpp: "cpp", "c++": "cpp",
+  swift: "swift",
+});
+
+const STATUS_EXIT_CODE_TABLE = Object.freeze({
+  achieved: 0,
+  matches: 0,
+  not_found: 1,
+  incomplete: 2,
+  rejected: 4,
+});
+
 function normalizeLanguage(raw) {
-  const value = String(raw ?? "").trim().toLowerCase();
-  if (value === "javascript") return "js";
-  if (value === "typescript") return "ts";
-  if (value === "py") return "python";
-  if (value === "c++") return "cpp";
-  if (value === "rs") return "rust";
-  return VALID_LANGUAGES.has(value) ? value : null;
+  return LANGUAGE_ALIAS_TABLE[String(raw ?? "").trim().toLowerCase()] ?? null;
 }
 
 function splitMulti(raw) {
@@ -109,24 +120,100 @@ async function main() {
     return;
   }
 
-  let repo = null;
-  const scopes = [];
-  let language = null;
-  const symbols = [];
-  let queryKind = "symbols";
-  let maxDepth = undefined;
-  let direction = "origin";
-  let anchorLine = undefined;
-  let anchorColumn = undefined;
-  let resultMode = "all";
-  let includeReferences = undefined;
-  let modelPackage = null;
-  let maxSteps = 8;
-  let full = false;
-  const anchorFiles = [];
-  const configFiles = [];
+  const parsedOpts = {
+    repo: null,
+    scopes: [],
+    language: null,
+    symbols: [],
+    queryKind: "symbols",
+    maxDepth: undefined,
+    direction: "origin",
+    anchorLine: undefined,
+    anchorColumn: undefined,
+    resultMode: "all",
+    includeReferences: undefined,
+    modelPackage: null,
+    maxSteps: 8,
+    full: false,
+    anchorFiles: [],
+    configFiles: [],
+  };
 
-  const rejectArg = (code, message) => finalize(4, {
+  const positiveInt = (v, name) => {
+    const n = Number.parseInt(v ?? "", 10);
+    return Number.isSafeInteger(n) && n >= 1 ? { ok: true, value: n } : { ok: false, error: `invalid ${name}` };
+  };
+
+  /** Declarative CLI option dispatch table for discover-verify. */
+  const FLAG_TABLE = Object.freeze({
+    "--repo": { takesValue: true, apply: (o, v) => { o.repo = v; } },
+    "--scope": { takesValue: true, apply: (o, v) => { o.scopes.push(...splitMulti(v)); } },
+    "--language": { takesValue: true, apply: (o, v) => { o.language = normalizeLanguage(v); } },
+    "--symbol": { takesValue: true, apply: (o, v) => { o.symbols.push(...splitMulti(v)); } },
+    "--kind": {
+      takesValue: true,
+      apply: (o, v) => {
+        if (v !== "symbols" && v !== "calls" && v !== "value-flow") return `invalid --kind: ${v}`;
+        o.queryKind = v;
+      },
+    },
+    "--max-depth": {
+      takesValue: true,
+      apply: (o, v) => {
+        const r = positiveInt(v, "--max-depth");
+        if (!r.ok) return r.error;
+        o.maxDepth = r.value;
+      },
+    },
+    "--direction": {
+      takesValue: true,
+      apply: (o, v) => {
+        if (v !== "origin" && v !== "sink") return `invalid --direction: ${v}`;
+        o.direction = v;
+      },
+    },
+    "--anchor-line": {
+      takesValue: true,
+      apply: (o, v) => {
+        const r = positiveInt(v, "--anchor-line");
+        if (!r.ok) return r.error;
+        o.anchorLine = r.value;
+      },
+    },
+    "--anchor-column": {
+      takesValue: true,
+      apply: (o, v) => {
+        const r = positiveInt(v, "--anchor-column");
+        if (!r.ok) return r.error;
+        o.anchorColumn = r.value;
+      },
+    },
+    "--result-mode": {
+      takesValue: true,
+      apply: (o, v) => {
+        if (v !== "all" && v !== "one") return `invalid --result-mode: ${v}`;
+        o.resultMode = v;
+      },
+    },
+    "--include-references": { takesValue: false, apply: o => { o.includeReferences = true; } },
+    "--declarations-only": { takesValue: false, apply: o => { o.includeReferences = false; } },
+    "--anchor-file": { takesValue: true, apply: (o, v) => { o.anchorFiles.push(...splitMulti(v)); } },
+    "--config-file": { takesValue: true, apply: (o, v) => { o.configFiles.push(...splitMulti(v)); } },
+    "--model-package": { takesValue: true, apply: (o, v) => { o.modelPackage = v; } },
+    "--max-steps": {
+      takesValue: true,
+      apply: (o, v) => {
+        const r = positiveInt(v, "--max-steps");
+        if (!r.ok) return r.error;
+        o.maxSteps = r.value;
+      },
+    },
+    "--log-dir": { takesValue: true, apply: (_o, v) => { logDirOverride = v; } },
+    "--no-log": { takesValue: false, apply: () => { logEnabled = false; } },
+    "--full": { takesValue: false, apply: o => { o.full = true; } },
+  });
+
+  const rejectArg = (code, message) => finalize(STATUS_EXIT_CODE_TABLE.rejected, {
     schema: "nnanything.nn-code.discover-verify.v1",
     runId,
     status: "rejected",
@@ -136,70 +223,22 @@ async function main() {
 
   for (let i = 0; i < rawArgv.length; i += 1) {
     const flag = rawArgv[i];
-    const readVal = () => {
-      if (i + 1 >= rawArgv.length) return null;
-      i += 1;
-      return rawArgv[i];
-    };
-    switch (flag) {
-      case "--repo": repo = readVal(); if (repo === null) return rejectArg("ARGUMENTS_INVALID", "missing value for --repo"); break;
-      case "--scope": { const v = readVal(); if (v === null) return rejectArg("ARGUMENTS_INVALID", "missing value for --scope"); scopes.push(...splitMulti(v)); break; }
-      case "--language": { const v = readVal(); if (v === null) return rejectArg("ARGUMENTS_INVALID", "missing value for --language"); language = normalizeLanguage(v); break; }
-      case "--symbol": { const v = readVal(); if (v === null) return rejectArg("ARGUMENTS_INVALID", "missing value for --symbol"); symbols.push(...splitMulti(v)); break; }
-      case "--kind": {
-        const v = readVal();
-        if (v !== "symbols" && v !== "calls" && v !== "value-flow") return rejectArg("ARGUMENTS_INVALID", `invalid --kind: ${v}`);
-        queryKind = v;
-        break;
-      }
-      case "--max-depth": {
-        const parsed = Number.parseInt(readVal() ?? "", 10);
-        if (!Number.isSafeInteger(parsed) || parsed < 1) return rejectArg("ARGUMENTS_INVALID", "invalid --max-depth");
-        maxDepth = parsed;
-        break;
-      }
-      case "--direction": {
-        const v = readVal();
-        if (v !== "origin" && v !== "sink") return rejectArg("ARGUMENTS_INVALID", `invalid --direction: ${v}`);
-        direction = v;
-        break;
-      }
-      case "--anchor-line": {
-        const parsed = Number.parseInt(readVal() ?? "", 10);
-        if (!Number.isSafeInteger(parsed) || parsed < 1) return rejectArg("ARGUMENTS_INVALID", "invalid --anchor-line");
-        anchorLine = parsed;
-        break;
-      }
-      case "--anchor-column": {
-        const parsed = Number.parseInt(readVal() ?? "", 10);
-        if (!Number.isSafeInteger(parsed) || parsed < 1) return rejectArg("ARGUMENTS_INVALID", "invalid --anchor-column");
-        anchorColumn = parsed;
-        break;
-      }
-      case "--result-mode": {
-        const v = readVal();
-        if (v !== "all" && v !== "one") return rejectArg("ARGUMENTS_INVALID", `invalid --result-mode: ${v}`);
-        resultMode = v;
-        break;
-      }
-      case "--include-references": includeReferences = true; break;
-      case "--declarations-only": includeReferences = false; break;
-      case "--anchor-file": { const v = readVal(); if (v === null) return rejectArg("ARGUMENTS_INVALID", "missing value for --anchor-file"); anchorFiles.push(...splitMulti(v)); break; }
-      case "--config-file": { const v = readVal(); if (v === null) return rejectArg("ARGUMENTS_INVALID", "missing value for --config-file"); configFiles.push(...splitMulti(v)); break; }
-      case "--model-package": modelPackage = readVal(); if (modelPackage === null) return rejectArg("ARGUMENTS_INVALID", "missing value for --model-package"); break;
-      case "--max-steps": {
-        const parsed = Number.parseInt(readVal() ?? "", 10);
-        if (!Number.isSafeInteger(parsed) || parsed < 1) return rejectArg("ARGUMENTS_INVALID", "invalid --max-steps");
-        maxSteps = parsed;
-        break;
-      }
-      case "--log-dir": logDirOverride = readVal(); if (logDirOverride === null) return rejectArg("ARGUMENTS_INVALID", "missing value for --log-dir"); break;
-      case "--no-log": logEnabled = false; break;
-      case "--full": full = true; break;
-      default:
-        return rejectArg("ARGUMENTS_INVALID", `unknown option: ${flag}`);
+    const spec = FLAG_TABLE[flag];
+    if (!spec) return rejectArg("ARGUMENTS_INVALID", `unknown option: ${flag}`);
+    let val = undefined;
+    if (spec.takesValue) {
+      if (i + 1 >= rawArgv.length) return rejectArg("ARGUMENTS_INVALID", `missing value for ${flag}`);
+      val = rawArgv[++i];
     }
+    const err = spec.apply(parsedOpts, val);
+    if (typeof err === "string") return rejectArg("ARGUMENTS_INVALID", err);
   }
+
+  const {
+    repo, scopes, language, symbols, queryKind, maxDepth, direction,
+    anchorLine, anchorColumn, resultMode, includeReferences, modelPackage,
+    maxSteps, full, anchorFiles, configFiles,
+  } = parsedOpts;
 
   const uniqueScopes = [...new Set(scopes)];
   const uniqueSymbols = [...new Set(symbols)];
@@ -294,7 +333,7 @@ async function main() {
 
     if (uniqueSymbols.length === 1) {
       const { item, selections } = await runForSymbol(uniqueSymbols[0]);
-      const exitCode = item.status === "achieved" || item.status === "matches" ? 0 : item.status === "not_found" ? 1 : 2;
+      const exitCode = STATUS_EXIT_CODE_TABLE[item.status] ?? 2;
       return finalize(exitCode, {
         schema: "nnanything.nn-code.discover-verify.v1",
         runId,
@@ -317,7 +356,7 @@ async function main() {
       incomplete: results.filter(r => r.status === "incomplete").length,
     };
     const batchStatus = summary.incomplete > 0 ? "incomplete" : summary.achieved > 0 ? "achieved" : "not_found";
-    const exitCode = batchStatus === "achieved" ? 0 : batchStatus === "not_found" ? 1 : 2;
+    const exitCode = STATUS_EXIT_CODE_TABLE[batchStatus] ?? 2;
     return finalize(exitCode, {
       schema: "nnanything.nn-code.discover-verify-batch.v1",
       runId,

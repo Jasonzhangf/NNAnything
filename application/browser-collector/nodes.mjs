@@ -5,11 +5,38 @@ import {
   sampleHumanPacingStep,
 } from "../../dist/training.js";
 import {
+  applyBrowserSearchReceipt,
+  createInitialBrowserSearchFsmState,
+  evaluateBrowserSearchTransition,
+} from "../../dist/filters/browser-search-fsm-op.js";
+import {
+  applyBrowserDetailReceipt,
+  createInitialBrowserDetailFsmState,
+  evaluateBrowserDetailTransition,
+} from "../../dist/filters/browser-detail-fsm-op.js";
+import {
   downloadMediaList,
   prepareRunDirectory,
   sanitizeSegment,
   writeJsonFile,
 } from "./storage.mjs";
+
+const SEARCH_MODEL_ACTION_TABLE = Object.freeze({
+  stop_satisfied: "STOP_SATISFIED",
+  stop_obstacle: "STOP_OBSTACLE",
+  seek_next_page: "SEEK_NEXT_PAGE",
+  scroll_current_page: "SCROLL_CURRENT_PAGE",
+  stop_reached_end: "STOP_REACHED_END",
+});
+
+const DETAIL_MODEL_ACTION_TABLE = Object.freeze({
+  stop_satisfied: "STOP_SATISFIED",
+  stop_obstacle: "STOP_OBSTACLE",
+  expand_replies: "EXPAND_REPLIES",
+  click_load_more_or_next: "CLICK_LOAD_MORE_OR_NEXT",
+  scroll_comments: "SCROLL_COMMENTS",
+  stop_reached_end: "STOP_REACHED_END",
+});
 
 function isHttpUrl(raw) {
   try {
@@ -27,8 +54,14 @@ export async function runSearchStageNode(input, driver, bundle, runPaths) {
   const pacing = input.pacingConfig ?? DEFAULT_L2_HUMAN_PACING_CONFIG;
   const maxSteps = input.maxSteps ?? 15;
   const stage1JsonPath = join(runPaths.runDir, "stage1-search.json");
+  let fsm = createInitialBrowserSearchFsmState({
+    pageUrl: input.pageUrl,
+    targetLinkCount: input.targetLinkCount,
+    maxSteps,
+  });
+  const collected = [];
 
-  const makeOutput = async (status, finalUrl, links, progress, obstacle, reason) => {
+  const finalize = async (status, reason) => {
     const payload = {
       schema: "nnanything.app.stage1-search.v1",
       status,
@@ -39,72 +72,71 @@ export async function runSearchStageNode(input, driver, bundle, runPaths) {
         keyword: input.keyword,
         targetLinkCount: input.targetLinkCount,
       },
-      finalUrl,
-      collectedCount: links.length,
+      finalUrl: fsm.finalUrl,
+      collectedCount: collected.length,
       targetLinkCount: input.targetLinkCount,
-      links,
-      progress,
-      obstacle,
+      links: collected.map(({ rank, href, text, score }) => ({ rank, href, text, score })),
+      progress: {
+        stepsVisited: fsm.stepsVisited,
+        arrivedNewPageCount: fsm.arrivedNewPageCount,
+        canReturnToPreviousPageCount: fsm.canReturnToPreviousPageCount,
+      },
+      obstacle: status === "blocked_obstacle"
+        ? { detected: true, reason: reason ?? fsm.obstacleReason ?? "obstacle_detected" }
+        : { detected: false },
       ...(reason ? { reason } : {}),
     };
     await writeJsonFile(stage1JsonPath, payload);
     return payload;
   };
 
-  if (!isHttpUrl(input.pageUrl)) {
-    return makeOutput("navigation_error", input.pageUrl, [], { stepsVisited: 0, arrivedNewPageCount: 0, canReturnToPreviousPageCount: 0 }, { detected: false }, "invalid_page_url");
-  }
-  if (!input.keyword || input.keyword.trim().length === 0) {
-    return makeOutput("unsearchable_page", input.pageUrl, [], { stepsVisited: 0, arrivedNewPageCount: 0, canReturnToPreviousPageCount: 0 }, { detected: false }, "empty_keyword");
-  }
-  if (!Number.isInteger(input.targetLinkCount) || input.targetLinkCount <= 0) {
-    return makeOutput("unsearchable_page", input.pageUrl, [], { stepsVisited: 0, arrivedNewPageCount: 0, canReturnToPreviousPageCount: 0 }, { detected: false }, "invalid_target_link_count");
-  }
+  if (!isHttpUrl(input.pageUrl)) return finalize("navigation_error", "invalid_page_url");
+  if (!input.keyword || input.keyword.trim().length === 0) return finalize("unsearchable_page", "empty_keyword");
+  if (!Number.isInteger(input.targetLinkCount) || input.targetLinkCount <= 0) return finalize("unsearchable_page", "invalid_target_link_count");
 
+  const navGate = evaluateBrowserSearchTransition(fsm, "NAVIGATE");
+  if (!navGate.ok) return finalize("navigation_error", navGate.refusalCode);
   const nav = await driver.goto(input.pageUrl);
   console.error("[Stage 1] goto:", nav.ok, nav.url);
-  if (!nav.ok) {
-    return makeOutput("navigation_error", nav.url || input.pageUrl, [], { stepsVisited: 0, arrivedNewPageCount: 0, canReturnToPreviousPageCount: 0 }, { detected: false }, nav.error ?? "navigation_failed");
-  }
+  fsm = applyBrowserSearchReceipt(fsm, { kind: "navigated", ok: nav.ok, url: nav.url || input.pageUrl, error: nav.error });
+  if (!nav.ok) return finalize("navigation_error", fsm.reason);
 
   const entrySnap = await driver.observeSearchPage(input.keyword);
-  if (entrySnap.isErrorPage || (typeof entrySnap.httpStatus === "number" && entrySnap.httpStatus >= 400)) {
-    return makeOutput("unsearchable_page", entrySnap.url, [], { stepsVisited: 0, arrivedNewPageCount: 0, canReturnToPreviousPageCount: 0 }, { detected: false }, `error_page_http_${entrySnap.httpStatus ?? "unknown"}`);
-  }
-  if (entrySnap.obstacleDetected) {
-    return makeOutput("blocked_obstacle", entrySnap.url, [], { stepsVisited: 0, arrivedNewPageCount: 0, canReturnToPreviousPageCount: 0 }, { detected: true, reason: entrySnap.obstacleReason ?? "obstacle_detected_on_entry" }, entrySnap.obstacleReason ?? "obstacle_detected_on_entry");
-  }
-
   const visibleInputs = entrySnap.searchInputs.filter((s) => s.foregroundVisible);
-  if (visibleInputs.length === 0) {
-    return makeOutput("unsearchable_page", entrySnap.url, [], { stepsVisited: 0, arrivedNewPageCount: 0, canReturnToPreviousPageCount: 0 }, { detected: false }, "no_searchable_input_on_current_page");
+  fsm = applyBrowserSearchReceipt(fsm, {
+    kind: "entry_observed",
+    url: entrySnap.url,
+    httpStatus: entrySnap.httpStatus ?? null,
+    isErrorPage: Boolean(entrySnap.isErrorPage),
+    obstacleDetected: entrySnap.obstacleDetected,
+    obstacleReason: entrySnap.obstacleReason,
+    hasVisibleSearchInput: visibleInputs.length > 0,
+  });
+
+  const submitGate = evaluateBrowserSearchTransition(fsm, "SUBMIT_SEARCH");
+  if (!submitGate.ok) {
+    return finalize(fsm.obstacleDetected ? "blocked_obstacle" : "unsearchable_page", fsm.reason ?? submitGate.refusalCode);
   }
 
   const bestInput = [...visibleInputs].sort((a, b) => (b.scoreHint ?? 0) - (a.scoreHint ?? 0))[0];
   const submitRes = await driver.submitSearch(bestInput.inputRef, input.keyword, pacing);
   console.error("[Stage 1] submitSearch:", submitRes.ok);
-  if (!submitRes.ok) {
-    return makeOutput("unsearchable_page", entrySnap.url, [], { stepsVisited: 0, arrivedNewPageCount: 0, canReturnToPreviousPageCount: 0 }, { detected: false }, submitRes.error ?? "search_submit_failed");
-  }
+  fsm = applyBrowserSearchReceipt(fsm, { kind: "search_submitted", ok: submitRes.ok, error: submitRes.error });
+  if (!submitRes.ok) return finalize("unsearchable_page", fsm.reason);
 
-  const collected = [];
   let prevUrl = null;
   let seenRefs = new Set();
-  let stepsVisited = 0;
-  let arrivedNewPageCount = 0;
-  let canReturnToPreviousPageCount = 0;
-  let finalUrl = entrySnap.url;
-  let finalStatus = "reached_end";
-  let obstacleReason;
 
   for (let step = 0; step < maxSteps; step += 1) {
-    stepsVisited += 1;
     const snap = await driver.observeSearchPage(input.keyword);
-    finalUrl = snap.url;
     if (snap.obstacleDetected) {
-      finalStatus = "blocked_obstacle";
-      obstacleReason = snap.obstacleReason ?? "obstacle_detected_during_collection";
-      break;
+      fsm = applyBrowserSearchReceipt(fsm, {
+        kind: "page_collected", url: snap.url, collectedCount: collected.length,
+        obstacleDetected: true, obstacleReason: snap.obstacleReason ?? "obstacle_detected_during_collection",
+        hasNextPage: false, nextControlRef: null, atBottom: false, heightGrew: false,
+        arrivedNewPage: false, canReturnToPreviousPage: false,
+      });
+      return finalize("blocked_obstacle", fsm.obstacleReason);
     }
 
     const validLinks = await bundle.selectResultLinks(snap.links, 0.5);
@@ -180,8 +212,19 @@ export async function runSearchStageNode(input, driver, bundle, runPaths) {
       postSnap,
       prevUrl ? { url: prevUrl, seenResultHrefs: seenRefs } : undefined,
     );
-    if (pagEval.arrivedNewPage) arrivedNewPageCount += 1;
-    if (pagEval.canReturnToPreviousPage) canReturnToPreviousPageCount += 1;
+    fsm = applyBrowserSearchReceipt(fsm, {
+      kind: "page_collected",
+      url: postSnap.url,
+      collectedCount: collected.length,
+      obstacleDetected: postSnap.obstacleDetected,
+      obstacleReason: postSnap.obstacleReason,
+      hasNextPage: pagEval.hasNextPage,
+      nextControlRef: pagEval.nextControlRef ?? null,
+      atBottom: bottomEval.atBottom,
+      heightGrew,
+      arrivedNewPage: pagEval.arrivedNewPage,
+      canReturnToPreviousPage: pagEval.canReturnToPreviousPage,
+    });
 
     const targetReached = collected.length >= input.targetLinkCount;
     const validScoreMean = validLinks.length > 0
@@ -210,39 +253,28 @@ export async function runSearchStageNode(input, driver, bundle, runPaths) {
       obstacleDetected: postSnap.obstacleDetected,
     });
 
-    if (targetReached || actionEval.action === "stop_satisfied" || countEval.state === "satisfied") {
-      finalStatus = targetReached ? "satisfied" : "reached_end";
-      break;
-    }
-    if (actionEval.action === "stop_obstacle" || postSnap.obstacleDetected) {
-      finalStatus = "blocked_obstacle";
-      obstacleReason = postSnap.obstacleReason ?? "obstacle_detected";
-      break;
-    }
-    if (actionEval.action === "seek_next_page" && pagEval.nextControlRef) {
+    const proposed = postSnap.obstacleDetected
+      ? "STOP_OBSTACLE"
+      : targetReached
+        ? "STOP_SATISFIED"
+        : countEval.state === "satisfied" && !targetReached
+          ? "STOP_REACHED_END"
+          : (SEARCH_MODEL_ACTION_TABLE[actionEval.action] ?? "STOP_REACHED_END");
+
+    const transition = evaluateBrowserSearchTransition(fsm, proposed);
+    if (!transition.ok) return finalize("reached_end", transition.refusalCode);
+    if (transition.plan.kind === "terminate") return finalize(transition.plan.status, transition.plan.reason);
+    if (transition.plan.action === "SEEK_NEXT_PAGE" && fsm.nextControlRef) {
       prevUrl = postSnap.url;
       seenRefs = new Set(postSnap.links.map((l) => l.href));
-      const clicked = await driver.clickPagination(pagEval.nextControlRef, pacing);
-      if (!clicked) {
-        finalStatus = "reached_end";
-        break;
-      }
+      const clicked = await driver.clickPagination(fsm.nextControlRef, pacing);
+      if (!clicked) return finalize("reached_end");
       continue;
     }
-    if (actionEval.action === "scroll_current_page" && (heightGrew || !bottomEval.atBottom)) {
-      continue;
-    }
-    finalStatus = "reached_end";
-    break;
+    if (transition.plan.action === "SCROLL_CURRENT_PAGE") continue;
   }
 
-  return makeOutput(
-    finalStatus,
-    finalUrl,
-    collected.map(({ rank, href, text, score }) => ({ rank, href, text, score })),
-    { stepsVisited, arrivedNewPageCount, canReturnToPreviousPageCount },
-    obstacleReason ? { detected: true, reason: obstacleReason } : { detected: false },
-  );
+  return finalize("reached_end");
 }
 
 /**
@@ -267,32 +299,32 @@ export async function runDetailStageNode(stage1Output, options, driver, bundle, 
     if (fetchImages) await mkdir(imagesDir, { recursive: true });
     if (fetchVideos) await mkdir(videosDir, { recursive: true });
 
+    let detailFsm = createInitialBrowserDetailFsmState({
+      detailUrl: link.href,
+      targetCommentCount,
+      maxCommentSteps,
+      maxReplyExpands,
+    });
     const nav = await driver.goto(link.href);
-    let finalStatus = "reached_end";
-    let finalUrl = nav.url || link.href;
+    detailFsm = applyBrowserDetailReceipt(detailFsm, { kind: "navigated", ok: nav.ok, url: nav.url || link.href, error: nav.error });
+    let finalStatus = nav.ok ? "reached_end" : "navigation_error";
     let mainContent = { title: link.text || "", author: "", bodyText: "", images: [], videos: [] };
     const collected = new Map();
     const clickedControls = new Set();
-    let stepsVisited = 0;
-    let expandedReplyCount = 0;
-    let paginationOrLoadMoreClicks = 0;
-    let atCommentBottom = false;
-    let obstacleReason;
 
-    if (!nav.ok) {
-      finalStatus = "navigation_error";
-      obstacleReason = nav.error ?? "navigation_failed";
-    } else {
+    if (nav.ok) {
       for (let step = 0; step < maxCommentSteps; step += 1) {
-        stepsVisited += 1;
         const snap = await driver.observeDetailPage();
-        finalUrl = snap.url;
         if (snap.mainContent.bodyText.length >= mainContent.bodyText.length) {
           mainContent = snap.mainContent;
         }
         if (snap.obstacleDetected) {
+          detailFsm = applyBrowserDetailReceipt(detailFsm, {
+            kind: "detail_step_observed", url: snap.url, collectedCount: collected.size,
+            obstacleDetected: true, obstacleReason: snap.obstacleReason ?? "obstacle_detected_on_detail_page",
+            atCommentBottom: false, heightGrew: false, hasExpandableReplies: false, hasLoadMoreOrNext: false,
+          });
           finalStatus = "blocked_obstacle";
-          obstacleReason = snap.obstacleReason ?? "obstacle_detected_on_detail_page";
           break;
         }
 
@@ -332,7 +364,6 @@ export async function runDetailStageNode(stage1Output, options, driver, bundle, 
         await driver.scrollBy(Math.max(480, Math.round(snap.viewportHeight * 0.85) + pStep.scrollJitterPx), pStep.actionDelayMs);
 
         const postSnap = await driver.observeDetailPage();
-        finalUrl = postSnap.url;
         const heightGrew = postSnap.scrollHeight > snap.scrollHeight + 30;
 
         const bottomEval = await bundle.evaluateCommentBottom({
@@ -343,7 +374,18 @@ export async function runDetailStageNode(stage1Output, options, driver, bundle, 
           hasLoadingSpinner: postSnap.hasLoadingSpinner,
           hasMoreOrNextControlVisible: loadOrNextControls.length > 0,
         });
-        atCommentBottom = bottomEval.atCommentBottom;
+
+        detailFsm = applyBrowserDetailReceipt(detailFsm, {
+          kind: "detail_step_observed",
+          url: postSnap.url,
+          collectedCount: collected.size,
+          obstacleDetected: postSnap.obstacleDetected,
+          obstacleReason: postSnap.obstacleReason,
+          atCommentBottom: bottomEval.atCommentBottom,
+          heightGrew,
+          hasExpandableReplies: expandControls.length > 0,
+          hasLoadMoreOrNext: loadOrNextControls.length > 0,
+        });
 
         const targetReached = collected.size >= targetCommentCount;
         const actionEval = await bundle.decideCommentAction({
@@ -356,32 +398,36 @@ export async function runDetailStageNode(stage1Output, options, driver, bundle, 
           obstacleDetected: postSnap.obstacleDetected,
         });
 
-        if (targetReached || actionEval.action === "stop_satisfied") {
-          finalStatus = targetReached ? "satisfied" : "reached_end";
+        const proposedDetail = postSnap.obstacleDetected
+          ? "STOP_OBSTACLE"
+          : targetReached
+            ? "STOP_SATISFIED"
+            : (DETAIL_MODEL_ACTION_TABLE[actionEval.action] ?? "STOP_REACHED_END");
+
+        const transition = evaluateBrowserDetailTransition(detailFsm, proposedDetail);
+        if (!transition.ok) {
+          finalStatus = "reached_end";
           break;
         }
-        if (actionEval.action === "stop_obstacle" || postSnap.obstacleDetected) {
-          finalStatus = "blocked_obstacle";
-          obstacleReason = postSnap.obstacleReason ?? "obstacle_detected_in_comments";
+        if (transition.plan.kind === "terminate") {
+          finalStatus = transition.plan.status;
           break;
         }
-        if (actionEval.action === "expand_replies" && expandControls.length > 0 && expandedReplyCount < maxReplyExpands) {
+        if (transition.plan.action === "EXPAND_REPLIES" && expandControls.length > 0) {
           const ctrl = expandControls[0];
           clickedControls.add(ctrl.controlRef);
-          if (await driver.clickDetailControl(ctrl.controlRef, pacing)) {
-            expandedReplyCount += 1;
-            continue;
-          }
+          const ok = await driver.clickDetailControl(ctrl.controlRef, pacing);
+          detailFsm = applyBrowserDetailReceipt(detailFsm, { kind: "control_clicked", controlKind: "expand_replies", ok });
+          if (ok) continue;
         }
-        if (actionEval.action === "click_load_more_or_next" && loadOrNextControls.length > 0) {
+        if (transition.plan.action === "CLICK_LOAD_MORE_OR_NEXT" && loadOrNextControls.length > 0) {
           const ctrl = loadOrNextControls[0];
           clickedControls.add(ctrl.controlRef);
-          if (await driver.clickDetailControl(ctrl.controlRef, pacing)) {
-            paginationOrLoadMoreClicks += 1;
-            continue;
-          }
+          const ok = await driver.clickDetailControl(ctrl.controlRef, pacing);
+          detailFsm = applyBrowserDetailReceipt(detailFsm, { kind: "control_clicked", controlKind: "load_more_or_next", ok });
+          if (ok) continue;
         }
-        if (actionEval.action === "scroll_comments" && (heightGrew || !bottomEval.atCommentBottom)) {
+        if (transition.plan.action === "SCROLL_COMMENTS") {
           continue;
         }
         finalStatus = "reached_end";
@@ -389,6 +435,8 @@ export async function runDetailStageNode(stage1Output, options, driver, bundle, 
       }
     }
 
+    const finalUrl = detailFsm.finalUrl;
+    const obstacleReason = detailFsm.obstacleReason ?? detailFsm.reason;
     const requestHeaders = driver.getMediaHeaders ? await driver.getMediaHeaders(finalUrl) : { Referer: finalUrl };
     const downloadedImages = fetchImages
       ? await (driver.downloadMedia
@@ -433,12 +481,12 @@ export async function runDetailStageNode(stage1Output, options, driver, bundle, 
       opReplyCount: comments.filter((c) => c.isOpReply).length,
       comments,
       commentProgress: {
-        stepsVisited,
-        expandedReplyCount,
-        paginationOrLoadMoreClicks,
-        atCommentBottom,
+        stepsVisited: detailFsm.stepsVisited,
+        expandedReplyCount: detailFsm.expandedReplyCount,
+        paginationOrLoadMoreClicks: detailFsm.paginationOrLoadMoreClicks,
+        atCommentBottom: detailFsm.atCommentBottom,
       },
-      obstacle: obstacleReason ? { detected: true, reason: obstacleReason } : { detected: false },
+      obstacle: finalStatus === "blocked_obstacle" && obstacleReason ? { detected: true, reason: obstacleReason } : { detected: false },
     };
     await writeJsonFile(contentJsonPath, postJson);
 

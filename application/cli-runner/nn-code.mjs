@@ -87,17 +87,20 @@ const HELP_TEXT = [
   "  --help, -h              Show help",
 ].join("\n");
 
+const NN_CODE_SUBCOMMAND_TABLE = Object.freeze({
+  calls: args => ({ kind: "delegate", subcommand: "calls", args }),
+  "call-depth": args => ({ kind: "delegate", subcommand: "call-depth", args }),
+  "value-flow": args => ({ kind: "delegate", subcommand: "value-flow", args }),
+  search: args => ({ kind: "search", args }),
+});
+
 function parseArgs(argv) {
   if (argv.length === 0 || argv[0] === "--help" || argv[0] === "-h") {
     return { kind: "help" };
   }
   const subcommand = argv[0];
-  if (subcommand === "calls" || subcommand === "call-depth" || subcommand === "value-flow") {
-    return { kind: "delegate", subcommand, args: argv.slice(1) };
-  }
-  if (subcommand === "search") {
-    return { kind: "search", args: argv.slice(1) };
-  }
+  const tableHandler = NN_CODE_SUBCOMMAND_TABLE[subcommand];
+  if (tableHandler) return tableHandler(argv.slice(1));
   if (subcommand !== "symbols") {
     return { kind: "error", reasonCode: "UNSUPPORTED_SUBCOMMAND", message: `unsupported subcommand: ${subcommand}` };
   }

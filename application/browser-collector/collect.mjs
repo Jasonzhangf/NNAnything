@@ -4,6 +4,19 @@ import { resolve } from "node:path";
 import { openNativeCollectorModelBundle } from "./native-model-bundle.mjs";
 import { runCollectorPipeline } from "./nodes.mjs";
 
+/** Declarative CLI argument table for browser-collector. */
+const COLLECT_ARG_TABLE = Object.freeze({
+  "--config": (out, v) => { out.configPath = resolve(v); },
+  "--url": (out, v) => { out.pageUrl = v; },
+  "--keyword": (out, v) => { out.keyword = v; },
+  "--count": (out, v) => { out.targetLinkCount = Number(v); },
+  "--comment-count": (out, v) => { out.targetCommentCount = Number(v); },
+  "--out": (out, v) => { out.outputRoot = resolve(v); },
+  "--model-dir": (out, v) => { out.modelBinDir = resolve(v); },
+  "--fetch-images": (out, v) => { out.fetchImages = v === "true" || v === "1"; },
+  "--fetch-videos": (out, v) => { out.fetchVideos = v === "true" || v === "1"; },
+});
+
 function parseArgs(argv) {
   const out = {
     fetchImages: true,
@@ -13,34 +26,10 @@ function parseArgs(argv) {
     outputRoot: resolve(process.cwd(), "collector-output"),
   };
   for (let i = 0; i < argv.length; i += 1) {
-    const k = argv[i];
+    const handler = COLLECT_ARG_TABLE[argv[i]];
     const v = argv[i + 1];
-    if (k === "--config" && v) {
-      out.configPath = resolve(v);
-      i += 1;
-    } else if (k === "--url" && v) {
-      out.pageUrl = v;
-      i += 1;
-    } else if (k === "--keyword" && v) {
-      out.keyword = v;
-      i += 1;
-    } else if (k === "--count" && v) {
-      out.targetLinkCount = Number(v);
-      i += 1;
-    } else if (k === "--comment-count" && v) {
-      out.targetCommentCount = Number(v);
-      i += 1;
-    } else if (k === "--out" && v) {
-      out.outputRoot = resolve(v);
-      i += 1;
-    } else if (k === "--model-dir" && v) {
-      out.modelBinDir = resolve(v);
-      i += 1;
-    } else if (k === "--fetch-images" && v) {
-      out.fetchImages = v === "true" || v === "1";
-      i += 1;
-    } else if (k === "--fetch-videos" && v) {
-      out.fetchVideos = v === "true" || v === "1";
+    if (handler && v) {
+      handler(out, v);
       i += 1;
     }
   }
