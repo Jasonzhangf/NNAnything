@@ -2081,6 +2081,15 @@ fn main() -> ExitCode {
 
     let log = ReplayLog::new(&argv, started);
     let sub = argv[0].as_str();
+    if sub == "discover-verify" {
+        let entry = env::current_exe()
+            .and_then(fs::canonicalize)
+            .and_then(|path| fs::canonicalize(path.with_file_name("../../application/cli-runner/discover-verify.mjs")));
+        match entry.and_then(|script| Command::new("node").arg(script).args(&argv[1..]).status()) {
+            Ok(status) => return ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(2)),
+            Err(err) => return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"DISCOVER_VERIFY_BACKEND_FAILED\",\"message\":{}}}", json_escape(&err.to_string()))),
+        }
+    }
     if !matches!(sub, "query" | "symbols" | "calls" | "call-depth" | "value-flow" | "search" | "audit") {
         return reject_request(&log, format!("{{\"status\":\"rejected\",\"reasonCode\":\"UNSUPPORTED_SUBCOMMAND\",\"message\":{}}}", json_escape(&format!("unsupported subcommand: {sub}"))));
     }

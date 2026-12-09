@@ -16,7 +16,7 @@ import {
   type UnifiedTensors,
 } from "./unified-forward.js";
 import { fullBatchEpochStep, type EncodedCandidate, type EncodedGroup, type EpochResult } from "./group-loss.js";
-import { isLiteralSearchEncoder, literalSearchSlotMap, LITERAL_SEARCH_RECHECK_ENCODER_VERSION } from "./literal-search-encoder.js";
+import { DISCOVER_VERIFY_ENCODER_VERSION, isLiteralSearchEncoder, literalSearchSlotMap, LITERAL_SEARCH_RECHECK_ENCODER_VERSION } from "./literal-search-encoder.js";
 import { validateLiteralSearchTrainGroups } from "./literal-search-train-data.js";
 import type { StudentGroup } from "./unified-student-converter.js";
 import type { SupervisionRow } from "./unified-supervision-converter.js";
@@ -373,7 +373,8 @@ export function runUnifiedTraining(
       throw new UnifiedTrainDataError(error instanceof Error ? error.message : String(error));
     }
     if (config.route.domain !== "cli" || config.route.decisionKind !== "A"
-      || (options.warmStartFrom !== undefined && (version !== LITERAL_SEARCH_RECHECK_ENCODER_VERSION
+      || (options.warmStartFrom !== undefined && ((version !== LITERAL_SEARCH_RECHECK_ENCODER_VERSION
+        && version !== DISCOVER_VERIFY_ENCODER_VERSION)
         || options.warmStartFrom.encoderVersion !== version))) {
       throw new UnifiedTrainDataError("literal search training requires a compatible cli/A initializer");
     }

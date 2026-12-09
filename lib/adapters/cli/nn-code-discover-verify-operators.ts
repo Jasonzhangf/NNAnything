@@ -1,0 +1,828 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { access, readFile, realpath } from "node:fs/promises";
+import { dirname, extname, join, relative, resolve } from "node:path";
+import { promisify } from "node:util";
+import ts from "typescript";
+import { observeRustSource, rustIdentifierName } from "./rust-source-observation.js";
+import type {
+  BridgeCandidateHit,
+  BridgeExpandReceipt,
+  BridgeSearchReceipt,
+  BridgeVerifyReceipt,
+  DiscoverVerifyOperators,
+} from "./unified-discover-verify.js";
+
+const execFileAsync = promisify(execFile);
+
+export type DiscoverVerifyLanguage = "js" | "ts" | "rust" | "python" | "cpp" | "swift";
+export type DiscoverVerifyQueryKind = "symbols" | "calls" | "value-flow";
+
+export type RealNnCodeOperatorOptions = Readonly<{
+  readonly repoRoot: string;
+  readonly nnCodeBin?: string;
+  readonly modelsDir?: string;
+  readonly language: DiscoverVerifyLanguage;
+  readonly queryKind?: DiscoverVerifyQueryKind;
+  readonly includeReferences?: boolean;
+  readonly maxDepth?: number;
+  readonly direction?: "origin" | "sink";
+  readonly anchorLine?: number;
+  readonly anchorColumn?: number;
+  readonly authorizedScopes?: readonly string[];
+}>;
+
+const RUST_ELIGIBILITY_FALLBACK_CODES = new Set([
+  "RUST_SCOPE_UNASSESSED",
+  "RUST_DECLARATION_ELIGIBILITY_UNRESOLVED",
+  "RUST_ATTRIBUTE_ELIGIBILITY_UNRESOLVED",
+]);
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveDefaultModelsDir(nnCodeBin: string): Promise<string> {
+  const realBin = await realpath(nnCodeBin);
+  const releaseDir = resolve(realBin, "../../..");
+  const catalogPath = join(releaseDir, "model-catalog.json");
+  if (!(await fileExists(catalogPath))) {
+    throw new Error(`model-catalog.json not found next to ${realBin}`);
+  }
+  return join(releaseDir, "models");
+}
+
+async function findNearestConfigFiles(repoRoot: string, relFile: string): Promise<string[]> {
+  const configs: string[] = [];
+  let dir = dirname(resolve(repoRoot, relFile));
+  const root = resolve(repoRoot);
+  while (dir.startsWith(root)) {
+    for (const name of ["tsconfig.json", "jsconfig.json", "package.json"]) {
+      const candidate = join(dir, name);
+      if (await fileExists(candidate)) {
+        const rel = relative(root, candidate);
+        if (!configs.includes(rel)) configs.push(rel);
+      }
+    }
+    if (dir === root) break;
+    dir = dirname(dir);
+  }
+  return configs;
+}
+
+/** Collects 1-hop static relative import/re-export target files inside repoRoot for TS/JS. */
+async function collectStaticRelativeImports(repoRoot: string, relFile: string): Promise<string[]> {
+  const absFile = resolve(repoRoot, relFile);
+  let text = "";
+  try {
+    text = await readFile(absFile, "utf8");
+  } catch {
+    return [];
+  }
+  const imports: string[] = [];
+  const pattern = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["'](\.[^'"]+)["']/g;
+  const baseDir = dirname(absFile);
+  const root = resolve(repoRoot);
+  for (const match of text.matchAll(pattern)) {
+    const spec = match[1];
+    if (!spec) continue;
+    const base = resolve(baseDir, spec);
+    const candidates = extname(base)
+      ? [base, base.replace(/\.js$/i, ".ts"), base.replace(/\.mjs$/i, ".mts")]
+      : [`${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.mjs`, join(base, "index.ts"), join(base, "index.js")];
+    for (const candidate of candidates) {
+      if (!candidate.startsWith(root)) continue;
+      if (await fileExists(candidate)) {
+        const rel = relative(root, candidate);
+        if (rel !== relFile && !imports.includes(rel)) imports.push(rel);
+        break;
+      }
+    }
+  }
+  return imports;
+}
+
+function selectSymbolModelPackage(modelsDir: string, language: DiscoverVerifyLanguage, includeReferences: boolean): string {
+  switch (language) {
+    case "rust":
+      return join(modelsDir, includeReferences ? "rust/call/candidate.json" : "rust/declarations/candidate.json");
+    case "python":
+      return join(modelsDir, "python/symbols/candidate.json");
+    case "cpp":
+      return join(modelsDir, includeReferences ? "cpp/refs/candidate.json" : "cpp/declaration/candidate.json");
+    case "swift":
+      return join(modelsDir, "swift/query/candidate.json");
+    case "ts":
+    case "js":
+    default:
+      return join(modelsDir, includeReferences ? "tsjs/references/candidate.json" : "tsjs/symbols/candidate.json");
+  }
+}
+
+function isSupportedLanguageFile(file: string, language: DiscoverVerifyLanguage): boolean {
+  const ext = extname(file).toLowerCase();
+  switch (language) {
+    case "rust": return ext === ".rs";
+    case "python": return ext === ".py";
+    case "cpp": return ext === ".cpp" || ext === ".cc" || ext === ".cxx" || ext === ".hpp" || ext === ".h";
+    case "swift": return ext === ".swift";
+    case "ts": return ext === ".ts" || ext === ".tsx";
+    case "js":
+    default:
+      return ext === ".js" || ext === ".mjs";
+  }
+}
+
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function snippetLooksLikeDeclaration(snippet: string, symbol: string): boolean {
+  const escaped = escapeRegex(symbol);
+  return new RegExp(
+    `\\b(?:function|class|interface|type|enum|const|let|var|fn|struct|trait|mod|def)\\s+${escaped}\\b`,
+  ).test(snippet);
+}
+
+type SingleFileVerifyOutcome = {
+  achieved: boolean;
+  outcome: "found" | "not_found" | "unknown";
+  declarations: unknown[];
+  references: unknown[];
+  edges: unknown[];
+  flowNodes: unknown[];
+  gaps: { code: string; file?: string; reason: string }[];
+  missingObservedDeps: string[];
+  reasons: string[];
+  verificationBackend: string;
+};
+
+async function verifyRustDeclarationsWithRustcAst(
+  repoRoot: string,
+  file: string,
+  symbol: string,
+): Promise<SingleFileVerifyOutcome> {
+  const targetName = rustIdentifierName(symbol);
+  let matchedDeclarations: unknown[] = [];
+  let topLevelListComplete = false;
+  let nonTestMacroCount = 0;
+  let testOnlyMacroCount = 0;
+  let hasCfgMatch = false;
+
+  const obs = await observeRustSource(repoRoot, file, source => {
+    topLevelListComplete = source.sourceLayout.topLevelListComplete;
+    // Separate macros inside #[cfg(test)] mod tests from production crate-level macro boundaries.
+    const testModSpans = source.symbols
+      .filter(rec => rec.kind === "module" && rec.cfgConditional)
+      .map(rec => rec.declSpan);
+    const inTestMod = (line: number) =>
+      testModSpans.some(span => line >= span.startLine && line <= span.endLine);
+
+    for (const mb of source.macroBoundaries) {
+      const startLine = mb.declSpan?.startLine ?? 0;
+      if (startLine > 0 && inTestMod(startLine)) testOnlyMacroCount += 1;
+      else nonTestMacroCount += 1;
+    }
+
+    const matches = source.symbols.filter(rec => rustIdentifierName(rec.name) === targetName);
+    hasCfgMatch = matches.some(rec => rec.cfgConditional);
+    matchedDeclarations = matches.map(rec => ({
+      name: rec.name,
+      kind: rec.kind,
+      file: rec.file,
+      declSpan: rec.declSpan,
+      lexicalScope: rec.lexicalScope,
+      visibility: rec.visibility,
+      cfgConditional: rec.cfgConditional,
+      symbolId: rec.symbolId,
+      ref: JSON.stringify([rec.file, `${rec.declSpan.startLine}:${rec.declSpan.startCol}-${rec.declSpan.endLine}:${rec.declSpan.endCol}`, rec.kind]),
+    }));
+  });
+
+  if (obs.status !== "observed") {
+    const code = obs.reasonCode ?? "RUST_OBSERVATION_FAILED";
+    return {
+      achieved: false,
+      outcome: "unknown",
+      declarations: [],
+      references: [],
+      edges: [],
+      flowNodes: [],
+      gaps: [{ code, file, reason: code }],
+      missingObservedDeps: [],
+      reasons: [code],
+      verificationBackend: "rustc_ast_unpretty",
+    };
+  }
+
+  const gaps: { code: string; file?: string; reason: string }[] = [];
+  if (!topLevelListComplete) {
+    gaps.push({ code: "RUST_DECLARATION_INVENTORY_INCOMPLETE", file, reason: "top-level Rust item list incomplete" });
+  }
+  if (nonTestMacroCount > 0) {
+    gaps.push({
+      code: "RUST_MACRO_BOUNDARY_UNASSESSED",
+      file,
+      reason: `file contains ${nonTestMacroCount} non-test macro boundaries (${testOnlyMacroCount} in #[cfg(test)])`,
+    });
+  }
+  if (hasCfgMatch) {
+    gaps.push({ code: "RUST_CFG_ELIGIBILITY_UNRESOLVED", file, reason: "matched declaration is conditionally compiled (#[cfg])" });
+  }
+
+  const closed = gaps.length === 0;
+  return {
+    achieved: closed,
+    outcome: closed ? (matchedDeclarations.length > 0 ? "found" : "not_found") : "unknown",
+    declarations: matchedDeclarations,
+    references: [],
+    edges: [],
+    flowNodes: [],
+    gaps,
+    missingObservedDeps: [],
+    reasons: gaps.map(g => g.code),
+    verificationBackend: "rustc_ast_unpretty",
+  };
+}
+
+async function verifyTsxDeclarationsWithTsAst(
+  repoRoot: string,
+  file: string,
+  symbol: string,
+): Promise<SingleFileVerifyOutcome> {
+  const absPath = resolve(repoRoot, file);
+  const content = await readFile(absPath, "utf8");
+  const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const declarations: unknown[] = [];
+
+  const pushDecl = (node: ts.Node, nameNode: ts.Node, kind: string) => {
+    const start = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+    const end = sf.getLineAndCharacterOfPosition(node.getEnd());
+    const nStart = sf.getLineAndCharacterOfPosition(nameNode.getStart(sf));
+    const nEnd = sf.getLineAndCharacterOfPosition(nameNode.getEnd());
+    declarations.push({
+      name: symbol,
+      sourceToken: symbol,
+      kind,
+      file,
+      span: { startLine: start.line + 1, startCol: start.character + 1, endLine: end.line + 1, endCol: end.character + 1 },
+      nameSpan: { startLine: nStart.line + 1, startCol: nStart.character + 1, endLine: nEnd.line + 1, endCol: nEnd.character + 1 },
+      ref: JSON.stringify([file, `${nStart.line + 1}:${nStart.character + 1}-${nEnd.line + 1}:${nEnd.character + 1}`, kind]),
+    });
+  };
+
+  const visit = (node: ts.Node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === symbol) pushDecl(node, node.name, "function");
+    else if (ts.isClassDeclaration(node) && node.name?.text === symbol) pushDecl(node, node.name, "class");
+    else if (ts.isInterfaceDeclaration(node) && node.name.text === symbol) pushDecl(node, node.name, "interface");
+    else if (ts.isTypeAliasDeclaration(node) && node.name.text === symbol) pushDecl(node, node.name, "type");
+    else if (ts.isEnumDeclaration(node) && node.name.text === symbol) pushDecl(node, node.name, "enum");
+    else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === symbol) pushDecl(node, node.name, "variable");
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+
+  return {
+    achieved: true,
+    outcome: declarations.length > 0 ? "found" : "not_found",
+    declarations,
+    references: [],
+    edges: [],
+    flowNodes: [],
+    gaps: [],
+    missingObservedDeps: [],
+    reasons: [],
+    verificationBackend: "typescript_tsx_ast",
+  };
+}
+
+/**
+ * Creates real deterministic operators backed by `rg`, `nn-code` CLI, `rustc` AST, and TypeScript AST.
+ * Supports `symbols`, `calls`, and `value-flow` under the same trained 64-dim A-head model.
+ */
+export async function createRealNnCodeOperators(
+  options: RealNnCodeOperatorOptions,
+): Promise<DiscoverVerifyOperators> {
+  const repoRoot = await realpath(options.repoRoot);
+  const nnCodeBin = options.nnCodeBin ?? "/Users/fanzhang/.local/bin/nn-code";
+  const modelsDir = options.modelsDir ?? await resolveDefaultModelsDir(nnCodeBin);
+  const queryKind: DiscoverVerifyQueryKind = options.queryKind ?? "symbols";
+  const includeReferences = options.includeReferences ?? (options.language !== "rust" && options.language !== "python");
+  const maxDepth = options.maxDepth ?? (queryKind === "value-flow" ? 1 : 2);
+  const direction = options.direction ?? "origin";
+  const configuredScopes = options.authorizedScopes && options.authorizedScopes.length > 0
+    ? [...options.authorizedScopes]
+    : null;
+
+  // Remember latest search hits so calls/value-flow can derive line/col anchors automatically.
+  let latestHits: BridgeCandidateHit[] = [];
+
+  async function execNnCodeJson(args: readonly string[], scopeArgs: readonly string[]): Promise<SingleFileVerifyOutcome> {
+    let stdout = "";
+    try {
+      const res = await execFileAsync(nnCodeBin, [...args], { cwd: repoRoot, maxBuffer: 8 * 1024 * 1024 });
+      stdout = res.stdout;
+    } catch (error: unknown) {
+      const err = error as { stdout?: string; stderr?: string; code?: number };
+      stdout = err.stdout ?? "";
+      if (!stdout.trim()) {
+        return {
+          achieved: false,
+          outcome: "unknown",
+          declarations: [],
+          references: [],
+          edges: [],
+          flowNodes: [],
+          gaps: [{ code: "NN_CODE_EXEC_FAILED", reason: err.stderr ?? String(err) }],
+          missingObservedDeps: [],
+          reasons: ["NN_CODE_EXEC_FAILED"],
+          verificationBackend: "nn-code-cli",
+        };
+      }
+    }
+
+    const payload = JSON.parse(stdout) as {
+      status?: string;
+      outcome?: string;
+      declarations?: unknown[];
+      references?: unknown[];
+      edges?: unknown[];
+      nodes?: unknown[];
+      origins?: unknown[];
+      sinks?: unknown[];
+      gaps?: Array<{ code?: string; reasonCode?: string; file?: string; reason?: string; message?: string }>;
+      reasons?: string[];
+      reason?: string;
+      reasonCode?: string;
+    };
+
+    const achieved = payload.status === "achieved";
+    const decls = Array.isArray(payload.declarations) ? payload.declarations : [];
+    const refs = Array.isArray(payload.references) ? payload.references : [];
+    const edges = Array.isArray(payload.edges) ? payload.edges : [];
+    const flowNodes = Array.isArray(payload.nodes)
+      ? payload.nodes
+      : Array.isArray(payload.origins)
+        ? payload.origins
+        : Array.isArray(payload.sinks)
+          ? payload.sinks
+          : [];
+    const rawGaps = Array.isArray(payload.gaps) ? payload.gaps : [];
+    const normalizedGaps = rawGaps.map(gap => ({
+      code: gap.code ?? gap.reasonCode ?? payload.reasonCode ?? payload.reason ?? "UNKNOWN_GAP",
+      ...(gap.file ? { file: gap.file } : {}),
+      reason: gap.reason ?? gap.message ?? gap.code ?? "unverified",
+    }));
+    if (!achieved && normalizedGaps.length === 0) {
+      const fallbackCode = payload.reasonCode ?? payload.reason ?? payload.reasons?.[0] ?? "VERIFY_INCOMPLETE";
+      normalizedGaps.push({
+        code: fallbackCode,
+        ...(scopeArgs.length === 1 ? { file: scopeArgs[0] } : {}),
+        reason: fallbackCode,
+      });
+    }
+
+    const missingObservedDeps = normalizedGaps
+      .filter(gap => gap.code === "SOURCE_NOT_IN_OBSERVED_SET" && gap.file)
+      .map(gap => gap.file!);
+
+    return {
+      achieved,
+      outcome: payload.outcome === "not_found" || payload.outcome === "scope_exhausted_no_match"
+        ? "not_found"
+        : achieved ? "found" : "unknown",
+      declarations: decls,
+      references: refs,
+      edges,
+      flowNodes,
+      gaps: normalizedGaps,
+      missingObservedDeps,
+      reasons: payload.reasons ?? (payload.reasonCode ? [payload.reasonCode] : payload.reason ? [payload.reason] : []),
+      verificationBackend: `nn-code-${queryKind}-cli`,
+    };
+  }
+
+  async function runSingleSymbolVerify(
+    symbol: string,
+    resultMode: "one" | "all",
+    scopeArgs: readonly string[],
+    configFiles: readonly string[],
+  ): Promise<SingleFileVerifyOutcome> {
+    const modelPkg = selectSymbolModelPackage(modelsDir, options.language, includeReferences);
+    const cliResultMode = options.language === "rust" ? "all" : resultMode;
+    const args = [
+      "symbols",
+      "--repo", repoRoot,
+      "--language", options.language,
+      "--symbol", symbol,
+      "--result-mode", cliResultMode,
+      "--model-package", modelPkg,
+      "--no-log",
+    ];
+    if (includeReferences && options.language !== "python") {
+      args.push("--include-references");
+    }
+    for (const s of scopeArgs) args.push("--scope", s);
+    for (const cfg of configFiles) args.push("--scope", cfg);
+    return execNnCodeJson(args, scopeArgs);
+  }
+
+  async function runCallsVerify(
+    symbol: string,
+    resultMode: "one" | "all",
+    observedFiles: readonly string[],
+    configFiles: readonly string[],
+  ): Promise<SingleFileVerifyOutcome> {
+    const entryFile = observedFiles[0];
+    if (!entryFile) {
+      return {
+        achieved: false, outcome: "unknown", declarations: [], references: [], edges: [], flowNodes: [],
+        gaps: [{ code: "CALL_ENTRY_FILE_MISSING", reason: "no observed entry file for calls" }],
+        missingObservedDeps: [], reasons: ["CALL_ENTRY_FILE_MISSING"], verificationBackend: "nn-code-calls-cli",
+      };
+    }
+    const args = ["calls", "--repo", repoRoot, "--language", options.language, "--max-depth", String(maxDepth), "--no-log"];
+    for (const f of observedFiles) args.push("--scope", f);
+    for (const c of configFiles) args.push("--scope", c);
+
+    if (options.language === "ts" || options.language === "js") {
+      args.push("--entry-file", entryFile, "--entry-symbol", symbol, "--result-mode", resultMode,
+        "--model-package", join(modelsDir, "tsjs/calls/candidate.json"));
+    } else if (options.language === "rust") {
+      args.push("--entry-file", entryFile, "--entry-symbol", symbol,
+        "--model-package", join(modelsDir, "rust/call/candidate.json"));
+    } else if (options.language === "python") {
+      args.push("--module-root", ".", "--entry-file", entryFile, "--entry-symbol", symbol, "--result-mode", resultMode,
+        "--model-package", join(modelsDir, "python/calls/candidate.json"),
+        "--symbols-model-package", join(modelsDir, "python/symbols/candidate.json"),
+        "--alias-model-package", join(modelsDir, "python/aliases/candidate.json"));
+    } else {
+      const hit = latestHits.find(h => h.file === entryFile) ?? latestHits[0];
+      const line = options.anchorLine ?? hit?.line ?? 1;
+      const col = options.anchorColumn ?? hit?.column ?? 1;
+      const pkg = options.language === "swift"
+        ? join(modelsDir, "swift/query/candidate.json")
+        : join(modelsDir, maxDepth <= 1 ? "cpp/call/candidate.json" : "cpp/two-hop/candidate.json");
+      args.push("--anchor-file", entryFile, "--anchor-line", String(line), "--anchor-column", String(col), "--model-package", pkg);
+    }
+    return execNnCodeJson(args, observedFiles);
+  }
+
+  async function runValueFlowVerify(
+    symbol: string,
+    resultMode: "one" | "all",
+    observedFiles: readonly string[],
+    configFiles: readonly string[],
+  ): Promise<SingleFileVerifyOutcome> {
+    const anchorFile = observedFiles[0];
+    if (!anchorFile) {
+      return {
+        achieved: false, outcome: "unknown", declarations: [], references: [], edges: [], flowNodes: [],
+        gaps: [{ code: "VALUE_FLOW_ANCHOR_MISSING", reason: "no observed anchor file for value-flow" }],
+        missingObservedDeps: [], reasons: ["VALUE_FLOW_ANCHOR_MISSING"], verificationBackend: "nn-code-value-flow-cli",
+      };
+    }
+    const hitsInFile = latestHits.filter(h => h.file === anchorFile);
+    // For origin, default to the last occurrence (typically a read); for sink, default to the first (typically a write).
+    const pickedHit = direction === "origin" ? hitsInFile.at(-1) : hitsInFile[0];
+    const line = options.anchorLine ?? pickedHit?.line ?? 1;
+    const col = options.anchorColumn ?? pickedHit?.column ?? 1;
+
+    const args = [
+      "value-flow", "--repo", repoRoot, "--language", options.language,
+      "--anchor-file", anchorFile, "--anchor-line", String(line), "--anchor-column", String(col),
+      "--direction", direction, "--no-log",
+    ];
+    for (const f of observedFiles) args.push("--scope", f);
+    for (const c of configFiles) args.push("--scope", c);
+
+    if (options.language === "ts" || options.language === "js") {
+      args.push("--anchor-symbol", symbol, "--max-depth", String(maxDepth),
+        "--model-package", join(modelsDir, "tsjs/values/candidate.json"));
+      if (maxDepth >= 2) {
+        args.push("--calls-model-package", join(modelsDir, "tsjs/calls/candidate.json"));
+      }
+    } else if (options.language === "rust") {
+      args.push("--anchor-symbol", symbol, "--model-package", join(modelsDir, "rust/rust-origin/candidate.json"));
+      if (direction === "sink") {
+        args.push("--sink-selector-package", join(modelsDir, "rust/rust-sink/candidate.json"));
+      }
+    } else if (options.language === "python") {
+      args.push("--anchor-symbol", symbol, "--max-depth", String(maxDepth), "--result-mode", resultMode,
+        "--model-package", join(modelsDir, "python/values/candidate.json"));
+    } else if (options.language === "cpp") {
+      args.push("--max-depth", String(maxDepth),
+        "--model-package", join(modelsDir, direction === "sink" ? "cpp/sink/candidate.json" : "cpp/origin/candidate.json"));
+    } else {
+      args.push("--max-depth", String(maxDepth), "--model-package", join(modelsDir, "swift/query/candidate.json"));
+    }
+    return execNnCodeJson(args, observedFiles);
+  }
+
+  return {
+    async search({ authorizedScope, symbol }): Promise<BridgeSearchReceipt> {
+      const receiptRef = `rg:${randomUUID()}`;
+      const scopeList = configuredScopes ?? [authorizedScope];
+      const targets = scopeList.map(s => resolve(repoRoot, s));
+      let stdout = "";
+      let exitCode = 0;
+      try {
+        const result = await execFileAsync(
+          "rg",
+          ["--no-config", "--json", "-n", "-F", "--no-follow", "-e", symbol, "--", ...targets],
+          { cwd: repoRoot, maxBuffer: 8 * 1024 * 1024 },
+        );
+        stdout = result.stdout;
+      } catch (error: unknown) {
+        const err = error as { code?: number; stdout?: string; stderr?: string };
+        if (err.code === 1) {
+          exitCode = 1;
+          stdout = err.stdout ?? "";
+        } else {
+          return {
+            receiptRef,
+            coverage: "partial",
+            matches: "none",
+            candidateFiles: [],
+            candidateHits: [],
+            reasons: [`RG_EXEC_ERROR:${String(err.code ?? err)}`],
+          };
+        }
+      }
+
+      const hits: BridgeCandidateHit[] = [];
+      const files = new Set<string>();
+      for (const line of stdout.split("\n")) {
+        if (!line.trim()) continue;
+        const parsed = JSON.parse(line) as {
+          type?: string;
+          data?: {
+            path?: { text?: string };
+            line_number?: number;
+            lines?: { text?: string };
+            submatches?: Array<{ start?: number }>;
+          };
+        };
+        if (parsed.type !== "match" || !parsed.data?.path?.text) continue;
+        const absFile = resolve(repoRoot, parsed.data.path.text);
+        const relFile = relative(repoRoot, absFile);
+        if (!isSupportedLanguageFile(relFile, options.language)) continue;
+        files.add(relFile);
+        const submatches = Array.isArray(parsed.data.submatches) && parsed.data.submatches.length > 0
+          ? parsed.data.submatches
+          : [{ start: 0 }];
+        const snippet = (parsed.data.lines?.text ?? "").trim();
+        for (const sub of submatches) {
+          hits.push({
+            file: relFile,
+            line: parsed.data.line_number ?? 1,
+            column: (sub.start ?? 0) + 1,
+            snippet,
+          });
+        }
+      }
+
+      latestHits = hits;
+      const rankedFiles = [...files].sort((a, b) => {
+        const aDecl = hits.some(h => h.file === a && snippetLooksLikeDeclaration(h.snippet ?? "", symbol)) ? 0 : 1;
+        const bDecl = hits.some(h => h.file === b && snippetLooksLikeDeclaration(h.snippet ?? "", symbol)) ? 0 : 1;
+        if (aDecl !== bDecl) return aDecl - bDecl;
+        const aTsx = a.toLowerCase().endsWith(".tsx") ? 1 : 0;
+        const bTsx = b.toLowerCase().endsWith(".tsx") ? 1 : 0;
+        if (aTsx !== bTsx) return aTsx - bTsx;
+        return a.localeCompare(b);
+      });
+
+      return {
+        receiptRef,
+        coverage: "complete",
+        matches: exitCode === 1 || hits.length === 0 ? "none" : "some",
+        candidateFiles: rankedFiles,
+        candidateHits: hits,
+        bindingStable: true,
+      };
+    },
+
+    async expandScope({
+      observedFiles,
+      configFiles,
+      candidateFiles,
+      missingObservedDeps,
+    }): Promise<BridgeExpandReceipt> {
+      const receiptRef = `expand:${randomUUID()}`;
+      const addedFiles: string[] = [];
+      const addedConfigFiles: string[] = [];
+
+      if (missingObservedDeps.length > 0) {
+        for (const dep of missingObservedDeps) {
+          if (!observedFiles.includes(dep) && (await fileExists(resolve(repoRoot, dep)))) {
+            addedFiles.push(dep);
+          }
+        }
+      } else {
+        const nextFile = candidateFiles.find(file => !observedFiles.includes(file));
+        if (nextFile && (await fileExists(resolve(repoRoot, nextFile)))) {
+          addedFiles.push(nextFile);
+          // For TS/JS calls, pull in 1-hop static relative imported targets so cross-file call edges close in one pass.
+          if (queryKind === "calls" && (options.language === "ts" || options.language === "js")) {
+            const imported = await collectStaticRelativeImports(repoRoot, nextFile);
+            for (const dep of imported.slice(0, 3)) {
+              if (!observedFiles.includes(dep) && !addedFiles.includes(dep)) {
+                addedFiles.push(dep);
+              }
+            }
+          }
+        }
+      }
+
+      if (options.language === "ts") {
+        for (const file of addedFiles) {
+          const foundConfigs = await findNearestConfigFiles(repoRoot, file);
+          for (const cfg of foundConfigs) {
+            if (!configFiles.includes(cfg) && !addedConfigFiles.includes(cfg)) {
+              addedConfigFiles.push(cfg);
+            }
+          }
+        }
+      }
+
+      const nextObserved = [...new Set([...observedFiles, ...addedFiles])];
+      const remainingCandidateFiles = candidateFiles.filter(file => !nextObserved.includes(file));
+      return {
+        receiptRef,
+        addedFiles,
+        addedConfigFiles,
+        anchorKnown: nextObserved.length > 0,
+        scopeReadyForVerify: nextObserved.length > 0,
+        moreExpandableCandidates: remainingCandidateFiles.length > 0,
+        remainingCandidateFiles,
+        bindingStable: true,
+      };
+    },
+
+    async verify({ authorizedScope, symbol, resultMode, observedFiles, configFiles }): Promise<BridgeVerifyReceipt> {
+      const receiptRef = `verify:${randomUUID()}`;
+
+      if (queryKind === "calls" || queryKind === "value-flow") {
+        const single = queryKind === "calls"
+          ? await runCallsVerify(symbol, resultMode, observedFiles, configFiles)
+          : await runValueFlowVerify(symbol, resultMode, observedFiles, configFiles);
+        const hasPayload = single.edges.length > 0 || single.flowNodes.length > 0 || single.declarations.length > 0;
+        const verifiedEntities = hasPayload
+          ? [{
+            files: observedFiles,
+            verificationBackends: [single.verificationBackend],
+            ...(single.edges.length > 0 ? { edges: single.edges } : {}),
+            ...(single.flowNodes.length > 0 ? { flowNodes: single.flowNodes } : {}),
+            ...(single.declarations.length > 0 ? { declarations: single.declarations } : {}),
+          }]
+          : [];
+        return {
+          receiptRef,
+          status: single.achieved ? "achieved" : "incomplete",
+          outcome: single.outcome,
+          verifiedEntities,
+          gaps: single.gaps,
+          missingObservedDeps: single.missingObservedDeps,
+          unrecoverableGap: !single.achieved && single.missingObservedDeps.length === 0,
+          scopeClosureComplete: single.achieved && single.gaps.length === 0,
+          remainingCandidateFiles: [],
+          bindingStable: true,
+          reasons: single.reasons,
+        };
+      }
+
+      if (options.language === "rust") {
+        const perFileResults = await Promise.all(observedFiles.map(async file => {
+          const primary = await runSingleSymbolVerify(symbol, "all", [file], []);
+          const fallbackEligible = !primary.achieved
+            && !includeReferences
+            && primary.gaps.length > 0
+            && primary.gaps.every(g => RUST_ELIGIBILITY_FALLBACK_CODES.has(g.code));
+          if (fallbackEligible) {
+            return { file, res: await verifyRustDeclarationsWithRustcAst(repoRoot, file, symbol) };
+          }
+          return { file, res: primary };
+        }));
+
+        const allAchieved = perFileResults.length > 0 && perFileResults.every(item => item.res.achieved);
+        const allDecls = perFileResults.flatMap(item => item.res.declarations);
+        const allRefs = perFileResults.flatMap(item => item.res.references);
+        const allGaps = perFileResults.flatMap(item => item.res.gaps);
+        const allReasons = [...new Set(perFileResults.flatMap(item => item.res.reasons))];
+        const backends = [...new Set(perFileResults.map(item => item.res.verificationBackend))];
+        const verifiedEntities = (allDecls.length > 0 || allRefs.length > 0)
+          ? [{ files: observedFiles, verificationBackends: backends, declarations: allDecls, references: allRefs }]
+          : [];
+
+        return {
+          receiptRef,
+          status: allAchieved ? "achieved" : "incomplete",
+          outcome: allAchieved ? (allDecls.length > 0 ? "found" : "not_found") : "unknown",
+          verifiedEntities,
+          gaps: allGaps,
+          missingObservedDeps: [],
+          unrecoverableGap: !allAchieved,
+          scopeClosureComplete: allAchieved && allGaps.length === 0,
+          remainingCandidateFiles: [],
+          bindingStable: true,
+          reasons: allReasons,
+        };
+      }
+
+      const useDirectoryDeclarationScope = !includeReferences
+        && (options.language === "ts" || options.language === "js")
+        && observedFiles.length > 1
+        && (!configuredScopes || configuredScopes.length === 1);
+      const scopeArgs = useDirectoryDeclarationScope ? [authorizedScope] : observedFiles;
+
+      const hasTsx = options.language === "ts" && observedFiles.some(f => f.toLowerCase().endsWith(".tsx"));
+      if (hasTsx) {
+        const tsxFiles = observedFiles.filter(f => f.toLowerCase().endsWith(".tsx"));
+        const nonTsxFiles = observedFiles.filter(f => !f.toLowerCase().endsWith(".tsx"));
+        const tsxResults = await Promise.all(tsxFiles.map(f => verifyTsxDeclarationsWithTsAst(repoRoot, f, symbol)));
+        const nonTsxResult = nonTsxFiles.length > 0
+          ? await runSingleSymbolVerify(symbol, resultMode, nonTsxFiles, configFiles)
+          : null;
+        const allDecls = [...tsxResults.flatMap(r => r.declarations), ...(nonTsxResult?.declarations ?? [])];
+        const allRefs = nonTsxResult?.references ?? [];
+        const gaps = [
+          ...(nonTsxResult?.gaps ?? []),
+          ...(includeReferences ? tsxFiles.map(f => ({
+            code: "REFERENCE_SOURCE_EXTENSION_UNSUPPORTED",
+            file: f,
+            reason: "TSX declarations verified via TypeScript AST; reference closure unsupported for .tsx",
+          })) : []),
+        ];
+        const achieved = gaps.length === 0 && (nonTsxResult === null || nonTsxResult.achieved);
+        const backends = ["typescript_tsx_ast", ...(nonTsxResult ? [nonTsxResult.verificationBackend] : [])];
+        const verifiedEntities = (allDecls.length > 0 || allRefs.length > 0)
+          ? [{ files: observedFiles, verificationBackends: backends, declarations: allDecls, references: allRefs }]
+          : [];
+        return {
+          receiptRef,
+          status: achieved ? "achieved" : "incomplete",
+          outcome: achieved ? (allDecls.length > 0 ? "found" : "not_found") : "unknown",
+          verifiedEntities,
+          gaps,
+          missingObservedDeps: nonTsxResult?.missingObservedDeps ?? [],
+          unrecoverableGap: !achieved && (nonTsxResult?.missingObservedDeps.length ?? 0) === 0,
+          scopeClosureComplete: achieved && gaps.length === 0,
+          remainingCandidateFiles: [],
+          bindingStable: true,
+          reasons: gaps.map(g => g.code),
+        };
+      }
+
+      const single = await runSingleSymbolVerify(symbol, resultMode, scopeArgs, configFiles);
+
+      let enrichedDecls = single.declarations;
+      const backends = [single.verificationBackend];
+      if (!single.achieved && includeReferences
+        && (options.language === "js" || options.language === "ts")
+        && enrichedDecls.length === 0
+        && single.gaps.some(g => g.code === "reference_census_unconfirmed")) {
+        const declModelPkg = selectSymbolModelPackage(modelsDir, options.language, false);
+        const declArgs = [
+          "symbols", "--repo", repoRoot, "--language", options.language, "--symbol", symbol,
+          "--result-mode", "all", "--model-package", declModelPkg, "--no-log",
+          ...observedFiles.flatMap(f => ["--scope", f]),
+          ...configFiles.flatMap(c => ["--scope", c]),
+        ];
+        try {
+          const declOut = await execFileAsync(nnCodeBin, declArgs, { cwd: repoRoot, maxBuffer: 8 * 1024 * 1024 });
+          const declPayload = JSON.parse(declOut.stdout) as { status?: string; declarations?: unknown[] };
+          if (declPayload.status === "achieved" && Array.isArray(declPayload.declarations) && declPayload.declarations.length > 0) {
+            enrichedDecls = declPayload.declarations;
+            backends.push("tsjs.symbols.declaration-witness");
+          }
+        } catch {
+          // Best-effort declaration witness; keep original reference gap intact.
+        }
+      }
+
+      const verifiedEntities = (enrichedDecls.length > 0 || single.references.length > 0)
+        ? [{ files: observedFiles, verificationBackends: backends, declarations: enrichedDecls, references: single.references }]
+        : [];
+
+      return {
+        receiptRef,
+        status: single.achieved ? "achieved" : "incomplete",
+        outcome: single.outcome,
+        verifiedEntities,
+        gaps: single.gaps,
+        missingObservedDeps: single.missingObservedDeps,
+        unrecoverableGap: !single.achieved && single.missingObservedDeps.length === 0,
+        scopeClosureComplete: single.achieved && single.gaps.length === 0,
+        remainingCandidateFiles: [],
+        bindingStable: true,
+        reasons: single.reasons,
+      };
+    },
+  };
+}
