@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-const binary = fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
+const binary = process.env.NN_CODE_TEST_BINARY ?? fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
 
 async function fixture(t, files) {
   const repo = await mkdtemp(join(tmpdir(), "nn-code-verified-"));
@@ -334,6 +334,25 @@ test("dependency audit compares Git index edges, including aliases and type-only
   git(repo, "add", "core/main.ts");
   const admitted = commitWithHook("allowed result");
   assert.equal(admitted.status, 0, admitted.stderr);
+});
+
+test("TS/JS dependency audit refuses a Rust policy before certifying an indirect write", async (t) => {
+  const forbid = [{ id: "write", from: "src/", to: "protected_write" }];
+  const repo = await fixture(t, {
+    "src/main.rs": "fn protected_write() {}\nfn main() { let apply = protected_write; apply(); }\n",
+    "rust-policy.json": JSON.stringify({ language: "rust", forbid }),
+    "implicit-policy.json": JSON.stringify({ forbid }),
+  });
+  git(repo, "init", "-q");
+  git(repo, "add", ".");
+  for (const args of [["--rules", "rust-policy.json"],
+    ["--rules", "implicit-policy.json", "--language", "rust"],
+    ["--rules", "rust-policy.json", "--language", "ts"]]) {
+    const { exit, body } = cli(repo, "audit", "--no-log", "--staged", ...args);
+    assert.equal(exit, 4, JSON.stringify(body));
+    assert.equal(body.reasonCode, "AUDIT_LANGUAGE_UNSUPPORTED");
+    assert.match(body.message, /nn-code table audit/);
+  }
 });
 
 test("dependency audit follows staged resolution changes for an unchanged importer", async (t) => {

@@ -21,6 +21,9 @@ const SWITCH_OPTIONS = new Set([
 const omittedDirectories = new Set([".git", "node_modules", "dist", "target"]);
 const cppLanguages = new Set(["cpp", "c++", "cc", "cxx", "hpp", "hh", "h"]);
 const invalidEncoding = new TextDecoder("utf-8", { fatal: true });
+const TSJS_LANGUAGES = Object.freeze({
+  ts: "typescript", typescript: "typescript", js: "javascript", javascript: "javascript", tsjs: "tsjs",
+});
 // Strict and reserved keywords in the observer's Rust 2021 edition.
 const rust2021Keywords = new Set([
   "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false",
@@ -353,8 +356,8 @@ function referencesFor(index, declarations) {
 
 async function typedQuery(root, scopes, args, sub, compiler) {
   const raw = args.one("--language")?.toLowerCase() ?? "tsjs";
-  const language = ({ ts: "typescript", js: "javascript" })[raw] ?? raw;
-  if (!["javascript", "typescript", "tsjs"].includes(language)) throw new Error(`unsupported language ${raw}`);
+  if (!Object.hasOwn(TSJS_LANGUAGES, raw)) throw new Error(`unsupported language ${raw}`);
+  const language = TSJS_LANGUAGES[raw];
   const { files, issues } = discover(root, scopes, language, compiler.tsjsFilePattern);
   const view = worktreeView(root);
   if (sub === "value-flow") {
@@ -532,10 +535,16 @@ function gitView(root, rows, stage, tsjsFilePattern) {
   };
 }
 
-function rulesOf(text) {
+function rulesOf(text, requestedLanguage) {
   if (text === undefined) throw new Error("rules file is missing from the audited Git version");
   const rules = JSON.parse(text);
-  if (!Array.isArray(rules.forbid) || !rules.forbid.length) throw new Error("rules.forbid must be a nonempty array");
+  for (const language of [requestedLanguage, rules?.language]) {
+    if (language !== undefined && (typeof language !== "string" || !Object.hasOwn(TSJS_LANGUAGES, language.toLowerCase()))) {
+      throw new RequestError("AUDIT_LANGUAGE_UNSUPPORTED",
+        "nn-code audit checks TS/JS dependencies. Use nn-code table audit with a declared call-boundary rule for Rust and other supported languages.");
+    }
+  }
+  if (!Array.isArray(rules?.forbid) || !rules.forbid.length) throw new Error("rules.forbid must be a nonempty array");
   const ids = new Set();
   for (const rule of rules.forbid) {
     if (typeof rule?.id !== "string" || !rule.id || ids.has(rule.id)
@@ -565,7 +574,7 @@ function audit(root, args, compiler) {
   const after = gitView(root, git(root, ["ls-files", "--stage", "-z"]), true, compiler.tsjsFilePattern);
   const rulePath = repoPath(root, args.one("--rules"));
   const policyView = before.fileExists(rulePath) ? before : after;
-  const rules = rulesOf(policyView.readFile(rulePath));
+  const rules = rulesOf(policyView.readFile(rulePath), args.one("--language"));
   const external = new Set(rules.external ?? []);
   const inScope = file => rules.forbid.some(rule => file.startsWith(rule.from));
   const gapInScope = gap => inScope(gap.file + "/") || rules.forbid.some(rule => rule.from.startsWith(gap.file + "/"));
