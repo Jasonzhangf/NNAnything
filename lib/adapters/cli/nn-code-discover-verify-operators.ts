@@ -189,6 +189,35 @@ type SingleFileVerifyOutcome = {
   verificationBackend: string;
 };
 
+function combineSymbolVerification(
+  receiptRef: string,
+  files: readonly string[],
+  results: readonly SingleFileVerifyOutcome[],
+): BridgeVerifyReceipt {
+  const achieved = results.length > 0 && results.every(result => result.achieved);
+  const declarations = results.flatMap(result => result.declarations);
+  const references = results.flatMap(result => result.references);
+  const gaps = results.flatMap(result => result.gaps);
+  const missingObservedDeps = [...new Set(results.flatMap(result => result.missingObservedDeps))];
+  const verificationBackends = [...new Set(results.map(result => result.verificationBackend))];
+  const verifiedEntities = declarations.length > 0 || references.length > 0
+    ? [{ files, verificationBackends, declarations, references }]
+    : [];
+  return {
+    receiptRef,
+    status: achieved ? "achieved" : "incomplete",
+    outcome: achieved ? (verifiedEntities.length > 0 ? "found" : "not_found") : "unknown",
+    verifiedEntities,
+    gaps,
+    missingObservedDeps,
+    unrecoverableGap: !achieved && missingObservedDeps.length === 0,
+    scopeClosureComplete: achieved && gaps.length === 0,
+    remainingCandidateFiles: [],
+    bindingStable: true,
+    reasons: [...new Set(results.flatMap(result => result.reasons))],
+  };
+}
+
 async function verifyRustDeclarationsWithRustcAst(
   repoRoot: string,
   file: string,
@@ -948,43 +977,32 @@ export async function createRealNnCodeOperators(
             && primary.gaps.length > 0
             && primary.gaps.every(g => RUST_ELIGIBILITY_FALLBACK_CODES.has(g.code));
           if (fallbackEligible) {
-            return { file, res: await verifyRustDeclarationsWithRustcAst(repoRoot, file, symbol) };
+            return verifyRustDeclarationsWithRustcAst(repoRoot, file, symbol);
           }
-          return { file, res: primary };
+          return primary;
         }));
-
-        const allAchieved = perFileResults.length > 0 && perFileResults.every(item => item.res.achieved);
-        const allDecls = perFileResults.flatMap(item => item.res.declarations);
-        const allRefs = perFileResults.flatMap(item => item.res.references);
-        const allGaps = perFileResults.flatMap(item => item.res.gaps);
-        const allReasons = [...new Set(perFileResults.flatMap(item => item.res.reasons))];
-        const backends = [...new Set(perFileResults.map(item => item.res.verificationBackend))];
-        const verifiedEntities = (allDecls.length > 0 || allRefs.length > 0)
-          ? [{ files: observedFiles, verificationBackends: backends, declarations: allDecls, references: allRefs }]
-          : [];
-
-        return {
-          receiptRef,
-          status: allAchieved ? "achieved" : "incomplete",
-          outcome: allAchieved ? (allDecls.length > 0 ? "found" : "not_found") : "unknown",
-          verifiedEntities,
-          gaps: allGaps,
-          missingObservedDeps: [],
-          unrecoverableGap: !allAchieved,
-          scopeClosureComplete: allAchieved && allGaps.length === 0,
-          remainingCandidateFiles: [],
-          bindingStable: true,
-          reasons: allReasons,
-        };
+        return combineSymbolVerification(receiptRef, observedFiles, perFileResults);
       }
 
-      const useDirectoryDeclarationScope = !includeReferences
-        && (options.language === "ts" || options.language === "js")
+      const tsjsDeclarationsOnly = !includeReferences && (options.language === "ts" || options.language === "js");
+      const useDirectoryDeclarationScope = tsjsDeclarationsOnly
         && observedFiles.length > 1
         && (!configuredScopes || configuredScopes.length === 1);
       const scopeArgs = useDirectoryDeclarationScope ? [authorizedScope] : observedFiles;
 
       const hasTsx = options.language === "ts" && observedFiles.some(f => f.toLowerCase().endsWith(".tsx"));
+      if (tsjsDeclarationsOnly && (hasTsx || scopeArgs.length > 1)) {
+        const results: SingleFileVerifyOutcome[] = [];
+        const parallelFiles = 4;
+        for (let start = 0; start < observedFiles.length; start += parallelFiles) {
+          const files = observedFiles.slice(start, start + parallelFiles);
+          const batch = await Promise.all(files.map(file => file.toLowerCase().endsWith(".tsx")
+            ? verifyTsxDeclarationsWithTsAst(repoRoot, file, symbol)
+            : runSingleSymbolVerify(symbol, resultMode, [file], [])));
+          results.push(...batch);
+        }
+        return combineSymbolVerification(receiptRef, observedFiles, results);
+      }
       if (hasTsx) {
         const tsxFiles = observedFiles.filter(f => f.toLowerCase().endsWith(".tsx"));
         const nonTsxFiles = observedFiles.filter(f => !f.toLowerCase().endsWith(".tsx"));
@@ -1023,7 +1041,8 @@ export async function createRealNnCodeOperators(
         };
       }
 
-      const single = await runSingleSymbolVerify(symbol, resultMode, scopeArgs, configFiles);
+      // Named declaration queries accept a single source scope and discover their own context.
+      const single = await runSingleSymbolVerify(symbol, resultMode, scopeArgs, tsjsDeclarationsOnly ? [] : configFiles);
 
       let enrichedDecls = single.declarations;
       const backends = [single.verificationBackend];
