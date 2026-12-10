@@ -586,7 +586,7 @@ export async function createRealNnCodeOperators(
       nodes?: unknown[];
       origins?: unknown[];
       sinks?: unknown[];
-      gaps?: Array<{ code?: string; reasonCode?: string; file?: string; reason?: string; message?: string }>;
+      gaps?: Array<string | { code?: string; reasonCode?: string; file?: string; reason?: string; message?: string }>;
       reasons?: string[];
       reason?: string;
       reasonCode?: string;
@@ -604,7 +604,7 @@ export async function createRealNnCodeOperators(
           ? payload.sinks
           : [];
     const rawGaps = Array.isArray(payload.gaps) ? payload.gaps : [];
-    const normalizedGaps = rawGaps.map(gap => ({
+    const normalizedGaps = rawGaps.map(gap => typeof gap === "string" ? { code: gap, reason: gap } : ({
       code: gap.code ?? gap.reasonCode ?? payload.reasonCode ?? payload.reason ?? "UNKNOWN_GAP",
       ...(gap.file ? { file: gap.file } : {}),
       reason: gap.reason ?? gap.message ?? gap.code ?? "unverified",

@@ -374,11 +374,15 @@ function entityKey(item: unknown): string {
   return JSON.stringify(item);
 }
 
-export function mergeVerifiedEntities(existing: readonly unknown[], incoming: readonly unknown[]): unknown[] {
+export function mergeVerifiedEntities(
+  existing: readonly unknown[],
+  incoming: readonly unknown[],
+  replaceCoveredGroups = true,
+): unknown[] {
   if (incoming.length === 0) return [...existing];
-  const incomingFileSets = incoming
+  const incomingFileSets = replaceCoveredGroups ? incoming
     .filter(isEntityRecord)
-    .map(entry => new Set(Array.isArray(entry.files) ? entry.files : []));
+    .map(entry => new Set(Array.isArray(entry.files) ? entry.files : [])) : [];
 
   const retained = existing.filter(entry => {
     if (!isEntityRecord(entry) || !Array.isArray(entry.files) || entry.files.length === 0) return true;
@@ -389,7 +393,7 @@ export function mergeVerifiedEntities(existing: readonly unknown[], incoming: re
   const seenRefs = new Set<string>();
   const merged: unknown[] = [];
 
-  for (const entry of [...retained, ...incoming]) {
+  for (const entry of replaceCoveredGroups ? [...retained, ...incoming] : [...incoming, ...retained]) {
     if (!isEntityRecord(entry) || (!Array.isArray(entry.declarations) && !Array.isArray(entry.references))) {
       merged.push(entry);
       continue;
@@ -416,6 +420,8 @@ export function mergeVerifiedEntities(existing: readonly unknown[], incoming: re
   }
   return merged;
 }
+
+const UNSTABLE_NAMED_SOURCE_GAPS = new Set(["named_source_snapshot_unconfirmed", "named_scope_changed"]);
 
 /** Pure zero-IO event folder: folds an operator receipt into the next immutable FSM state. */
 export function applyDiscoverVerifyReceipt(
@@ -480,7 +486,13 @@ export function applyDiscoverVerifyReceipt(
   const unverifiedCandidateFiles = state.candidateFiles.filter(file => !state.observedFiles.includes(file));
   const remainingCandidateFiles = uniqueStrings([...unverifiedCandidateFiles, ...event.remainingCandidateFiles]);
   const missingObservedDeps = uniqueStrings(event.missingObservedDeps);
-  const verifiedEntities = mergeVerifiedEntities(state.verifiedEntities, event.verifiedEntities);
+  // A partial read does not supersede an earlier witness simply by listing its file.
+  const priorStable = bindingStable && !event.gaps.some(gap => UNSTABLE_NAMED_SOURCE_GAPS.has(gap.code));
+  const verifiedEntities = mergeVerifiedEntities(
+    priorStable ? state.verifiedEntities : [],
+    event.verifiedEntities,
+    event.status === "achieved" && event.scopeClosureComplete,
+  );
   const verifyOutcome = verifiedEntities.length > 0 ? "found" : (event.outcome ?? "unknown");
   const requiresExhaustiveScope = state.resultMode === "all" || verifyOutcome === "not_found";
   const directoryClosed = !state.scopeIsDirectory || !requiresExhaustiveScope || state.coverage === "complete";

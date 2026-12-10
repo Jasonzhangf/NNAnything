@@ -13,6 +13,7 @@ import {
 import { validateDiscoverVerifyTrainGroups } from "../dist/training/literal-search-train-data.js";
 import { literalSearchResources } from "../dist/training/literal-search-package.js";
 import { runUnifiedDiscoverVerify } from "../dist/adapters/cli/unified-discover-verify.js";
+import { applyDiscoverVerifyReceipt, createInitialDiscoverVerifyState } from "../dist/filters/discover-verify-fsm-op.js";
 
 function activeSlots({ vector }) {
   assert.equal(vector.length, 64);
@@ -514,5 +515,28 @@ test("bridge deduplicates subsumed verifiedEntities and blocks directory-all pre
   const finalDecls = result.verifiedEntities.flatMap(e => e.declarations);
   assert.equal(finalDecls.length, 2);
   assert.deepEqual(finalDecls.map(d => d.file).sort(), ["a.ts", "b.ts"]);
+});
+
+test("a source freshness rejection withdraws earlier witnesses", () => {
+  const initial = createInitialDiscoverVerifyState({ semanticVerify: true });
+  const witness = { files: ["a.ts"], declarations: [{ file: "a.ts", ref: "a:target" }] };
+  const facts = {
+    kind: "verify", receiptRef: "complete", status: "achieved", verifiedEntities: [witness], gaps: [],
+    missingObservedDeps: [], remainingCandidateFiles: [], unrecoverableGap: false, scopeClosureComplete: true,
+  };
+  const verified = applyDiscoverVerifyReceipt(initial, facts);
+  assert.equal(verified.verifiedEntities.length, 1);
+  for (const code of ["named_source_snapshot_unconfirmed", "named_scope_changed"]) {
+    const invalidated = applyDiscoverVerifyReceipt(verified, {
+      ...facts,
+      receiptRef: "changed",
+      status: "incomplete",
+      verifiedEntities: [],
+      gaps: [{ code, reason: code }],
+      scopeClosureComplete: false,
+    });
+    assert.deepEqual(invalidated.verifiedEntities, []);
+    assert.deepEqual(invalidated.gaps, [{ code, reason: code }]);
+  }
 });
 
