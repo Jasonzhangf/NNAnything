@@ -26,9 +26,36 @@
         "version": 1
       },
       "version": 1
+    },
+    {
+      "request": {
+        "authorization": {
+          "original_text": "然后我们要有一个自动更新的逻辑，就是看建表的时间和代码更新的时间：\\\n- 如果建表的时间比代码更新的时间要晚，那影响到的地方就重建。\n\n一个是支持局部重建，另外一个是它在后台有一个编辑的监测",
+          "role": "user",
+          "source": "NNAnything 当前 Codex 聊天，2026-12-09（America/Los_Angeles），用户连续消息「然后我们要有一个自动更新的逻辑」及「一个是支持局部重建」"
+        },
+        "base_version": 1,
+        "operation": "replace",
+        "project_id": "nnanything",
+        "request_id": "nnanything-repository-table-index-20261209-incremental",
+        "requirement_id": "req-nn-code-repository-table-index",
+        "text": "nn-code CLI 可以从现有仓库的实时工作区代码建立关系表。启动一次即可后台首建，保存代码后自动更新。对外提供可查询的构建、更新、可用和失败状态，以及关系表查询。完成的版本自动供后续查询使用。结果给出来源、版本和未证实范围。产品边界、接口建议、技术可行性、训练判断及验收见 docs/nn-code-repository-table-requirement.md。后台持续监测保存、创建、删除和重命名，合并编辑事件并在漏事件或重启后对照当前源码补齐变化。保留每个文件建表时实际读取的源码版本和修改时间。发现尚未纳入索引的编辑时，只重建发生变化及依赖受影响的范围，并在完成后原子发布。如果编辑发生在文件读取之后，整次任务即使更晚完成也须处理该变化。"
+      },
+      "result": {
+        "authorization": {
+          "original_text": "然后我们要有一个自动更新的逻辑，就是看建表的时间和代码更新的时间：\\\n- 如果建表的时间比代码更新的时间要晚，那影响到的地方就重建。\n\n一个是支持局部重建，另外一个是它在后台有一个编辑的监测",
+          "role": "user",
+          "source": "NNAnything 当前 Codex 聊天，2026-12-09（America/Los_Angeles），用户连续消息「然后我们要有一个自动更新的逻辑」及「一个是支持局部重建」"
+        },
+        "requirement_id": "req-nn-code-repository-table-index",
+        "status": "active",
+        "text": "nn-code CLI 可以从现有仓库的实时工作区代码建立关系表。启动一次即可后台首建，保存代码后自动更新。对外提供可查询的构建、更新、可用和失败状态，以及关系表查询。完成的版本自动供后续查询使用。结果给出来源、版本和未证实范围。产品边界、接口建议、技术可行性、训练判断及验收见 docs/nn-code-repository-table-requirement.md。后台持续监测保存、创建、删除和重命名，合并编辑事件并在漏事件或重启后对照当前源码补齐变化。保留每个文件建表时实际读取的源码版本和修改时间。发现尚未纳入索引的编辑时，只重建发生变化及依赖受影响的范围，并在完成后原子发布。如果编辑发生在文件读取之后，整次任务即使更晚完成也须处理该变化。",
+        "version": 2
+      },
+      "version": 2
     }
   ],
   "project_id": "nnanything",
   "schema_version": 1,
-  "version": 1
+  "version": 2
 }
