@@ -11,6 +11,7 @@ import {
   type RustFileInfo,
   type RustModuleStore,
 } from "../../filters/rust-call-depth-policy.js";
+import type { RustSpan } from "../../filters/rust-symbol-table-policy.js";
 import { observeRustSource, rustIdentifierName } from "./rust-source-observation.js";
 import type {
   BridgeCandidateHit,
@@ -232,16 +233,22 @@ async function verifyRustDeclarationsWithRustcAst(
 
   const obs = await observeRustSource(repoRoot, file, source => {
     topLevelListComplete = source.sourceLayout.topLevelListComplete;
-    // Separate macros inside #[cfg(test)] mod tests from production crate-level macro boundaries.
+    // Only a test-only ancestor excludes a macro from the production declaration census.
     const testModSpans = source.symbols
-      .filter(rec => rec.kind === "module" && rec.cfgConditional)
+      .filter(rec => rec.kind === "module" && rec.cfgAttributes.some(
+        attribute => /^#\s*\[\s*cfg\s*\(\s*test\s*,?\s*\)\s*\]$/.test(attribute),
+      ))
       .map(rec => rec.declSpan);
-    const inTestMod = (line: number) =>
-      testModSpans.some(span => line >= span.startLine && line <= span.endLine);
+    const inTestMod = (boundary: RustSpan) => testModSpans.some(module => {
+      const afterStart = boundary.startLine > module.startLine
+        || (boundary.startLine === module.startLine && boundary.startCol >= module.startCol);
+      const beforeEnd = boundary.endLine < module.endLine
+        || (boundary.endLine === module.endLine && boundary.endCol <= module.endCol);
+      return afterStart && beforeEnd;
+    });
 
     for (const mb of source.macroBoundaries) {
-      const startLine = mb.declSpan?.startLine ?? 0;
-      if (startLine > 0 && inTestMod(startLine)) testOnlyMacroCount += 1;
+      if (inTestMod(mb.declSpan)) testOnlyMacroCount += 1;
       else nonTestMacroCount += 1;
     }
 

@@ -63,3 +63,44 @@ test("discover-verify keeps unassessed Rust cfg declarations out of verified res
   assert.deepEqual(declarations(mixed.body).map(declaration => declaration.declSpan.startLine), [3]);
   assert.ok(mixed.body.gaps.some(gap => gap.code === "RUST_CFG_ELIGIBILITY_UNRESOLVED"));
 });
+
+test("discover-verify leaves Rust macros unresolved outside a test-only cfg module", {
+  skip: !model || !existsSync(model),
+}, async t => {
+  const repo = await mkdtemp(join(tmpdir(), "nn-rust-cfg-macro-"));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const macro = "std::thread_local! { pub static target: u32 = 1; }";
+  const cases = [
+    { name: "production_cfg", source: `#[cfg(all())]\nmod production { ${macro} }`, lookup: "production::target" },
+    { name: "same_line", source: `#[cfg(test)] mod tests {} ${macro}`, lookup: "target" },
+    { name: "test_only", source: `#[cfg( test )]\nmod tests { ${macro} }` },
+  ];
+
+  for (const { name, source, lookup } of cases) {
+    await t.test(name, async () => {
+      const file = `${name}.rs`;
+      const main = lookup ? `fn main() { ${lookup}.with(|_| ()); }` : "fn main() {}";
+      await writeFile(join(repo, file), `${source}\n${main}\n`);
+      const rustc = spawnSync("rustc", [file, "--emit=metadata", "-o", `${name}.rmeta`], {
+        cwd: repo, encoding: "utf8", timeout: 20000,
+      });
+      assert.ifError(rustc.error);
+      assert.equal(rustc.status, 0, rustc.stderr);
+
+      const run = spawnSync(binary, [
+        "discover-verify", "--no-log", "--repo", repo, "--scope", file, "--language", "rust",
+        "--symbol", "target", "--declarations-only", "--full",
+      ], { encoding: "utf8", timeout: 20000 });
+      assert.ifError(run.error);
+      assert.ok(run.stdout, run.stderr);
+      const receipt = JSON.parse(run.stdout);
+      assert.ok(receipt.modelSelections.some(step => step.selectedAction === "DISPATCH_VERIFY"));
+      assert.deepEqual(receipt.verifiedEntities, []);
+      assert.equal(run.status, lookup ? 2 : 1, JSON.stringify({ status: receipt.status, gaps: receipt.gaps }));
+      assert.equal(receipt.status, lookup ? "incomplete" : "not_found");
+      assert.deepEqual(receipt.gaps.map(gap => [gap.code, gap.file]),
+        lookup ? [["RUST_MACRO_BOUNDARY_UNASSESSED", file]] : []);
+      assert.ok(receipt.unverifiedCandidates.some(hit => hit.file === file));
+    });
+  }
+});
