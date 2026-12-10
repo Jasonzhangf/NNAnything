@@ -522,9 +522,6 @@ export async function createRealNnCodeOperators(
     ? [...options.authorizedScopes]
     : null;
 
-  // Remember latest search hits so calls/value-flow can derive line/col anchors automatically.
-  let latestHits: BridgeCandidateHit[] = [];
-
   async function execNnCodeJson(args: readonly string[], scopeArgs: readonly string[]): Promise<SingleFileVerifyOutcome> {
     let stdout = "";
     try {
@@ -640,6 +637,7 @@ export async function createRealNnCodeOperators(
     resultMode: "one" | "all",
     observedFiles: readonly string[],
     configFiles: readonly string[],
+    candidateHits: readonly BridgeCandidateHit[],
   ): Promise<SingleFileVerifyOutcome> {
     const entryFile = observedFiles[0];
     if (!entryFile) {
@@ -701,7 +699,7 @@ export async function createRealNnCodeOperators(
         "--symbols-model-package", join(modelsDir, "python/symbols/candidate.json"),
         "--alias-model-package", join(modelsDir, "python/aliases/candidate.json"));
     } else {
-      const hit = latestHits.find(h => h.file === entryFile) ?? latestHits[0];
+      const hit = candidateHits.find(h => h.file === entryFile) ?? candidateHits[0];
       const line = options.anchorLine ?? hit?.line ?? 1;
       const col = options.anchorColumn ?? hit?.column ?? 1;
       const pkg = options.language === "swift"
@@ -717,6 +715,7 @@ export async function createRealNnCodeOperators(
     resultMode: "one" | "all",
     observedFiles: readonly string[],
     configFiles: readonly string[],
+    candidateHits: readonly BridgeCandidateHit[],
   ): Promise<SingleFileVerifyOutcome> {
     const anchorFile = observedFiles[0];
     if (!anchorFile) {
@@ -726,7 +725,7 @@ export async function createRealNnCodeOperators(
         missingObservedDeps: [], reasons: ["VALUE_FLOW_ANCHOR_MISSING"], verificationBackend: "nn-code-value-flow-cli",
       };
     }
-    const hitsInFile = latestHits.filter(h => h.file === anchorFile);
+    const hitsInFile = candidateHits.filter(h => h.file === anchorFile);
     // For origin, default to the last occurrence (typically a read); for sink, default to the first (typically a write).
     const pickedHit = direction === "origin" ? hitsInFile.at(-1) : hitsInFile[0];
     const line = options.anchorLine ?? pickedHit?.line ?? 1;
@@ -826,7 +825,6 @@ export async function createRealNnCodeOperators(
         }
       }
 
-      latestHits = hits;
       const rankedFiles = [...files].sort((a, b) => {
         const aDecl = hits.some(h => h.file === a && snippetLooksLikeDeclaration(h.snippet ?? "", symbol)) ? 0 : 1;
         const bDecl = hits.some(h => h.file === b && snippetLooksLikeDeclaration(h.snippet ?? "", symbol)) ? 0 : 1;
@@ -908,13 +906,13 @@ export async function createRealNnCodeOperators(
       };
     },
 
-    async verify({ authorizedScope, symbol, resultMode, observedFiles, configFiles }): Promise<BridgeVerifyReceipt> {
+    async verify({ authorizedScope, symbol, resultMode, observedFiles, configFiles, candidateHits }): Promise<BridgeVerifyReceipt> {
       const receiptRef = `verify:${randomUUID()}`;
 
       if (queryKind === "calls" || queryKind === "value-flow") {
         const single = queryKind === "calls"
-          ? await runCallsVerify(symbol, resultMode, observedFiles, configFiles)
-          : await runValueFlowVerify(symbol, resultMode, observedFiles, configFiles);
+          ? await runCallsVerify(symbol, resultMode, observedFiles, configFiles, candidateHits)
+          : await runValueFlowVerify(symbol, resultMode, observedFiles, configFiles, candidateHits);
         const hasPayload = single.edges.length > 0 || single.flowNodes.length > 0 || single.declarations.length > 0;
         const verifiedEntities = hasPayload
           ? [{

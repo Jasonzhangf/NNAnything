@@ -87,6 +87,7 @@ export type DiscoverVerifyOperators = Readonly<{
     readonly resultMode: "one" | "all";
     readonly observedFiles: readonly string[];
     readonly configFiles: readonly string[];
+    readonly candidateHits: readonly BridgeCandidateHit[];
   }) => Promise<BridgeVerifyReceipt>;
 }>;
 
@@ -303,6 +304,7 @@ export async function runUnifiedDiscoverVerify(request: DiscoverVerifyRequest): 
       resultMode,
       observedFiles: state.observedFiles,
       configFiles: state.configFiles,
+      candidateHits: state.unverifiedCandidates,
     });
     state = applyDiscoverVerifyReceipt(state, { kind: "verify", ...receipt });
     steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: receipt.receiptRef });
