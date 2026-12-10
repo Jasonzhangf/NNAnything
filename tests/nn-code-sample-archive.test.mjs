@@ -16,7 +16,8 @@ test("archive imports raw runs, deduplicates samples with lineage, and retains m
   const logs = join(logHome, "logs");
   const extra = join(temp, "custom-logs");
   const archive = join(temp, "archive");
-  const request = { argv: ["symbols", "--repo", temp, "--symbol", "find"], cwd: temp };
+  const request = { schema: "nnanything.nn-code.request-log.v1", exitCode: 0,
+    argv: ["symbols", "--repo", temp, "--symbol", "find"], cwd: temp };
   const model = { modelId: "test-model", version: "1", encoderVersion: "1", packageRef: "/sample/model.json" };
   async function writeRun(root, number, vector, includeRejected = false) {
     const id = `nn-code-1-${number}`;
@@ -24,7 +25,8 @@ test("archive imports raw runs, deduplicates samples with lineage, and retains m
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, "request.json"), JSON.stringify({ ...request, runId: id }));
     await writeFile(join(dir, "response.json"), JSON.stringify({
-      model, groups: [{ candidates: [{ candidateRef: id, action: { kind: "read", file: "input.ts" }, vector, missingMode: [] }] }],
+      model, status: "achieved",
+      groups: [{ candidates: [{ candidateRef: id, action: { kind: "read", file: "input.ts" }, vector, missingMode: [] }] }],
     }));
     const row = { schema: "nnanything.nn-code.replay-group.v1", runId: id,
       responsePointer: "/groups/0/candidates", candidateCount: 1, trainingEligible: false, goldLabel: null };
@@ -54,6 +56,23 @@ test("archive imports raw runs, deduplicates samples with lineage, and retains m
   assert.equal(second.archivedRuns, 0);
   assert.equal(second.indexedRuns, 0);
   assert.deepEqual(second.inventory, first.inventory);
+
+  // A historical backfill rebuilt only the pointers using the response already on disk.
+  const recovered = join(logs, "nn-code-1-1");
+  await writeFile(join(recovered, "candidates.jsonl"), "");
+  const afterRecovery = run("--log-dir", logs);
+  assert.equal(afterRecovery.archivedRuns, 0);
+  assert.deepEqual(afterRecovery.inventory, first.inventory);
+  const responsePath = join(recovered, "response.json");
+  const response = JSON.parse(await readFile(responsePath, "utf8"));
+  await writeFile(responsePath, JSON.stringify({ ...response, status: "incomplete" }));
+  const collision = spawnSync("python3", ["scripts/archive-nn-code-samples.py", "--archive-dir", archive, "--log-dir", logs],
+    { encoding: "utf8", timeout: 15000 });
+  assert.ifError(collision.error);
+  assert.equal(collision.status, 1);
+  assert.deepEqual(JSON.parse(collision.stdout).errors, {
+    [recovered]: "run_id_collides_with_different_archive",
+  });
 
   await rm(logs, { recursive: true });
   await rm(extra, { recursive: true });

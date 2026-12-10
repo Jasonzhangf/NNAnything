@@ -145,6 +145,28 @@ def read_archive(path):
         return {name: pack.read(name) for name in FILES if name in pack.namelist()}
 
 
+def retains_recovered_candidates(run_id, archived, files):
+    if files["candidates.jsonl"] != b"" or not archived.get("candidates.jsonl"):
+        return False
+    if any(archived.get(name) != files.get(name) for name in FILES if name != "candidates.jsonl"):
+        return False
+    response = json.loads(files["response.json"])
+    pointers = set()
+    try:
+        for raw in archived["candidates.jsonl"].splitlines():
+            row = json.loads(raw)
+            if (row["schema"] != GROUP or row["runId"] != run_id
+                    or row["trainingEligible"] is not False or row["goldLabel"] is not None):
+                return False
+            pointer, _, _ = sample_input(row, response)
+            if pointer in pointers:
+                return False
+            pointers.add(pointer)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError):
+        return False
+    return bool(pointers)
+
+
 def put_archive(target, files):
     if not target.exists():
         with NamedTemporaryFile(prefix=".nn-code-", dir=target.parent) as tmp:
@@ -158,7 +180,8 @@ def put_archive(target, files):
                 return True
             except FileExistsError:
                 pass
-    if read_archive(target) != files:
+    archived = read_archive(target)
+    if archived != files and not retains_recovered_candidates(target.stem, archived, files):
         raise ValueError("run_id_collides_with_different_archive")
     return False
 
