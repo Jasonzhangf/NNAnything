@@ -4,7 +4,8 @@ import { lstat, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { evaluateTableTransition } from "../../dist/core/table-engine.js";
-import { endpoints } from "./protocol.mjs";
+import { endpoints, replyTimeoutMs, tableExitCode } from "./protocol.mjs";
+import { beginRequest, finishRequest, tableRunId } from "./request-log.mjs";
 import { indexView, queryRequest } from "./query.mjs";
 
 // @table:transitions object=RepositoryTable module=repository-table initial=offline terminal=stopped
@@ -234,23 +235,18 @@ export async function serve({ repo, identity, workspace, socket, store }) {
     });
   }
 
-  const respond = (res, httpCode, body) => {
-    res.writeHead(httpCode, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify(body) + "\n");
-  };
-
   const operations = {
-    ensure: (_url, res) => {
+    ensure: (_url, respond) => {
       enqueue({ immediate: true });
-      respond(res, 200, status());
+      return respond(200, status());
     },
-    status: (_url, res) => respond(res, 200, { ...status(), monitoring: watcher ? "watching" : "reconciling" }),
-    query: async (url, res) => {
+    status: (_url, respond) => respond(200, { ...status(), monitoring: watcher ? "watching" : "reconciling" }),
+    query: async (url, respond) => {
       let options;
       try {
         options = queryRequest(url.searchParams);
       } catch (reason) {
-        return respond(res, 400, { code: "QUERY_INVALID", message: reason.message });
+        return respond(400, { code: "QUERY_INVALID", message: reason.message });
       }
       let checked = false;
       if (options.current) {
@@ -258,35 +254,55 @@ export async function serve({ repo, identity, workspace, socket, store }) {
       }
       const receipt = status();
       if (!query || (options.current && (receipt.status !== "ready" || !checked))) {
-        return respond(res, 409, { ...receipt, code: receipt.status === "failed" ? "INDEX_FAILED" : "CURRENT_PENDING" });
+        return respond(409, { ...receipt, code: receipt.status === "failed" ? "INDEX_FAILED" : "CURRENT_PENDING" });
       }
       if (options.version !== null && options.version !== receipt.version) {
-        return respond(res, 409, { ...receipt, code: "VERSION_EXPIRED", requestedVersion: options.version });
+        return respond(409, { ...receipt, code: "VERSION_EXPIRED", requestedVersion: options.version });
       }
-      return respond(res, 200, { ...receipt, ...query(options) });
+      return respond(200, { ...receipt, ...query(options) });
     },
-    stop: (_url, res) => shutdown(false, res),
-    forget: (_url, res) => shutdown(true, res),
+    stop: (_url, respond) => shutdown(false, respond),
+    forget: (_url, respond) => shutdown(true, respond),
   };
   const routes = new Map(Object.entries(endpoints).map(([op, route]) => [route.method + " " + route.path, operations[op]]));
+  const connections = new Map();
   const server = createServer(async (req, res) => {
+    const responses = connections.get(req.socket);
+    responses.add(res);
+    res.once("close", () => responses.delete(res));
+    const relatedRunId = req.headers["x-nn-code-request-id"];
+    const record = beginRequest("api", ["api", req.method ?? "", req.url ?? ""], {
+      workspace, repo,
+      ...(typeof relatedRunId === "string" && tableRunId.test(relatedRunId) ? { relatedRunId } : {}),
+    });
+    const respond = async (httpStatus, body) => {
+      const receipt = await finishRequest({ ...record, httpStatus }, tableExitCode(httpStatus), body);
+      if (res.destroyed) return;
+      const headers = { "Content-Type": "application/json; charset=utf-8" };
+      if (stopping) headers.Connection = "close";
+      res.writeHead(httpStatus, headers);
+      res.end(JSON.stringify(receipt) + "\n");
+    };
     let url;
     try {
       if (!req.url?.startsWith("/")) throw new Error("Expected a local request path");
       url = new URL("http://local" + req.url);
     } catch {
-      return respond(res, 400, { code: "REQUEST_PATH_INVALID" });
+      return respond(400, { code: "REQUEST_PATH_INVALID" });
     }
     const run = routes.get(req.method + " " + url.pathname);
     if (stopping || !run || (url.pathname !== endpoints.query.path && url.search)) {
-      respond(res, 404, { code: "ROUTE_UNAVAILABLE" });
-      return;
+      return respond(404, { code: "ROUTE_UNAVAILABLE" });
     }
     try {
-      await run(url, res);
+      await run(url, respond);
     } catch (reason) {
-      respond(res, 500, { code: "TABLE_API_FAILED", message: reason.message });
+      await respond(500, { code: "TABLE_API_FAILED", message: reason.message });
     }
+  });
+  server.on("connection", socket => {
+    connections.set(socket, new Set());
+    socket.once("close", () => connections.delete(socket));
   });
 
   function finalize(forget) {
@@ -309,22 +325,26 @@ export async function serve({ repo, identity, workspace, socket, store }) {
 
   function closeListener() {
     closingListener ??= new Promise(resolve => {
-      const deadline = setTimeout(() => server.closeAllConnections(), 3500);
+      const deadline = setTimeout(() => server.closeAllConnections(), replyTimeoutMs);
       server.close(() => {
         clearTimeout(deadline);
         resolve();
       });
+      // Release idle and unfinished HTTP connections while admitted requests write their receipts.
+      for (const [socket, responses] of connections) {
+        if (responses.size === 0) socket.destroy();
+      }
     });
     return closingListener;
   }
 
-  async function shutdown(forget, res) {
+  async function shutdown(forget, respond) {
     const cleaned = finalize(forget);
     const closed = closeListener();
     const failure = await cleaned;
-    if (res && !res.destroyed) {
+    if (respond) {
       const terminal = { workspace, status: "stopped" };
-      respond(res, failure ? 500 : 200, failure ? { ...terminal, ...failure }
+      await respond(failure ? 500 : 200, failure ? { ...terminal, ...failure }
         : { ...terminal, operation: forget ? "forgotten" : "stopped" });
     }
     await closed;

@@ -8,7 +8,8 @@ import { parseArgs } from "node:util";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { bridge, worktreeBinding } from "./inputs.mjs";
-import { call, endpoints, isOffline, queryOptions } from "./protocol.mjs";
+import { call, endpoints, isOffline, queryOptions, replyTimeoutMs, tableExitCode } from "./protocol.mjs";
+import { beginRequest, finishRequest, serviceLogEnvironment } from "./request-log.mjs";
 
 const entry = fileURLToPath(import.meta.url);
 const home = resolve(process.env.NN_CODE_TABLE_HOME ?? join(homedir(), ".nn-node/tables"));
@@ -20,6 +21,7 @@ const help = [
   "query: --file <path> --object <name> --kind <type> --evidence <source>",
   "       --from <node> --to <node> --depth <1-20> --current --candidates",
   "       --limit <1-1000> --offset <index> --version <published-version>",
+  "       --path <path> is accepted as an alias for --file",
   "stop preserves the last published version; forget also removes it.",
 ].join("\n");
 
@@ -32,7 +34,6 @@ async function privateDirectory(path) {
 }
 
 async function connection(values) {
-  if (Boolean(values.repo) === Boolean(values.workspace)) throw new Error("Choose --repo or --workspace");
   let binding;
   if (values.repo) {
     binding = worktreeBinding(values.repo);
@@ -42,7 +43,6 @@ async function connection(values) {
     }
     binding.workspace = createHash("sha256").update(binding.identity).digest("hex").slice(0, 24);
   } else {
-    if (!/^[0-9a-f]{24}$/.test(values.workspace)) throw new Error("Invalid workspace identifier");
     binding = { workspace: values.workspace };
   }
   const dir = join(home, binding.workspace);
@@ -51,7 +51,7 @@ async function connection(values) {
   return { ...binding, dir, socket, store: join(dir, "index.json"), lock: join(dir, "writer.lock") };
 }
 
-async function ensureService(binding) {
+async function ensureService(binding, runId) {
   if (!binding.repo) throw new Error("ensure requires --repo");
   await privateDirectory(home);
   await privateDirectory(binding.dir);
@@ -59,9 +59,10 @@ async function ensureService(binding) {
   let child;
   let exit;
   let spawnError;
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  const startupDeadline = Date.now() + replyTimeoutMs;
+  for (let attempt = 0; Date.now() < startupDeadline; attempt += 1) {
     try {
-      return await call(binding.socket, "ensure");
+      return await call(binding.socket, "ensure", {}, runId);
     } catch (error) {
       if (!isOffline(error)) throw error;
     }
@@ -75,7 +76,7 @@ async function ensureService(binding) {
       try {
         exit = undefined;
         child = spawn("python3", ["-B", bridge, "serve", binding.lock, process.execPath, entry, "__serve", JSON.stringify(binding)], {
-          cwd: binding.dir, detached: true, stdio: ["ignore", log.fd, log.fd],
+          cwd: binding.dir, env: serviceLogEnvironment(), detached: true, stdio: ["ignore", log.fd, log.fd],
         });
         child.on("error", reason => { spawnError = reason; });
         child.on("exit", code => { exit = code; });
@@ -109,6 +110,71 @@ function output(body) {
   });
 }
 
+function parseCommand(operation, args) {
+  if (!Object.hasOwn(endpoints, operation)) throw new Error("Unknown table operation: " + operation);
+  const options = {
+    repo: { type: "string" }, workspace: { type: "string" },
+    ...(operation === "query" ? { ...selectors, path: { type: "string" } } : {}),
+  };
+  const parsed = parseArgs({ args, options, tokens: true });
+  const seen = new Set();
+  for (const token of parsed.tokens) {
+    if (token.kind !== "option") continue;
+    if (seen.has(token.name)) throw new Error("Duplicate option: --" + token.name);
+    seen.add(token.name);
+  }
+  const { repo, workspace, path, ...parameters } = parsed.values;
+  if (Boolean(repo) === Boolean(workspace)) throw new Error("Choose --repo or --workspace");
+  if (operation === "ensure" && !repo) throw new Error("ensure requires --repo");
+  if (workspace && !/^[0-9a-f]{24}$/.test(workspace)) throw new Error("Invalid workspace identifier");
+  if (path !== undefined) {
+    if (parameters.file !== undefined) throw new Error("Choose --file or --path");
+    parameters.file = path;
+  }
+  return { repo, workspace, parameters };
+}
+
+const permissionErrors = new Set(["EPERM", "EACCES"]);
+function operationFailure(error, operation, binding) {
+  if (error.syscall === "connect" && permissionErrors.has(error.code)) {
+    return { exit: 4, body: { code: "TABLE_SOCKET_ACCESS_DENIED", status: "denied",
+      workspace: binding?.workspace, socket: binding?.socket, errno: error.code, syscall: error.syscall,
+      message: error.message } };
+  }
+  if (binding && error.syscall === "connect" && isOffline(error)) {
+    return { exit: operation === "stop" ? 0 : 2,
+      body: { code: "TABLE_SERVICE_OFFLINE", workspace: binding.workspace, status: "offline" } };
+  }
+  const code = permissionErrors.has(error.code) ? "TABLE_STATE_ACCESS_DENIED"
+    : operation === "ensure" && binding ? "TABLE_SERVICE_START_FAILED" : "TABLE_REQUEST_FAILED";
+  return { exit: 4, body: { code, message: error.message,
+    ...(error.code ? { errno: error.code } : {}), ...(error.path ? { path: error.path } : {}) } };
+}
+
+async function execute(operation, args, runId) {
+  let command;
+  try {
+    command = parseCommand(operation, args);
+  } catch (error) {
+    return { exit: 4, body: { code: "TABLE_ARGUMENTS_INVALID", message: error.message } };
+  }
+  let binding;
+  try {
+    binding = await connection(command);
+    const reply = operation === "ensure"
+      ? await ensureService(binding, runId) : await call(binding.socket, operation, command.parameters, runId);
+    if ((operation === "stop" || operation === "forget") && reply.body.status === "stopped") {
+      await waitForStop(binding.socket);
+    }
+    const { runId: apiRunId, logError: apiLogError, ...body } = reply.body;
+    return { exit: tableExitCode(reply.status), body: {
+      ...body, ...(apiRunId ? { apiRunId } : {}), ...(apiLogError ? { apiLogError } : {}),
+    } };
+  } catch (error) {
+    return operationFailure(error, operation, binding);
+  }
+}
+
 async function main([operation, ...args]) {
   if (operation === "__serve") {
     process.umask(0o077);
@@ -116,29 +182,15 @@ async function main([operation, ...args]) {
     await serve(JSON.parse(args[0]));
     return 0;
   }
-  if (!operation || operation === "--help" || args.includes("--help")) {
+  if (!operation || (operation === "--help" && args.length === 0)
+    || (Object.hasOwn(endpoints, operation) && args.length === 1 && args[0] === "--help")) {
     process.stdout.write(help + "\n");
     return 0;
   }
-  if (!Object.hasOwn(endpoints, operation)) throw new Error("Unknown table operation: " + operation);
-  const options = {
-    repo: { type: "string" }, workspace: { type: "string" }, ...(operation === "query" ? selectors : {}),
-  };
-  const parsed = parseArgs({ args, options });
-  const { repo, workspace, ...parameters } = parsed.values;
-  const binding = await connection({ repo, workspace });
-  try {
-    const reply = operation === "ensure" ? await ensureService(binding) : await call(binding.socket, operation, parameters);
-    if ((operation === "stop" || operation === "forget") && reply.body.status === "stopped") {
-      await waitForStop(binding.socket);
-    }
-    await output(reply.body);
-    return reply.status === 409 ? 2 : reply.status >= 400 ? 4 : 0;
-  } catch (error) {
-    if (!isOffline(error)) throw error;
-    await output({ code: "TABLE_SERVICE_OFFLINE", workspace: binding.workspace, status: "offline" });
-    return operation === "stop" ? 0 : 2;
-  }
+  const request = beginRequest("cli", [operation, ...args]);
+  const result = await execute(operation, args, request.runId);
+  await output(await finishRequest(request, result.exit, result.body));
+  return result.exit;
 }
 
 try {

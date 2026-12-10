@@ -42,10 +42,14 @@ try {
   baseSkill[description] += " 核对工作区关系表、静态依赖或已有规则时，必须先用 nn-code table。";
   const menu = baseSkill.indexOf("| 想知道什么 | 首个命令 |");
   if (menu !== -1) {
-    baseSkill.splice(menu + 2, 0, "| 工作区的静态依赖、文件声明、源码规则表或工程地图 | `nn-code table`。按下方工作区关系表流程读取版本、来源与缺口。 |");
+    baseSkill.splice(menu + 2, 0, '| 工作区的静态依赖、文件声明、源码规则表或工程地图 | `nn-code table query --repo "$REPO" --file "$FILE" --current`。首次先运行 `ensure`。 |');
   }
   const tableSkill = await readFile(join(root, "docs/skills/nn-code/repository-table.md"), "utf8");
-  await writeFile(join(stage, "SKILL.md"), baseSkill.join("\n") + "\n\n" + tableSkill);
+  const details = tableSkill.indexOf("\n## 工作区关系表\n");
+  const quickStart = baseSkill.indexOf("## 从当前安装取得模型");
+  if (details < 0 || quickStart < 0) throw new Error("Missing nn-code Skill usage sections");
+  baseSkill.splice(quickStart, 0, tableSkill.slice(0, details).trimEnd(), "");
+  await writeFile(join(stage, "SKILL.md"), baseSkill.join("\n") + "\n" + tableSkill.slice(details));
   await writeFile(join(stage, "package.json"), '{"type":"module"}\n');
   const launch = [
     "#!/bin/sh",

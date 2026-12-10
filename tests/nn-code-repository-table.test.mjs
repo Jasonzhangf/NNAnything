@@ -48,6 +48,7 @@ test("public table command watches a worktree, rebuilds dependent rows, and reco
   const preload = join(temp, "barrier.mjs");
   const env = {
     ...process.env, NN_CODE_TABLE_HOME: join(temp, "data"), NN_CODE_TABLE_EXTRACTOR: injected,
+    NN_CODE_HOME: temp, NN_CODE_LOG_DIR: join(temp, "logs"),
     TABLE_TEST_FIXTURE: temp, TABLE_TEST_EXTRACTOR: extractor,
     NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + pathToFileURL(preload)].filter(Boolean).join(" "),
   };
@@ -272,7 +273,7 @@ test("real Git worktrees isolate indexes and failed publication retains the prev
   const repo = join(temp, "original");
   const linked = join(temp, "linked");
   const home = join(temp, "data");
-  const env = { ...process.env, NN_CODE_TABLE_HOME: home };
+  const env = { ...process.env, NN_CODE_TABLE_HOME: home, NN_CODE_HOME: temp, NN_CODE_LOG_DIR: join(temp, "logs") };
   async function table(path, op, ...options) {
     const prefix = installed ? ["table"] : [entry];
     const { stdout } = await exec(installed ?? process.execPath, [...prefix, op, "--repo", path, ...options], { env });
@@ -434,7 +435,7 @@ test("an explicit local Node ESM target resolves outside a TS-only compiler proj
 }, async () => {
   const repo = await mkdtemp("/tmp/nn-table-esm-");
   const home = await mkdtemp("/tmp/nn-table-esm-state-");
-  const env = { ...process.env, NN_CODE_TABLE_HOME: home };
+  const env = { ...process.env, NN_CODE_TABLE_HOME: home, NN_CODE_HOME: home, NN_CODE_LOG_DIR: join(home, "logs") };
   async function table(operation, ...options) {
     const prefix = installed ? ["table"] : [entry];
     const { stdout } = await exec(installed ?? process.execPath, [...prefix, operation, "--repo", repo, ...options], { env });
