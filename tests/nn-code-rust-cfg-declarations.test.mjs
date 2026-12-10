@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -21,10 +21,10 @@ test("discover-verify keeps unassessed Rust cfg declarations out of verified res
     { source: "pub struct Marker;\nimpl Marker { #[cfg(any())] pub fn target() {} }", call: "Marker::target", cfg: "#[cfg(any())]" },
     { source: "pub struct Marker;\nimpl Marker { pub fn target() {} }", call: "Marker::target" },
   ];
-  const query = file => {
+  const query = (file, ...options) => {
     const run = spawnSync(binary, [
       "discover-verify", "--no-log", "--repo", repo, "--scope", file, "--language", "rust",
-      "--symbol", "target", "--declarations-only", "--full",
+      "--symbol", "target", "--declarations-only", "--full", ...options,
     ], { encoding: "utf8", timeout: 20000 });
     assert.ifError(run.error);
     assert.ok(run.stdout, run.stderr);
@@ -62,6 +62,23 @@ test("discover-verify keeps unassessed Rust cfg declarations out of verified res
   assert.equal(mixed.exit, 2);
   assert.deepEqual(declarations(mixed.body).map(declaration => declaration.declSpan.startLine), [3]);
   assert.ok(mixed.body.gaps.some(gap => gap.code === "RUST_CFG_ELIGIBILITY_UNRESOLVED"));
+
+  await mkdir(join(repo, "scope"));
+  await writeFile(join(repo, "scope/a.rs"), "#[cfg(any())]\npub fn target() {}\n");
+  const findFromConditionalAnchor = () => query("scope", "--anchor-file", "scope/a.rs", "--result-mode", "one");
+  const unresolved = findFromConditionalAnchor();
+  assert.equal(unresolved.exit, 2);
+  assert.deepEqual(declarations(unresolved.body), []);
+
+  await writeFile(join(repo, "scope/b.rs"), "pub fn target() {}\n");
+  const expanded = findFromConditionalAnchor();
+  assert.equal(expanded.exit, 2);
+  assert.deepEqual(declarations(expanded.body).map(declaration => declaration.file), ["scope/b.rs"]);
+  assert.ok(expanded.body.gaps.some(gap =>
+    gap.code === "RUST_CFG_ELIGIBILITY_UNRESOLVED" && gap.file === "scope/a.rs"));
+  assert.deepEqual(expanded.body.actionChain, ["DISPATCH_VERIFY", "SEARCH_RG", "EXPAND_SCOPE", "DISPATCH_VERIFY", "STOP_INCOMPLETE"]);
+  assert.ok(expanded.body.modelSelections.some(step =>
+    step.selectedAction === "EXPAND_SCOPE" && step.scores.length > 1));
 });
 
 test("discover-verify leaves Rust macros unresolved outside a test-only cfg module", {

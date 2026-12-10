@@ -182,10 +182,13 @@ export function createInitialDiscoverVerifyState(params: DiscoverVerifyInitParam
 export function projectDiscoverVerifyObservation(state: DiscoverVerifyFsmState): DiscoverVerifyObservation {
   const bridgeStepRemaining = state.bindingStable
     && (state.maxBridgeSteps === null || state.stepsExecuted < state.maxBridgeSteps);
+  const hasUnobservedCandidate = state.remainingCandidateFiles.some(file => !state.observedFiles.includes(file));
+  // A file-local verifier gap prevents retrying the same evidence, but new files may still provide witnesses.
+  const canExpandPastLocalGap = state.verifyUnrecoverableGap && hasUnobservedCandidate;
   const scopeExpandableCandidate = state.bindingStable && (
     state.moreExpandableCandidates
     || state.missingObservedDeps.length > 0
-    || state.remainingCandidateFiles.some(file => !state.observedFiles.includes(file))
+    || hasUnobservedCandidate
   );
   return {
     coverage: state.coverage,
@@ -194,11 +197,11 @@ export function projectDiscoverVerifyObservation(state: DiscoverVerifyFsmState):
     semanticVerify: state.semanticVerify,
     resultModeAll: state.resultMode === "all",
     anchorKnown: state.anchorKnown,
-    scopeReadyForVerify: state.scopeReadyForVerify,
+    scopeReadyForVerify: state.scopeReadyForVerify && !canExpandPastLocalGap,
     scopeExpandableCandidate,
     verifyStatus: state.verifyStatus,
     verifyMissingObservedDep: state.missingObservedDeps.length > 0,
-    verifyUnrecoverableGap: state.verifyUnrecoverableGap,
+    verifyUnrecoverableGap: state.verifyUnrecoverableGap && !canExpandPastLocalGap,
     verifyScopeClosureComplete: state.verifyScopeClosureComplete,
     verifyRemainingCandidates: state.remainingCandidateFiles.length > 0,
     bridgeStepRemaining,
