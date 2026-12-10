@@ -13,6 +13,7 @@ import {
 } from "../../filters/rust-call-depth-policy.js";
 import type { RustSpan } from "../../filters/rust-symbol-table-policy.js";
 import { observeRustSource, rustIdentifierName } from "./rust-source-observation.js";
+import { readConfinedSource, repoRelative } from "./source-path.js";
 import type {
   BridgeCandidateHit,
   BridgeExpandReceipt,
@@ -106,19 +107,21 @@ async function findNearestConfigFiles(repoRoot: string, relFile: string): Promis
   return configs;
 }
 
-/** Collects 1-hop static relative import/re-export target files inside repoRoot for TS/JS. */
-async function collectStaticRelativeImports(repoRoot: string, relFile: string): Promise<string[]> {
+/** Collects one-hop relative import/re-export candidates from authorized TS/JS source. */
+async function collectStaticRelativeImports(repoRoot: string, scopes: readonly string[], relFile: string): Promise<string[]> {
   const absFile = resolve(repoRoot, relFile);
+  const roots = scopes.map(scope => resolve(repoRoot, scope));
+  const authorized = (file: string) => roots.some(scope => repoRelative(scope, file) !== null);
+  if (!authorized(absFile) || repoRelative(repoRoot, absFile) === null) return [];
   let text = "";
   try {
-    text = await readFile(absFile, "utf8");
+    text = readConfinedSource(repoRoot, relFile).toString("utf8");
   } catch {
     return [];
   }
   const imports: string[] = [];
   const pattern = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["'](\.[^'"]+)["']/g;
   const baseDir = dirname(absFile);
-  const root = resolve(repoRoot);
   for (const match of text.matchAll(pattern)) {
     const spec = match[1];
     if (!spec) continue;
@@ -127,9 +130,9 @@ async function collectStaticRelativeImports(repoRoot: string, relFile: string): 
       ? [base, base.replace(/\.js$/i, ".ts"), base.replace(/\.mjs$/i, ".mts")]
       : [`${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.mjs`, join(base, "index.ts"), join(base, "index.js")];
     for (const candidate of candidates) {
-      if (!candidate.startsWith(root)) continue;
-      if (await fileExists(candidate)) {
-        const rel = relative(root, candidate);
+      const rel = repoRelative(repoRoot, candidate);
+      if (rel === null || !authorized(candidate)) continue;
+      if (await fileExists(candidate) && await realpath(candidate).catch(() => null) === candidate) {
         if (rel !== relFile && !imports.includes(rel)) imports.push(rel);
         break;
       }
@@ -597,6 +600,7 @@ export async function createRealNnCodeOperators(
   const nnCodeBin = options.nnCodeBin ?? "/Users/fanzhang/.local/bin/nn-code";
   const modelsDir = options.modelsDir ?? await resolveDefaultModelsDir(nnCodeBin);
   const queryKind: DiscoverVerifyQueryKind = options.queryKind ?? "symbols";
+  const tsjsCalls = queryKind === "calls" && (options.language === "ts" || options.language === "js");
   const includeReferences = options.includeReferences ?? (options.language !== "rust" && options.language !== "python");
   const maxDepth = options.maxDepth ?? (queryKind === "value-flow" ? 1 : 2);
   const direction = options.direction ?? "origin";
@@ -857,7 +861,7 @@ export async function createRealNnCodeOperators(
   }
 
   return {
-    async search({ authorizedScope, symbol }): Promise<BridgeSearchReceipt> {
+    async search({ authorizedScope, symbol, observedFiles }): Promise<BridgeSearchReceipt> {
       const receiptRef = `rg:${randomUUID()}`;
       const scopeList = configuredScopes ?? [authorizedScope];
       const targets = scopeList.map(s => resolve(repoRoot, s));
@@ -928,18 +932,24 @@ export async function createRealNnCodeOperators(
         if (aTsx !== bTsx) return aTsx - bTsx;
         return a.localeCompare(b);
       });
+      // A known anchor can be the sole literal hit while its callable target lives in an authorized file.
+      const pendingImports = tsjsCalls
+        ? (await Promise.all(observedFiles.filter(file => files.has(file))
+          .map(file => collectStaticRelativeImports(repoRoot, scopeList, file)))).flat()
+        : [];
 
       return {
         receiptRef,
         coverage: "complete",
         matches: exitCode === 1 || hits.length === 0 ? "none" : "some",
-        candidateFiles: rankedFiles,
+        candidateFiles: [...new Set([...rankedFiles, ...pendingImports])],
         candidateHits: hits,
         bindingStable: true,
       };
     },
 
     async expandScope({
+      authorizedScope,
       observedFiles,
       configFiles,
       candidateFiles,
@@ -965,8 +975,8 @@ export async function createRealNnCodeOperators(
         for (const nextFile of toAdd) {
           if (await fileExists(resolve(repoRoot, nextFile))) {
             addedFiles.push(nextFile);
-            if (queryKind === "calls" && (options.language === "ts" || options.language === "js")) {
-              const imported = await collectStaticRelativeImports(repoRoot, nextFile);
+            if (tsjsCalls) {
+              const imported = await collectStaticRelativeImports(repoRoot, configuredScopes ?? [authorizedScope], nextFile);
               for (const dep of imported) {
                 if (!observedFiles.includes(dep) && !addedFiles.includes(dep)) {
                   addedFiles.push(dep);

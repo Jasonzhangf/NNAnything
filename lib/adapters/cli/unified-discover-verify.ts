@@ -77,6 +77,7 @@ export type DiscoverVerifyOperators = Readonly<{
   search: (input: {
     readonly authorizedScope: string;
     readonly symbol: string;
+    readonly observedFiles: readonly string[];
   }) => Promise<BridgeSearchReceipt>;
   recheckSearch?: (input: {
     readonly authorizedScope: string;
@@ -288,7 +289,7 @@ export async function runUnifiedDiscoverVerify(request: DiscoverVerifyRequest): 
     if (dispatchAction === "SEARCH_RG" || dispatchAction === "RECHECK_RG") {
       const receipt: BridgeSearchReceipt | undefined = dispatchAction === "RECHECK_RG"
         ? await operators.recheckSearch?.({ authorizedScope, symbol, priorReceiptRef: state.lastSearchReceiptRef ?? "" })
-        : await operators.search({ authorizedScope, symbol });
+        : await operators.search({ authorizedScope, symbol, observedFiles: state.observedFiles });
       if (!receipt) {
         steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: null });
         return finalize("incomplete", action, "RECHECK_OPERATOR_UNAVAILABLE");

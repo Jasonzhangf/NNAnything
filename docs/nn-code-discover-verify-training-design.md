@@ -39,6 +39,8 @@
 
 TS/JS 查询目录中的全部具名引用时，`EXPAND_SCOPE` 盘点授权范围内的源码，补入原名称未命中的文件。原引用模型核验静态重导出及别名绑定。四个源码文件和 1024 个目录项是当前盘点上限。存在链接、读取失败、文件范围变化或超限时保留已核验证据及范围缺口。字面候选仍来自 RG 的实际命中。
 
+TS/JS 调用查询已有锚点时，原词搜索命中该入口后也会记录它的一跳静态相对导入候选。候选只能指向授权范围中的文件，并由既有 `EXPAND_SCOPE` 纳入观察。当前混合 TS/JS 核验要求双方处于同一显式 NodeNext 项目，满足已有调用模型和编译器条件才能发布调用边。
+
 ## 3. 64 维槽位设计与可辨性
 
 编码器版本：`nnanything.cli.discover-verify.encoder.v1`（唯一实现：[literal-search-encoder.ts](../lib/training/literal-search-encoder.ts)）。
