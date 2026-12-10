@@ -145,6 +145,13 @@ with sqlite3.connect(sys.argv[1]) as db:
     """)]))
 `, join(archive, "samples.sqlite3")]);
     assert.deepEqual(JSON.parse(childBindings), downstream.map(() => invocation.response.model.modelId));
+    const repeated = await invoke(100_000, query);
+    assert.equal(repeated.exit, 0);
+    const { stdout: repeatedArchive } = await exec("python3", [...archiveArgs, "--log-dir", logs]);
+    const repeatedInventory = JSON.parse(repeatedArchive).inventory;
+    assert.equal(repeatedInventory.runs, 2);
+    assert.equal(repeatedInventory.occurrences, groups.length * 2);
+    assert.equal(repeatedInventory.samples, groups.length);
 
     const bundleBytes = async directory => {
       const files = (await readdir(directory)).sort();

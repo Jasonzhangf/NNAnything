@@ -122,6 +122,22 @@ def model_binding(response, run_id):
     return [model.get(key) for key in ("modelId", "version", "encoderVersion", "route", "packageRef")]
 
 
+def nested_sample_inputs(inputs, response):
+    trace = response.get("trace")
+    request_ref = trace.get("requestRef") if isinstance(trace, dict) else None
+    if not isinstance(request_ref, str) or not request_ref:
+        return inputs
+    # Keep the source receipt and remove only its enclosing request identity from the key.
+    prefix = "[" + json.dumps(request_ref, ensure_ascii=False) + ","
+    stable = []
+    for action, *remaining in inputs:
+        receipt_ref = action.get("receiptRef") if isinstance(action, dict) else None
+        if isinstance(receipt_ref, str) and receipt_ref.startswith(prefix):
+            action = {**action, "receiptRef": "[" + receipt_ref[len(prefix):]}
+        stable.append([action, *remaining])
+    return stable
+
+
 def entries(run_id, files):
     request = read_request(run_id, files)
     if files["candidates.jsonl"] == b"":
@@ -138,6 +154,7 @@ def entries(run_id, files):
             if pointer is not None and pointer.startswith("/verificationReceipts/"):
                 invocation = response_at(response, "/".join(pointer.split("/")[:5]))
                 binding = [model_binding(invocation["response"], run_id), invocation["argv"]]
+                inputs = nested_sample_inputs(inputs, invocation["response"])
             key = json.dumps([request.get("cwd"), request["argv"], binding, row["schema"],
                               pointer, identity, inputs], sort_keys=True, separators=(",", ":"), allow_nan=False)
         except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as error:
