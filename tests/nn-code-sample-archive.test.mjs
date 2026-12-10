@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -96,12 +96,6 @@ test("table receipts use the native log bundle and archive with zero candidates"
   assert.equal(collision.status, 4, collision.stdout);
   assert.equal(await readFile(join(savedRun, "response.json"), "utf8"), JSON.stringify(response) + "\n");
 
-  const modelLog = join(logs, "nn-code-1235-1");
-  await mkdir(modelLog);
-  await writeFile(join(modelLog, "request.json"), JSON.stringify({
-    ...request, runId: "nn-code-1235-1", argv: ["symbols", "--invalid"],
-  }));
-  await writeFile(join(modelLog, "candidates.jsonl"), "");
   const runArchive = (...args) => {
     const child = spawnSync("python3", ["scripts/archive-nn-code-samples.py", "--archive-dir", archive, ...args],
       { encoding: "utf8", timeout: 15000, env });
@@ -116,4 +110,57 @@ test("table receipts use the native log bundle and archive with zero candidates"
   assert.equal(runArchive().archivedRuns, 0);
   await rm(logs, { recursive: true });
   assert.equal(runArchive("--verify").verifiedRuns, 1);
+});
+
+test("archive retains the real CLI rejection with zero candidates and reports damaged receipts", async t => {
+  const temp = await mkdtemp(join(tmpdir(), "nn-code-empty-candidates-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const home = join(temp, "home");
+  const logs = join(home, "logs");
+  const archive = join(temp, "archive");
+  const env = { ...process.env, NN_CODE_HOME: home, NN_CODE_LOG_DIR: logs, NN_CODE_LOG_MAX_BYTES: "50000" };
+  const rejected = spawnSync(native, ["--version"], { encoding: "utf8", timeout: 15000, env });
+  assert.ifError(rejected.error);
+  assert.equal(rejected.status, 4, rejected.stderr || rejected.stdout);
+  const [runId] = (await readdir(logs)).filter(name => name.startsWith("nn-code-"));
+  const dir = join(logs, runId);
+  const receipt = JSON.parse(await readFile(join(dir, "request.json"), "utf8"));
+  assert.deepEqual(receipt.argv, ["--version"]);
+  assert.equal(await readFile(join(dir, "candidates.jsonl"), "utf8"), "");
+
+  const missing = "nn-code-1235-1";
+  const mismatched = "nn-code-1235-2";
+  const invalid = "nn-code-1235-3";
+  for (const [id, response] of [[missing, null], [mismatched, '{"status":"rejected","runId":"other"}'], [invalid, '{}']]) {
+    const path = join(logs, id);
+    await mkdir(path);
+    await writeFile(join(path, "request.json"), JSON.stringify({ ...receipt, runId: id }));
+    await writeFile(join(path, "candidates.jsonl"), "");
+    if (response !== null) await writeFile(join(path, "response.json"), response);
+  }
+  const runArchive = (...args) => {
+    const child = spawnSync("python3", ["scripts/archive-nn-code-samples.py", "--archive-dir", archive, ...args],
+      { encoding: "utf8", timeout: 15000, env });
+    assert.ifError(child.error);
+    return [child.status, JSON.parse(child.stdout)];
+  };
+  const [exit, first] = runArchive();
+  assert.equal(first.archivedRuns, 1);
+  assert.equal(first.indexedRuns, 1);
+  assert.equal(exit, 1);
+  const resolvedLogs = await realpath(logs);
+  assert.deepEqual(first.errors, {
+    [join(resolvedLogs, missing)]: "incomplete_request_receipt",
+    [join(resolvedLogs, mismatched)]: "response_run_id_mismatch",
+    [join(resolvedLogs, invalid)]: "invalid_response_receipt",
+  });
+  assert.deepEqual(first.inventory, { runs: 1, samples: 0, occurrences: 0, screened: 0, pendingContext: 0 });
+  const [, second] = runArchive();
+  assert.equal(second.archivedRuns, 0);
+  assert.equal(second.indexedRuns, 0);
+  await rm(logs, { recursive: true });
+  const [verifyExit, verified] = runArchive("--verify");
+  assert.equal(verifyExit, 0);
+  assert.equal(verified.verifiedRuns, 1);
+  assert.deepEqual(verified.inventory, first.inventory);
 });

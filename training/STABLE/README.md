@@ -259,6 +259,7 @@
 ### nn-code 请求回放与配额
 
 - 模型查询经过 Node worker 时，原生入口须在同一请求归档实收 JSON 和退出码。样本索引指向同一归档中的真实候选向量，保留模型选择和后验核验，初始监督为空。字面搜索保存实际参与打分的候选输入。容量回收以完整请求为单位，旧索引计入共享配额。
+- 样本归档按请求留存完整回执。参数拒绝、确定性审计和查表均可有零候选。使用请求 ID、退出码和原始响应核对归档，核实索引只有请求记录。缺请求文件、缺响应或 ID 冲突单独报错。公开反例从实际 CLI 的参数拒绝开始，再通过去重和 `--verify` 证明归档可恢复。 [巡检 107](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/note.md#小时巡检-1072026-12-10-洛杉矶时间)
 - 日志验收须在已装模型入口开启默认日志，分别验证成功、未决或输入拒绝，并以小容量复现并发抢占与清理。旧入口产生的文件不能作为新版落盘证据。
   [缺日志的原始回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/logging-audit-20261205.T21BvO/results.jsonl) · [六语言请求与样本验证](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/request-logging-20261205/candidate-cli.jsonl)
 

@@ -16,6 +16,7 @@ RUN_NAME = re.compile(r"nn-code-\d+-[a-f0-9]+")
 FILES = ("request.json", "response.json", "facts.json", "debug.json", "stderr.log", "candidates.jsonl")
 GROUP = "nnanything.nn-code.replay-group.v1"
 INLINE = "nnanything.nn-code.replay-candidate.v1"
+REQUEST_LOG = "nnanything.nn-code.request-log.v1"
 SCHEMA = """
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY);
@@ -81,24 +82,41 @@ def is_table_request(request):
     return isinstance(argv, list) and argv[:1] == ["table"]
 
 
-def validate_table_receipt(run_id, files, request):
-    if (request.get("schema") != "nnanything.nn-code.request-log.v1"
-            or request.get("transport") not in ("cli", "api")
-            or request.get("runId") != run_id):
-        raise ValueError("invalid_table_request")
-    if files.get("candidates.jsonl") != b"" or "response.json" not in files:
-        raise ValueError("incomplete_table_receipt")
+def read_request(run_id, files):
+    if "request.json" not in files or "candidates.jsonl" not in files:
+        raise ValueError("incomplete_request_receipt")
+    request = json.loads(files["request.json"])
+    if not isinstance(request, dict) or request.get("runId") != run_id:
+        raise ValueError("request_run_id_mismatch")
+    if is_table_request(request) or files["candidates.jsonl"] == b"":
+        validate_receipt_without_candidates(run_id, files, request)
+    return request
+
+
+def validate_receipt_without_candidates(run_id, files, request):
+    argv = request.get("argv")
+    if (request.get("schema") != REQUEST_LOG or not isinstance(argv, list)
+            or any(not isinstance(arg, str) for arg in argv)
+            or type(request.get("exitCode")) is not int):
+        raise ValueError("invalid_request_receipt")
+    if files["candidates.jsonl"] != b"" or "response.json" not in files:
+        raise ValueError("incomplete_request_receipt")
     response = json.loads(files["response.json"])
-    if not isinstance(response, dict) or response.get("runId") != run_id:
-        raise ValueError("table_response_run_id_mismatch")
+    if is_table_request(request):
+        if request.get("transport") not in ("cli", "api"):
+            raise ValueError("invalid_table_request")
+        if not isinstance(response, dict) or response.get("runId") != run_id:
+            raise ValueError("table_response_run_id_mismatch")
+        return
+    if not isinstance(response, dict) or not isinstance(response.get("status"), str) or not response["status"]:
+        raise ValueError("invalid_response_receipt")
+    if "runId" in response and response["runId"] != run_id:
+        raise ValueError("response_run_id_mismatch")
 
 
 def entries(run_id, files):
-    request = json.loads(files["request.json"])
-    if request["runId"] != run_id:
-        raise ValueError("request_run_id_mismatch")
-    if is_table_request(request):
-        validate_table_receipt(run_id, files, request)
+    request = read_request(run_id, files)
+    if files["candidates.jsonl"] == b"":
         return
     response = json.loads(files["response.json"]) if "response.json" in files else {}
     model = response.get("model")
@@ -158,16 +176,8 @@ def collect(log_dir, runs, errors):
                 for name in FILES
                 if (path := source / name).exists() and stat.S_ISREG(path.lstat().st_mode)
             }
-            if files.get("candidates.jsonl", b"").strip():
-                archived += int(put_archive(runs / (source.name + ".zip"), files))
-                continue
-            try:
-                request = json.loads(files.get("request.json", b""))
-            except ValueError:
-                continue
-            if is_table_request(request):
-                validate_table_receipt(source.name, files, request)
-                archived += int(put_archive(runs / (source.name + ".zip"), files))
+            read_request(source.name, files)
+            archived += int(put_archive(runs / (source.name + ".zip"), files))
         except (OSError, ValueError, BadZipFile) as error:
             errors[str(source)] = str(error)
     return archived
