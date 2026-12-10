@@ -263,6 +263,7 @@
 - 历史候选索引补录后重读原始空索引时，仅在其他原件逐字节一致、归档指针全部指向原响应真实向量且没有监督标签时复用归档。原响应变化仍报告 `run_id_collides_with_different_archive`。保留补录的指针和原始日志，避免重跑归档覆盖历史证据。
 - 发现与核验的组合请求通过同一 `runId` 保留前置动作和下游完整回执。用符号、步骤和 `receiptRef` 连接 `modelSelections` 与 `verificationReceipts`。从真实下游回执的 JSON Pointer 索引候选，并以该次核验模型及实际参数去重。用同源直接入口对照向量，再用批量请求验证不同符号及锚点没有混用。 [巡检 108](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/note.md#小时巡检-1082026-12-10-洛杉矶时间)
 - 同一次核验语义在重放时可换用新的临时请求 ID。归档只在候选键中去掉与该次 `trace.requestRef` 匹配的原生收据前缀，保留实际作用域、动作、源回执位置和完整原件。用两次真实请求校验候选去重与两条独立来源的留存。
+- TS/JS 具名引用的词法命中无法单独闭合重导出。三文件夹具中，消费方只写本地别名。沿现有 `EXPAND_SCOPE` 补齐有界授权源码，再由现用引用模型核验关联。已核验引用与原名称的字面候选各自保留。用裁窄范围和超限对照维持未决。 [巡检 109](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/note.md#小时巡检-1092026-12-10-洛杉矶时间)
 - TS/JS 提交依赖审计必须先核对命令和规则声明的语言。现场曾有 Rust 实验路由在函数项赋给局部变量再调用时返回 `passed`，同源 `rustc --emit=mir` 显示实际调用受保护函数。旧 `audit` 对 Rust 规则显式拒绝，正式 `table audit` 在已声明的受支持范围内核验，绑定不足时保留缺口。 [公开红测](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-107-legacy-rust-red.tap)
 - 日志验收须在已装模型入口开启默认日志，分别验证成功、未决或输入拒绝，并以小容量复现并发抢占与清理。旧入口产生的文件不能作为新版落盘证据。
   [缺日志的原始回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/logging-audit-20261205.T21BvO/results.jsonl) · [六语言请求与样本验证](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/request-logging-20261205/candidate-cli.jsonl)

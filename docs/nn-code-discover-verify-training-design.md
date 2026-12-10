@@ -37,6 +37,8 @@
 
 每次 `DISPATCH_VERIFY` 在完整日志及 `--full` 回执中附带 `verificationReceipts`。用符号、步骤和 `receiptRef` 与 `modelSelections` 关联。逐次核验命令保留实参、工作目录、退出码、stderr 及子进程 JSON。编译器或 AST 直接核验允许没有模型调用。外层仍只存一份请求，候选索引直接指向分别记录的实际输入。收集到的输入需要独立监督才可用于训练。
 
+TS/JS 查询目录中的全部具名引用时，`EXPAND_SCOPE` 盘点授权范围内的源码，补入原名称未命中的文件。原引用模型核验静态重导出及别名绑定。四个源码文件和 1024 个目录项是当前盘点上限。存在链接、读取失败、文件范围变化或超限时保留已核验证据及范围缺口。字面候选仍来自 RG 的实际命中。
+
 ## 3. 64 维槽位设计与可辨性
 
 编码器版本：`nnanything.cli.discover-verify.encoder.v1`（唯一实现：[literal-search-encoder.ts](../lib/training/literal-search-encoder.ts)）。

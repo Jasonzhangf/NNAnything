@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, readFile, realpath } from "node:fs/promises";
-import { dirname, extname, join, relative, resolve } from "node:path";
+import { access, lstat, opendir, readFile, realpath } from "node:fs/promises";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import ts from "typescript";
 import {
@@ -40,6 +40,7 @@ export type RealNnCodeOperatorOptions = Readonly<{
   readonly anchorColumn?: number;
   readonly authorizedScopes?: readonly string[];
   readonly captureVerificationReceipts?: boolean;
+  readonly exhaustiveReferenceScope?: boolean;
 }>;
 
 const RUST_ELIGIBILITY_FALLBACK_CODES = new Set([
@@ -166,6 +167,45 @@ function isSupportedLanguageFile(file: string, language: DiscoverVerifyLanguage)
     default:
       return ext === ".js" || ext === ".mjs";
   }
+}
+
+const REFERENCE_SCOPE_MAX_FILES = 4;
+const REFERENCE_SCOPE_MAX_ENTRIES = 1024;
+
+async function inventoryReferenceScope(repo: string, scopes: readonly string[], language: "ts" | "js") {
+  const files = new Set<string>();
+  const visited = new Set<string>();
+  const source = language === "ts" ? /\.(?:ts|tsx|mts|cts)$/i : /\.(?:js|jsx|mjs|cjs)$/i;
+  async function walk(path: string): Promise<string | null> {
+    if (visited.has(path)) return null;
+    if (visited.size >= REFERENCE_SCOPE_MAX_ENTRIES) return "REFERENCE_SCOPE_ENTRY_LIMIT";
+    visited.add(path);
+    const rel = relative(repo, path);
+    if (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep) || await realpath(path) !== path) {
+      return "REFERENCE_SCOPE_PATH_UNVERIFIED";
+    }
+    const info = await lstat(path);
+    if (info.isFile() && source.test(rel)) {
+      files.add(rel);
+      if (files.size > REFERENCE_SCOPE_MAX_FILES) return "REFERENCE_SCOPE_SOURCE_LIMIT";
+    } else if (info.isDirectory()) {
+      for await (const entry of await opendir(path)) {
+        if (entry.name === ".git") continue;
+        const gap = await walk(join(path, entry.name));
+        if (gap !== null) return gap;
+      }
+    }
+    return null;
+  }
+  for (const scope of scopes) {
+    try {
+      const gap = await walk(resolve(repo, scope));
+      if (gap !== null) return { files: [...files].sort(), gap };
+    } catch {
+      return { files: [...files].sort(), gap: "REFERENCE_SCOPE_READ_FAILED" };
+    }
+  }
+  return { files: [...files].sort(), gap: null };
 }
 
 function escapeRegex(text: string): string {
@@ -563,6 +603,10 @@ export async function createRealNnCodeOperators(
   const configuredScopes = options.authorizedScopes && options.authorizedScopes.length > 0
     ? [...options.authorizedScopes]
     : null;
+  const referenceInventory = options.exhaustiveReferenceScope && includeReferences && queryKind === "symbols"
+    && (options.language === "ts" || options.language === "js") && configuredScopes !== null
+    ? inventoryReferenceScope.bind(null, repoRoot, configuredScopes, options.language)
+    : undefined;
 
   async function execNnCodeJson(
     args: readonly string[], scopeArgs: readonly string[], invocations?: BridgeVerificationInvocation[],
@@ -904,6 +948,7 @@ export async function createRealNnCodeOperators(
       const receiptRef = `expand:${randomUUID()}`;
       const addedFiles: string[] = [];
       const addedConfigFiles: string[] = [];
+      const inventory = await referenceInventory?.();
 
       if (missingObservedDeps.length > 0) {
         for (const dep of missingObservedDeps) {
@@ -912,8 +957,9 @@ export async function createRealNnCodeOperators(
           }
         }
       } else {
-        const remaining = candidateFiles.filter(file => !observedFiles.includes(file));
-        const toAdd = (options.language === "rust" || (!includeReferences && queryKind === "symbols"))
+        const completeInventory = inventory?.gap === null;
+        const remaining = (completeInventory ? inventory.files : candidateFiles).filter(file => !observedFiles.includes(file));
+        const toAdd = (completeInventory || options.language === "rust" || (!includeReferences && queryKind === "symbols"))
           ? remaining
           : remaining.slice(0, 1);
         for (const nextFile of toAdd) {
@@ -931,7 +977,7 @@ export async function createRealNnCodeOperators(
         }
       }
 
-      if (options.language === "ts") {
+      if (options.language === "ts" || (inventory?.gap === null && inventory.files.length >= 3)) {
         for (const file of addedFiles) {
           const foundConfigs = await findNearestConfigFiles(repoRoot, file);
           for (const cfg of foundConfigs) {
@@ -960,7 +1006,23 @@ export async function createRealNnCodeOperators(
       const receiptRef = `verify:${randomUUID()}`;
       const invocations: BridgeVerificationInvocation[] | undefined = options.captureVerificationReceipts ? [] : undefined;
       const execute: VerifyCli = (args, scopeArgs) => execNnCodeJson(args, scopeArgs, invocations);
-      const finish = (receipt: BridgeVerifyReceipt) => invocations === undefined ? receipt : { ...receipt, invocations };
+      const inventory = await referenceInventory?.();
+      const finish = async (receipt: BridgeVerifyReceipt): Promise<BridgeVerifyReceipt> => {
+        const captured = invocations === undefined ? receipt : { ...receipt, invocations };
+        if (inventory === undefined) return captured;
+        const unseen = inventory.gap === null ? inventory.files.filter(file => !observedFiles.includes(file)) : [];
+        const latest = inventory.gap === null && unseen.length === 0 && receipt.status === "achieved"
+          ? await referenceInventory?.()
+          : undefined;
+        const changed = latest !== undefined && (latest.files.length !== inventory.files.length
+          || latest.files.some((file, index) => file !== inventory.files[index]));
+        const gap = inventory.gap ?? latest?.gap ?? (changed ? "REFERENCE_SCOPE_CHANGED" : null)
+          ?? (unseen.length > 0 ? "REFERENCE_SCOPE_UNOBSERVED" : null);
+        if (gap === null) return captured;
+        return { ...captured, status: "incomplete", scopeClosureComplete: false, outcome: "unknown",
+          gaps: [...receipt.gaps, { code: gap, reason: gap }], reasons: [...(receipt.reasons ?? []), gap],
+          missingObservedDeps: [...receipt.missingObservedDeps, ...unseen], unrecoverableGap: unseen.length === 0 };
+      };
 
       if (queryKind === "calls" || queryKind === "value-flow") {
         const single = queryKind === "calls"

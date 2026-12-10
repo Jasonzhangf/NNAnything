@@ -266,6 +266,7 @@ async function main() {
       anchorColumn,
       authorizedScopes: uniqueScopes,
       captureVerificationReceipts: logEnabled || full,
+      exhaustiveReferenceScope: scopeIsDirectory && resultMode === "all",
     });
 
     const modelBinding = {
