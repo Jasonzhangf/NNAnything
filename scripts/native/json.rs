@@ -284,6 +284,47 @@ pub fn parse_json_record(input: &str) -> Result<JsonVal, ()> {
     }
 }
 
+pub fn parse_object_fields(input: &str) -> Result<HashMap<String, (&str, JsonVal)>, ()> {
+    let mut parser = Parser { b: input.as_bytes(), i: 0 };
+    parser.skip_ws();
+    if parser.b.get(parser.i) != Some(&b'{') {
+        return Err(());
+    }
+    parser.i += 1;
+    let mut fields = HashMap::new();
+    parser.skip_ws();
+    if parser.b.get(parser.i) != Some(&b'}') {
+        loop {
+            parser.skip_ws();
+            let key = parser.parse_str()?;
+            parser.skip_ws();
+            if parser.b.get(parser.i) != Some(&b':') {
+                return Err(());
+            }
+            parser.i += 1;
+            parser.skip_ws();
+            let start = parser.i;
+            let value = parser.parse_val()?;
+            if fields.insert(key, (&input[start..parser.i], value)).is_some() {
+                return Err(());
+            }
+            parser.skip_ws();
+            match parser.b.get(parser.i) {
+                Some(b',') => parser.i += 1,
+                Some(b'}') => break,
+                _ => return Err(()),
+            }
+        }
+    }
+    parser.i += 1;
+    parser.skip_ws();
+    if parser.i == parser.b.len() {
+        Ok(fields)
+    } else {
+        Err(())
+    }
+}
+
 pub fn object_prefix_string(input: &[u8], wanted: &str) -> Option<String> {
     let mut parser = Parser { b: input, i: 0 };
     parser.skip_ws();

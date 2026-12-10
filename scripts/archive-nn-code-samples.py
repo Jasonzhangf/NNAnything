@@ -76,10 +76,30 @@ def sample_input(row, response):
     ]
 
 
+def is_table_request(request):
+    argv = request.get("argv") if isinstance(request, dict) else None
+    return isinstance(argv, list) and argv[:1] == ["table"]
+
+
+def validate_table_receipt(run_id, files, request):
+    if (request.get("schema") != "nnanything.nn-code.request-log.v1"
+            or request.get("transport") not in ("cli", "api")
+            or request.get("runId") != run_id):
+        raise ValueError("invalid_table_request")
+    if files.get("candidates.jsonl") != b"" or "response.json" not in files:
+        raise ValueError("incomplete_table_receipt")
+    response = json.loads(files["response.json"])
+    if not isinstance(response, dict) or response.get("runId") != run_id:
+        raise ValueError("table_response_run_id_mismatch")
+
+
 def entries(run_id, files):
     request = json.loads(files["request.json"])
     if request["runId"] != run_id:
         raise ValueError("request_run_id_mismatch")
+    if is_table_request(request):
+        validate_table_receipt(run_id, files, request)
+        return
     response = json.loads(files["response.json"]) if "response.json" in files else {}
     model = response.get("model")
     # Unversioned legacy records can still be replayed. Keep them distinct across runs.
@@ -139,6 +159,14 @@ def collect(log_dir, runs, errors):
                 if (path := source / name).exists() and stat.S_ISREG(path.lstat().st_mode)
             }
             if files.get("candidates.jsonl", b"").strip():
+                archived += int(put_archive(runs / (source.name + ".zip"), files))
+                continue
+            try:
+                request = json.loads(files.get("request.json", b""))
+            except ValueError:
+                continue
+            if is_table_request(request):
+                validate_table_receipt(source.name, files, request)
                 archived += int(put_archive(runs / (source.name + ".zip"), files))
         except (OSError, ValueError, BadZipFile) as error:
             errors[str(source)] = str(error)

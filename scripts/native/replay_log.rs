@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 const MAX_BYTES: u64 = 10_000_000_000;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_SCHEMA: &str = "nnanything.nn-code.request-log.v1";
+const MAX_REQUEST_HEADER_BYTES: u64 = 1024 * 1024;
+const MAX_TABLE_FRAME_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LogKind {
@@ -186,17 +189,6 @@ impl<'a> ReplayLog<'a> {
         candidates: &[u8],
         legacy: Option<(&str, Option<&str>)>,
     ) -> io::Result<PathBuf> {
-        let max = match env::var("NN_CODE_LOG_MAX_BYTES") {
-            Ok(value) => value
-                .parse::<u64>()
-                .ok()
-                .filter(|v| (1..=MAX_BYTES).contains(v))
-                .ok_or_else(|| {
-                    io::Error::other("NN_CODE_LOG_MAX_BYTES must be within 1..=10000000000")
-                })?,
-            Err(env::VarError::NotPresent) => MAX_BYTES,
-            Err(error) => return Err(io::Error::other(error)),
-        };
         let argv = self
             .argv
             .iter()
@@ -206,7 +198,7 @@ impl<'a> ReplayLog<'a> {
         let cwd = env::current_dir()?;
         let duration = self.duration_ms();
         let request = format!(
-            "{{\"schema\":\"nnanything.nn-code.request-log.v1\",\"runId\":{},\"timestampMs\":{},\"cwd\":{},\"argv\":[{argv}],\"exitCode\":{exit},\"durationMs\":{duration}}}\n",
+            "{{\"schema\":\"{REQUEST_SCHEMA}\",\"runId\":{},\"timestampMs\":{},\"cwd\":{},\"argv\":[{argv}],\"exitCode\":{exit},\"durationMs\":{duration}}}\n",
             json_escape(&self.run_id), self.started, json_escape(&cwd.to_string_lossy()),
         );
         let mut files = vec![
@@ -224,6 +216,26 @@ impl<'a> ReplayLog<'a> {
                 files.push(("debug.json", debug.as_bytes()));
             }
         }
+        self.store_files(&files, candidates, debug)
+    }
+
+    fn store_files(
+        &self,
+        files: &[(&str, &[u8])],
+        candidates: &[u8],
+        debug: Option<&str>,
+    ) -> io::Result<PathBuf> {
+        let max = match env::var("NN_CODE_LOG_MAX_BYTES") {
+            Ok(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|v| (1..=MAX_BYTES).contains(v))
+                .ok_or_else(|| {
+                    io::Error::other("NN_CODE_LOG_MAX_BYTES must be within 1..=10000000000")
+                })?,
+            Err(env::VarError::NotPresent) => MAX_BYTES,
+            Err(error) => return Err(io::Error::other(error)),
+        };
         let byte_count = files
             .iter()
             .map(|(_, bytes)| bytes.len() as u64)
@@ -235,6 +247,12 @@ impl<'a> ReplayLog<'a> {
         let parent = log_parent(&directory);
         let debug_pool = parent.join("debug.jsonl");
         let _lock = lock(&home)?;
+        let final_path = directory.join(&self.run_id);
+        match fs::symlink_metadata(&final_path) {
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "log run ID already exists")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         let sample_pool = std::path::absolute(&self.sample_pool)?;
         let debug_index = debug.filter(|_| appendable_index(&debug_pool, LogKind::DebugIndex));
         let save_samples = debug.is_some()
@@ -365,7 +383,6 @@ impl<'a> ReplayLog<'a> {
         }
 
         let pending = directory.join(format!(".pending-{}", self.run_id));
-        let final_path = directory.join(&self.run_id);
         if let Some(registration) = registration {
             let next = home.join(format!(".pending-locations-{}", self.run_id));
             let write_index = (|| {
@@ -409,6 +426,78 @@ impl<'a> ReplayLog<'a> {
         }
         Ok(final_path)
     }
+}
+
+pub fn store_table_log(args: &[String]) -> io::Result<()> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    if !args.is_empty() {
+        return Err(invalid("table log writer takes no arguments"));
+    }
+    let frame = io::read_to_string(io::stdin().lock().take(MAX_TABLE_FRAME_BYTES + 1))?;
+    if frame.len() as u64 > MAX_TABLE_FRAME_BYTES {
+        return Err(invalid("table log frame exceeds 64 MiB"));
+    }
+    let mut fields = crate::json::parse_object_fields(&frame)
+        .map_err(|_| invalid("invalid JSON table log frame"))?;
+    let Some((request_raw, request)) = fields.remove("request") else {
+        return Err(invalid("missing table log request"));
+    };
+    let Some((response_raw, response)) = fields.remove("response") else {
+        return Err(invalid("missing table log response"));
+    };
+    if !fields.is_empty() {
+        return Err(invalid("unexpected table log frame fields"));
+    }
+    let run_id = request
+        .field_str("runId")
+        .filter(|id| id.len() <= 96 && is_run_id(id))
+        .ok_or_else(|| invalid("invalid table log run ID"))?;
+    if response.field_str("runId") != Some(run_id) {
+        return Err(invalid("table log response run ID does not match request"));
+    }
+    let timestamp = run_id["nn-code-".len()..]
+        .split_once('-')
+        .and_then(|(time, _)| time.parse::<u64>().ok())
+        .filter(|time| *time <= (1 << 53) - 1);
+    let argv = request.field("argv").and_then(JsonVal::as_arr);
+    let is_table_request = argv.is_some_and(|args| {
+        args.first().and_then(JsonVal::as_str) == Some("table")
+            && args.iter().all(|arg| arg.as_str().is_some())
+    });
+    let exit_valid = request.field_f64("exitCode").is_some_and(|code| {
+        code.fract() == 0.0 && (0.0..=255.0).contains(&code)
+    });
+    let duration_valid = request
+        .field_f64("durationMs")
+        .is_some_and(|ms| ms.is_finite() && ms >= 0.0);
+    if request.field_str("schema") != Some(REQUEST_SCHEMA)
+        || !matches!(request.field_str("transport"), Some("cli" | "api"))
+        || !request.field_str("cwd").is_some_and(|cwd| !cwd.is_empty())
+        || !timestamp.is_some_and(|time| request.field_f64("timestampMs") == Some(time as f64))
+        || !is_table_request
+        || !exit_valid
+        || !duration_valid
+        || request_raw.contains('\n')
+        || request_raw.len() as u64 >= MAX_REQUEST_HEADER_BYTES
+    {
+        return Err(invalid("invalid table log request record"));
+    }
+    // Use the caller's raw objects rather than reserializing JSON through f64 or Unicode decoding.
+    let request_line = format!("{request_raw}\n");
+    let response_line = format!("{response_raw}\n");
+    let table_argv = ["table".to_owned()];
+    let mut log = ReplayLog::new(&table_argv, 0);
+    log.run_id = run_id.to_owned();
+    log.store_files(
+        &[
+            ("request.json", request_line.as_bytes()),
+            ("response.json", response_line.as_bytes()),
+            ("candidates.jsonl", b""),
+        ],
+        b"",
+        None,
+    )?;
+    Ok(())
 }
 
 fn log_parent(directory: &Path) -> &Path {
@@ -602,7 +691,7 @@ fn owned_index(path: &Path, schema: &str) -> bool {
 fn read_log_header(path: &Path) -> Option<JsonVal> {
     let read = || {
         let mut line = String::new();
-        BufReader::new(File::open(path)?.take(1024 * 1024)).read_line(&mut line)?;
+        BufReader::new(File::open(path)?.take(MAX_REQUEST_HEADER_BYTES)).read_line(&mut line)?;
         Ok::<_, io::Error>(line)
     };
     read()
@@ -617,7 +706,7 @@ fn owned_bundle(path: &Path, id: &str, pending: bool) -> bool {
     }
     let owned_request = read_log_header(&request).is_some_and(|header| {
         header.field_str("runId") == Some(id)
-            && (header.field_str("schema") == Some("nnanything.nn-code.request-log.v1")
+            && (header.field_str("schema") == Some(REQUEST_SCHEMA)
                 || (!pending
                     && header.field("argv").and_then(JsonVal::as_arr).is_some()
                     && header.field_f64("timestampMs").is_some()))

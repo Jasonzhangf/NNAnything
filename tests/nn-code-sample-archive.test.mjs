@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const native = process.env.NN_CODE_TEST_BINARY ??
+  fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
 
 test("archive imports raw runs, deduplicates samples with lineage, and retains malformed samples for review", async t => {
   const temp = await mkdtemp(join(tmpdir(), "nn-code-sample-archive-"));
@@ -58,4 +62,58 @@ test("archive imports raw runs, deduplicates samples with lineage, and retains m
   assert.deepEqual(fromArchive.inventory, first.inventory);
   assert.equal(fromArchive.verifiedRuns, 3);
   assert.equal((await readdir(join(archive, "runs"))).length, 3);
+});
+
+test("table receipts use the native log bundle and archive with zero candidates", async t => {
+  const temp = await mkdtemp(join(tmpdir(), "nn-code-table-archive-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const home = join(temp, "home");
+  const logs = join(temp, "approved-logs");
+  const archive = join(temp, "archive");
+  const runId = "nn-code-1234-9876";
+  const request = {
+    schema: "nnanything.nn-code.request-log.v1", runId, timestampMs: 1234, cwd: temp,
+    argv: ["table", "query", "--repo", temp, "--file", "emoji😀.ts"],
+    exitCode: 4, durationMs: 2.5, transport: "cli",
+  };
+  const response = { runId, status: "denied", code: "TABLE_SOCKET_ACCESS_DENIED" };
+  const env = { ...process.env, NN_CODE_HOME: home, NN_CODE_LOG_DIR: logs, NN_CODE_LOG_MAX_BYTES: "50000" };
+  const invoke = input => spawnSync(native, ["__store-table-log"],
+    { input: JSON.stringify(input), encoding: "utf8", timeout: 15000, env });
+  const saved = invoke({ request, response });
+  assert.ifError(saved.error);
+  assert.equal(saved.status, 0, saved.stderr || saved.stdout);
+  assert.equal(saved.stdout, "");
+  const savedRun = join(logs, runId);
+  assert.equal(await readFile(join(savedRun, "request.json"), "utf8"), JSON.stringify(request) + "\n");
+  assert.equal(await readFile(join(savedRun, "response.json"), "utf8"), JSON.stringify(response) + "\n");
+  assert.equal(await readFile(join(savedRun, "candidates.jsonl"), "utf8"), "");
+  const invalid = invoke({ request: { ...request, runId: "../outside" }, response });
+  assert.ifError(invalid.error);
+  assert.equal(invalid.status, 4, invalid.stdout);
+  assert.match(invalid.stderr, /table.*run ID/i);
+  const collision = invoke({ request, response: { ...response, status: "ready" } });
+  assert.equal(collision.status, 4, collision.stdout);
+  assert.equal(await readFile(join(savedRun, "response.json"), "utf8"), JSON.stringify(response) + "\n");
+
+  const modelLog = join(logs, "nn-code-1235-1");
+  await mkdir(modelLog);
+  await writeFile(join(modelLog, "request.json"), JSON.stringify({
+    ...request, runId: "nn-code-1235-1", argv: ["symbols", "--invalid"],
+  }));
+  await writeFile(join(modelLog, "candidates.jsonl"), "");
+  const runArchive = (...args) => {
+    const child = spawnSync("python3", ["scripts/archive-nn-code-samples.py", "--archive-dir", archive, ...args],
+      { encoding: "utf8", timeout: 15000, env });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+    return JSON.parse(child.stdout);
+  };
+  const result = runArchive();
+  assert.equal(result.archivedRuns, 1);
+  assert.equal(result.indexedRuns, 1);
+  assert.deepEqual(result.inventory, { runs: 1, samples: 0, occurrences: 0, screened: 0, pendingContext: 0 });
+  assert.equal(runArchive().archivedRuns, 0);
+  await rm(logs, { recursive: true });
+  assert.equal(runArchive("--verify").verifiedRuns, 1);
 });

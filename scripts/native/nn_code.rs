@@ -2074,6 +2074,15 @@ fn main() -> ExitCode {
     if argv.first().is_some_and(|arg| arg == "__read_confined_source") {
         return confined_source::run(&argv[1..]);
     }
+    if argv.first().is_some_and(|arg| arg == "__store-table-log") {
+        return match replay_log::store_table_log(&argv[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("nn-code: LOG_WRITE_FAILED: {error}");
+                ExitCode::from(4)
+            }
+        };
+    }
     if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" {
         print_help();
         return ExitCode::from(0);
