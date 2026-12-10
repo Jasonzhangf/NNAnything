@@ -276,6 +276,24 @@ test('public recursive search runs input/readback, submit, and scoped result che
   assert.ok(f.episodes.every(e=>e.observationFeedback.status==='satisfied'));
   assert.ok(f.episodes.every(e=>e.decisionSource.source==='handwired'));
 });
+test('an observer cannot remove required facts from the post-action check',async()=>{
+  const f=fixture();
+  const resources={...f.resources,observe:async obligation=>{
+    const post=await f.observe(obligation);
+    if(obligation.conditionRef==='input'&&obligation.freshness==='after_action'){
+      obligation.requiredFacts.length=0;
+      return {...post,input:{...post.input,editable:{status:'unknown',reason:'not_observed'}}};
+    }
+    return post;
+  }};
+  const response=await runBrowserSearchGoal(request(f.bindings),resources);
+  const inputEpisode=f.episodes.find(episode=>episode.action==='input');
+  assert.equal(inputEpisode?.observationFeedback.status,'incomplete');
+  assert.deepEqual(inputEpisode?.observationFeedback.unmetFacts,['editable']);
+  assert.equal(response.kind,'run_result');
+  assert.notEqual(response.report.rootEvaluation.result,'satisfied');
+  assert.deepEqual(f.actions,['input']);
+});
 test('model decision dispatches native expand_range and reads back scroll change',async()=>{
   let expanded=false;
   const base=fixture({target:true,text:'无关内容',rangeHasMore:true,previousSubmission:true});

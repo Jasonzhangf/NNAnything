@@ -6,6 +6,7 @@ import {createWorkflowInputEvent} from '../core/events.js';
 import {loadWorkflow} from '../workflow/loader.js';
 import {compileWorkflow} from '../workflow/compiler.js';
 import {runWorkflow} from '../workflow/runner.js';
+import {BROWSER_SEARCH_ACTIONS,BROWSER_SEARCH_OBLIGATIONS,browserSearchAction,browserSearchPhase} from '../filters/browser-search-phase.js';
 import type {BrowserSearchAction, BrowserSearchBindings, BrowserSearchDecision, BrowserSearchDecisionBinding,
   BrowserSearchGoal, BrowserSearchResources, BrowserSearchEpisode, BrowserSearchInvocation, BrowserSearchObservation,
   BrowserSearchState, BrowserSearchSubmissionBaseline} from '../adapters/browser/search-contract.js';
@@ -32,19 +33,15 @@ const failed=(s:Stage,code:string,text:string):Stage=>({...s,executionErrors:[..
 function observationFailure(s:Stage,code:string,text:string):Stage{return {...s,state:null,observationFeedback:{...s.observationFeedback,status:'failed',errors:[{code,message:text}]}};}
 function episode(s:Stage):BrowserSearchEpisode {const {input:_,before:___,phaseAction:____,mode:_____,...result}=s;return result;}
 function actionForHead(head:string):BrowserSearchAction|null{
-  return head==='input'?'input':head==='submit'?'submit':head==='read_or_reobserve'?'read':
-    head==='expand_range'?'expand_range':null;
+  const row=BROWSER_SEARCH_ACTIONS.find(row=>row.modelHead===head);
+  return row===undefined||row.action==='noop'?null:row.action;
 }
-function phaseActionOf(goal:BrowserSearchGoal):BrowserSearchAction{
-  return goal.phase==='input'?'input':goal.phase==='submitted'?'submit':'read';
-}
-function obligationFor(input:Input,action:BrowserSearchAction){
-  const method=action==='input'?'input-value':action==='submit'?'submitted-query':'result-content';
-  return {conditionRef:input.goal.phase,method,
-    subjectRef:action==='input'?input.bindings.inputRef:action==='submit'?input.bindings.submitRef:input.bindings.collectionRef,
-    scopeRef:action==='read'?input.bindings.resultScopeRef:input.bindings.scopeRef,
-    requiredFacts:action==='input'?['value','editable']:action==='submit'?['submittedQuery','submittedRequestRef']:
-      ['resultsFor','submittedRequestRef','resultsRequestRef','collection.requestRef','content','batch'],freshness:'after_action' as const};
+function obligationFor(input:Input){
+  const role=browserSearchPhase(input.goal.phase);
+  const row=BROWSER_SEARCH_OBLIGATIONS.find(row=>row.state===role.obligation)!;
+  return {conditionRef:input.goal.phase,method:row.op,
+    subjectRef:input.bindings[row.subject],scopeRef:input.bindings[row.scope],
+    requiredFacts:[...row.requiredFacts],freshness:'after_action' as const};
 }
 
 export async function resolveBrowserSearchDecision(input:{
@@ -84,17 +81,16 @@ export async function runBrowserSearchEpisode(input:Input,resources:BrowserSearc
   const effectiveGrantedEffects=new Set([...resources.grantedEffects].filter(effect=>
     input.grantedEffects===undefined||input.grantedEffects.has(effect)));
   if(!effectiveGrantedEffects.has('browser.read'))throw new Error('browser.read permission required');
-  const phaseAction=phaseActionOf(input.goal);
-  const obligation=obligationFor(input,phaseAction);
+  const role=browserSearchPhase(input.goal.phase);
+  const phaseAction=role.defaultAction;
+  const obligation=obligationFor(input);
   const model=resources.decision.source==='model';
-  const declaredApplyEffects=(input.expectedSkillAction==='noop'?[]:
-    input.expectedSkillAction==='expand_range'?['browser.nativeExpandRange']:
-    input.expectedSkillAction==='input'?['browser.nativeInputText']:
-    input.expectedSkillAction==='submit'?['browser.nativeSubmit']:
-    input.expectedSkillAction==='read'?['browser.read']:
-    phaseAction==='input'?['browser.nativeInputText']:
-    phaseAction==='submit'?['browser.nativeSubmit']:
-    effectiveGrantedEffects.has('browser.nativeExpandRange')?['browser.read','browser.nativeExpandRange']:['browser.read'])
+  const applyActions=input.expectedSkillAction===undefined
+    ?BROWSER_SEARCH_ACTIONS.filter(row=>row.state===role.actionRole&&row.action!=='noop')
+    :[browserSearchAction(input.expectedSkillAction)];
+  // Direct root episodes retain their existing read protocol; root has no atomic skill.
+  const declaredApplyEffects=applyActions
+    .flatMap(row=>row.applyEffect===null?[]:[row.applyEffect])
     .filter(effect=>effectiveGrantedEffects.has(effect));
   const definitions:NodeDefinition[]=names.map((operator,index)=>({operator,version:'0.1.0-design',inputPorts:[ports[index]!],outputPort:ports[index+1]!,
     effects:index===0||index===4?['browser.read']:index===3?declaredApplyEffects:index===6?['filesystem.write']:[],
@@ -107,7 +103,9 @@ export async function runBrowserSearchEpisode(input:Input,resources:BrowserSearc
           checkedObservationId:input.checkedObservationId??null,
           submissionBaseline:input.submissionBaseline??null,
           observationFeedback:{obligation,status:'incomplete',observationId:null,evidenceRefs:[],unmetFacts:obligation.requiredFacts,errors:[]}};
-        try {const before=readBrowserSearchObservation(await resources.observe({...obligation,freshness:'current'}));assertSearchBindings(before,input.bindings);
+        try {
+          const query={...obligation,requiredFacts:[...obligation.requiredFacts],freshness:'current' as const};
+          const before=readBrowserSearchObservation(await resources.observe(query));assertSearchBindings(before,input.bindings);
           if(!sameControl(before,await resources.currentControl()))throw Error('Initial search reference is stale');
           const resolvedCheckedObservationId=input.checkedObservationId!==undefined&&input.checkedObservationId!==null
             ?input.checkedObservationId
@@ -149,7 +147,7 @@ export async function runBrowserSearchEpisode(input:Input,resources:BrowserSearc
             const mapped=decision.action;
             const freshSkillAction=stepHead==='DEFER'||decision.kind==='defer'?'defer':stepHead==='NOOP'?'noop':mapped;
             const skillMatches=input.expectedSkillAction===undefined||freshSkillAction===input.expectedSkillAction
-              ||((input.goal.phase==='input'||input.goal.phase==='submitted')&&freshSkillAction==='noop');
+              ||(role.allowsFreshNoop&&freshSkillAction==='noop');
             if(!skillMatches){
               s=failed({...s,mode:'defer',action:phaseAction,invocation:null},'stale_skill_selection',
                 `Observation changed before dispatch: selected skill expected ${input.expectedSkillAction} but fresh observation requires ${String(freshSkillAction)}`);
@@ -158,12 +156,10 @@ export async function runBrowserSearchEpisode(input:Input,resources:BrowserSearc
             }else if(stepHead==='DEFER'||decision.kind==='defer'){
               s={...s,mode:'defer',action:phaseAction};
             }else if(mapped!==null){
-              const expectedActions:readonly BrowserSearchAction[]=input.goal.phase==='input'?['input']:
-                input.goal.phase==='submitted'?['submit']:['read','expand_range'];
-              const requiredEffect=mapped==='input'?'browser.nativeInputText':mapped==='submit'?'browser.nativeSubmit':
-                mapped==='expand_range'?'browser.nativeExpandRange':'browser.read';
+              const actionRow=browserSearchAction(mapped);
+              const requiredEffect=actionRow.applyEffect!;
               s={...s,mode:'dispatch',action:mapped};
-              if(!expectedActions.includes(mapped)){
+              if(actionRow.state!==role.actionRole){
                 s=failed({...s,invocation:null},'wrong_phase_action',`Action ${mapped} is invalid for phase ${input.goal.phase}`);
               }else if(!effectiveGrantedEffects.has(requiredEffect)){
                 s=failed({...s,invocation:null},'permission_denied',`${requiredEffect} permission required`);
@@ -182,7 +178,7 @@ export async function runBrowserSearchEpisode(input:Input,resources:BrowserSearc
             const decision=await resolveBrowserSearchDecision({goal:input.goal,state:{observation:s.before,
               checkedObservationId:null,submissionBaseline:s.submissionBaseline},bindings:input.bindings},resources.decision);
             s={...s,decision};
-            const requiredEffect=phaseAction==='input'?'browser.nativeInputText':phaseAction==='submit'?'browser.nativeSubmit':'browser.read';
+            const requiredEffect=browserSearchAction(phaseAction).applyEffect!;
             if(!decision||decision.kind!=='selected'||decision.action!==phaseAction)s=failed(s,'policy_deferred','Decision did not select the enabled current action');
             else if(!effectiveGrantedEffects.has(requiredEffect))s=failed(s,'permission_denied',`${requiredEffect} permission required`);
             else if(phaseAction==='submit'&&!knownEqual(s.before!.input.value,input.goal.query))s=failed(s,'precondition_unsatisfied','Fresh input value differs from query; submit denied');
@@ -223,7 +219,8 @@ export async function runBrowserSearchEpisode(input:Input,resources:BrowserSearc
               const max=shouldRead&&s.mode==='dispatch'?input.maxResultReads:1;
               for(let count=0;count<max;count++){
                 if(resources.signal?.aborted)throw Error('Search cancelled during observation');
-                post=readBrowserSearchObservation(await (shouldRead?resources.readResults(obligation):resources.observe(obligation)));
+                const query={...obligation,requiredFacts:[...obligation.requiredFacts]};
+                post=readBrowserSearchObservation(await (shouldRead?resources.readResults(query):resources.observe(query)));
                 assertSearchBindings(post,input.bindings);
                 if(!sameControl(post,await resources.currentControl())||post.revision<=s.before.revision||post.observationId===s.before.observationId)throw Error('Post-action observation is stale');
                 if(!shouldRead||post.request!=='loading')break;
@@ -235,17 +232,15 @@ export async function runBrowserSearchEpisode(input:Input,resources:BrowserSearc
         }
       }else if(index===5&&s.state!==null){
         const post=s.state.observation;
-        const action=phaseAction;
-        const unmet=action==='input'?['value','editable'].filter(key=>post.input[key as 'value'|'editable'].status!=='observed'):
-          action==='submit'?[...(post.submittedQuery.status==='observed'?[]:['submittedQuery']),
-            ...(post.submittedRequestRef.status==='observed'?[]:['submittedRequestRef'])]:
-          [...(post.resultsFor.status==='observed'?[]:['resultsFor']),
-            ...(post.submittedRequestRef.status==='observed'?[]:['submittedRequestRef']),
-            ...(post.resultsRequestRef.status==='observed'?[]:['resultsRequestRef']),
-            ...(post.collection.requestRef.status==='observed'?[]:['collection.requestRef']),
-            ...(post.collection.batch.status==='observed'?[]:['batch']),
-            ...(post.request==='settled'?[]:['requestSettled']),
-            ...(searchContentFact(input.goal,post)==='unknown'?['content']:[])];
+        const observed={
+          value:post.input.value.status,editable:post.input.editable.status,
+          submittedQuery:post.submittedQuery.status,submittedRequestRef:post.submittedRequestRef.status,
+          resultsFor:post.resultsFor.status,resultsRequestRef:post.resultsRequestRef.status,
+          'collection.requestRef':post.collection.requestRef.status,batch:post.collection.batch.status,
+        };
+        const unmet:string[]=obligation.requiredFacts.filter(fact=>fact!=='content'&&observed[fact]!=='observed');
+        if(phaseAction==='read'&&post.request!=='settled')unmet.push('requestSettled');
+        if(obligation.requiredFacts.includes('content')&&searchContentFact(input.goal,post)==='unknown')unmet.push('content');
         s={...s,observationFeedback:{...s.observationFeedback,status:unmet.length?'incomplete':'satisfied',observationId:post.observationId,
           evidenceRefs:post.evidence.map(item=>item.id),unmetFacts:unmet,errors:[]}};
       }else if(index===6){

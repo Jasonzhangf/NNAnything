@@ -14,6 +14,8 @@ import type {
   WorkflowRunFailure,
 } from "../../core/contracts.js";
 import { createWorkflowInputEvent } from "../../core/events.js";
+import { evaluateTableTransition } from "../../core/table-engine.js";
+import { RUN_TRANSITIONS, type RunOperation, type RunPhase } from "./run-lifecycle.js";
 import {
   WorkflowContractError,
   WorkflowRunError,
@@ -664,10 +666,9 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
   private rootEvaluation: RootEvaluation;
   private control: RecursiveGoalControl | null;
   private rootFrame: InternalFrame<G, B, C>;
-  private finished = false;
+  private runPhase: RunPhase = "executing";
   private cleanupReceipt: { readonly receiptId: string } | null = null;
   private collectionReceipt: { readonly receiptId: string } | null = null;
-  private sideEffectsFinalized = false;
   private retryControl: MutableRecursiveGoalRetryControl | null = null;
   private readonly planningMode: boolean;
   private readonly planningRequest: BoundedPlanningRequest<G, B> | null;
@@ -949,6 +950,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
     failure: Pick<WorkflowRunFailure, "category" | "message" | "nodeId">,
     refs: readonly string[] = [],
   ): RecursiveGoalRunResult<G, S, B, E, F, R, C> {
+    this.transitionRun("workflow_fault");
     const diagnostic = this.diagnostics.fromWorkflow(failure, refs);
     this.addDiagnostic(diagnostic);
     this.primaryErrorId = diagnostic.errorId;
@@ -966,11 +968,12 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       stopReason: "fatal_error",
       frameId: this.rootFrame.frameId,
     };
-    this.finished = true;
     return this.buildRunResultSync();
   }
 
   moduleFault(error: unknown): RecursiveGoalModuleFault<G, S, B, E, F, R, C> {
+    const wasStopped = this.finished;
+    this.transitionRun("workflow_fault");
     const diagnostic = this.diagnostics.create({
       code: "workflow_failure",
       stage: "finalization",
@@ -984,7 +987,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       imported: false,
       diagnostic,
     }));
-    const report = this.partialReport(diagnostic);
+    const report = this.partialReport(diagnostic, wasStopped);
     return {
       kind: "module_fault",
       requestId: this.acceptedRoot.requestId,
@@ -1042,6 +1045,21 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       lastAttemptEffectKnowledge: null,
       lastAtomicOutcome: null,
     };
+  }
+
+  private get finished(): boolean {
+    return this.runPhase !== "executing";
+  }
+
+  private transitionRun(op: RunOperation): void {
+    const transition = evaluateTableTransition(RUN_TRANSITIONS, this.runPhase, op, undefined);
+    if (!transition.ok) throw new ModuleInvariantError(transition.reason);
+    this.runPhase = transition.next;
+  }
+
+  private stopRun(control: RecursiveGoalControl): void {
+    this.transitionRun("stop");
+    this.control = control;
   }
 
   private async run(): Promise<void> {
@@ -2817,12 +2835,11 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
             new Set(),
           );
         }
-        this.control = {
+        this.stopRun({
           outcome: "error",
           stopReason: "fatal_error",
           frameId: frame.frameId,
-        };
-        this.finished = true;
+        });
         return;
       }
 
@@ -2933,8 +2950,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
         parent.phase = "await_children";
         return;
       }
-      this.control = { outcome: "stalled", stopReason: "no_progress", frameId: frame.frameId };
-      this.finished = true;
+      this.stopRun({ outcome: "stalled", stopReason: "no_progress", frameId: frame.frameId });
       return;
     }
     this.stopWithNewDiagnostic(
@@ -3500,12 +3516,11 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
     this.primaryErrorId = diagnostic.errorId;
     this.synchronizeFailedParentCondition(frame, diagnostic, conditionFact);
     this.propagateDiagnostic(frame, diagnostic);
-    this.control = {
+    this.stopRun({
       outcome: "error",
       stopReason: "fatal_error",
       frameId: frame.frameId,
-    };
-    this.finished = true;
+    });
   }
 
   private attributeAtomicFailure(
@@ -3572,12 +3587,11 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
     this.primaryErrorId = diagnostic.errorId;
     this.synchronizeFrameConditionExecution(frame, "completed", null);
     this.propagateDiagnostic(frame, diagnostic);
-    this.control = {
+    this.stopRun({
       outcome: "error",
       stopReason: "fatal_error",
       frameId: frame.frameId,
-    };
-    this.finished = true;
+    });
   }
 
   private stopPendingVerificationWithNewDiagnostic(
@@ -3891,14 +3905,13 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
         this.rootFrame.execution === "not_started"
           ? "completed"
           : this.rootFrame.execution;
-      this.control = {
+      if(!this.planningMode && ![...this.frames.values()].some(item => this.isIsolatedFailure(item))) this.primaryErrorId = null;
+      else this.rootFrame.execution="completed";
+      this.stopRun({
         outcome: "completed",
         stopReason: "root_evaluation",
         frameId: frame.frameId,
-      };
-      if(!this.planningMode && ![...this.frames.values()].some(item => this.isIsolatedFailure(item))) this.primaryErrorId = null;
-      else this.rootFrame.execution="completed";
-      this.finished = true;
+      });
       return;
     }
 
@@ -4731,12 +4744,11 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       frame.fact,
     );
     this.propagateDiagnostic(frame, diagnostic);
-    this.control = {
+    this.stopRun({
       outcome: "cancelled",
       stopReason: "cancel",
       frameId: this.stack.at(-1)?.frameId ?? null,
-    };
-    this.finished = true;
+    });
   }
 
   private stopBudget(
@@ -4808,12 +4820,11 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
   private yieldStep(frame: InternalFrame<G, B, C>): void {
     if (this.finished) return;
     frame.phase = "select";
-    this.control = {
+    this.stopRun({
       outcome: "yielded",
       stopReason: "step_boundary",
       frameId: frame.frameId,
-    };
-    this.finished = true;
+    });
   }
 
   private yieldPlanningFromLastResult(
@@ -4858,12 +4869,11 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
         : nextPhase === "verify_checkpoint"
           ? "aggregate"
           : "select";
-    this.control = {
+    this.stopRun({
       outcome: "yielded",
       stopReason: "step_boundary",
       frameId: frame.frameId,
-    };
-    this.finished = true;
+    });
   }
 
   private stopWithNewDiagnostic(
@@ -4909,13 +4919,12 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       );
     }
     this.propagateDiagnostic(frame, diagnostic);
-    this.control = {
+    this.stopRun({
       outcome,
       stopReason,
       frameId: this.stack.at(-1)?.frameId ?? null,
       ...(budget === undefined ? {} : { budget }),
-    };
-    this.finished = true;
+    });
   }
 
   private propagateDiagnostic(
@@ -5615,13 +5624,11 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
   private async buildRunResult(): Promise<
     RecursiveGoalRunResult<G, S, B, E, F, R, C>
   > {
-    if (!this.finished) {
-      throw new ModuleInvariantError(
-        "report operator ran before recursive execution stopped",
-      );
-    }
+    this.transitionRun("start_report");
     await this.finalizeSideEffects();
-    return this.buildRunResultSync();
+    const result = this.buildRunResultSync();
+    this.transitionRun("finish_report");
+    return result;
   }
 
   private buildRunResultSync(): RecursiveGoalRunResult<
@@ -5666,8 +5673,6 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
   }
 
   private async finalizeSideEffects(): Promise<void> {
-    if (this.sideEffectsFinalized) return;
-    this.sideEffectsFinalized = true;
     if (this.deps.adapter.cleanup !== undefined) {
       try {
         const raw = await this.deps.adapter.cleanup(
@@ -5983,6 +5988,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
 
   private partialReport(
     fault: RecursiveGoalErrorDiagnostic,
+    wasStopped: boolean,
   ): RecursiveGoalPartialRunReport<G, S, B, E, F, R, C> | null {
     try {
       return {
@@ -6006,7 +6012,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
           ? {}
           : { planning: this.planningReport }),
         unavailableSections:
-          this.finished ? [] : ["final-report", "cleanup", "collection"],
+          wasStopped ? [] : ["final-report", "cleanup", "collection"],
       };
     } catch {
       return null;
