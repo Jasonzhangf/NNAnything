@@ -16,7 +16,7 @@ const nativeBinary = join(releaseDir, "dist/bin/nn-code" + (process.platform ===
 let logEnabled = true;
 let logDirOverride = null;
 
-async function persistLogBundle(exitCode, responsePayload, modelSelections) {
+async function persistLogBundle(exitCode, responsePayload) {
   if (!logEnabled) return;
   const request = {
     schema: "nnanything.nn-code.request-log.v1",
@@ -27,7 +27,7 @@ async function persistLogBundle(exitCode, responsePayload, modelSelections) {
     exitCode,
     durationMs: Math.max(0, Date.now() - startedMs),
   };
-  const response = { ...responsePayload, runId, ...(modelSelections ? { modelSelections } : {}) };
+  const response = { ...responsePayload, runId };
   const frame = JSON.stringify({ request, response });
   const env = logDirOverride ? { ...process.env, NN_CODE_LOG_DIR: logDirOverride } : process.env;
   const failure = await new Promise(resolveWrite => {
@@ -42,9 +42,10 @@ async function persistLogBundle(exitCode, responsePayload, modelSelections) {
 }
 
 /** Single finalize funnel: persists log/sample bundle, flushes stdout completely, and sets exitCode. */
-async function finalize(exitCode, payload, modelSelections, includeSelectionsOnStdout = false) {
-  await persistLogBundle(exitCode, payload, modelSelections);
-  const stdoutPayload = includeSelectionsOnStdout ? { ...payload, modelSelections } : payload;
+async function finalize(exitCode, payload, replay, full = false) {
+  const complete = { ...payload, ...replay };
+  await persistLogBundle(exitCode, complete);
+  const stdoutPayload = full ? complete : payload;
   const text = JSON.stringify(stdoutPayload) + "\n";
   await new Promise((resolveWrite, rejectWrite) => {
     process.stdout.write(text, error => (error ? rejectWrite(error) : resolveWrite(undefined)));
@@ -97,7 +98,7 @@ async function main() {
       "  --config-file <rel-path>           Pre-supplied config file (repeatable)",
       "  --model-package <path>             Override front-stage discover-verify A-head model package",
       "  --max-steps <n>                    Optional cap on bridge dispatches per symbol (default: unlimited for complete results)",
-      "  --full                             Include per-step candidate scores in stdout",
+      "  --full                             Include model selections and verification receipts in stdout",
       "  --log-dir <dir>                    Write run log bundle under a custom directory",
       "  --no-log                           Disable ~/.nn-node/logs persistence for this run",
     ].join("\n") + "\n";
@@ -205,7 +206,7 @@ async function main() {
     status: "rejected",
     reasonCode: code,
     message,
-  }, []);
+  }, { modelSelections: [] });
 
   let argumentError;
   for (let i = 0; i < rawArgv.length; i += 1) {
@@ -264,6 +265,7 @@ async function main() {
       anchorLine,
       anchorColumn,
       authorizedScopes: uniqueScopes,
+      captureVerificationReceipts: logEnabled || full,
     });
 
     const modelBinding = {
@@ -307,6 +309,9 @@ async function main() {
         scores: step.scores,
         vectors: step.vectors,
       }));
+      const verificationReceipts = result.steps.flatMap(step => step.verification === undefined ? [] : [{
+        symbol: sym, stepIndex: step.stepIndex, receiptRef: step.receiptRef, ...step.verification,
+      }]);
       const item = {
         requestId: result.requestId,
         status: result.status,
@@ -322,11 +327,11 @@ async function main() {
         remainingCandidateFiles: result.remainingCandidateFiles,
         reasons: result.reasons,
       };
-      return { item, selections };
+      return { item, selections, verificationReceipts };
     };
 
     if (uniqueSymbols.length === 1) {
-      const { item, selections } = await runForSymbol(uniqueSymbols[0]);
+      const { item, selections, verificationReceipts } = await runForSymbol(uniqueSymbols[0]);
       const exitCode = STATUS_EXIT_CODE_TABLE[item.status] ?? 2;
       return finalize(exitCode, {
         schema: "nnanything.nn-code.discover-verify.v1",
@@ -337,12 +342,11 @@ async function main() {
         scope: uniqueScopes.length === 1 ? primaryScope : uniqueScopes,
         resultMode,
         model: modelMeta,
-      }, selections, full);
+      }, { modelSelections: selections, verificationReceipts }, full);
     }
 
     const batch = await Promise.all(uniqueSymbols.map(runForSymbol));
     const results = batch.map(entry => entry.item);
-    const allSelections = batch.flatMap(entry => entry.selections);
     const summary = {
       total: results.length,
       achieved: results.filter(r => r.status === "achieved" || r.status === "matches").length,
@@ -363,7 +367,10 @@ async function main() {
       model: modelMeta,
       summary,
       results,
-    }, allSelections, full);
+    }, {
+      modelSelections: batch.flatMap(entry => entry.selections),
+      verificationReceipts: batch.flatMap(entry => entry.verificationReceipts),
+    }, full);
   } catch (error) {
     return rejectArg("DISCOVER_VERIFY_RUNTIME_ERROR", error instanceof Error ? error.message : String(error));
   }

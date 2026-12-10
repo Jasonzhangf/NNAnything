@@ -114,24 +114,30 @@ def validate_receipt_without_candidates(run_id, files, request):
         raise ValueError("response_run_id_mismatch")
 
 
+def model_binding(response, run_id):
+    model = response.get("model")
+    # Keep unidentified models distinct across runs.
+    if not isinstance(model, dict) or not model.get("modelId") or not model.get("version"):
+        return [run_id]
+    return [model.get(key) for key in ("modelId", "version", "encoderVersion", "route", "packageRef")]
+
+
 def entries(run_id, files):
     request = read_request(run_id, files)
     if files["candidates.jsonl"] == b"":
         return
     response = json.loads(files["response.json"]) if "response.json" in files else {}
-    model = response.get("model")
-    # Unversioned legacy records can still be replayed. Keep them distinct across runs.
-    binding = (
-        [model.get(key) for key in ("modelId", "version", "encoderVersion", "route", "packageRef")]
-        if isinstance(model, dict) and model.get("modelId") and model.get("version")
-        else [run_id]
-    )
+    outer_binding = model_binding(response, run_id)
     for line, raw in enumerate(files["candidates.jsonl"].splitlines(), start=1):
         try:
             row = json.loads(raw)
             if row["runId"] != run_id:
                 raise ValueError("candidate_run_id_mismatch")
             pointer, identity, inputs = sample_input(row, response)
+            binding = outer_binding
+            if pointer is not None and pointer.startswith("/verificationReceipts/"):
+                invocation = response_at(response, "/".join(pointer.split("/")[:5]))
+                binding = [model_binding(invocation["response"], run_id), invocation["argv"]]
             key = json.dumps([request.get("cwd"), request["argv"], binding, row["schema"],
                               pointer, identity, inputs], sort_keys=True, separators=(",", ":"), allow_nan=False)
         except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as error:

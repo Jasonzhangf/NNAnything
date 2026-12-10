@@ -17,6 +17,7 @@ import type {
   BridgeCandidateHit,
   BridgeExpandReceipt,
   BridgeSearchReceipt,
+  BridgeVerificationInvocation,
   BridgeVerifyReceipt,
   DiscoverVerifyOperators,
 } from "./unified-discover-verify.js";
@@ -38,6 +39,7 @@ export type RealNnCodeOperatorOptions = Readonly<{
   readonly anchorLine?: number;
   readonly anchorColumn?: number;
   readonly authorizedScopes?: readonly string[];
+  readonly captureVerificationReceipts?: boolean;
 }>;
 
 const RUST_ELIGIBILITY_FALLBACK_CODES = new Set([
@@ -189,6 +191,8 @@ type SingleFileVerifyOutcome = {
   reasons: string[];
   verificationBackend: string;
 };
+
+type VerifyCli = (args: readonly string[], scopeArgs: readonly string[]) => Promise<SingleFileVerifyOutcome>;
 
 function combineSymbolVerification(
   receiptRef: string,
@@ -560,31 +564,29 @@ export async function createRealNnCodeOperators(
     ? [...options.authorizedScopes]
     : null;
 
-  async function execNnCodeJson(args: readonly string[], scopeArgs: readonly string[]): Promise<SingleFileVerifyOutcome> {
-    let stdout = "";
-    try {
-      const res = await execFileAsync(nnCodeBin, [...args], { cwd: repoRoot, maxBuffer: 8 * 1024 * 1024 });
-      stdout = res.stdout;
-    } catch (error: unknown) {
-      const err = error as { stdout?: string; stderr?: string; code?: number };
-      stdout = err.stdout ?? "";
-      if (!stdout.trim()) {
-        return {
-          achieved: false,
-          outcome: "unknown",
-          declarations: [],
-          references: [],
-          edges: [],
-          flowNodes: [],
-          gaps: [{ code: "NN_CODE_EXEC_FAILED", reason: err.stderr ?? String(err) }],
-          missingObservedDeps: [],
-          reasons: ["NN_CODE_EXEC_FAILED"],
-          verificationBackend: "nn-code-cli",
-        };
-      }
-    }
-
-    const payload = JSON.parse(stdout) as {
+  async function execNnCodeJson(
+    args: readonly string[], scopeArgs: readonly string[], invocations?: BridgeVerificationInvocation[],
+  ): Promise<SingleFileVerifyOutcome> {
+    // TS/JS call and value workers omit their actual model vectors without --full.
+    const full = invocations !== undefined && queryKind !== "symbols" && (options.language === "ts" || options.language === "js");
+    const argv = full ? [...args, "--full"] : [...args];
+    const invocation = { argv, cwd: repoRoot, exitCode: null as number | null, stderr: "", response: null as unknown };
+    invocations?.push(invocation);
+    const result = await execFileAsync(nnCodeBin, argv, { cwd: repoRoot, maxBuffer: 8 * 1024 * 1024 }).then(
+      ({ stdout, stderr }) => ({ stdout, stderr, exitCode: 0, failure: "" }),
+      (error: { stdout?: string; stderr?: string; code?: number | string; message: string }) => ({
+        stdout: error.stdout ?? "", stderr: error.stderr ?? "", failure: error.message,
+        exitCode: typeof error.code === "number" ? error.code : null,
+      }),
+    );
+    invocation.exitCode = result.exitCode;
+    invocation.stderr = result.stderr;
+    const failure = (code: string, reason: string): SingleFileVerifyOutcome => ({
+      achieved: false, outcome: "unknown", declarations: [], references: [], edges: [], flowNodes: [],
+      gaps: [{ code, reason }], missingObservedDeps: [], reasons: [code], verificationBackend: "nn-code-cli",
+    });
+    if (!result.stdout.trim()) return failure("NN_CODE_EXEC_FAILED", result.stderr || result.failure);
+    let payload: {
       status?: string;
       outcome?: string;
       declarations?: unknown[];
@@ -598,6 +600,13 @@ export async function createRealNnCodeOperators(
       reason?: string;
       reasonCode?: string;
     };
+    try {
+      payload = JSON.parse(result.stdout);
+    } catch (error) {
+      return failure("NN_CODE_RESPONSE_INVALID", String(error));
+    }
+    if (typeof payload?.status !== "string") return failure("NN_CODE_RESPONSE_INVALID", "verification status missing");
+    invocation.response = payload;
 
     const achieved = payload.status === "achieved";
     const decls = Array.isArray(payload.declarations) ? payload.declarations : [];
@@ -646,6 +655,7 @@ export async function createRealNnCodeOperators(
   }
 
   async function runSingleSymbolVerify(
+    execute: VerifyCli,
     symbol: string,
     resultMode: "one" | "all",
     scopeArgs: readonly string[],
@@ -667,10 +677,11 @@ export async function createRealNnCodeOperators(
     }
     for (const s of scopeArgs) args.push("--scope", s);
     for (const cfg of configFiles) args.push("--scope", cfg);
-    return execNnCodeJson(args, scopeArgs);
+    return execute(args, scopeArgs);
   }
 
   async function runCallsVerify(
+    execute: VerifyCli,
     symbol: string,
     resultMode: "one" | "all",
     observedFiles: readonly string[],
@@ -701,7 +712,7 @@ export async function createRealNnCodeOperators(
         "--entry-symbol", symbol,
         "--model-package", join(modelsDir, "rust/call/candidate.json"),
       ];
-      const primary = await execNnCodeJson(rustArgs, [entryFile]);
+      const primary = await execute(rustArgs, [entryFile]);
       const needsTreeSitterFallback =
         !primary.achieved
         || maxDepth > 2
@@ -745,10 +756,11 @@ export async function createRealNnCodeOperators(
         : join(modelsDir, maxDepth <= 1 ? "cpp/call/candidate.json" : "cpp/two-hop/candidate.json");
       args.push("--anchor-file", entryFile, "--anchor-line", String(line), "--anchor-column", String(col), "--model-package", pkg);
     }
-    return execNnCodeJson(args, observedFiles);
+    return execute(args, observedFiles);
   }
 
   async function runValueFlowVerify(
+    execute: VerifyCli,
     symbol: string,
     resultMode: "one" | "all",
     observedFiles: readonly string[],
@@ -797,7 +809,7 @@ export async function createRealNnCodeOperators(
     } else {
       args.push("--max-depth", String(maxDepth), "--model-package", join(modelsDir, "swift/query/candidate.json"));
     }
-    return execNnCodeJson(args, observedFiles);
+    return execute(args, observedFiles);
   }
 
   return {
@@ -946,11 +958,14 @@ export async function createRealNnCodeOperators(
 
     async verify({ authorizedScope, symbol, resultMode, observedFiles, configFiles, candidateHits }): Promise<BridgeVerifyReceipt> {
       const receiptRef = `verify:${randomUUID()}`;
+      const invocations: BridgeVerificationInvocation[] | undefined = options.captureVerificationReceipts ? [] : undefined;
+      const execute: VerifyCli = (args, scopeArgs) => execNnCodeJson(args, scopeArgs, invocations);
+      const finish = (receipt: BridgeVerifyReceipt) => invocations === undefined ? receipt : { ...receipt, invocations };
 
       if (queryKind === "calls" || queryKind === "value-flow") {
         const single = queryKind === "calls"
-          ? await runCallsVerify(symbol, resultMode, observedFiles, configFiles, candidateHits)
-          : await runValueFlowVerify(symbol, resultMode, observedFiles, configFiles, candidateHits);
+          ? await runCallsVerify(execute, symbol, resultMode, observedFiles, configFiles, candidateHits)
+          : await runValueFlowVerify(execute, symbol, resultMode, observedFiles, configFiles, candidateHits);
         const hasPayload = single.edges.length > 0 || single.flowNodes.length > 0 || single.declarations.length > 0;
         const verifiedEntities = hasPayload
           ? [{
@@ -961,7 +976,7 @@ export async function createRealNnCodeOperators(
             ...(single.declarations.length > 0 ? { declarations: single.declarations } : {}),
           }]
           : [];
-        return {
+        return finish({
           receiptRef,
           status: single.achieved ? "achieved" : "incomplete",
           outcome: single.outcome,
@@ -973,12 +988,12 @@ export async function createRealNnCodeOperators(
           remainingCandidateFiles: [],
           bindingStable: true,
           reasons: single.reasons,
-        };
+        });
       }
 
       if (options.language === "rust") {
         const perFileResults = await Promise.all(observedFiles.map(async file => {
-          const primary = await runSingleSymbolVerify(symbol, "all", [file], []);
+          const primary = await runSingleSymbolVerify(execute, symbol, "all", [file], []);
           const fallbackEligible = !primary.achieved
             && !includeReferences
             && primary.gaps.length > 0
@@ -988,7 +1003,7 @@ export async function createRealNnCodeOperators(
           }
           return primary;
         }));
-        return combineSymbolVerification(receiptRef, observedFiles, perFileResults);
+        return finish(combineSymbolVerification(receiptRef, observedFiles, perFileResults));
       }
 
       const tsjsDeclarationsOnly = !includeReferences && (options.language === "ts" || options.language === "js");
@@ -1005,17 +1020,17 @@ export async function createRealNnCodeOperators(
           const files = observedFiles.slice(start, start + parallelFiles);
           const batch = await Promise.all(files.map(file => file.toLowerCase().endsWith(".tsx")
             ? verifyTsxDeclarationsWithTsAst(repoRoot, file, symbol)
-            : runSingleSymbolVerify(symbol, resultMode, [file], [])));
+            : runSingleSymbolVerify(execute, symbol, resultMode, [file], [])));
           results.push(...batch);
         }
-        return combineSymbolVerification(receiptRef, observedFiles, results);
+        return finish(combineSymbolVerification(receiptRef, observedFiles, results));
       }
       if (hasTsx) {
         const tsxFiles = observedFiles.filter(f => f.toLowerCase().endsWith(".tsx"));
         const nonTsxFiles = observedFiles.filter(f => !f.toLowerCase().endsWith(".tsx"));
         const tsxResults = await Promise.all(tsxFiles.map(f => verifyTsxDeclarationsWithTsAst(repoRoot, f, symbol)));
         const nonTsxResult = nonTsxFiles.length > 0
-          ? await runSingleSymbolVerify(symbol, resultMode, nonTsxFiles, configFiles)
+          ? await runSingleSymbolVerify(execute, symbol, resultMode, nonTsxFiles, configFiles)
           : null;
         const allDecls = [...tsxResults.flatMap(r => r.declarations), ...(nonTsxResult?.declarations ?? [])];
         const allRefs = nonTsxResult?.references ?? [];
@@ -1033,7 +1048,7 @@ export async function createRealNnCodeOperators(
         const verifiedEntities = (allDecls.length > 0 || allRefs.length > 0)
           ? [{ files: observedFiles, verificationBackends: backends, declarations: allDecls, references: allRefs }]
           : [];
-        return {
+        return finish({
           receiptRef,
           status: achieved ? "achieved" : "incomplete",
           outcome: achieved ? (allDecls.length > 0 ? "found" : "not_found") : "unknown",
@@ -1045,11 +1060,11 @@ export async function createRealNnCodeOperators(
           remainingCandidateFiles: [],
           bindingStable: true,
           reasons: gaps.map(g => g.code),
-        };
+        });
       }
 
       // Named declaration queries accept a single source scope and discover their own context.
-      const single = await runSingleSymbolVerify(symbol, resultMode, scopeArgs, tsjsDeclarationsOnly ? [] : configFiles);
+      const single = await runSingleSymbolVerify(execute, symbol, resultMode, scopeArgs, tsjsDeclarationsOnly ? [] : configFiles);
 
       let enrichedDecls = single.declarations;
       const backends = [single.verificationBackend];
@@ -1064,15 +1079,10 @@ export async function createRealNnCodeOperators(
           ...observedFiles.flatMap(f => ["--scope", f]),
           ...configFiles.flatMap(c => ["--scope", c]),
         ];
-        try {
-          const declOut = await execFileAsync(nnCodeBin, declArgs, { cwd: repoRoot, maxBuffer: 8 * 1024 * 1024 });
-          const declPayload = JSON.parse(declOut.stdout) as { status?: string; declarations?: unknown[] };
-          if (declPayload.status === "achieved" && Array.isArray(declPayload.declarations) && declPayload.declarations.length > 0) {
-            enrichedDecls = declPayload.declarations;
-            backends.push("tsjs.symbols.declaration-witness");
-          }
-        } catch {
-          // Best-effort declaration witness; keep original reference gap intact.
+        const declaration = await execute(declArgs, observedFiles);
+        if (declaration.achieved && declaration.declarations.length > 0) {
+          enrichedDecls = declaration.declarations;
+          backends.push("tsjs.symbols.declaration-witness");
         }
       }
 
@@ -1080,7 +1090,7 @@ export async function createRealNnCodeOperators(
         ? [{ files: observedFiles, verificationBackends: backends, declarations: enrichedDecls, references: single.references }]
         : [];
 
-      return {
+      return finish({
         receiptRef,
         status: single.achieved ? "achieved" : "incomplete",
         outcome: single.outcome,
@@ -1092,7 +1102,7 @@ export async function createRealNnCodeOperators(
         remainingCandidateFiles: [],
         bindingStable: true,
         reasons: single.reasons,
-      };
+      });
     },
   };
 }

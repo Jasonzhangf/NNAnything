@@ -94,13 +94,57 @@ test("discover-verify shares native log retention and retains actual model candi
     const firstId = result.body.runId;
     const archived = JSON.parse(await readFile(join(logs, firstId, "response.json"), "utf8"));
     const groups = (await readFile(join(logs, firstId, "candidates.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
-    assert.equal(groups.length, archived.modelSelections.length);
+    assert.equal(result.body.verificationReceipts, undefined);
+    assert.equal(archived.verificationReceipts.length, 1);
+    const [verified] = archived.verificationReceipts;
+    assert.equal(verified.symbol, "target");
+    const dispatch = archived.modelSelections.find(step => step.stepIndex === verified.stepIndex);
+    assert.equal(dispatch.selectedAction, "DISPATCH_VERIFY");
+    assert.equal(dispatch.receiptRef, verified.receiptRef);
+    const [invocation] = verified.invocations;
+    assert.equal(invocation.argv[0], "symbols");
+    assert.equal(invocation.exitCode, 0);
+    assert.equal(invocation.response.status, "achieved");
+    assert.ok(invocation.response.model.modelId);
+    assert.ok(invocation.response.trace.modelSelections.length > 0);
+    assert.ok(invocation.response.trace.verifications.length > 0);
+
+    const direct = await invoke(100_000, invocation.argv);
+    assert.equal(direct.exit, invocation.exitCode);
+    assert.deepEqual(direct.body.model, invocation.response.model);
+    assert.deepEqual(direct.body.groups.map(group => group.candidates.map(c => c.vector)),
+      invocation.response.groups.map(group => group.candidates.map(c => c.vector)));
+
+    assert.equal(groups.filter(group => group.responsePointer.startsWith("/modelSelections/")).length,
+      archived.modelSelections.length);
+    const downstream = groups.filter(group => group.responsePointer.startsWith("/verificationReceipts/"));
+    assert.equal(downstream.length, invocation.response.groups.length);
+    assert.equal(new Set(groups.map(group => group.responsePointer)).size, groups.length);
     for (const group of groups) {
-      const index = Number(group.responsePointer.split("/")[2]);
+      const candidates = group.responsePointer.split("/").slice(1).reduce((object, key) => object[key], archived);
       assert.equal(group.runId, firstId);
       assert.equal(group.trainingEligible, false);
-      assert.equal(group.candidateCount, archived.modelSelections[index].vectors.length);
+      assert.equal(group.goldLabel, null);
+      assert.equal(group.candidateCount, candidates.length);
+      assert.ok(candidates.every(candidate => candidate.vector.length === 64));
     }
+
+    const archive = join(temp, "archive");
+    const archiver = fileURLToPath(new URL("../scripts/archive-nn-code-samples.py", import.meta.url));
+    const archiveArgs = [archiver, "--archive-dir", archive];
+    const { stdout: imported } = await exec("python3", [...archiveArgs, "--log-dir", logs]);
+    assert.equal(JSON.parse(imported).inventory.occurrences, groups.length);
+    const { stdout: verifiedArchive } = await exec("python3", [...archiveArgs, "--verify"]);
+    assert.equal(JSON.parse(verifiedArchive).verifiedRuns, 1);
+    const { stdout: childBindings } = await exec("python3", ["-c", `
+import json, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    print(json.dumps([json.loads(key)[2][0][0] for (key,) in db.execute("""
+        SELECT input_key FROM samples JOIN occurrences USING(sample_id)
+        WHERE response_pointer LIKE '/verificationReceipts/%'
+    """)]))
+`, join(archive, "samples.sqlite3")]);
+    assert.deepEqual(JSON.parse(childBindings), downstream.map(() => invocation.response.model.modelId));
 
     const bundleBytes = async directory => {
       const files = (await readdir(directory)).sort();
@@ -111,12 +155,13 @@ test("discover-verify shares native log retention and retains actual model candi
     const firstBytes = await bundleBytes(join(logs, firstId));
     const limit = firstBytes * 2 + 3_000;
     for (let index = 0; index < 4; index++) {
-      const overridden = await invoke(limit, [...query, "--log-dir", override]);
+      const overridden = await invoke(limit, [...query, "--log-dir", override, "--full"]);
       const native = await invoke(limit, ["unsupported", "x".repeat(700)]);
       assert.equal(overridden.exit, 0);
       assert.equal(native.exit, 4);
       assert.equal(overridden.stderr, "");
       assert.equal(native.stderr, "");
+      assert.ok(overridden.body.verificationReceipts[0].invocations[0].response.trace.modelSelections.length > 0);
     }
 
     const bundles = await Promise.all([logs, override].map(async dir =>

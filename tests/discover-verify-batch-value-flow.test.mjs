@@ -86,12 +86,20 @@ test("discover-verify binds each batched value-flow symbol to its own read point
       const { exit, body } = query(symbols, interleaveSearches);
       assert.equal(exit, 0, JSON.stringify(body.results.map(({ symbol, status, gaps }) => ({ symbol, status, gaps }))));
       assert.deepEqual(body.results.map(result => result.symbol), symbols);
+      assert.deepEqual(body.verificationReceipts.map(receipt => receipt.symbol), symbols);
       for (const result of body.results) {
         const single = singles.get(result.symbol);
         assert.equal(result.status, single.status);
         assert.deepEqual(result.verifiedEntities, single.verifiedEntities);
         assert.deepEqual(result.gaps, single.gaps);
         assert.deepEqual(modelSteps(body, result.symbol), modelSteps(single, result.symbol));
+        const receipt = body.verificationReceipts.find(entry => entry.symbol === result.symbol);
+        const step = body.modelSelections.find(entry => entry.symbol === result.symbol && entry.stepIndex === receipt.stepIndex);
+        assert.equal(receipt.receiptRef, step.receiptRef);
+        const [invocation] = receipt.invocations;
+        assert.equal(invocation.argv[invocation.argv.indexOf("--anchor-symbol") + 1], result.symbol);
+        assert.ok(invocation.response.trace.candidateInputs.length > 0);
+        assert.deepEqual(invocation.response.trace.candidateInputs, single.verificationReceipts[0].invocations[0].response.trace.candidateInputs);
       }
     }
   } finally {

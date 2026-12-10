@@ -54,6 +54,15 @@ export type BridgeVerifyReceipt = Readonly<{
   remainingCandidateFiles: readonly string[];
   bindingStable?: boolean;
   reasons?: readonly string[];
+  invocations?: readonly BridgeVerificationInvocation[];
+}>;
+
+export type BridgeVerificationInvocation = Readonly<{
+  argv: readonly string[];
+  cwd: string;
+  exitCode: number | null;
+  stderr: string;
+  response: unknown;
 }>;
 
 export type DiscoverVerifyModelBinding = Readonly<{
@@ -115,6 +124,10 @@ export type BridgeStepRecord = Readonly<{
   selectedAction: DiscoverVerifyAction | null;
   selectionReason: string | null;
   receiptRef: string | null;
+  verification?: Readonly<Pick<BridgeVerifyReceipt, "status" | "outcome" | "gaps"> & {
+    files: readonly string[];
+    invocations: readonly BridgeVerificationInvocation[];
+  }>;
 }>;
 
 export type DiscoverVerifyResult = Readonly<{
@@ -307,8 +320,16 @@ export async function runUnifiedDiscoverVerify(request: DiscoverVerifyRequest): 
       configFiles: state.configFiles,
       candidateHits: state.unverifiedCandidates,
     });
+    const verification = receipt.invocations === undefined ? undefined : {
+      files: state.observedFiles,
+      status: receipt.status,
+      ...(receipt.outcome === undefined ? {} : { outcome: receipt.outcome }),
+      gaps: receipt.gaps,
+      invocations: receipt.invocations,
+    };
     state = applyDiscoverVerifyReceipt(state, { kind: "verify", ...receipt });
-    steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action, selectionReason: null, receiptRef: receipt.receiptRef });
+    steps.push({ stepIndex, observation, scores: decision.scores, vectors: decision.vectors, selectedAction: action,
+      selectionReason: null, receiptRef: receipt.receiptRef, ...(verification === undefined ? {} : { verification }) });
   }
 
   return finalize("incomplete", null, "BRIDGE_STEP_BUDGET_EXHAUSTED");
