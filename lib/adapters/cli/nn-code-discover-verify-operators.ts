@@ -285,6 +285,16 @@ async function verifyTsxDeclarationsWithTsAst(
   const absPath = resolve(repoRoot, file);
   const content = await readFile(absPath, "utf8");
   const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const diagnostics = (sf as ts.SourceFile & { parseDiagnostics: readonly ts.Diagnostic[] }).parseDiagnostics;
+  const gaps = diagnostics.map(diagnostic => {
+    const location = sf.getLineAndCharacterOfPosition(diagnostic.start ?? 0);
+    const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, " ");
+    return {
+      code: "TSX_SYNTAX_UNVERIFIED",
+      file,
+      reason: `TS${diagnostic.code} at ${location.line + 1}:${location.character + 1}: ${message}`,
+    };
+  });
   const declarations: unknown[] = [];
 
   const pushDecl = (node: ts.Node, nameNode: ts.Node, kind: string) => {
@@ -312,18 +322,18 @@ async function verifyTsxDeclarationsWithTsAst(
     else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === symbol) pushDecl(node, node.name, "variable");
     ts.forEachChild(node, visit);
   };
-  visit(sf);
+  if (gaps.length === 0) visit(sf);
 
   return {
-    achieved: true,
-    outcome: declarations.length > 0 ? "found" : "not_found",
+    achieved: gaps.length === 0,
+    outcome: gaps.length > 0 ? "unknown" : declarations.length > 0 ? "found" : "not_found",
     declarations,
     references: [],
     edges: [],
     flowNodes: [],
-    gaps: [],
+    gaps,
     missingObservedDeps: [],
-    reasons: [],
+    reasons: gaps.map(gap => gap.code),
     verificationBackend: "typescript_tsx_ast",
   };
 }
@@ -985,6 +995,7 @@ export async function createRealNnCodeOperators(
         const allDecls = [...tsxResults.flatMap(r => r.declarations), ...(nonTsxResult?.declarations ?? [])];
         const allRefs = nonTsxResult?.references ?? [];
         const gaps = [
+          ...tsxResults.flatMap(result => result.gaps),
           ...(nonTsxResult?.gaps ?? []),
           ...(includeReferences ? tsxFiles.map(f => ({
             code: "REFERENCE_SOURCE_EXTENSION_UNSUPPORTED",
