@@ -70,7 +70,16 @@ export type RustType = Readonly<{ name: string; span: DeclSpan; isCfgGated: bool
 export type RustMacroDef = Readonly<{
   name: string;
   span: DeclSpan;
-  ruleBodies: readonly string[];
+  scope: DeclSpan;
+  isCfgGated: boolean;
+  canEscapeScope: boolean;
+  rules: readonly Readonly<{ pattern: Parser.SyntaxNode; body: Parser.SyntaxNode }>[];
+}>;
+
+type ScopedMacroUse = Readonly<{
+  binding: RustUse;
+  scope: DeclSpan;
+  isCfgGated: boolean;
 }>;
 
 export type RustCallAnalysisOptions = Readonly<{
@@ -78,8 +87,7 @@ export type RustCallAnalysisOptions = Readonly<{
    * When true, applies the table-driven macro boundary policy:
    * - Known stdlib/logging/formatting/assertion macros are parsed for argument call expressions
    *   and do not block closure as unexpanded macros.
-   * - Local `macro_rules!` definitions whose rule bodies parse cleanly without metavariable
-   *   callee dispatch (`$fn()`) are parsed via tree-sitter-rust to recover concrete call edges.
+   * - A visible local `macro_rules!` can contribute edges from a selected literal or single-expression rule.
    * - Unknown/external/metavariable-dispatched/unparseable macros stay honest
    *   `RUST_MACRO_INVOCATION_UNEXPANDED`.
    */
@@ -101,6 +109,7 @@ export type RustFileInfo = Readonly<{
   traitMethodNames: readonly string[];
   types: readonly RustType[];
   uses: readonly RustUse[];
+  macroUses: readonly ScopedMacroUse[];
   mods: readonly RustMod[];
   macroDefs: readonly RustMacroDef[];
   genericParams: ReadonlySet<string>;
@@ -169,7 +178,7 @@ const KNOWN_MACRO_QUALIFIER_ROOTS = new Set([
 // Table-driven classification for well-known Rust stdlib and ecosystem macros that never
 // synthesize hidden internal repository calls outside their argument expressions.
 const RUST_MACRO_BOUNDARY_TABLE: Readonly<Record<string, KnownMacroArgMode>> = Object.freeze({
-  // Compile-time / literal / control-flow-abort macros
+  // Compile-time and literal macros do not evaluate their token arguments.
   env: "literal_only",
   option_env: "literal_only",
   concat: "literal_only",
@@ -182,9 +191,6 @@ const RUST_MACRO_BOUNDARY_TABLE: Readonly<Record<string, KnownMacroArgMode>> = O
   module_path: "literal_only",
   cfg: "literal_only",
   compile_error: "literal_only",
-  unimplemented: "literal_only",
-  unreachable: "literal_only",
-  todo: "literal_only",
   // Standard expression-argument macros
   format: "expr_args",
   format_args: "expr_args",
@@ -197,6 +203,9 @@ const RUST_MACRO_BOUNDARY_TABLE: Readonly<Record<string, KnownMacroArgMode>> = O
   dbg: "expr_args",
   vec: "expr_args",
   panic: "expr_args",
+  unimplemented: "expr_args",
+  unreachable: "expr_args",
+  todo: "expr_args",
   assert: "expr_args",
   assert_eq: "expr_args",
   assert_ne: "expr_args",
@@ -217,14 +226,27 @@ const RUST_MACRO_BOUNDARY_TABLE: Readonly<Record<string, KnownMacroArgMode>> = O
   error: "kv_or_json_args",
 });
 
-function classifyKnownRustMacro(macroName: string): KnownMacroArgMode | null {
-  const direct = RUST_MACRO_BOUNDARY_TABLE[macroName];
-  if (direct !== undefined) return direct;
-  const parts = macroName.split("::").filter(Boolean);
+function classifyKnownRustMacro(macroName: string, caller: RustFileInfo, invocation: DeclSpan): KnownMacroArgMode | null {
+  const names = macroName.split("::").filter(Boolean);
+  const imports = caller.macroUses.filter(entry =>
+    rustIdentifier(entry.binding.name) === names[0] && containsSpan(entry.scope, invocation));
+  if (imports.length > 1 || imports.some(entry => entry.isCfgGated)) return null;
+  if (names.length === 1 && imports.length === 0) return knownMacroMode(macroName);
+  if (names.length > 1 && imports.length > 0) return null;
+  const parts = imports[0]?.binding.targetSegments?.map(rustIdentifier) ?? names;
   if (parts.length >= 2 && KNOWN_MACRO_QUALIFIER_ROOTS.has(parts[0]!)) {
-    return RUST_MACRO_BOUNDARY_TABLE[parts.at(-1)!] ?? null;
+    if (caller.mods.some(module => rustIdentifier(module.name) === parts[0])) return null;
+    return knownMacroMode(parts.at(-1)!);
   }
   return null;
+}
+
+function knownMacroMode(name: string): KnownMacroArgMode | null {
+  return Object.hasOwn(RUST_MACRO_BOUNDARY_TABLE, name) ? RUST_MACRO_BOUNDARY_TABLE[name]! : null;
+}
+
+function rustIdentifier(name: string): string {
+  return name.startsWith("r#") ? name.slice(2) : name;
 }
 
 const parser = new Parser();
@@ -297,12 +319,15 @@ function lastNamed(node: Parser.SyntaxNode): Parser.SyntaxNode | null {
   return node.namedChild(node.namedChildCount - 1);
 }
 
-function isCfgAttribute(node: Parser.SyntaxNode): boolean {
-  if (node.type !== "attribute_item") return false;
+function attributeName(node: Parser.SyntaxNode): string | null {
+  if (node.type !== "attribute_item") return null;
   const attribute = node.namedChildren[0];
-  if (attribute === undefined || attribute.type !== "attribute") return false;
-  const head = attribute.namedChildren[0];
-  return head !== undefined && (head.text === "cfg" || head.text === "cfg_attr");
+  return attribute?.type === "attribute" ? attribute.namedChildren[0]?.text ?? null : null;
+}
+
+function isCfgAttribute(node: Parser.SyntaxNode): boolean {
+  const name = attributeName(node);
+  return name === "cfg" || name === "cfg_attr";
 }
 
 function parametersOf(fn: Parser.SyntaxNode, source: string): readonly RustParam[] {
@@ -454,8 +479,7 @@ function collectDecls(source: string, modulePath: readonly string[]): Readonly<{
   });
 }
 
-function collectUses(source: string): readonly RustUse[] {
-  const tree = parser.parse(source);
+function collectUses(items: readonly Parser.SyntaxNode[]): readonly RustUse[] {
   const uses: RustUse[] = [];
 
   function pushNamed(segments: readonly string[], alias: string | null, node: Parser.SyntaxNode): void {
@@ -498,7 +522,7 @@ function collectUses(source: string): readonly RustUse[] {
     }
   }
 
-  for (const item of tree.rootNode.namedChildren) {
+  for (const item of items) {
     if (item.type !== "use_declaration") continue;
     const argument = item.childForFieldName("argument") ?? item.namedChildren.find(child => child.type !== "visibility_modifier") ?? null;
     if (argument === null) continue;
@@ -553,27 +577,58 @@ function collectMacroDefs(source: string): readonly RustMacroDef[] {
   const defs: RustMacroDef[] = [];
   for (const node of tree.rootNode.descendantsOfType("macro_definition")) {
     const nameNode = node.childForFieldName("name");
-    if (nameNode === null) continue;
-    const ruleBodies: string[] = [];
-    for (const rule of node.descendantsOfType("macro_rule")) {
-      const bodyNode = rule.namedChildren.find(child => child.type === "token_tree");
-      if (bodyNode !== undefined) {
-        ruleBodies.push(bodyNode.text);
-      }
+    const scope = node.parent;
+    if (nameNode === null || scope === null) continue;
+    const rules: RustMacroDef["rules"][number][] = [];
+    const candidates = node.hasError ? [] : node.namedChildren.filter(child => child.type === "macro_rule");
+    for (const rule of candidates) {
+      const pattern = rule.childForFieldName("left");
+      const body = rule.childForFieldName("right");
+      if (pattern === null || body === null || rule.hasError) break;
+      rules.push(Object.freeze({ pattern, body }));
     }
+    const attributes = enclosingAttributes(node);
     defs.push(Object.freeze({
-      name: nameNode.text,
+      name: rustIdentifier(nameNode.text),
       span: spanOf(node),
-      ruleBodies: Object.freeze(ruleBodies),
+      scope: spanOf(scope),
+      isCfgGated: attributes.has("cfg") || attributes.has("cfg_attr"),
+      canEscapeScope: attributes.has("macro_use") || attributes.has("macro_export") || attributes.has("cfg_attr"),
+      rules: Object.freeze(rules),
     }));
   }
   return Object.freeze(defs);
+}
+
+function enclosingAttributes(node: Parser.SyntaxNode): ReadonlySet<string> {
+  const attributes = new Set<string>();
+  for (let owner: Parser.SyntaxNode | null = node; owner !== null; owner = owner.parent) {
+    for (let sibling = owner.previousNamedSibling; sibling !== null; sibling = sibling.previousNamedSibling) {
+      const name = attributeName(sibling);
+      if (name !== null) attributes.add(name);
+      if (!["attribute_item", "line_comment", "block_comment"].includes(sibling.type)) break;
+    }
+  }
+  return attributes;
 }
 
 export function parseRustSourceFile(relPath: string, sourceText: string): RustFileInfo {
   const srcDir = rustSrcDirOf(relPath);
   const modulePath = rustModulePathOf(relPath);
   const declarations = collectDecls(sourceText, modulePath);
+  const root = parser.parse(sourceText).rootNode;
+  const uses: RustUse[] = [];
+  const macroUses: ScopedMacroUse[] = [];
+  for (const item of root.descendantsOfType("use_declaration")) {
+    if (item.parent === null) continue;
+    const scope = spanOf(item.parent);
+    const attributes = enclosingAttributes(item);
+    const isCfgGated = attributes.has("cfg") || attributes.has("cfg_attr");
+    for (const binding of collectUses([item])) {
+      if (item.parent.type === "source_file") uses.push(binding);
+      macroUses.push(Object.freeze({ binding, scope, isCfgGated }));
+    }
+  }
   return Object.freeze({
     relPath,
     srcDir,
@@ -583,7 +638,8 @@ export function parseRustSourceFile(relPath: string, sourceText: string): RustFi
     traitMethods: declarations.traitMethods,
     traitMethodNames: declarations.traitMethodNames,
     types: declarations.types,
-    uses: collectUses(sourceText),
+    uses: Object.freeze(uses),
+    macroUses: Object.freeze(macroUses),
     mods: collectMods(sourceText),
     macroDefs: collectMacroDefs(sourceText),
     genericParams: declarations.genericParams,
@@ -1205,7 +1261,6 @@ function callerTraitMethod(caller: RustFileInfo, callerDecl: RustDecl, methodNam
   return caller.traitMethodNames.includes(methodName);
 }
 
-const SYNTHETIC_METAVAR_PREFIX = "__nn_meta_";
 const SYNTHETIC_HELPER_CALLEE = "__nn_macro_args__";
 
 function extractCallsitesFromSyntheticAst(
@@ -1219,7 +1274,7 @@ function extractCallsitesFromSyntheticAst(
 ): void {
   const walkSynthetic = (node: Parser.SyntaxNode): void => {
     if (node.type === "macro_invocation") {
-      handleMacroInvocationNode(node, syntheticSource, attributedSpan, caller, options, visitedMacros, out);
+      handleMacroInvocationNode(node, attributedSpan, caller, options, visitedMacros, out);
       return;
     }
     if (node.type === "call_expression") {
@@ -1227,7 +1282,7 @@ function extractCallsitesFromSyntheticAst(
       if (callee !== null) {
         if (callee.type === "identifier") {
           const text = callee.text;
-          if (text !== SYNTHETIC_HELPER_CALLEE && !text.startsWith(SYNTHETIC_METAVAR_PREFIX)) {
+          if (text !== SYNTHETIC_HELPER_CALLEE) {
             out.push(Object.freeze({
               shape: "ident" as const,
               calleeExpr: syntheticSource.slice(callee.startIndex, callee.endIndex),
@@ -1240,8 +1295,7 @@ function extractCallsitesFromSyntheticAst(
           }
         } else if (callee.type === "scoped_identifier") {
           const segments = segmentsOf(callee);
-          if (!segments.some(seg => seg.startsWith(SYNTHETIC_METAVAR_PREFIX))) {
-            out.push(Object.freeze({
+          out.push(Object.freeze({
               shape: "scoped" as const,
               calleeExpr: syntheticSource.slice(callee.startIndex, callee.endIndex),
               span: attributedSpan,
@@ -1249,15 +1303,13 @@ function extractCallsitesFromSyntheticAst(
               segments,
               methodName: null,
               receiverExpr: null,
-            }));
-          }
+          }));
         } else if (callee.type === "field_expression") {
           const receiverNode = callee.namedChild(0);
           const methodNode = callee.namedChild(1);
-          if (receiverNode !== null && methodNode !== null && !methodNode.text.startsWith(SYNTHETIC_METAVAR_PREFIX)) {
+          if (receiverNode !== null && methodNode !== null) {
             const receiverText = syntheticSource.slice(receiverNode.startIndex, receiverNode.endIndex);
-            if (!receiverText.startsWith(SYNTHETIC_METAVAR_PREFIX)) {
-              out.push(Object.freeze({
+            out.push(Object.freeze({
                 shape: "method" as const,
                 calleeExpr: syntheticSource.slice(callee.startIndex, methodNode.endIndex),
                 span: attributedSpan,
@@ -1265,8 +1317,7 @@ function extractCallsitesFromSyntheticAst(
                 segments: Object.freeze([methodNode.text]),
                 methodName: methodNode.text,
                 receiverExpr: receiverText,
-              }));
-            }
+            }));
           }
         }
       }
@@ -1284,10 +1335,16 @@ function extractCallsFromMacroTokenTree(
   options: RustCallAnalysisOptions,
   visitedMacros: ReadonlySet<string>,
   out: RustCallsite[],
-): void {
-  if (rawTokenTree.length < 2) return;
+): boolean {
+  if (mode === "literal_only") return true;
+  if (rawTokenTree.length < 2) return false;
   const inner = rawTokenTree.slice(1, -1).trim();
-  if (inner.length === 0) return;
+  if (inner.length === 0) return true;
+  const collectUnconditional = (root: Parser.SyntaxNode, wrapped: string): boolean => {
+    if (root.descendantsOfType("attribute_item").some(isCfgAttribute)) return false;
+    extractCallsitesFromSyntheticAst(root, wrapped, attributedSpan, caller, options, visitedMacros, out);
+    return true;
+  };
 
   if (mode === "matches_args") {
     // `matches!(expr, pat [if guard])`: only the first comma-separated argument (and optional `if guard`) are expressions.
@@ -1297,19 +1354,19 @@ function extractCallsFromMacroTokenTree(
       const wrapped = `fn __nn__() { ${SYNTHETIC_HELPER_CALLEE}(${scrutinee}); }`;
       const parsed = parser.parse(wrapped);
       if (!parsed.rootNode.hasError) {
-        extractCallsitesFromSyntheticAst(parsed.rootNode, wrapped, attributedSpan, caller, options, visitedMacros, out);
+        return collectUnconditional(parsed.rootNode, wrapped);
       }
     }
-    return;
+    return false;
   }
 
   // Try standard argument-list expression wrapper first.
   const wrappedArgs = `fn __nn__() { ${SYNTHETIC_HELPER_CALLEE}(${inner}); }`;
   const parsedArgs = parser.parse(wrappedArgs);
   if (!parsedArgs.rootNode.hasError) {
-    extractCallsitesFromSyntheticAst(parsedArgs.rootNode, wrappedArgs, attributedSpan, caller, options, visitedMacros, out);
-    return;
+    return collectUnconditional(parsedArgs.rootNode, wrappedArgs);
   }
+  if (parsedArgs.rootNode.descendantsOfType("attribute_item").some(isCfgAttribute)) return false;
 
   // Fallback for `json!({ "k": expr() })` or `tracing::info!(%field, k = expr(), "msg")`:
   // scan top-level value expressions after `:` or `=` or `,` when the whole token tree uses macro DSL syntax.
@@ -1325,16 +1382,95 @@ function extractCallsFromMacroTokenTree(
       if (candidateExpr.length === 0 || !candidateExpr.includes("(")) continue;
       const wrappedPart = `fn __nn__() { ${SYNTHETIC_HELPER_CALLEE}(${candidateExpr}); }`;
       const parsedPart = parser.parse(wrappedPart);
-      if (!parsedPart.rootNode.hasError) {
-        extractCallsitesFromSyntheticAst(parsedPart.rootNode, wrappedPart, attributedSpan, caller, options, visitedMacros, out);
-      }
+      if (!parsedPart.rootNode.hasError && !collectUnconditional(parsedPart.rootNode, wrappedPart)) return false;
     }
   }
+  return true;
+}
+
+function containsSpan(scope: DeclSpan, invocation: DeclSpan): boolean {
+  const afterStart = invocation.startLine > scope.startLine
+    || (invocation.startLine === scope.startLine && invocation.startColumn >= scope.startColumn);
+  const beforeEnd = invocation.endLine < scope.endLine
+    || (invocation.endLine === scope.endLine && invocation.endColumn <= scope.endColumn);
+  return afterStart && beforeEnd;
+}
+
+function afterMacroDefinition(def: RustMacroDef, invocation: DeclSpan): boolean {
+  return invocation.startLine > def.span.endLine
+    || (invocation.startLine === def.span.endLine && invocation.startColumn >= def.span.endColumn);
+}
+
+function substituteMacroBody(
+  body: Parser.SyntaxNode,
+  binding?: Readonly<{ token: string; expression: string }>,
+): string | null {
+  if (body.descendantsOfType("token_repetition").length > 0) return null;
+  let text = body.text;
+  for (const capture of body.descendantsOfType("metavariable").reverse()) {
+    if (binding === undefined || capture.text !== binding.token) return null;
+    text = text.slice(0, capture.startIndex - body.startIndex) + `(${binding.expression})`
+      + text.slice(capture.endIndex - body.startIndex);
+  }
+  return text.slice(1, -1);
+}
+
+function selectMacroExpansion(definition: RustMacroDef, tokenTree: Parser.SyntaxNode): string | null {
+  if (tokenTree.hasError) return null;
+  const input = tokenTree.text.slice(1, -1).trim();
+  const inputTokens = tokenTree.children.slice(1, -1)
+    .filter(token => token.type !== "line_comment" && token.type !== "block_comment");
+  const identifier = /^[A-Za-z_][A-Za-z_0-9]*$/;
+  for (const { pattern, body } of definition.rules) {
+    const matcher = pattern.text.slice(1, -1).trim();
+    if (matcher.length === 0) {
+      if (inputTokens.length === 0) return substituteMacroBody(body);
+      continue;
+    }
+    if (identifier.test(matcher)) {
+      if (inputTokens.length !== 1) continue;
+      const token = inputTokens[0]!.text;
+      if (!identifier.test(token)) return null;
+      if (matcher === token) return substituteMacroBody(body);
+      continue;
+    }
+    const binding = /^(\$[A-Za-z_][A-Za-z_0-9]*)\s*:\s*expr$/.exec(matcher);
+    if (binding === null) return null;
+    if (inputTokens.length === 0) continue;
+    const wrapped = `fn __nn__() { ${SYNTHETIC_HELPER_CALLEE}(${input}); }`;
+    const parsed = parser.parse(wrapped);
+    const args = parsed.rootNode.descendantsOfType("arguments")[0];
+    const expression = args?.namedChild(0);
+    if (parsed.rootNode.hasError || args?.namedChildCount !== 1 || expression?.text !== input
+        || expression.type === "const_block" || expression.type === "underscore_expression" || input === "_") return null;
+    return substituteMacroBody(body, { token: binding[1]!, expression: input });
+  }
+  return null;
+}
+
+function isSupportedMacroBody(body: Parser.SyntaxNode): boolean {
+  if (body.descendantsOfType([
+    "function_item", "closure_expression", "macro_definition", "const_item", "async_block", "const_block",
+    "use_declaration", "match_expression", "for_expression", "let_condition",
+  ]).length > 0) return false;
+  if (body.descendantsOfType("attribute_item").some(isCfgAttribute)) return false;
+  const localNames = new Set(body.descendantsOfType("let_declaration").flatMap(declaration => {
+    const pattern = declaration.childForFieldName("pattern");
+    if (pattern === null) return [];
+    return pattern.type === "identifier" ? [rustIdentifier(pattern.text)]
+      : pattern.descendantsOfType("identifier").map(identifier => rustIdentifier(identifier.text));
+  }));
+  return body.descendantsOfType("call_expression").every(call => {
+    const callee = calleeNodeOf(call);
+    if (callee === null) return false;
+    if (callee.type === "identifier") return !localNames.has(rustIdentifier(callee.text));
+    return ["scoped_identifier", "field_expression"].includes(callee.type)
+      && !callee.descendantsOfType("identifier").some(identifier => localNames.has(rustIdentifier(identifier.text)));
+  });
 }
 
 function handleMacroInvocationNode(
   node: Parser.SyntaxNode,
-  source: string,
   attributedSpan: DeclSpan,
   caller: RustFileInfo,
   options: RustCallAnalysisOptions,
@@ -1342,75 +1478,42 @@ function handleMacroInvocationNode(
   out: RustCallsite[],
 ): void {
   const nameNode = node.namedChild(0);
-  const name = nameNode === null ? "macro" : nameNode.text;
+  const spelling = nameNode?.text ?? "macro";
+  const name = spelling.split("::").map(segment => rustIdentifier(segment.trim())).join("::");
   const tokenTreeNode = node.namedChildren.find(child => child.type === "token_tree") ?? null;
 
-  if (!options.expandMacroBoundaries) {
-    out.push(Object.freeze({
-      shape: "macro" as const,
-      calleeExpr: `${name}!`,
-      span: attributedSpan,
-      name,
-      segments: Object.freeze([name]),
-      methodName: null,
-      receiverExpr: null,
-    }));
-    return;
-  }
-
-  // 1. Check table-driven known safe stdlib / logging / formatting / assertion macros.
-  const knownMode = classifyKnownRustMacro(name);
-  if (knownMode !== null) {
-    if (tokenTreeNode !== null) {
-      extractCallsFromMacroTokenTree(tokenTreeNode.text, knownMode, attributedSpan, caller, options, visitedMacros, out);
-    }
-    return;
-  }
-
-  // 2. Check local `macro_rules!` defined in the same file/function.
-  const localDef = caller.macroDefs.find(def => def.name === name);
-  if (localDef !== undefined && localDef.ruleBodies.length > 0) {
-    // Always extract any call expressions passed in the invocation's own arguments.
-    if (tokenTreeNode !== null) {
-      extractCallsFromMacroTokenTree(tokenTreeNode.text, "kv_or_json_args", attributedSpan, caller, options, visitedMacros, out);
-    }
-    if (visitedMacros.has(name)) {
-      return;
-    }
-    const nextVisited = new Set(visitedMacros);
-    nextVisited.add(name);
-
-    let allRulesClosed = true;
-    const ruleOut: RustCallsite[] = [];
-    for (const rawBody of localDef.ruleBodies) {
-      const inner = rawBody.length >= 2 ? rawBody.slice(1, -1) : rawBody;
-      // Metavariable callee or macro dispatch (e.g. `$fn_name()` or `$mac!`) cannot be statically closed.
-      if (/\$[A-Za-z_][A-Za-z0-9_]*\s*[(!]/.test(inner)) {
-        allRulesClosed = false;
-        break;
+  if (options.expandMacroBoundaries && tokenTreeNode !== null) {
+    const localDefinitions = caller.macroDefs.filter(def => def.name === name && afterMacroDefinition(def, attributedSpan));
+    const visible = localDefinitions.filter(def => containsSpan(def.scope, attributedSpan));
+    const escapedScope = localDefinitions.some(def => def.canEscapeScope && !visible.includes(def));
+    const localDef = visible.length === 1 && !escapedScope ? visible[0] : undefined;
+    if (localDef !== undefined && !localDef.isCfgGated && !visitedMacros.has(name)) {
+      const expansion = selectMacroExpansion(localDef, tokenTreeNode);
+      if (expansion !== null) {
+        const wrapped = `fn __nn_macro_body__() {\n${expansion}\n}`;
+        const parsed = parser.parse(wrapped);
+        const body = parsed.rootNode.namedChild(0)?.childForFieldName("body");
+        if (!parsed.rootNode.hasError && body && isSupportedMacroBody(body)) {
+          extractCallsitesFromSyntheticAst(body, wrapped, attributedSpan, caller, options, new Set([...visitedMacros, name]), out);
+          return;
+        }
       }
-      const normalized = inner
-        .replace(/\$\(([^)]*)\)\s*[,;]?\s*[*+?]/g, "$1")
-        .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, `${SYNTHETIC_METAVAR_PREFIX}$1__`);
-      const wrapped = `fn __nn_macro_body__() {\n${normalized}\n}`;
-      const parsed = parser.parse(wrapped);
-      if (parsed.rootNode.hasError) {
-        allRulesClosed = false;
-        break;
+    } else if (visible.length === 0 && !escapedScope) {
+      const knownMode = classifyKnownRustMacro(name, caller, attributedSpan);
+      if (knownMode !== null) {
+        const calls: RustCallsite[] = [];
+        if (extractCallsFromMacroTokenTree(tokenTreeNode.text, knownMode, attributedSpan, caller, options, visitedMacros, calls)) {
+          out.push(...calls);
+          return;
+        }
       }
-      extractCallsitesFromSyntheticAst(parsed.rootNode, wrapped, attributedSpan, caller, options, nextVisited, ruleOut);
-    }
-
-    if (allRulesClosed) {
-      out.push(...ruleOut);
-      return;
     }
   }
 
   // 3. Unknown, external, metavariable-dispatched, or unparseable macro stays honest unexpanded boundary.
   out.push(Object.freeze({
     shape: "macro" as const,
-    calleeExpr: `${name}!`,
+    calleeExpr: `${spelling}!`,
     span: attributedSpan,
     name,
     segments: Object.freeze([name]),
@@ -1433,7 +1536,7 @@ function extractCallsites(
       return;
     }
     if (node.type === "macro_invocation") {
-      handleMacroInvocationNode(node, source, spanOf(node), caller, options, new Set<string>(), callsites);
+      handleMacroInvocationNode(node, spanOf(node), caller, options, new Set<string>(), callsites);
       return;
     } else if (node.type === "call_expression") {
       const callee = calleeNodeOf(node);
