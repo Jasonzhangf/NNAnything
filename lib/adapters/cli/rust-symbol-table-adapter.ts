@@ -27,7 +27,7 @@ import {
 const RUSTC_BOOTSTRAP_ENV = "1";
 const DEFAULT_RUSTC = "rustc";
 const AST_DUMP_ARGS = ["-Z", "unpretty=ast-tree"] as const;
-const OBSERVED_AST_BYTE_LIMIT = 16 * 1024 * 1024;
+const OBSERVED_AST_BYTE_LIMIT = 64 * 1024 * 1024;
 
 /** Mutable span used internally before projection. */
 type MutableSpan = {

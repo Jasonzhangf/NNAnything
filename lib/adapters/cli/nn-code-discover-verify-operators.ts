@@ -4,6 +4,13 @@ import { access, readFile, realpath } from "node:fs/promises";
 import { dirname, extname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import ts from "typescript";
+import {
+  analyzeRustCalls,
+  parseRustSourceFile,
+  resolveRustEntry,
+  type RustFileInfo,
+  type RustModuleStore,
+} from "../../filters/rust-call-depth-policy.js";
 import { observeRustSource, rustIdentifierName } from "./rust-source-observation.js";
 import type {
   BridgeCandidateHit,
@@ -37,6 +44,26 @@ const RUST_ELIGIBILITY_FALLBACK_CODES = new Set([
   "RUST_DECLARATION_ELIGIBILITY_UNRESOLVED",
   "RUST_ATTRIBUTE_ELIGIBILITY_UNRESOLVED",
 ]);
+
+const RUST_CALLS_FALLBACK_TRIGGER_CODES = new Set([
+  "RUST_CALL_RELATION_REQUEST_INVALID",
+  "RUST_CALLER_SCOPE_UNASSESSED",
+  "RUST_CALL_MACRO",
+  "RUST_CALL_METHOD",
+  "RUST_CALL_CONDITIONAL_SCOPE",
+  "RUST_CALL_QUALIFIED_PATH",
+  "RUST_CALL_UNSUPPORTED_CALLEE",
+  "RUST_CALL_CLOSURE",
+  "RUST_CALL_BODY_OBSERVATION_INCOMPLETE",
+  "RUST_AST_OUTPUT_LIMIT",
+  "RUST_CALL_TARGET_UNAVAILABLE",
+  "RUST_CALLER_OBSERVATION_INCOMPLETE",
+  "RUST_DECLARATION_ELIGIBILITY_UNRESOLVED",
+  "RUST_ATTRIBUTE_ELIGIBILITY_UNRESOLVED",
+]);
+
+const RUST_CALLS_MAX_SOURCE_BYTES = 2 * 1024 * 1024;
+const RUST_CALLS_MAX_PENDING_ROUNDS = 1024;
 
 async function fileExists(path: string): Promise<boolean> {
   try {
@@ -301,8 +328,174 @@ async function verifyTsxDeclarationsWithTsAst(
   };
 }
 
+async function verifyRustCallsWithTreeSitter(
+  repoRoot: string,
+  entryFile: string,
+  symbol: string,
+  maxDepth: number,
+  authorizedScopes: readonly string[],
+  observedFiles: readonly string[],
+): Promise<SingleFileVerifyOutcome> {
+  const parsed = new Map<string, RustFileInfo>();
+  const missing = new Set<string>();
+  const requested = new Set<string>();
+
+  const loadRelFile = async (rel: string): Promise<void> => {
+    const norm = rel.replace(/\\/g, "/");
+    if (parsed.has(norm) || missing.has(norm)) return;
+    try {
+      const abs = resolve(repoRoot, norm);
+      const real = await realpath(abs);
+      if (real !== repoRoot && !real.startsWith(`${repoRoot}/`)) {
+        missing.add(norm);
+        return;
+      }
+      const text = await readFile(real, "utf8");
+      if (Buffer.byteLength(text, "utf8") > RUST_CALLS_MAX_SOURCE_BYTES) {
+        missing.add(norm);
+        return;
+      }
+      parsed.set(norm, parseRustSourceFile(norm, text));
+    } catch {
+      missing.add(norm);
+    }
+  };
+
+  const initialFiles = new Set<string>([entryFile, ...observedFiles]);
+  for (const rel of initialFiles) {
+    await loadRelFile(rel);
+  }
+
+  // Pick the file that actually declares `symbol` if `entryFile` is only a caller site.
+  let resolvedEntryFile = entryFile;
+  const currentEntryInfo = parsed.get(entryFile);
+  if (!currentEntryInfo || resolveRustEntry(currentEntryInfo, symbol).status === "not_found") {
+    for (const rel of observedFiles) {
+      const info = parsed.get(rel);
+      if (info && resolveRustEntry(info, symbol).status !== "not_found") {
+        resolvedEntryFile = rel;
+        break;
+      }
+    }
+  }
+
+  const effectiveScopes = authorizedScopes.length > 0 ? [...authorizedScopes] : [...initialFiles];
+  const store: RustModuleStore = Object.freeze({
+    get: (relPath: string) => parsed.get(relPath.replace(/\\/g, "/")),
+    has: (relPath: string) => parsed.has(relPath.replace(/\\/g, "/")),
+    isMissing: (relPath: string) => missing.has(relPath.replace(/\\/g, "/")),
+    request: (relPath: string) => {
+      requested.add(relPath.replace(/\\/g, "/"));
+    },
+  });
+
+  let analysis = analyzeRustCalls(store, effectiveScopes, resolvedEntryFile, symbol, maxDepth, {
+    expandMacroBoundaries: true,
+    resolveUniqueGlobUses: true,
+  });
+
+  for (let round = 0; round < RUST_CALLS_MAX_PENDING_ROUNDS && analysis.pendingReads.length > 0; round += 1) {
+    const batch = [...analysis.pendingReads];
+    let loadedAny = false;
+    for (const rel of batch) {
+      const beforeParsed = parsed.size;
+      const beforeMissing = missing.size;
+      await loadRelFile(rel);
+      if (parsed.size > beforeParsed || missing.size > beforeMissing) loadedAny = true;
+    }
+    if (!loadedAny) break;
+    analysis = analyzeRustCalls(store, effectiveScopes, resolvedEntryFile, symbol, maxDepth, {
+      expandMacroBoundaries: true,
+      resolveUniqueGlobUses: true,
+    });
+  }
+
+  if (analysis.entryResolution !== "ok") {
+    const code = analysis.entryResolution === "ambiguous_entry_symbol"
+      ? "RUST_CALL_TARGET_AMBIGUOUS"
+      : "RUST_CALL_TARGET_UNAVAILABLE";
+    return {
+      achieved: false,
+      outcome: analysis.entryResolution === "entry_not_found" ? "not_found" : "unknown",
+      declarations: [],
+      references: [],
+      edges: [],
+      flowNodes: [],
+      gaps: [{ code, file: resolvedEntryFile, reason: `${code}: ${symbol}` }],
+      missingObservedDeps: [],
+      reasons: [code],
+      verificationBackend: "tree_sitter_rust_call_graph",
+    };
+  }
+
+  const edges = analysis.edges.map(edge => {
+    const callerFile = edge.callerId.split("#")[0] ?? resolvedEntryFile;
+    return {
+      kind: "call_edge",
+      caller: edge.callerId,
+      callee: edge.calleeId,
+      file: callerFile,
+      line: edge.callsiteSpan.startLine,
+      column: edge.callsiteSpan.startColumn,
+      resolutionKind: edge.resolutionKind,
+      isCycleEdge: edge.isCycleEdge,
+      snippet: edge.evidenceSnippet,
+      ref: `${edge.callerId}->${edge.calleeId}@${edge.callsiteSpan.startLine}:${edge.callsiteSpan.startColumn}`,
+    };
+  });
+
+  // Group internal unresolved callsites concisely by (reasonCode, callerFile, calleeExpr);
+  // external std/crate leaf calls (`EXTERNAL_CRATE_OR_STD_CALL`) are external boundaries.
+  const grouped = new Map<string, {
+    code: string;
+    file: string;
+    calleeExpr: string;
+    firstLine: number;
+    firstCol: number;
+    count: number;
+  }>();
+  for (const item of analysis.unresolvedCallsites) {
+    if (item.reasonCode === "EXTERNAL_CRATE_OR_STD_CALL") continue;
+    const callerFile = item.callerId.split("#")[0] ?? resolvedEntryFile;
+    const key = `${item.reasonCode}\u0000${callerFile}\u0000${item.calleeExpr}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      grouped.set(key, {
+        code: item.reasonCode,
+        file: callerFile,
+        calleeExpr: item.calleeExpr,
+        firstLine: item.callsiteSpan.startLine,
+        firstCol: item.callsiteSpan.startColumn,
+        count: 1,
+      });
+    }
+  }
+
+  const gaps = [...grouped.values()].map(entry => ({
+    code: entry.code,
+    file: entry.file,
+    reason: `${entry.calleeExpr} at ${entry.firstLine}:${entry.firstCol}${entry.count > 1 ? ` (${entry.count} occurrences)` : ""}`,
+  }));
+
+  const achieved = gaps.length === 0;
+  return {
+    achieved,
+    outcome: achieved ? "found" : "unknown",
+    declarations: [],
+    references: [],
+    edges,
+    flowNodes: [],
+    gaps,
+    missingObservedDeps: [],
+    reasons: [...new Set(gaps.map(g => g.code))],
+    verificationBackend: "tree_sitter_rust_call_graph",
+  };
+}
+
 /**
- * Creates real deterministic operators backed by `rg`, `nn-code` CLI, `rustc` AST, and TypeScript AST.
+ * Creates real deterministic operators backed by `rg`, `nn-code` CLI, `rustc` AST, `tree-sitter-rust`, and TypeScript AST.
  * Supports `symbols`, `calls`, and `value-flow` under the same trained 64-dim A-head model.
  */
 export async function createRealNnCodeOperators(
@@ -446,6 +639,45 @@ export async function createRealNnCodeOperators(
         missingObservedDeps: [], reasons: ["CALL_ENTRY_FILE_MISSING"], verificationBackend: "nn-code-calls-cli",
       };
     }
+    if (options.language === "rust") {
+      // Primary `nn-code calls --language rust` (`rust/call` 64-dim model) accepts a single `.rs` `--scope`
+      // and `--max-depth` in {1, 2}. Run it first on the single entry file; if it hits macro/method/large-file/
+      // eligibility boundaries or multi-file/depth>2 scope, fall back to `tree_sitter_rust_call_graph`.
+      const clampedDepth = Math.max(1, Math.min(2, maxDepth));
+      const rustArgs = [
+        "calls",
+        "--repo", repoRoot,
+        "--language", "rust",
+        "--max-depth", String(clampedDepth),
+        "--no-log",
+        "--scope", entryFile,
+        "--entry-file", entryFile,
+        "--entry-symbol", symbol,
+        "--model-package", join(modelsDir, "rust/call/candidate.json"),
+      ];
+      const primary = await execNnCodeJson(rustArgs, [entryFile]);
+      const needsTreeSitterFallback =
+        !primary.achieved
+        || maxDepth > 2
+        || observedFiles.length > 1
+        || primary.gaps.some(g => RUST_CALLS_FALLBACK_TRIGGER_CODES.has(g.code));
+      if (!needsTreeSitterFallback) {
+        return primary;
+      }
+      const tsOutcome = await verifyRustCallsWithTreeSitter(
+        repoRoot,
+        entryFile,
+        symbol,
+        maxDepth,
+        configuredScopes ?? observedFiles,
+        observedFiles,
+      );
+      if (tsOutcome.achieved || tsOutcome.edges.length > primary.edges.length || primary.gaps.some(g => RUST_CALLS_FALLBACK_TRIGGER_CODES.has(g.code))) {
+        return tsOutcome;
+      }
+      return primary;
+    }
+
     const args = ["calls", "--repo", repoRoot, "--language", options.language, "--max-depth", String(maxDepth), "--no-log"];
     for (const f of observedFiles) args.push("--scope", f);
     for (const c of configFiles) args.push("--scope", c);
@@ -453,9 +685,6 @@ export async function createRealNnCodeOperators(
     if (options.language === "ts" || options.language === "js") {
       args.push("--entry-file", entryFile, "--entry-symbol", symbol, "--result-mode", resultMode,
         "--model-package", join(modelsDir, "tsjs/calls/candidate.json"));
-    } else if (options.language === "rust") {
-      args.push("--entry-file", entryFile, "--entry-symbol", symbol,
-        "--model-package", join(modelsDir, "rust/call/candidate.json"));
     } else if (options.language === "python") {
       args.push("--module-root", ".", "--entry-file", entryFile, "--entry-symbol", symbol, "--result-mode", resultMode,
         "--model-package", join(modelsDir, "python/calls/candidate.json"),
