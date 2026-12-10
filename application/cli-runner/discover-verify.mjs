@@ -221,18 +221,28 @@ async function main() {
     message,
   }, []);
 
+  let argumentError;
   for (let i = 0; i < rawArgv.length; i += 1) {
     const flag = rawArgv[i];
+    if (!Object.hasOwn(FLAG_TABLE, flag)) {
+      argumentError ??= `unknown option: ${flag}`;
+      continue;
+    }
     const spec = FLAG_TABLE[flag];
-    if (!spec) return rejectArg("ARGUMENTS_INVALID", `unknown option: ${flag}`);
     let val = undefined;
     if (spec.takesValue) {
-      if (i + 1 >= rawArgv.length) return rejectArg("ARGUMENTS_INVALID", `missing value for ${flag}`);
+      if (i + 1 >= rawArgv.length) {
+        argumentError ??= `missing value for ${flag}`;
+        break;
+      }
       val = rawArgv[++i];
     }
+    // Honor an explicit opt-out even after an earlier argument error.
+    if (argumentError && flag !== "--no-log") continue;
     const err = spec.apply(parsedOpts, val);
-    if (typeof err === "string") return rejectArg("ARGUMENTS_INVALID", err);
+    if (typeof err === "string") argumentError ??= err;
   }
+  if (argumentError) return rejectArg("ARGUMENTS_INVALID", argumentError);
 
   const {
     repo, scopes, language, symbols, queryKind, maxDepth, direction,
