@@ -10,7 +10,13 @@ const MAX_BYTES: u64 = 10_000_000_000;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_SCHEMA: &str = "nnanything.nn-code.request-log.v1";
 const MAX_REQUEST_HEADER_BYTES: u64 = 1024 * 1024;
-const MAX_TABLE_FRAME_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LOG_FRAME_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub enum ExternalRequestKind {
+    Table,
+    DiscoverVerify,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LogKind {
@@ -428,40 +434,48 @@ impl<'a> ReplayLog<'a> {
     }
 }
 
-pub fn store_table_log(args: &[String]) -> io::Result<()> {
-    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+pub fn store_external_log(kind: ExternalRequestKind, args: &[String]) -> io::Result<()> {
+    let command = match kind {
+        ExternalRequestKind::Table => "table",
+        ExternalRequestKind::DiscoverVerify => "discover-verify",
+    };
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, format!("{command}: {message}"));
     if !args.is_empty() {
-        return Err(invalid("table log writer takes no arguments"));
+        return Err(invalid("request log writer takes no arguments"));
     }
-    let frame = io::read_to_string(io::stdin().lock().take(MAX_TABLE_FRAME_BYTES + 1))?;
-    if frame.len() as u64 > MAX_TABLE_FRAME_BYTES {
-        return Err(invalid("table log frame exceeds 64 MiB"));
+    let frame = io::read_to_string(io::stdin().lock().take(MAX_LOG_FRAME_BYTES + 1))?;
+    if frame.len() as u64 > MAX_LOG_FRAME_BYTES {
+        return Err(invalid("request log frame exceeds 64 MiB"));
     }
     let mut fields = crate::json::parse_object_fields(&frame)
-        .map_err(|_| invalid("invalid JSON table log frame"))?;
+        .map_err(|_| invalid("invalid JSON request log frame"))?;
     let Some((request_raw, request)) = fields.remove("request") else {
-        return Err(invalid("missing table log request"));
+        return Err(invalid("missing log request"));
     };
     let Some((response_raw, response)) = fields.remove("response") else {
-        return Err(invalid("missing table log response"));
+        return Err(invalid("missing log response"));
     };
     if !fields.is_empty() {
-        return Err(invalid("unexpected table log frame fields"));
+        return Err(invalid("unexpected request log frame fields"));
     }
     let run_id = request
         .field_str("runId")
         .filter(|id| id.len() <= 96 && is_run_id(id))
-        .ok_or_else(|| invalid("invalid table log run ID"))?;
+        .ok_or_else(|| invalid("invalid request log run ID"))?;
     if response.field_str("runId") != Some(run_id) {
-        return Err(invalid("table log response run ID does not match request"));
+        return Err(invalid("log response run ID does not match request"));
     }
     let timestamp = run_id["nn-code-".len()..]
         .split_once('-')
         .and_then(|(time, _)| time.parse::<u64>().ok())
         .filter(|time| *time <= (1 << 53) - 1);
     let argv = request.field("argv").and_then(JsonVal::as_arr);
-    let is_table_request = argv.is_some_and(|args| {
-        args.first().and_then(JsonVal::as_str) == Some("table")
+    let transport_valid = match kind {
+        ExternalRequestKind::Table => matches!(request.field_str("transport"), Some("cli" | "api")),
+        ExternalRequestKind::DiscoverVerify => request.field("transport").is_none(),
+    };
+    let command_valid = argv.is_some_and(|args| {
+        args.first().and_then(JsonVal::as_str) == Some(command)
             && args.iter().all(|arg| arg.as_str().is_some())
     });
     let exit_valid = request.field_f64("exitCode").is_some_and(|code| {
@@ -471,30 +485,34 @@ pub fn store_table_log(args: &[String]) -> io::Result<()> {
         .field_f64("durationMs")
         .is_some_and(|ms| ms.is_finite() && ms >= 0.0);
     if request.field_str("schema") != Some(REQUEST_SCHEMA)
-        || !matches!(request.field_str("transport"), Some("cli" | "api"))
+        || !transport_valid
         || !request.field_str("cwd").is_some_and(|cwd| !cwd.is_empty())
         || !timestamp.is_some_and(|time| request.field_f64("timestampMs") == Some(time as f64))
-        || !is_table_request
+        || !command_valid
         || !exit_valid
         || !duration_valid
         || request_raw.contains('\n')
         || request_raw.len() as u64 >= MAX_REQUEST_HEADER_BYTES
     {
-        return Err(invalid("invalid table log request record"));
+        return Err(invalid("invalid request log record"));
     }
     // Use the caller's raw objects rather than reserializing JSON through f64 or Unicode decoding.
     let request_line = format!("{request_raw}\n");
     let response_line = format!("{response_raw}\n");
-    let table_argv = ["table".to_owned()];
-    let mut log = ReplayLog::new(&table_argv, 0);
+    let mut candidates = String::new();
+    if matches!(kind, ExternalRequestKind::DiscoverVerify) {
+        collect_candidates(&response, "", run_id, &mut candidates);
+    }
+    let logging_argv = [command.to_owned()];
+    let mut log = ReplayLog::new(&logging_argv, 0);
     log.run_id = run_id.to_owned();
     log.store_files(
         &[
             ("request.json", request_line.as_bytes()),
             ("response.json", response_line.as_bytes()),
-            ("candidates.jsonl", b""),
+            ("candidates.jsonl", candidates.as_bytes()),
         ],
-        b"",
+        candidates.as_bytes(),
         None,
     )?;
     Ok(())

@@ -2074,11 +2074,19 @@ fn main() -> ExitCode {
     if argv.first().is_some_and(|arg| arg == "__read_confined_source") {
         return confined_source::run(&argv[1..]);
     }
-    if argv.first().is_some_and(|arg| arg == "__store-table-log") {
-        return match replay_log::store_table_log(&argv[1..]) {
+    let external_log_kind = match argv.first().map(String::as_str) {
+        Some("__store-table-log") => Some(replay_log::ExternalRequestKind::Table),
+        Some("__store-discover-verify-log") => Some(replay_log::ExternalRequestKind::DiscoverVerify),
+        _ => None,
+    };
+    if let Some(kind) = external_log_kind {
+        return match replay_log::store_external_log(kind, &argv[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("nn-code: LOG_WRITE_FAILED: {error}");
+                match kind {
+                    replay_log::ExternalRequestKind::Table => eprintln!("nn-code: LOG_WRITE_FAILED: {error}"),
+                    replay_log::ExternalRequestKind::DiscoverVerify => eprintln!("{error}"),
+                }
                 ExitCode::from(4)
             }
         };

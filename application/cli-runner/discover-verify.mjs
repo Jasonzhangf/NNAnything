@@ -1,5 +1,5 @@
-import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { execFile } from "node:child_process";
+import { realpath, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadLiteralSearchPackage } from "../../dist/training/literal-search-package.js";
@@ -10,48 +10,34 @@ const VALID_LANGUAGES = new Set(["js", "ts", "rust", "python", "cpp", "swift"]);
 const startedMs = Date.now();
 const runId = `nn-code-${startedMs}-${process.pid}`;
 const rawArgv = process.argv.slice(2);
+const releaseDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const nativeBinary = join(releaseDir, "dist/bin/nn-code" + (process.platform === "win32" ? ".exe" : ""));
 
 let logEnabled = true;
 let logDirOverride = null;
 
 async function persistLogBundle(exitCode, responsePayload, modelSelections) {
-  if (!logEnabled) return null;
-  try {
-    const baseHome = process.env.NN_CODE_HOME || join(homedir(), ".nn-node");
-    const targetDir = logDirOverride ? resolve(logDirOverride, runId) : join(baseHome, "logs", runId);
-    await mkdir(targetDir, { recursive: true });
-    const requestRecord = {
-      schema: "nnanything.nn-code.request-log.v1",
-      runId,
-      timestampMs: startedMs,
-      cwd: process.cwd(),
-      argv: ["discover-verify", ...rawArgv],
-      exitCode,
-      durationMs: Math.max(0, Date.now() - startedMs),
-    };
-    const fullResponse = {
-      ...responsePayload,
-      runId,
-      ...(modelSelections ? { modelSelections } : {}),
-    };
-    const candidateLines = (modelSelections ?? []).map((sel, index) => JSON.stringify({
-      schema: "nnanything.nn-code.replay-group.v1",
-      runId,
-      responsePointer: `/modelSelections/${index}/vectors`,
-      candidateCount: sel.vectors.length,
-      trainingEligible: false,
-      goldLabel: null,
-    }));
-    await writeFile(join(targetDir, "request.json"), JSON.stringify(requestRecord) + "\n");
-    await writeFile(join(targetDir, "response.json"), JSON.stringify(fullResponse) + "\n");
-    await writeFile(
-      join(targetDir, "candidates.jsonl"),
-      candidateLines.length > 0 ? candidateLines.join("\n") + "\n" : "",
-    );
-    return targetDir;
-  } catch (error) {
-    process.stderr.write(`nn-code: LOG_WRITE_FAILED ${runId}: ${error instanceof Error ? error.message : String(error)}\n`);
-    return null;
+  if (!logEnabled) return;
+  const request = {
+    schema: "nnanything.nn-code.request-log.v1",
+    runId,
+    timestampMs: startedMs,
+    cwd: process.cwd(),
+    argv: ["discover-verify", ...rawArgv],
+    exitCode,
+    durationMs: Math.max(0, Date.now() - startedMs),
+  };
+  const response = { ...responsePayload, runId, ...(modelSelections ? { modelSelections } : {}) };
+  const frame = JSON.stringify({ request, response });
+  const env = logDirOverride ? { ...process.env, NN_CODE_LOG_DIR: logDirOverride } : process.env;
+  const failure = await new Promise(resolveWrite => {
+    const child = execFile(nativeBinary, ["__store-discover-verify-log"], { env, timeout: 10_000 },
+      (error, _stdout, stderr) => resolveWrite(error ? stderr.trim() || error.message : null));
+    child.stdin.on("error", () => { /* The child exit reports the write failure. */ });
+    child.stdin.end(frame);
+  });
+  if (failure) {
+    process.stderr.write(`nn-code: LOG_WRITE_FAILED ${runId}: ${failure}\n`);
   }
 }
 
@@ -256,10 +242,8 @@ async function main() {
     return rejectArg("ARGUMENTS_INVALID", "discover-verify requires --repo, --scope, --language, and --symbol");
   }
 
-  const scriptDir = dirname(fileURLToPath(import.meta.url));
-  const releaseDir = resolve(scriptDir, "../..");
   const defaultModelsDir = join(releaseDir, "models");
-  const nnCodeBin = process.env.NN_CODE_BIN || join(releaseDir, "dist/bin/nn-code");
+  const nnCodeBin = process.env.NN_CODE_BIN || nativeBinary;
   const resolvedModelPackage = modelPackage ?? join(defaultModelsDir, "discover-verify/candidate.json");
   const effectiveIncludeReferences = includeReferences ?? (language !== "rust" && language !== "python");
 
