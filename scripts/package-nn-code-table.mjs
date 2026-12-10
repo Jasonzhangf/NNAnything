@@ -39,7 +39,11 @@ try {
   const baseSkill = (await readFile(join(nativeRoot, "SKILL.md"), "utf8")).trimEnd().split("\n");
   const description = baseSkill.findIndex(line => line.startsWith("description:"));
   if (baseSkill[0] !== "---" || description < 0) throw new Error("Missing nn-code Skill front matter in the native release");
-  baseSkill[description] += " 查工作区关系表、后台建表或局部重建时使用 nn-code table。";
+  baseSkill[description] += " 核对工作区关系表、静态依赖或已有规则时，必须先用 nn-code table。";
+  const menu = baseSkill.indexOf("| 想知道什么 | 首个命令 |");
+  if (menu !== -1) {
+    baseSkill.splice(menu + 2, 0, "| 工作区的静态依赖、文件声明、源码规则表或工程地图 | `nn-code table`。按下方工作区关系表流程读取版本、来源与缺口。 |");
+  }
   const tableSkill = await readFile(join(root, "docs/skills/nn-code/repository-table.md"), "utf8");
   await writeFile(join(stage, "SKILL.md"), baseSkill.join("\n") + "\n\n" + tableSkill);
   await writeFile(join(stage, "package.json"), '{"type":"module"}\n');

@@ -108,6 +108,16 @@ const defaultOptions = {
   allowJs: true, resolveJsonModule: false,
 };
 
+const nodeEsmOptions = {
+  module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext, allowJs: true,
+};
+
+function exactNodeEsmPath(file, specifier) {
+  if (extname(file) !== ".mjs" || !/^\.\.?\//.test(specifier) ||
+      !/\.[cm]?js$/.test(specifier) || /[\x00-\x1f\x7f?#%\\]/.test(specifier)) return null;
+  return join(dirname(file), specifier);
+}
+
 function findNearest(file, files, excluded, candidates) {
   for (let directory = dirname(file); ; directory = dirname(directory)) {
     for (const name of candidates) {
@@ -193,6 +203,7 @@ export function createResolver(repo, files, dirs, excludedConfigs) {
     if (modules.length === 0) return { rows, gaps, excluded, inputs: [], probes: [] };
     const absolute = join(repo, file);
     const project = configFor(file);
+    const outsideProject = project.members !== null && !project.members.has(absolute);
     const excludedProbes = new Set();
     function observeInput(path) {
       const rel = location(repo, path);
@@ -239,7 +250,8 @@ export function createResolver(repo, files, dirs, excludedConfigs) {
         gaps.push({ ...edge.source, code: "PACKAGE_CONFIG_UNVERIFIED", config: manifest, specifier: edge.specifier });
         continue;
       }
-      if (project.error || (project.members && !project.members.has(absolute))) {
+      const nodeTarget = outsideProject && !edge.requireMode ? exactNodeEsmPath(file, edge.specifier) : null;
+      if (project.error || (outsideProject && nodeTarget === null)) {
         gaps.push({ ...edge.source, code: "PROJECT_CONFIG_UNVERIFIED", config: project.config,
           detail: project.error ?? "Source is outside the nearest compiler project's file set", specifier: edge.specifier });
         continue;
@@ -252,11 +264,12 @@ export function createResolver(repo, files, dirs, excludedConfigs) {
         gaps.push({ ...edge.source, code: "COMMONJS_BINDING_UNVERIFIED", specifier: edge.specifier, config: manifest });
         continue;
       }
-      const options = !project.config && edge.requireMode === "js"
+      const config = nodeTarget === null ? project.config : null;
+      const options = nodeTarget !== null ? nodeEsmOptions : !project.config && edge.requireMode === "js"
         ? { ...defaultOptions, module: ts.ModuleKind.Node16, moduleResolution: ts.ModuleResolutionKind.Node16 }
         : project.options;
       excludedProbes.clear();
-      const mode = edge.requireMode ? ts.ModuleKind.CommonJS
+      const mode = nodeTarget !== null ? ts.ModuleKind.ESNext : edge.requireMode ? ts.ModuleKind.CommonJS
         : ts.getImpliedNodeFormatForFile(absolute, undefined, resolutionHost, options);
       const resolved = ts.resolveModuleName(edge.specifier, absolute, options, resolutionHost, undefined, undefined, mode).resolvedModule;
       if (excludedProbes.size) {
@@ -264,19 +277,21 @@ export function createResolver(repo, files, dirs, excludedConfigs) {
         continue;
       }
       const target = resolved && location(repo, resolved.resolvedFileName);
-      if (!target || !Object.hasOwn(files, target) || !scriptExtensions.includes(extname(target))) {
-        gaps.push({ ...edge.source, code: "MODULE_TARGET_UNRESOLVED", specifier: edge.specifier, config: project.config });
+      if (!target || (nodeTarget !== null && target !== nodeTarget) ||
+          !Object.hasOwn(files, target) || !scriptExtensions.includes(extname(target))) {
+        gaps.push({ ...edge.source, code: "MODULE_TARGET_UNRESOLVED", specifier: edge.specifier, config });
         continue;
       }
       inputs.add(target);
       if (!files[target].syntax || files[target].syntax.gaps.some(gap => gap.code === "TSJS_PARSE_ERROR")) {
-        gaps.push({ ...edge.source, code: "MODULE_TARGET_SOURCE_UNVERIFIED", specifier: edge.specifier, target, config: project.config });
+        gaps.push({ ...edge.source, code: "MODULE_TARGET_SOURCE_UNVERIFIED", specifier: edge.specifier, target, config });
         continue;
       }
       rows.push({
         kind: edge.kind, from: file, to: target, source: edge.source, specifier: edge.specifier,
-        evidence: "compiler", config: project.config, packageConfig: manifest,
-        resolution: project.config ? "project" : edge.requireMode === "js" ? "node16_require" : "default_bundler",
+        evidence: "compiler", config, packageConfig: manifest,
+        resolution: nodeTarget !== null ? "node_esm_exact"
+          : config ? "project" : edge.requireMode === "js" ? "node16_require" : "default_bundler",
       });
     }
     return { rows, gaps, excluded, inputs: [...inputs], probes: [...probes] };

@@ -331,25 +331,33 @@ export async function serve({ repo, identity, workspace, socket, store }) {
   }
 
   function signalBuildGroup(signal) {
-    if (!worker.pid) return false;
+    if (!worker.pid) return "gone";
     try {
       process.kill(-worker.pid, signal);
-      return true;
+      return "present";
     } catch (reason) {
-      if (reason.code !== "ESRCH") throw reason;
-      return false;
+      if (reason.code === "ESRCH") return "gone";
+      // Darwin can report EPERM for a zero-signal probe while reaping the group.
+      if (signal === 0 && reason.code === "EPERM") return "unobservable";
+      throw reason;
     }
   }
   async function stopBuildProcess() {
+    let observed = "present";
     for (const [signal, grace] of [["SIGTERM", 600], ["SIGKILL", 1500]]) {
-      if (!signalBuildGroup(signal)) return;
+      if (observed === "unobservable") break;
+      if (signalBuildGroup(signal) === "gone") return;
       const deadline = Date.now() + grace;
-      while (signalBuildGroup(0)) {
+      for (;;) {
+        observed = signalBuildGroup(0);
+        if (observed === "gone") return;
         if (Date.now() >= deadline) break;
         await delay(25);
       }
     }
-    if (signalBuildGroup(0)) throw new Error("Index build process group did not close in time");
+    throw new Error(observed === "unobservable"
+      ? "Index build process group exit could not be verified"
+      : "Index build process group did not close in time");
   }
   worker.on("message", message => {
     const result = finish(message);

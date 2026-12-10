@@ -93,6 +93,18 @@ test("public table command watches a worktree, rebuilds dependent rows, and reco
       'if (process.argv[2] === "__serve") {',
       '  const timeout = globalThis.setTimeout;',
       '  globalThis.setTimeout = (callback, ms, ...args) => timeout(callback, ms === 350 ? 4000 : ms, ...args);',
+      '  const kill = process.kill.bind(process);',
+      '  let terminatedGroup;',
+      '  process.kill = (pid, signal) => {',
+      '    if (signal === 0 && pid === terminatedGroup && fs.existsSync(at("holdGroupProbe"))) {',
+      '      fs.unlinkSync(at("holdGroupProbe"));',
+      '      fs.writeFileSync(at("permissionProbeDelivered"), "");',
+      '      throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });',
+      '    }',
+      '    const result = kill(pid, signal);',
+      '    if (pid < 0 && signal === "SIGKILL") terminatedGroup = pid;',
+      '    return result;',
+      '  };',
       '  const watch = fs.watch;',
       '  fs.watch = (path, options, callback) => {',
       '    const watcher = watch(path, options, callback);',
@@ -233,7 +245,9 @@ test("public table command watches a worktree, rebuilds dependent rows, and reco
     assert.equal(tooEarly.body.status, "updating");
     assert.equal((await api(a.socket, "/v1/query?file=target.ts&kind=declares")).body.rows[0].to, "final");
     const pid = await condition(() => readFile(join(temp, "captured"), "utf8").catch(() => null), "stop fixture did not capture input");
+    await writeFile(join(temp, "holdGroupProbe"), "");
     assert.equal((await table("stop")).status, "stopped");
+    await access(join(temp, "permissionProbeDelivered"));
     await condition(() => {
       try {
         process.kill(Number(pid), 0);
@@ -412,5 +426,47 @@ test("real Git worktrees isolate indexes and failed publication retains the prev
   } finally {
     await Promise.all([repo, linked].map(path => table(path, "stop").catch(() => {})));
     await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("an explicit local Node ESM target resolves outside a TS-only compiler project", {
+  timeout: 25000, skip: canRun ? false : "Unix test requires the table-driven architecture extractor",
+}, async () => {
+  const repo = await mkdtemp("/tmp/nn-table-esm-");
+  const home = await mkdtemp("/tmp/nn-table-esm-state-");
+  const env = { ...process.env, NN_CODE_TABLE_HOME: home };
+  async function table(operation, ...options) {
+    const prefix = installed ? ["table"] : [entry];
+    const { stdout } = await exec(installed ?? process.execPath, [...prefix, operation, "--repo", repo, ...options], { env });
+    return JSON.parse(stdout);
+  }
+  try {
+    await exec("git", ["init", "-q", repo]);
+    await writeFile(join(repo, "tsconfig.json"), '{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"},"include":["types.ts"]}');
+    await writeFile(join(repo, "types.ts"), "export interface Shape {};\n");
+    await writeFile(join(repo, "actual.mjs"), "export const actual = 1;\n");
+    await writeFile(join(repo, "type-only.mts"), "export const typeOnly = 2;\n");
+    await writeFile(join(repo, "good.mjs"), 'import { actual } from "./actual.mjs";\nif (actual !== 1) process.exit(9);\n');
+    await writeFile(join(repo, "unknown.mjs"), 'import "./actual";\nimport "./type-only.mjs";\n');
+    await exec(process.execPath, [join(repo, "good.mjs")]);
+    await assert.rejects(exec(process.execPath, [join(repo, "unknown.mjs")]), /ERR_MODULE_NOT_FOUND/);
+    await table("ensure");
+    await condition(async () => {
+      const result = await table("status");
+      assert.notEqual(result.status, "failed", JSON.stringify(result.error));
+      return result.status === "ready";
+    }, "Node ESM fixture did not publish");
+
+    const good = await table("query", "--file", "good.mjs", "--kind", "imports");
+    assert.deepEqual(good.rows.map(row => [row.to, row.evidence, row.resolution]), [
+      ["actual.mjs", "compiler", "node_esm_exact"],
+    ]);
+    const unknown = await table("query", "--file", "unknown.mjs", "--kind", "imports");
+    assert.equal(unknown.result, "incomplete");
+    assert.deepEqual(unknown.rows, []);
+    assert.deepEqual(unknown.gaps.map(gap => gap.specifier), ["./actual", "./type-only.mjs"]);
+  } finally {
+    await table("forget").catch(() => table("stop").catch(() => {}));
+    await Promise.all([repo, home].map(path => rm(path, { recursive: true, force: true })));
   }
 });
