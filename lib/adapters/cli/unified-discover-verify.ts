@@ -6,6 +6,7 @@ import {
   projectDiscoverVerifyObservation,
   type DiscoverVerifyCandidateHit,
   type DiscoverVerifyGap,
+  type DiscoverVerifyOutcome,
 } from "../../filters/discover-verify-fsm-op.js";
 import { forwardUnifiedScore, type UnifiedTensors } from "../../training/unified-forward.js";
 import {
@@ -44,7 +45,7 @@ export type BridgeExpandReceipt = Readonly<{
 export type BridgeVerifyReceipt = Readonly<{
   receiptRef: string;
   status: "achieved" | "incomplete";
-  outcome?: "found" | "not_found" | "unknown";
+  outcome?: DiscoverVerifyOutcome;
   verifiedEntities: readonly unknown[];
   gaps: readonly DiscoverVerifyGap[];
   missingObservedDeps: readonly string[];

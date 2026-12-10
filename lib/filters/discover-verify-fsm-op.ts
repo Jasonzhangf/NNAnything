@@ -19,6 +19,8 @@ export type DiscoverVerifyGap = Readonly<{
   reason: string;
 }>;
 
+export type DiscoverVerifyOutcome = "found" | "not_found" | "unknown";
+
 /**
  * Table 1: Canonical immutable Object-State snapshot for a Discover-Verify session.
  * Unifies QuerySession, DiscoveryIndex, ObservedScope, and VerificationReceipt.
@@ -48,6 +50,7 @@ export type DiscoverVerifyFsmState = Readonly<{
   moreExpandableCandidates: boolean;
   // VerificationReceipt
   verifyStatus: "none" | "achieved" | "incomplete";
+  verifyOutcome: DiscoverVerifyOutcome;
   verifyUnrecoverableGap: boolean;
   verifyScopeClosureComplete: boolean;
   verifiedEntities: readonly unknown[];
@@ -96,6 +99,7 @@ export type DiscoverVerifyReceiptEvent =
     kind: "verify";
     receiptRef: string;
     status: "achieved" | "incomplete";
+    outcome?: DiscoverVerifyOutcome;
     verifiedEntities: readonly unknown[];
     gaps: readonly DiscoverVerifyGap[];
     missingObservedDeps: readonly string[];
@@ -166,6 +170,7 @@ export function createInitialDiscoverVerifyState(params: DiscoverVerifyInitParam
     missingObservedDeps: [],
     moreExpandableCandidates: false,
     verifyStatus: "none",
+    verifyOutcome: "unknown",
     verifyUnrecoverableGap: false,
     verifyScopeClosureComplete: false,
     verifiedEntities: [],
@@ -289,7 +294,8 @@ export function evaluateDiscoverVerifyTransition(
   if (action === "STOP_ACHIEVED") {
     const directoryClosed = !state.scopeIsDirectory || state.resultMode === "one" || state.coverage === "complete";
     if (state.semanticVerify && state.verifyStatus === "achieved" && state.verifyScopeClosureComplete && directoryClosed && state.bindingStable) {
-      return { ok: true, plan: { kind: "terminate", action, status: "achieved" } };
+      const status = state.verifyOutcome === "not_found" ? "not_found" : "achieved";
+      return { ok: true, plan: { kind: "terminate", action, status } };
     }
     return {
       ok: false,
@@ -462,6 +468,7 @@ export function applyDiscoverVerifyReceipt(
       remainingCandidateFiles,
       missingObservedDeps: [],
       verifyStatus: "none",
+      verifyOutcome: "unknown",
       verifyUnrecoverableGap: false,
       verifyScopeClosureComplete: false,
       reasons: nextReasons,
@@ -473,20 +480,24 @@ export function applyDiscoverVerifyReceipt(
   const unverifiedCandidateFiles = state.candidateFiles.filter(file => !state.observedFiles.includes(file));
   const remainingCandidateFiles = uniqueStrings([...unverifiedCandidateFiles, ...event.remainingCandidateFiles]);
   const missingObservedDeps = uniqueStrings(event.missingObservedDeps);
-  const directoryClosed = !state.scopeIsDirectory || state.resultMode === "one" || state.coverage === "complete";
+  const verifiedEntities = mergeVerifiedEntities(state.verifiedEntities, event.verifiedEntities);
+  const verifyOutcome = verifiedEntities.length > 0 ? "found" : (event.outcome ?? "unknown");
+  const requiresExhaustiveScope = state.resultMode === "all" || verifyOutcome === "not_found";
+  const directoryClosed = !state.scopeIsDirectory || !requiresExhaustiveScope || state.coverage === "complete";
   return {
     ...state,
     stepsExecuted: nextStepsExecuted,
     bindingStable,
     verifyStatus: bindingStable ? event.status : "incomplete",
-    verifiedEntities: mergeVerifiedEntities(state.verifiedEntities, event.verifiedEntities),
+    verifyOutcome,
+    verifiedEntities,
     gaps: [...event.gaps],
     missingObservedDeps,
     verifyUnrecoverableGap: event.unrecoverableGap,
     verifyScopeClosureComplete: bindingStable
       && event.scopeClosureComplete
       && directoryClosed
-      && (state.resultMode === "one" || remainingCandidateFiles.length === 0),
+      && (!requiresExhaustiveScope || remainingCandidateFiles.length === 0),
     remainingCandidateFiles,
     moreExpandableCandidates: missingObservedDeps.length > 0 || remainingCandidateFiles.length > 0,
     reasons: nextReasons,
