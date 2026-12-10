@@ -1,0 +1,15 @@
+{
+  "id": "nn-code-repository-table-build",
+  "version": "0.1.0",
+  "inputs": [{"id": "request", "schema": "Object"}],
+  "nodes": [
+    {"id":"observe","operator":"repository.table.observe","operator_version":"0.1.0","inputs":["request"],"output":{"id":"workspace_inputs","schema":"Object"},"input_selector":{"include":[],"exclude":[]},"output_selector":{"include":[],"exclude":[]},"iterator":"Whole"},
+    {"id":"rebuild","operator":"repository.table.rebuild","operator_version":"0.1.0","inputs":["workspace_inputs"],"output":{"id":"candidate_or_gap","schema":"Object"},"input_selector":{"include":[],"exclude":[]},"output_selector":{"include":[],"exclude":[]},"iterator":"Whole"},
+    {"id":"publish","operator":"repository.table.publish","operator_version":"0.1.0","inputs":["candidate_or_gap"],"output":{"id":"build_receipt","schema":"Object"},"input_selector":{"include":[],"exclude":[]},"output_selector":{"include":[],"exclude":[]},"iterator":"Whole"}
+  ],
+  "edges": [
+    {"from":"observe","to":"rebuild","arc_id":"workspace_inputs"},
+    {"from":"rebuild","to":"publish","arc_id":"candidate_or_gap"}
+  ],
+  "outputs": ["build_receipt"]
+}

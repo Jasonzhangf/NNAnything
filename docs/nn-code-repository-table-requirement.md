@@ -1,12 +1,12 @@
 # nn-code 仓库关系表后台构建需求
 
-需求 `req-nn-code-repository-table-index`。本页记录首版产品范围、接口建议和验收。当前具备抽表、发现和查询原语，后台索引与 API 待实现。
+需求 `req-nn-code-repository-table-index`。本页记录首版产品范围、接口和验收。试用入口是 `nn-code table`，命令详见 [nn-code 试用 Skill](skills/nn-code/repository-table.md)。
 
 ## 用户路径
 
 用户在仓库中运行一次 CLI，后台开始建立关系表。首次请求拿到任务引用和构建状态后即可退出。任务完成时，查询方立即读取已发布的关系表。工作区代码保存、删除、移动或切换分支后，后台更新同一个工作区的索引。查询方可以看到更新进度，也可以继续读取带版本标识的上一版。
 
-这里的「建仓」指为现有仓库建立可查询的关系索引。首版读取本机已授权 Git 工作区磁盘上的代码，包含范围内已保存的未提交修改和未跟踪源码。不同 worktree 独立索引。首版面向同机其他 CLI、Agent 和 API 调用者，跨机访问沿用宿主的认证与权限。传输方式和命令拼写在实施设计中确认。
+这里的「建仓」指为现有仓库建立可查询的关系索引。首版读取本机已授权 Git 工作区磁盘上的代码，包含范围内已保存的未提交修改和未跟踪源码。不同 worktree 独立索引。首轮只开放给当前 OS 用户的同机 CLI 与 API 调用者，使用该用户独占的 socket。对同一 UID 下权限更窄的代理，需要宿主提供工作区权限隔离后才能接入。
 
 ## 关系表与证据
 
@@ -21,7 +21,14 @@
 
 ## 后台状态与查询合同
 
-建议公开三项操作。CLI 可以使用 `nn-code table ensure --repo <path>`、`table status` 和 `table query`。API 复用相同的 `ensure`、`status`、`query` 行为和响应字段，并使用经授权的工作区标识。
+CLI 提供 `nn-code table ensure --repo <path>`、`table status` 和 `table query`。一次 `ensure` 注册并启动指定 Git 工作区的单写入者，返回工作区 ID 及该工作区私有 socket。API 使用同一套状态和查询行为。使用工作区 ID 查询时直接连接 socket。停止服务用 `stop`，停止并删除当前发布内容用 `forget`。
+
+| 本机 API | 请求 |
+| --- | --- |
+| `POST /v1/ensure` | 唤醒该 socket 对应工作区的对账。初次启动由 CLI 完成 |
+| `GET /v1/status` | 查询工作区版本、状态、更新阶段和错误 |
+| `GET /v1/query` | 传入 `file`、`object`、`kind`、`evidence`、`from`、`to` 或 `current=true` 等查询参数 |
+| `POST /v1/stop`、`POST /v1/forget` | 停止该工作区服务，或同时删除索引 |
 
 | 操作 | 验收行为 |
 | --- | --- |
@@ -45,7 +52,11 @@
 
 ## 可行性与训练判断
 
-本次在 NNAnything 主线运行 `extract --strict`、`query --live` 和 `audit --live --check-code --strict`，已从真实源码取得可查询的递归状态表，审计通过。另在临时夹具更改同一迁移行，未提交即在下一次 `query --live` 读到新值。现有 `discover` 可提出状态枚举、路由及事件线索。当前 CLI 真正缺少的是持久索引、后台任务、实时失效和 API，而非抽表原语。
+设计阶段在 NNAnything 运行 `extract --strict`、`query --live` 和 `audit --live --check-code --strict`，从真实源码取得了可查询的递归状态表。临时夹具中未提交的迁移行更新也由下一次 `query --live` 读取。试用版沿用这些抽表原语与 `discover` 的候选输出。
+
+试用版把文件采集、抽取与模块核验放在独立 worker，服务进程只投影状态与查询。单个工作区的索引在用户目录中原子切换，其他工作区互不写入。默认查询只读已发布版本。`--current` 发起后台对账，在观测完成前返回 `CURRENT_PENDING`。监听遗漏由周期对账补齐。查询返回的 `observedInputVersion` 标明对账已覆盖的输入批次。
+
+TS/JS 文件级结构关系覆盖顶层声明、可绑定到仓库源码的静态导入和重导出，以及限定的 CommonJS 字面量引用。编译器使用最近的 `tsconfig.json` 或 `jsconfig.json`，没有配置时回执标明默认解析模式。编译器模块目标表示文件关系。依赖导出的具体符号、调用点和运行时动态目标沿各自的语义查询入口核验。候选、超出索引范围的路径、损坏标注、不可闭合配置和未支持的语言语义随回执显示。
 
 首版无需新训练。已有抽取器、语言解析器和编译器可核定确定的关系。持久化、增量调度、版本发布和查询状态由工程规则驱动。已有 nn-code 模型可在后续需要时选择补查范围或核验顺序，确认关系仍由证据决定。
 

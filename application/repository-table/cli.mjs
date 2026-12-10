@@ -1,0 +1,150 @@
+#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { lstat, mkdir, open, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { setTimeout } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { bridge, worktreeBinding } from "./inputs.mjs";
+import { call, endpoints, isOffline, queryOptions } from "./protocol.mjs";
+
+const entry = fileURLToPath(import.meta.url);
+const home = resolve(process.env.NN_CODE_TABLE_HOME ?? join(homedir(), ".nn-node/tables"));
+const selectors = Object.fromEntries(Object.entries(queryOptions).map(([name, type]) => [name, { type }]));
+const help = [
+  "Usage: nn-code table <ensure|status|query|stop|forget> --repo <git-worktree> [options]",
+  "       nn-code table <status|query|stop|forget> --workspace <id> [options]",
+  "",
+  "query: --file <path> --object <name> --kind <type> --evidence <source>",
+  "       --from <node> --to <node> --depth <1-20> --current --candidates",
+  "       --limit <1-1000> --offset <index> --version <published-version>",
+  "stop preserves the last published version; forget also removes it.",
+].join("\n");
+
+async function privateDirectory(path) {
+  await mkdir(path, { recursive: true, mode: 0o700 });
+  const info = await lstat(path);
+  if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) {
+    throw new Error("Index state must be an owner-only directory: " + path);
+  }
+}
+
+async function connection(values) {
+  if (Boolean(values.repo) === Boolean(values.workspace)) throw new Error("Choose --repo or --workspace");
+  let binding;
+  if (values.repo) {
+    binding = worktreeBinding(values.repo);
+    const local = relative(binding.repo, home);
+    if (!isAbsolute(local) && local !== ".." && !local.startsWith("../")) {
+      throw new Error("NN_CODE_TABLE_HOME must be outside the indexed worktree");
+    }
+    binding.workspace = createHash("sha256").update(binding.identity).digest("hex").slice(0, 24);
+  } else {
+    if (!/^[0-9a-f]{24}$/.test(values.workspace)) throw new Error("Invalid workspace identifier");
+    binding = { workspace: values.workspace };
+  }
+  const dir = join(home, binding.workspace);
+  const socket = join(dir, "server.sock");
+  if (Buffer.byteLength(socket) > 100) throw new Error("Index socket path is too long; set a shorter NN_CODE_TABLE_HOME");
+  return { ...binding, dir, socket, store: join(dir, "index.json"), lock: join(dir, "writer.lock") };
+}
+
+async function ensureService(binding) {
+  if (!binding.repo) throw new Error("ensure requires --repo");
+  await privateDirectory(home);
+  await privateDirectory(binding.dir);
+  const logfile = join(binding.dir, "startup.log");
+  let child;
+  let exit;
+  let spawnError;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      return await call(binding.socket, "ensure");
+    } catch (error) {
+      if (!isOffline(error)) throw error;
+    }
+    if (spawnError) throw spawnError;
+    if (exit !== undefined && exit !== 73) {
+      const log = await readFile(logfile, "utf8");
+      throw new Error("Index service exited (" + exit + "): " + log.slice(-2000).trim());
+    }
+    if (!child || (exit === 73 && attempt % 10 === 0)) {
+      const log = await open(logfile, "a", 0o600);
+      try {
+        exit = undefined;
+        child = spawn("python3", ["-B", bridge, "serve", binding.lock, process.execPath, entry, "__serve", JSON.stringify(binding)], {
+          cwd: binding.dir, detached: true, stdio: ["ignore", log.fd, log.fd],
+        });
+        child.on("error", reason => { spawnError = reason; });
+        child.on("exit", code => { exit = code; });
+        child.unref();
+      } finally {
+        await log.close();
+      }
+    }
+    await setTimeout(35);
+  }
+  throw new Error("Timed out waiting for the index API to listen");
+}
+
+async function waitForStop(socket) {
+  const deadline = Date.now() + 50000;
+  while (Date.now() < deadline) {
+    try {
+      await call(socket, "status");
+    } catch (error) {
+      if (isOffline(error)) return;
+      if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
+    }
+    await setTimeout(70);
+  }
+  throw new Error("Timed out waiting for the index service to stop");
+}
+
+function output(body) {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(JSON.stringify(body) + "\n", error => error ? reject(error) : resolve());
+  });
+}
+
+async function main([operation, ...args]) {
+  if (operation === "__serve") {
+    process.umask(0o077);
+    const { serve } = await import("./service.mjs");
+    await serve(JSON.parse(args[0]));
+    return 0;
+  }
+  if (!operation || operation === "--help" || args.includes("--help")) {
+    process.stdout.write(help + "\n");
+    return 0;
+  }
+  if (!Object.hasOwn(endpoints, operation)) throw new Error("Unknown table operation: " + operation);
+  const options = {
+    repo: { type: "string" }, workspace: { type: "string" }, ...(operation === "query" ? selectors : {}),
+  };
+  const parsed = parseArgs({ args, options });
+  const { repo, workspace, ...parameters } = parsed.values;
+  const binding = await connection({ repo, workspace });
+  try {
+    const reply = operation === "ensure" ? await ensureService(binding) : await call(binding.socket, operation, parameters);
+    if ((operation === "stop" || operation === "forget") && reply.body.status === "stopped") {
+      await waitForStop(binding.socket);
+    }
+    await output(reply.body);
+    return reply.status === 409 ? 2 : reply.status >= 400 ? 4 : 0;
+  } catch (error) {
+    if (!isOffline(error)) throw error;
+    await output({ code: "TABLE_SERVICE_OFFLINE", workspace: binding.workspace, status: "offline" });
+    return operation === "stop" ? 0 : 2;
+  }
+}
+
+try {
+  process.exitCode = await main(process.argv.slice(2));
+} catch (error) {
+  if (process.argv[2] === "__serve") console.error(error);
+  else await output({ code: "TABLE_REQUEST_FAILED", message: error.message });
+  process.exitCode = 4;
+}
