@@ -26,10 +26,10 @@ export function worktreeBinding(path) {
   const cwd = realpathSync(path);
   const repo = realpathSync(utf8.decode(git(cwd, ["rev-parse", "--show-toplevel"])).replace(/\r?\n$/, ""));
   const gitDir = realpathSync(utf8.decode(git(repo, ["rev-parse", "--absolute-git-dir"])).replace(/\r?\n$/, ""));
-  const root = lstatSync(repo);
+  const root = lstatSync(repo, { bigint: true });
   const gitDirectory = lstatSync(gitDir);
-  const identity = JSON.stringify([repo, gitDir, root.dev, root.ino, gitDirectory.dev, gitDirectory.ino]);
-  return { repo, identity };
+  const identity = JSON.stringify([repo, gitDir, Number(root.dev), Number(root.ino), gitDirectory.dev, gitDirectory.ino]);
+  return { repo, identity, rootIdentity: [String(root.dev), String(root.ino)] };
 }
 
 export function python(action, repo, input) {

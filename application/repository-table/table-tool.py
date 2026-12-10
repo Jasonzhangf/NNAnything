@@ -50,6 +50,38 @@ def revision(info):
     return [str(getattr(info, key)) for key in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")]
 
 
+def read_sources():
+    """Return stable UTF-8 observations without loading or invoking the extractor."""
+    root = Path(sys.argv[3])
+    if not root.is_absolute():
+        raise ValueError("expected an absolute workspace root")
+    request = json.load(sys.stdin)
+    mode = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root_fd = os.open(root.anchor, mode)
+    report = {}
+    try:
+        for part in root.parts[1:]:
+            child = os.open(part, mode, dir_fd=root_fd)
+            os.close(root_fd)
+            root_fd = child
+        actual = os.fstat(root_fd)
+        if [str(actual.st_dev), str(actual.st_ino)] != request["rootIdentity"]:
+            raise ValueError("workspace root changed before source capture")
+        for path in request["paths"]:
+            try:
+                raw, before, after = capture(root_fd, path)
+                if before != after:
+                    raise ValueError("source changed during read")
+                if raw is None or len(raw) > MAX_SOURCE_BYTES:
+                    raise ValueError("source exceeds the capture byte limit")
+                report[path] = {"source": raw.decode("utf-8"), "revision": after}
+            except (OSError, ValueError) as error:
+                report[path] = {"error": str(error)}
+    finally:
+        os.close(root_fd)
+    print(json.dumps(report))
+
+
 class CapturedPath(type(Path())):
     """A path with read_text supplied by the captured batch, so parsers never re-read live files."""
     texts = {}
@@ -124,7 +156,4 @@ def run():
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "serve":
-        serve()
-    else:
-        run()
+    {"serve": serve, "read-sources": read_sources}.get(sys.argv[1], run)()

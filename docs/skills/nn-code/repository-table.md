@@ -48,3 +48,9 @@ CLI 尝试及服务收到的 API 请求写入 `~/.nn-node/logs/<runId>/`。按�
 日志与模型请求共用 10 GB 限额。用 `nn-code-archive-samples` 归档并用 `--verify` 核对。表请求保存原件，模型候选文件为空。后台进程使用启动时的日志环境。若宿主授予独立可写目录，执行和启动服务前设置 `NN_CODE_HOME`，用 `nn-code-archive-samples --log-dir "$NN_CODE_HOME/logs"` 归档。显式设置 `NN_CODE_LOG_DIR` 时，归档该目录。查询回执中的 `logError` 或 `apiLogError` 分别报告 CLI 或服务日志写入失败。
 
 结束临时验收时，用 `nn-code table stop --repo "$REPO"` 停止监听并保留本地索引。需要清理本次运行的索引时用 `nn-code table forget --repo "$REPO"`。
+
+## 检查已声明的调用边界
+
+项目用 `nnanything.nn-code.table-call-boundary.v1` 声明同一文件内的受管自由函数和允许直接调用它的入口时，用 `nn-code table audit --repo "$REPO" --rules "$RULES" --strict`。检查待提交内容时加 `--staged`，规则和源码都从暂存区读取。该命令直接给出证据，无需启动索引服务。
+
+TS、JS、Rust、Python、C++ 和 Swift 支持已声明单元内的直接调用核验。回执的 0 表示该范围通过，1 带回绕行调用位置，2 带回未决原因和仍有效的证据，4 表示输入被拒绝。跨文件授权、动态目标和权限裁决流继续按项目反向审计规则核验。保留 `runId`，审计回执进入标准日志，无训练候选。 [规则与样例](https://github.com/Jasonzhangf/NNAnything/blob/main/docs/nn-code-repository-table-requirement.md#已实现的声明调用边界)

@@ -7,6 +7,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { runCallBoundaryAudit } from "./audit.mjs";
 import { bridge, worktreeBinding } from "./inputs.mjs";
 import { call, endpoints, isOffline, queryOptions, replyTimeoutMs, tableExitCode } from "./protocol.mjs";
 import { beginRequest, finishRequest, serviceLogEnvironment } from "./request-log.mjs";
@@ -14,9 +15,19 @@ import { beginRequest, finishRequest, serviceLogEnvironment } from "./request-lo
 const entry = fileURLToPath(import.meta.url);
 const home = resolve(process.env.NN_CODE_TABLE_HOME ?? join(homedir(), ".nn-node/tables"));
 const selectors = Object.fromEntries(Object.entries(queryOptions).map(([name, type]) => [name, { type }]));
+const localOperations = new Map([
+  ["audit", {
+    options: { repo: { type: "string" }, rules: { type: "string" }, staged: { type: "boolean" }, strict: { type: "boolean" } },
+    required: ["repo", "rules"],
+    execute: runCallBoundaryAudit,
+    error: "TABLE_AUDIT_INPUT_INVALID",
+  }],
+]);
+const hasOperation = operation => localOperations.has(operation) || Object.hasOwn(endpoints, operation);
 const help = [
   "Usage: nn-code table <ensure|status|query|stop|forget> --repo <git-worktree> [options]",
   "       nn-code table <status|query|stop|forget> --workspace <id> [options]",
+  "       nn-code table audit --repo <git-worktree> --rules <repo-relative-json> [--staged] [--strict]",
   "",
   "query: --file <path> --object <name> --kind <type> --evidence <source>",
   "       --from <node> --to <node> --depth <1-20> --current --candidates",
@@ -111,8 +122,9 @@ function output(body) {
 }
 
 function parseCommand(operation, args) {
-  if (!Object.hasOwn(endpoints, operation)) throw new Error("Unknown table operation: " + operation);
-  const options = {
+  if (!hasOperation(operation)) throw new Error("Unknown table operation: " + operation);
+  const local = localOperations.get(operation);
+  const options = local?.options ?? {
     repo: { type: "string" }, workspace: { type: "string" },
     ...(operation === "query" ? { ...selectors, path: { type: "string" } } : {}),
   };
@@ -122,6 +134,11 @@ function parseCommand(operation, args) {
     if (token.kind !== "option") continue;
     if (seen.has(token.name)) throw new Error("Duplicate option: --" + token.name);
     seen.add(token.name);
+  }
+  if (local) {
+    const missing = local.required.filter(name => !parsed.values[name]);
+    if (missing.length) throw new Error(operation + " requires " + missing.map(name => "--" + name).join(" and "));
+    return parsed.values;
   }
   const { repo, workspace, path, ...parameters } = parsed.values;
   if (Boolean(repo) === Boolean(workspace)) throw new Error("Choose --repo or --workspace");
@@ -158,6 +175,14 @@ async function execute(operation, args, runId) {
   } catch (error) {
     return { exit: 4, body: { code: "TABLE_ARGUMENTS_INVALID", message: error.message } };
   }
+  const local = localOperations.get(operation);
+  if (local) {
+    try {
+      return await local.execute(command);
+    } catch (error) {
+      return { exit: 4, body: { code: local.error, status: "rejected", message: error.message } };
+    }
+  }
   let binding;
   try {
     binding = await connection(command);
@@ -183,7 +208,7 @@ async function main([operation, ...args]) {
     return 0;
   }
   if (!operation || (operation === "--help" && args.length === 0)
-    || (Object.hasOwn(endpoints, operation) && args.length === 1 && args[0] === "--help")) {
+    || (hasOperation(operation) && args.length === 1 && args[0] === "--help")) {
     process.stdout.write(help + "\n");
     return 0;
   }
