@@ -199,7 +199,7 @@ async function verifyRustDeclarationsWithRustcAst(
   let topLevelListComplete = false;
   let nonTestMacroCount = 0;
   let testOnlyMacroCount = 0;
-  let hasCfgMatch = false;
+  const gaps: SingleFileVerifyOutcome["gaps"] = [];
 
   const obs = await observeRustSource(repoRoot, file, source => {
     topLevelListComplete = source.sourceLayout.topLevelListComplete;
@@ -217,8 +217,14 @@ async function verifyRustDeclarationsWithRustcAst(
     }
 
     const matches = source.symbols.filter(rec => rustIdentifierName(rec.name) === targetName);
-    hasCfgMatch = matches.some(rec => rec.cfgConditional);
-    matchedDeclarations = matches.map(rec => ({
+    for (const rec of matches.filter(rec => rec.cfgConditional)) {
+      gaps.push({
+        code: "RUST_CFG_ELIGIBILITY_UNRESOLVED",
+        file,
+        reason: `${rec.name} at ${rec.declSpan.startLine}:${rec.declSpan.startCol} depends on ${rec.cfgAttributes.join(", ")}`,
+      });
+    }
+    matchedDeclarations = matches.filter(rec => !rec.cfgConditional).map(rec => ({
       name: rec.name,
       kind: rec.kind,
       file: rec.file,
@@ -247,7 +253,6 @@ async function verifyRustDeclarationsWithRustcAst(
     };
   }
 
-  const gaps: { code: string; file?: string; reason: string }[] = [];
   if (!topLevelListComplete) {
     gaps.push({ code: "RUST_DECLARATION_INVENTORY_INCOMPLETE", file, reason: "top-level Rust item list incomplete" });
   }
@@ -269,10 +274,7 @@ async function verifyRustDeclarationsWithRustcAst(
     flowNodes: [],
     gaps,
     missingObservedDeps: [],
-    reasons: [
-      ...gaps.map(g => g.code),
-      ...(hasCfgMatch ? ["RUST_CFG_CONDITIONAL_DECLARATION_OBSERVED"] : []),
-    ],
+    reasons: gaps.map(g => g.code),
     verificationBackend: "rustc_ast_unpretty",
   };
 }
