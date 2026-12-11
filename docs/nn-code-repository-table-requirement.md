@@ -56,7 +56,7 @@
 
 ### 已实现的声明调用边界
 
-`nn-code table audit` 核验规则明确指定的调用边界。规则给出同一源文件中受管函数和允许直接调用它的入口函数。工具枚举源文件内的实际调用，核对声明身份、调用方和源位置。项目规则的所有者负责声明哪些入口拥有授权。查询报告中的 `facade_only` 证明已覆盖的直接调用全部来自指定入口。入口内部是否核对角色、表的裁决是否控制所有实际效果，以及跨文件或运行时的授权关系，仍按上面的反向审计规则独立取证。
+`nn-code table audit` 核验规则明确指定的调用边界。`file` 是要扫描的调用方文件，`effect` 是受管函数，`facades` 列出允许直接调用它的入口。TS/JS 可用 `effectFile` 指定相对静态导入图中的声明文件。Rust 可以用 `Type::method` 指定本文件的固有方法。工具核对调用位置、目标声明及调用者身份。`facade_only` 表示规则范围闭合且确认的调用全部来自指定入口。入口内部的权限裁决和全仓运行时调用路径仍需独立取证。
 
 ~~~json
 {
@@ -65,8 +65,15 @@
     {
       "id": "job-write",
       "file": "src/job.rs",
-      "effect": "write_job",
-      "facades": ["apply_job_permission"]
+      "effect": "JobStore::write_job",
+      "facades": ["JobStore::apply_job_permission"]
+    },
+    {
+      "id": "ui-status-write",
+      "file": "ui/status.mjs",
+      "effectFile": "ui/status-effects.mjs",
+      "effect": "writeStatus",
+      "facades": ["applyStatusRule"]
     }
   ]
 }
@@ -77,9 +84,11 @@ nn-code table audit --repo "$REPO" --rules .appsdk/call-boundaries.json --strict
 nn-code table audit --repo "$REPO" --rules .appsdk/call-boundaries.json --staged --strict
 ~~~
 
-首次核验覆盖同一独立源文件内的普通顶层函数。TypeScript 和 JavaScript 使用 TypeScript 编译器绑定，Rust 使用 Rust AST 并在范围闭合时用 rustc 检查独立编译，Python 使用 AST 和符号表，C++ 使用 Clang 声明 ID，Swift 使用支持 JSON AST 的 Swift 编译器绑定。项目代码在取证时保持只读。别名逃逸、动态目标、超出观察范围的输入和工具链缺失通过 `gaps` 报告。确定的绕行边随未决缺口一同保留。
+单次审计可以处理同一规则文件中的 Rust 和 TS/JS 条目。TS/JS 通过 TypeScript 编译器绑定核验带扩展名的相对 ESM 导入、静态重导出、具名别名和命名空间直调。规则只审计 `file` 中的调用。未解析模块、动态目标、仅类型导入和无实际绑定的裸调用进入 `gaps`。冲突的星号重导出和无法绑定的显式导出会附上来源位置。遇到循环或超出遍历预算的导出路径时，相关调用保持未决。只有能沿导入路径绑定到唯一声明的调用才会出具证据。
 
-默认读取当前工作区的规则和指定文件，输出前复核这些输入。加 `--staged` 后两侧都读 Git 暂存区的 blob，回执提供使用的 blob 标识。回执包含每条规则的 `permitted`、`violations` 和 `gaps`，分类为 `facade_only`、`bypass_only`、`both`、`no_paths` 或 `unresolved`。两个入口形式都按严格语义退出。退出 0 表示声明范围闭合且没有绕行，1 表示发现绕行，2 表示证据未决，4 表示输入拒绝。范围以回执 `coverage.files` 为准。
+Rust 核对生产源码的局部自由函数调用、同一固有 `impl` 类型的 `self.method()` 和 `Self::method(...)`。精确 `#[cfg(test)]` 的项目排除在生产范围外。无法观察的宏、其他 `cfg`、任意接收者或跨 crate 调用保留缺口。受管操作和允许入口如果绑定到同一声明，以未决报告。同文件没有缺口时使用 rustc 在隔离目录检查编译。Python、C++ 和 Swift 继续使用各自工具链核验同文件的普通顶层函数。确定的绕行边随未决缺口一同保留。
+
+默认读取当前工作区的规则和源码快照，输出前复核这些输入。加 `--staged` 后规则、调用方和成功捕获的导入都读 Git 暂存区的 blob，回执提供 blob 标识。`coverage.files` 列受管调用方，`coverage.sources` 列实际捕获的源码。每条规则的回执包含 `permitted`、`violations` 和 `gaps`，分类为 `facade_only`、`bypass_only`、`both`、`no_paths` 或 `unresolved`。退出 0 表示声明范围闭合且无绕行，1 表示确认绕行，2 表示证据未决，4 表示输入拒绝。
 
 ### 一键检查的验收用例
 

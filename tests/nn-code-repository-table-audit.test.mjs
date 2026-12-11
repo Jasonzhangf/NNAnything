@@ -110,6 +110,294 @@ test("table audit pins both its rules and source to the staged Git blobs", async
   assert.deepEqual(Object.keys(staged.body.coverage.blobs).sort(), ["module.rs", "rules.json"]);
 });
 
+test("table audit binds relative ESM aliases and namespace imports from one source snapshot", async t => {
+  const { root, audit } = await setup(t, ["caller.mjs"]);
+  await writeFile(join(root, ruleFile), JSON.stringify({
+    schema: "nnanything.nn-code.table-call-boundary.v1",
+    boundaries: [{ id: "writes", file: "caller.mjs", effectFile: "effects.mjs", effect: "effect", facades: ["facade"] }],
+  }));
+  await writeFile(join(root, "effects.mjs"), "export function effect() {}\n");
+  await writeFile(join(root, "barrel.mjs"), "export { effect as save } from './effects.mjs';\n");
+  const caller = "import { save as write } from './barrel.mjs';\nimport * as api from './effects.mjs';\nfunction facade() { write(); }\n";
+  await writeFile(join(root, "caller.mjs"), caller);
+  const permitted = await audit();
+  assert.equal(permitted.exit, 0, JSON.stringify(permitted.body));
+  assert.deepEqual(permitted.body.results[0].permitted.map(call => [call.caller, call.calleeFile]), [["facade", "effects.mjs"]]);
+  await run("git", ["-C", root, "add", "."]);
+  await writeFile(join(root, "effects.mjs"), "export function other() {}\n");
+  const staged = await audit("--staged");
+  assert.equal(staged.exit, 0);
+  assert.ok(staged.body.coverage.blobs["effects.mjs"]);
+  assert.equal((await audit()).exit, 2);
+  await writeFile(join(root, "effects.mjs"), "export function effect() {}\n");
+  await writeFile(join(root, "caller.mjs"), caller + "function entry() { api.effect(); }\n");
+  const bypass = await audit();
+  assert.equal(bypass.exit, 1, JSON.stringify(bypass.body));
+  assert.deepEqual(bypass.body.results[0].violations.map(call => call.caller), ["entry"]);
+  await writeFile(join(root, "caller.mjs"), caller + "function entry(callback) { callback(); }\n");
+  const dynamic = await audit();
+  assert.equal(dynamic.exit, 2);
+  assert.equal(dynamic.body.results[0].permitted.length, 1);
+  assert.deepEqual(dynamic.body.results[0].violations, []);
+});
+
+test("table audit requires a unique runtime export and a value import for a cross-file edge", async t => {
+  const { root, audit } = await setup(t, ["caller.mjs"]);
+  await writeFile(join(root, ruleFile), JSON.stringify({
+    schema: "nnanything.nn-code.table-call-boundary.v1",
+    boundaries: [{ id: "writes", file: "caller.mjs", effectFile: "effect.mjs", effect: "effect", facades: ["facade"] }],
+  }));
+  const caller = join(root, "caller.mjs");
+  const effect = join(root, "effect.mjs");
+  const barrel = join(root, "barrel.mjs");
+  await t.test("side-effect import supplies no callable binding", async () => {
+    await writeFile(effect, "function effect() {}\n");
+    await writeFile(caller, "import './effect.mjs';\nfunction facade() { effect(); }\n");
+    const sideEffect = await audit();
+    assert.equal(sideEffect.exit, 2, JSON.stringify(sideEffect.body));
+    assert.ok(sideEffect.body.results[0].gaps.some(gap => gap.code === "AUDIT_CALL_TARGET_UNRESOLVED"));
+    assert.deepEqual(sideEffect.body.results[0].permitted, []);
+    assert.deepEqual(sideEffect.body.results[0].violations, []);
+  });
+
+  await writeFile(effect, "export function effect() {}\n");
+  await writeFile(join(root, "other.mjs"), "export function effect() {}\n");
+  await writeFile(caller, "import { effect } from './barrel.mjs';\nfunction facade() { effect(); }\n");
+  const stars = "export * from './effect.mjs';\n// @ts-ignore\nexport * from './other.mjs';\n";
+  await t.test("ambiguous star export supplies no callable binding", async () => {
+    await writeFile(barrel, "// @ts-nocheck\n" + stars);
+    const ambiguous = await audit();
+    assert.equal(ambiguous.exit, 2, JSON.stringify(ambiguous.body));
+    assert.ok(ambiguous.body.results[0].gaps.some(gap => gap.code === "AUDIT_EXPORT_AMBIGUOUS" && gap.file === "barrel.mjs"));
+    assert.deepEqual(ambiguous.body.results[0].permitted, []);
+    assert.deepEqual(ambiguous.body.results[0].violations, []);
+  });
+
+  await t.test("duplicate explicit export supplies no callable binding", async () => {
+    await writeFile(barrel, "// @ts-nocheck\nexport { effect } from './effect.mjs';\n" +
+      "// @ts-ignore\nexport { effect } from './other.mjs';\n");
+    const duplicate = await audit();
+    assert.equal(duplicate.exit, 2, JSON.stringify(duplicate.body));
+    assert.ok(duplicate.body.results[0].gaps.some(gap => gap.code === "AUDIT_EXPORT_BINDING_UNRESOLVED"));
+    assert.deepEqual(duplicate.body.results[0].permitted, []);
+    assert.deepEqual(duplicate.body.results[0].violations, []);
+  });
+
+  await t.test("duplicate default exports fail for both default syntax forms", async () => {
+    await writeFile(caller, "import effect from './barrel.mjs';\nfunction facade() { effect(); }\n");
+    for (const duplicate of ["export default effect;", "export { effect as default };"]) {
+      await writeFile(barrel, "import { effect } from './effect.mjs';\nexport default effect;\n" + duplicate);
+      const conflict = await audit();
+      assert.equal(conflict.exit, 2, JSON.stringify(conflict.body));
+      assert.ok(conflict.body.results[0].gaps.some(gap => gap.code === "AUDIT_EXPORT_BINDING_UNRESOLVED"));
+      assert.deepEqual(conflict.body.results[0].permitted, []);
+      assert.deepEqual(conflict.body.results[0].violations, []);
+    }
+  });
+  await writeFile(caller, "import { effect } from './barrel.mjs';\nfunction facade() { effect(); }\n");
+
+  await t.test("unobserved star export cannot settle a competing value binding", async () => {
+    await writeFile(barrel, "export * from './effect.mjs';\nexport * from './missing.mjs';\n");
+    const open = await audit();
+    assert.equal(open.exit, 2, JSON.stringify(open.body));
+    assert.ok(open.body.results[0].gaps.some(gap => gap.code === "AUDIT_IMPORT_SCOPE_UNRESOLVED"));
+    assert.deepEqual(open.body.results[0].permitted, []);
+    assert.deepEqual(open.body.results[0].violations, []);
+  });
+
+  await t.test("an unsupported export attribute cannot reuse an unqualified module edge", async () => {
+    await writeFile(barrel, "export * from './effect.mjs';\n" +
+      "export * from './effect.mjs' with { type: 'json' };\n");
+    const open = await audit();
+    assert.equal(open.exit, 2, JSON.stringify(open.body));
+    assert.ok(open.body.results[0].gaps.some(gap => gap.code === "AUDIT_IMPORT_SCOPE_UNRESOLVED"));
+    assert.deepEqual(open.body.results[0].permitted, []);
+    assert.deepEqual(open.body.results[0].violations, []);
+  });
+
+  await t.test("a default expression creates a binding separate from its imported value", async () => {
+    await writeFile(join(root, "proxy.mjs"), "import { effect } from './effect.mjs';\nexport default effect;\n");
+    await writeFile(join(root, "mirror.mjs"), "export { default as effect } from './proxy.mjs';\n");
+    await writeFile(barrel, "export * from './effect.mjs';\nexport * from './mirror.mjs';\n");
+    const conflict = await audit();
+    assert.equal(conflict.exit, 2, JSON.stringify(conflict.body));
+    assert.deepEqual(conflict.body.results[0].permitted, []);
+    assert.deepEqual(conflict.body.results[0].violations, []);
+    await writeFile(barrel, "export { default as effect } from './proxy.mjs';\n");
+    const unique = await audit();
+    assert.equal(unique.exit, 0, JSON.stringify(unique.body));
+    assert.equal(unique.body.results[0].permitted.length, 1);
+    await writeFile(join(root, "proxy.mjs"), "import { effect } from './effect.mjs';\nexport { effect };\n");
+    await writeFile(barrel, "export * from './effect.mjs';\nexport * from './proxy.mjs';\n");
+    const shared = await audit();
+    assert.equal(shared.exit, 0, JSON.stringify(shared.body));
+    assert.equal(shared.body.results[0].permitted.length, 1);
+  });
+
+  await t.test("an outer default expression cannot hide a conflict in its input binding", async () => {
+    await writeFile(join(root, "proxy.mjs"), "import { effect } from './effect.mjs';\nexport default effect;\n");
+    await writeFile(join(root, "mirror.mjs"), "export { default as effect } from './proxy.mjs';\n");
+    await writeFile(barrel, "export * from './effect.mjs';\nexport * from './mirror.mjs';\n");
+    await writeFile(join(root, "outer.mjs"), "import { effect } from './barrel.mjs';\nexport default effect;\n");
+    await writeFile(caller, "import effect from './outer.mjs';\nfunction facade() { effect(); }\n");
+    const conflict = await audit();
+    assert.equal(conflict.exit, 2, JSON.stringify(conflict.body));
+    assert.ok(conflict.body.results[0].gaps.some(gap => gap.code === "AUDIT_CALL_TARGET_UNRESOLVED"));
+    assert.deepEqual(conflict.body.results[0].permitted, []);
+    assert.deepEqual(conflict.body.results[0].violations, []);
+
+    await writeFile(join(root, "mirror.mjs"), "export { effect } from './effect.mjs';\n");
+    const shared = await audit();
+    assert.equal(shared.exit, 0, JSON.stringify(shared.body));
+    assert.equal(shared.body.results[0].permitted.length, 1);
+    await writeFile(barrel, "export * from './effect.mjs';\n");
+    const single = await audit();
+    assert.equal(single.exit, 0, JSON.stringify(single.body));
+    assert.equal(single.body.results[0].permitted.length, 1);
+
+    await writeFile(join(root, "mirror.mjs"), "export * from './barrel.mjs';\n");
+    await writeFile(barrel, "export * from './effect.mjs';\nexport * from './mirror.mjs';\n");
+    const cyclic = await audit();
+    assert.equal(cyclic.exit, 2, JSON.stringify(cyclic.body));
+    assert.ok(cyclic.body.results[0].gaps.some(gap => gap.code === "AUDIT_CALL_TARGET_UNRESOLVED"));
+    assert.deepEqual(cyclic.body.results[0].permitted, []);
+    assert.deepEqual(cyclic.body.results[0].violations, []);
+  });
+
+  await t.test("an unrelated star-export conflict preserves a proven direct bypass", async () => {
+    await writeFile(barrel, stars);
+    await writeFile(caller, "import './barrel.mjs';\nimport { effect } from './effect.mjs';\n" +
+      "function facade() { effect(); }\nfunction bypass() { effect(); }\n");
+    const bypass = await audit();
+    assert.equal(bypass.exit, 1, JSON.stringify(bypass.body));
+    assert.ok(bypass.body.results[0].gaps.some(gap => gap.code === "AUDIT_EXPORT_AMBIGUOUS" && gap.file === "barrel.mjs"));
+    assert.deepEqual(bypass.body.results[0].violations.map(call => call.caller), ["bypass"]);
+  });
+
+  await t.test("a distinct exported name binds through a barrel with a star-export conflict", async () => {
+    await writeFile(effect, "export function effect() {}\nexport const overlap = 1;\n");
+    await writeFile(join(root, "other.mjs"), "export const overlap = 2;\n");
+    await writeFile(barrel, stars);
+    await writeFile(caller, "import * as api from './barrel.mjs';\n" +
+      "function facade() { api.effect(); }\nfunction bypass() { api.effect(); }\n");
+    const bypass = await audit();
+    assert.equal(bypass.exit, 1, JSON.stringify(bypass.body));
+    assert.ok(bypass.body.results[0].gaps.some(gap => gap.code === "AUDIT_EXPORT_AMBIGUOUS" && gap.file === "barrel.mjs"));
+    assert.deepEqual(bypass.body.results[0].violations.map(call => call.caller), ["bypass"]);
+  });
+
+  await writeFile(effect, "export function effect() {}\n");
+  await writeFile(join(root, "other.mjs"), "export function effect() {}\n");
+  await writeFile(caller, "import { effect } from './barrel.mjs';\nfunction facade() { effect(); }\n");
+  await writeFile(barrel, stars + "export { effect } from './effect.mjs';\n");
+  const explicit = await audit();
+  assert.equal(explicit.exit, 0, JSON.stringify(explicit.body));
+  assert.equal(explicit.body.results[0].permitted.length, 1);
+});
+
+test("table audit rejects a Rust effect and facade that bind to the same declaration", async t => {
+  const { root, audit } = await setup(t, ["module.rs"]);
+  await writeFile(join(root, ruleFile), JSON.stringify({
+    schema: "nnanything.nn-code.table-call-boundary.v1",
+    boundaries: [{ id: "writes", file: "module.rs", effect: "Owner::effect", facades: ["effect"] }],
+  }));
+  await writeFile(join(root, "module.rs"), "struct Owner; impl Owner { fn effect(&self) { Self::effect(self); } }\n");
+  const collision = await audit();
+  assert.equal(collision.exit, 2, JSON.stringify(collision.body));
+  assert.ok(collision.body.results[0].gaps.some(gap => gap.code === "AUDIT_FACADE_EFFECT_IDENTITY_COLLISION"));
+  assert.deepEqual(collision.body.results[0].permitted, []);
+  assert.deepEqual(collision.body.results[0].violations, []);
+});
+
+test("one staged table audit keeps Rust violations and ESM gaps in the same receipt", async t => {
+  const { root, audit } = await setup(t, ["module.rs", "caller.mjs"]);
+  await writeFile(join(root, ruleFile), JSON.stringify({
+    schema: "nnanything.nn-code.table-call-boundary.v1",
+    boundaries: [
+      { id: "rust-write", file: "module.rs", effect: "Owner::effect", facades: ["Owner::facade"] },
+      { id: "js-write", file: "caller.mjs", effectFile: "effect.mjs", effect: "effect", facades: ["facade"] },
+    ],
+  }));
+  await writeFile(join(root, "module.rs"), "struct Owner; impl Owner { " +
+    "fn effect(&self) {} fn facade(&self) { self.effect(); } fn bypass(&self) { Self::effect(self); } }\n");
+  await writeFile(join(root, "effect.mjs"), "export function effect() {}\n");
+  await writeFile(join(root, "caller.mjs"), "import { effect } from './effect.mjs';\n" +
+    "function facade() { effect(); }\nfunction entry(callback) { callback(); }\n");
+  await run("git", ["-C", root, "add", "."]);
+  const result = await audit("--staged");
+  assert.equal(result.exit, 1, JSON.stringify(result.body));
+  const [rust, js] = result.body.results;
+  assert.equal(rust.classification, "both");
+  assert.deepEqual(rust.violations.map(call => call.callerIdentity), ["Owner::bypass"]);
+  assert.equal(js.classification, "unresolved");
+  assert.equal(js.permitted[0].calleeFile, "effect.mjs");
+  assert.ok(js.gaps.some(gap => gap.code === "AUDIT_CALL_TARGET_UNRESOLVED"));
+  assert.ok(result.body.coverage.blobs["effect.mjs"]);
+});
+
+test("table audit checks inherent Rust methods across named imports and production items", async t => {
+  const { root, audit } = await setup(t, ["module.rs"]);
+  await writeFile(join(root, ruleFile), JSON.stringify({
+    schema: "nnanything.nn-code.table-call-boundary.v1",
+    boundaries: [{ id: "writes", file: "module.rs", effect: "Owner::effect", facades: ["Owner::facade"] }],
+  }));
+  const top = "use std::path::PathBuf;\nstruct Owner;\nconst FLAG: bool = true;\n";
+  const methods = "impl Owner { fn effect(&self) {} fn facade(&self) { if FLAG { self.effect(); } } }\n";
+  const testOnly = "#[cfg(test)] mod tests { use super::*; fn outside() { Owner.effect(); } }\n";
+  await writeFile(join(root, "module.rs"), top + methods + testOnly);
+  const permitted = await audit();
+  assert.equal(permitted.exit, 0, JSON.stringify(permitted.body));
+  assert.deepEqual(permitted.body.results[0].permitted.map(call => [call.callerIdentity, call.calleeIdentity]),
+    [["Owner::facade", "Owner::effect"]]);
+
+  await writeFile(join(root, "module.rs"), top + methods + testOnly + "impl Owner { fn bypass(&self) { Self::effect(self); } }\n");
+  const bypass = await audit();
+  assert.equal(bypass.exit, 1, JSON.stringify(bypass.body));
+  assert.deepEqual(bypass.body.results[0].violations.map(call => call.callerIdentity), ["Owner::bypass"]);
+
+  await writeFile(join(root, "module.rs"), top + methods + "fn relay(other: Owner) { other.effect(); }\n");
+  const unknown = await audit();
+  assert.equal(unknown.exit, 2);
+  assert.equal(unknown.body.results[0].permitted.length, 1);
+  assert.deepEqual(unknown.body.results[0].violations, []);
+
+  await writeFile(join(root, "module.rs"), top + methods +
+    "impl Owner { fn bypass(&self) { Self::effect(self); } fn unrelated(&self, raw: i32) { drop(&raw); } }\n");
+  const recovered = await audit();
+  assert.equal(recovered.exit, 1, JSON.stringify(recovered.body));
+  assert.deepEqual(recovered.body.results[0].violations.map(call => call.callerIdentity), ["Owner::bypass"]);
+
+  const competingTrait = "#[derive(Clone)] struct Owner; trait Other { fn effect(self); }\n" +
+    "impl Other for &Owner { fn effect(self) {} }\n" +
+    "impl Owner { fn effect(self) {} fn facade(self) { self.effect(); } fn unrelated(&self) { self.effect(); } }\n";
+  await writeFile(join(root, "module.rs"), competingTrait);
+  const trait = await audit();
+  assert.equal(trait.exit, 2, JSON.stringify(trait.body));
+  assert.deepEqual(trait.body.results[0].permitted.map(call => call.callerIdentity), ["Owner::facade"]);
+  assert.deepEqual(trait.body.results[0].violations, []);
+});
+
+test("table audit keeps value-erased TypeScript imports and reexports unresolved", async t => {
+  const { root, audit } = await setup(t, ["caller.ts"]);
+  await writeFile(join(root, ruleFile), JSON.stringify({
+    schema: "nnanything.nn-code.table-call-boundary.v1",
+    boundaries: [{ id: "binding", file: "caller.ts", effectFile: "effect.ts", effect: "effect", facades: ["facade"] }],
+  }));
+  await writeFile(join(root, "effect.ts"), "export function effect() {}\n");
+  await writeFile(join(root, "barrel.ts"), "export type * from './effect.ts';\n");
+  for (const [imports, invocation] of [
+    ["import type { effect } from './effect.ts';", "effect()"],
+    ["import { effect } from './barrel.ts';", "effect()"],
+    ["import type * as api from './effect.ts';", "api.effect()"],
+  ]) {
+    await writeFile(join(root, "caller.ts"), `${imports}\nfunction facade() { ${invocation}; }\n`);
+    const result = await audit();
+    assert.equal(result.exit, 2, JSON.stringify(result.body));
+    assert.ok(result.body.results[0].gaps.some(gap => gap.code === "AUDIT_TYPE_ONLY_TARGET_UNRESOLVED"));
+    assert.deepEqual(result.body.results[0].permitted, []);
+  }
+});
+
 test("table audit does not report a shadowed Rust raw identifier as the protected function", async t => {
   const { root, audit } = await setup(t, ["module.rs"]);
   const rust = languages.find(language => language.id === "rust");
@@ -134,6 +422,14 @@ test("table audit does not report a shadowed Rust raw identifier as the protecte
   const canonicallyShadowed = await audit();
   assert.equal(canonicallyShadowed.exit, 2);
   assert.deepEqual(canonicallyShadowed.body.results[0].violations, []);
+
+  await writeFile(join(root, ruleFile), JSON.stringify({ schema: "nnanything.nn-code.table-call-boundary.v1",
+    boundaries: [{ id: "shadow", file: "module.rs", effect: "effect", facades: ["facade"] }] }));
+  await writeFile(join(root, "module.rs"), "struct Holder { effect: fn() }\nfn effect() {}\nfn facade() { effect(); }\n" +
+    "fn dummy() {}\nfn unrelated() { let Holder { effect } = Holder { effect: dummy }; effect(); }\n");
+  const destructured = await audit();
+  assert.equal(destructured.exit, 2, JSON.stringify(destructured.body));
+  assert.deepEqual(destructured.body.results[0].violations, []);
 });
 
 test("table audit returns explicit gaps for unsupported languages and linked source paths", async t => {
@@ -164,6 +460,20 @@ test("table audit refuses ambiguous C++ preprocessing before starting Clang", as
     assert.deepEqual(result.body.results[0].permitted, []);
     assert.ok(result.body.results[0].gaps.some(gap => gap.code === "CPP_PREPROCESSOR_UNASSESSED"));
   }
+  await assert.rejects(access(env.NN_AUDIT_COMPILER_MARKER), { code: "ENOENT" });
+});
+
+test("table audit does not let Rust const macros read files during isolated confirmation", async t => {
+  const { root, audit, env } = await setup(t, ["module.rs"]);
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  env.PATH = bin + ":" + env.PATH;
+  env.NN_AUDIT_COMPILER_MARKER = join(root, "compiler-ran");
+  await writeFile(join(bin, "rustc"), "#!/bin/sh\ntouch \"$NN_AUDIT_COMPILER_MARKER\"\nexit 1\n", { mode: 0o700 });
+  await writeFile(join(root, "module.rs"), 'const META: &str = include_str!("sample.txt");\nfn effect() {}\nfn facade() { effect(); }\n');
+  const result = await audit();
+  assert.equal(result.exit, 2);
+  assert.ok(result.body.results[0].gaps.some(gap => gap.code === "RUST_AUDIT_COMPILER_SCOPE_UNASSESSED"));
   await assert.rejects(access(env.NN_AUDIT_COMPILER_MARKER), { code: "ENOENT" });
 });
 

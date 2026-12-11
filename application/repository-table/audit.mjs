@@ -3,6 +3,7 @@ import { git, python, worktreeBinding } from "./inputs.mjs";
 
 const schema = "nnanything.nn-code.table-call-boundary.v1";
 const symbolName = /^[A-Za-z_$][A-Za-z0-9_$]*$/u;
+const rustSymbolName = /^(?:[A-Za-z_][A-Za-z0-9_]*::)?[A-Za-z_][A-Za-z0-9_]*$/u;
 const observerRoutes = new Map([
   [".ts", ["ts", () => import("./audit-tsjs.mjs").then(module => module.observeTsjs)]],
   [".tsx", ["ts", () => import("./audit-tsjs.mjs").then(module => module.observeTsjs)]],
@@ -35,15 +36,21 @@ function parsePolicy(source) {
   }
   const ids = new Set();
   return policy.boundaries.map(rule => {
+    const language = typeof rule?.file === "string" ? observerRoutes.get(extname(rule.file))?.[0] : undefined;
+    const namePattern = language === "rust" ? rustSymbolName : symbolName;
+    const effectFile = rule?.effectFile ?? rule?.file;
+    const remoteEffect = effectFile !== rule?.file;
     if (!rule || typeof rule.id !== "string" || !rule.id.trim() || ids.has(rule.id) || !repositoryPath(rule.file)
-      || typeof rule.effect !== "string" || !symbolName.test(rule.effect)
+      || !repositoryPath(effectFile) || (remoteEffect && (!["ts", "js"].includes(language)
+        || !["ts", "js"].includes(observerRoutes.get(extname(effectFile))?.[0])))
+      || typeof rule.effect !== "string" || !namePattern.test(rule.effect)
       || !Array.isArray(rule.facades) || rule.facades.length === 0
-      || rule.facades.some(name => typeof name !== "string" || !symbolName.test(name) || name === rule.effect)
+      || rule.facades.some(name => typeof name !== "string" || !namePattern.test(name) || (!remoteEffect && name === rule.effect))
       || new Set(rule.facades).size !== rule.facades.length) {
       throw new Error("Invalid or duplicate call boundary rule: " + (rule?.id ?? "<no id>"));
     }
     ids.add(rule.id);
-    return rule;
+    return { ...rule, effectFile };
   });
 }
 
@@ -64,6 +71,7 @@ function inputSnapshot(repo, rootIdentity, staged) {
   const captured = new Map();
   function read(file) {
     if (!repositoryPath(file)) throw new Error("Expected a repository-relative file: " + file);
+    if (captured.has(file)) return captured.get(file).source;
     if (entries) {
       const entry = entries.get(file);
       if (!entry || entry.stage !== "0" || !["100644", "100755"].includes(entry.mode)) {
@@ -102,17 +110,32 @@ function inputSnapshot(repo, rootIdentity, staged) {
 }
 
 function decide(rule, observation, language) {
-  const bindings = [rule.effect, ...rule.facades];
-  const missing = bindings.filter(name => observation.declarations.filter(item => item.symbol === name).length !== 1);
-  const gaps = [...observation.gaps, ...missing.map(symbol => ({
-    file: rule.file, symbol, code: "AUDIT_DECLARATION_IDENTITY_UNRESOLVED",
-  }))];
+  const matches = (name, symbol, identity) => name === symbol || name === identity;
+  const bindings = (file, name) => observation.declarations.filter(item =>
+    (item.file ?? rule.file) === file && matches(name, item.symbol, item.identity));
+  const effect = bindings(rule.effectFile, rule.effect);
+  const facades = new Map(rule.facades.map(name => [name, bindings(rule.file, name)]));
+  const gaps = [...observation.gaps];
+  if (effect.length !== 1) gaps.push({ file: rule.effectFile, symbol: rule.effect, code: "AUDIT_DECLARATION_IDENTITY_UNRESOLVED" });
+  let facadeEffectCollision = false;
+  for (const [symbol, definitions] of facades) {
+    if (definitions.length !== 1) gaps.push({ file: rule.file, symbol, code: "AUDIT_DECLARATION_IDENTITY_UNRESOLVED" });
+    else if (effect.length === 1 && definitions[0] === effect[0]) {
+      facadeEffectCollision = true;
+      gaps.push({ file: rule.file, symbol, code: "AUDIT_FACADE_EFFECT_IDENTITY_COLLISION" });
+    }
+  }
   const permitted = [];
   const violations = [];
-  if (missing.length === 0) {
-    for (const call of observation.calls.filter(call => call.callee === rule.effect)) {
+  if (effect.length === 1 && !facadeEffectCollision) {
+    for (const call of observation.calls) {
+      if (call.callee !== effect[0].symbol || call.calleeIdentity !== effect[0].identity
+        || (call.calleeFile ?? rule.file) !== rule.effectFile) continue;
       const record = { ...call, file: rule.file };
-      (rule.facades.includes(call.caller) ? permitted : violations).push(record);
+      const candidates = [...facades].filter(([name]) => matches(name, call.caller, call.callerIdentity));
+      if (candidates.some(([, definitions]) => definitions.length === 1
+        && definitions[0].identity === call.callerIdentity)) permitted.push(record);
+      else if (candidates.length === 0) violations.push(record);
     }
   }
   let classification = "no_paths";
@@ -122,6 +145,7 @@ function decide(rule, observation, language) {
   else if (permitted.length > 0) classification = "facade_only";
   return {
     id: rule.id, file: rule.file, language, effect: rule.effect, facades: rule.facades,
+    ...(rule.effectFile !== rule.file ? { effectFile: rule.effectFile } : {}),
     classification, permitted, violations, gaps,
   };
 }
@@ -130,14 +154,16 @@ export async function runCallBoundaryAudit({ repo: requestedRepo, rules, staged 
   const { repo, rootIdentity } = worktreeBinding(requestedRepo);
   const snapshot = inputSnapshot(repo, rootIdentity, staged);
   const policy = parsePolicy(snapshot.read(rules));
-  const files = new Map();
+  const groups = new Map();
   for (const rule of policy) {
-    const group = files.get(rule.file) ?? [];
+    const key = rule.file + "\0" + rule.effectFile;
+    const group = groups.get(key) ?? [];
     group.push(rule);
-    files.set(rule.file, group);
+    groups.set(key, group);
   }
   const results = [];
-  for (const [file, selected] of files) {
+  for (const selected of groups.values()) {
+    const { file, effectFile } = selected[0];
     const route = observerRoutes.get(extname(file));
     const language = route?.[0] ?? null;
     let observation;
@@ -148,7 +174,7 @@ export async function runCallBoundaryAudit({ repo: requestedRepo, rules, staged 
         const source = snapshot.read(file);
         const names = [...new Set(selected.flatMap(rule => [rule.effect, ...rule.facades]))];
         const observe = await route[1]();
-        observation = await observe({ file, source, names });
+        observation = await observe({ file, effectFile, source, names, read: snapshot.read });
       } catch (error) {
         observation = { declarations: [], calls: [], gaps: [{ file, code: "AUDIT_SOURCE_EVIDENCE_UNAVAILABLE", detail: error.message }] };
       }
@@ -166,7 +192,7 @@ export async function runCallBoundaryAudit({ repo: requestedRepo, rules, staged 
     : results.some(result => result.gaps.length > 0) ? "incomplete" : "passed";
   return { exit: verdicts[status], body: {
     status, repo, rules, staged: Boolean(staged), mode: "declared_call_boundaries",
-    coverage: { files: [...files.keys()], ...(staged ? {
+    coverage: { files: [...new Set(policy.map(rule => rule.file))], sources: [...snapshot.captured.keys()].filter(file => file !== rules), ...(staged ? {
       blobs: Object.fromEntries([...snapshot.captured].map(([file, data]) => [file, data.version])),
     } : {}) },
     results,

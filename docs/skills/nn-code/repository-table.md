@@ -51,6 +51,6 @@ CLI 尝试及服务收到的 API 请求写入 `~/.nn-node/logs/<runId>/`。按�
 
 ## 检查已声明的调用边界
 
-项目用 `nnanything.nn-code.table-call-boundary.v1` 声明同一文件内的受管自由函数和允许直接调用它的入口时，用 `nn-code table audit --repo "$REPO" --rules "$RULES" --strict`。检查待提交内容时加 `--staged`，规则和源码都从暂存区读取。该命令直接给出证据，无需启动索引服务。
+项目用 `nnanything.nn-code.table-call-boundary.v1` 声明受管函数和允许直接调用它的入口时，用 `nn-code table audit --repo "$REPO" --rules "$RULES" --strict`。`file` 指定调用方。TS/JS 用 `effectFile` 指定相对 ESM 导入图中真正声明受管函数的文件。Rust 用 `Type::method` 指定文件内的固有方法。检查待提交内容时加 `--staged`，规则、源码和成功捕获的导入都从暂存区读取。该命令无需启动索引服务。
 
-TS、JS、Rust、Python、C++ 和 Swift 支持已声明单元内的直接调用核验。回执的 0 表示该范围通过，1 带回绕行调用位置，2 带回未决原因和仍有效的证据，4 表示输入被拒绝。跨文件授权、动态目标和权限裁决流继续按项目反向审计规则核验。保留 `runId`，审计回执进入标准日志，无训练候选。 [规则与样例](https://github.com/Jasonzhangf/NNAnything/blob/main/docs/nn-code-repository-table-requirement.md#已实现的声明调用边界)
+单份规则可以包含多个语言的调用边界。回执的 0 表示该范围通过，1 带回绕行位置，2 带回未决原因及已核验证据，4 表示输入被拒绝。Rust 的跨 crate 绑定、动态接收者和未观察配置，以及 JS 的动态绑定和冲突重导出仍须补证。保留 `runId`，审计回执进入标准日志。 [规则与样例](https://github.com/Jasonzhangf/NNAnything/blob/main/docs/nn-code-repository-table-requirement.md#已实现的声明调用边界)
