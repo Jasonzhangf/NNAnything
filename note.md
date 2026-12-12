@@ -5297,3 +5297,11 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 [实际 Rust 符号查询](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/steps/current.json)记录发现、核验、停止。与[旧版同一查询](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/steps/old.json)逐候选比较，动作、目标、分数、选择和拒绝一致。[原缺口](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/steps/red.log)与[回归](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/steps/green.log)覆盖预算、拒绝、部分命中及源码变更后的回放。stats 是策略统计，包含筛选前的已核验数量，不能将其当成独立关系判断。JS/TS 工程评价已传递实际后态引用，仍缺终态 judge、独立根评价与完成证据。
 
 独立审查发现工具已执行而后态写入失败时，原实现会丢失回执关联并保留 running。[故障注入](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/steps/write-red.log)已复现。现在先保留工具回执关联，观测保存失败时返回退出码 4 和 runId。回放显示 rejected、POLICY_STATE_FAILED、实际执行步数与空后态，不入训练队列。见[同入口复验](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/steps/write-green.log)。
+
+## 2026-12-12 浏览器推理回放和真实应用边界
+
+`nn-browser run` 与 `trace --run-id` 从同一份已落库记录返回 `frames[]` 和 `steps[]`。通过 `beforeFrameId`、`receiptId`、`afterFrameId` 核对观测、动作和下一帧。帧摘要只投影视口、滚动位置、版本及未评估区域计数与阻塞标记。停止动作没有工具回执。发生 stale 拒绝时保留真实拒绝回执和重采样帧。非终态缺失或错配回执时，动作效果保持 unknown。回放不重新访问网页。[旧入口](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/frames/red.log)与[公开回归](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/frames/green.log)覆盖滚动、停止、失效目标、落库失败和前帧错配。
+
+后帧必须存在且属于同一运行的下一观测步。缺失、跨运行或错步时，保留动作回执，后帧引用与效果为 null。见[缺失后帧反例](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/frames/link-red.log)和[完整回归](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/frames/link-green.log)。
+
+本次获授权用默认登录态直接通过 Ego SDK 只读验证微博首页及滚动，在同一任务页验证[本地只读车次应用](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/ego-live/real-app.log)的输入回显、一次查询及两条结果。已释放任务页和本地服务。未保存账号资料或帖子正文。全局[采样来源](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/ego-live/provenance.txt)当时只含课程锚点和观测不完整任务。直接 SDK 验证不计入模型训练。候选 770e618 仍待独立 Profile 上同次模型运行的页面事件、run、trace 和清理证据，见[复核](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/ego-live-review/result.md)。
