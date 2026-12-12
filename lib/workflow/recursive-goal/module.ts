@@ -3308,16 +3308,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
           projection.executionErrorIds.length > 0 && receipt.effect.knowledge === "none") {
         frame.execution = "failed";
         frame.errorId = primary.errorId;
-        frame.fact = "unknown";
-        // Isolation invalidates the pre-action evaluation without claiming a new observation.
-        frame.lastEvaluation = {
-          evaluatorId: frame.evaluatorId,
-          result: "unknown",
-          satisfaction: null,
-          necessaryConditionsMet: false,
-          evidenceRefs: [],
-        };
-        frame.lastEvaluationAtTransition = this.transitionsUsed;
+        this.projectUnknownAfterFailure(frame);
         frame.progressBaseline = null;
         if (this.primaryErrorId === null) this.primaryErrorId = primary.errorId;
         this.synchronizeFailedParentCondition(frame, primary, "unknown");
@@ -3703,25 +3694,27 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
     );
   }
 
+  // Invalidate the pre-action result without asserting a new observation.
+  private projectUnknownAfterFailure(frame: InternalFrame<G, B, C>): EvaluationReceipt {
+    frame.fact = "unknown";
+    frame.lastEvaluationAtTransition = this.transitionsUsed;
+    frame.lastEvaluation = {
+      evaluatorId: frame.evaluatorId,
+      result: "unknown",
+      satisfaction: null,
+      necessaryConditionsMet: false,
+      evidenceRefs: [...frame.evidenceRefs],
+    };
+    return frame.lastEvaluation;
+  }
+
   private markRootUnknownFromAtomicFailure(
     evidenceRefs: readonly string[],
     causeEventRefs: readonly string[] = [],
   ): void {
-    const admittedRefs = mergeStrings(
-      this.rootFrame.evidenceRefs,
-      evidenceRefs,
-    );
-    const receipt: EvaluationReceipt = {
-      evaluatorId: this.rootFrame.evaluatorId,
-      result: "unknown",
-      satisfaction: null,
-      necessaryConditionsMet: false,
-      evidenceRefs: admittedRefs,
-    };
-    this.rootFrame.fact = "unknown";
+    const admittedRefs = mergeStrings(this.rootFrame.evidenceRefs, evidenceRefs);
     this.rootFrame.evidenceRefs = admittedRefs;
-    this.rootFrame.lastEvaluation = receipt;
-    this.rootFrame.lastEvaluationAtTransition = this.transitionsUsed;
+    const receipt = this.projectUnknownAfterFailure(this.rootFrame);
     this.rootEvaluation = {
       state: "evaluated",
       result: "unknown",
