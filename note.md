@@ -5271,3 +5271,13 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 常规标注按回执覆盖文件归属取 Git common directory。关联工作树共享训练来源，查询缓存仍按 repo_id 隔离。非 Git 文件使用查询根的 repo_id。混合来源或损坏的 Git 元数据会阻止标注。sourceIsolation.naturalSources 统计自然来源，conflictingRepositories 统计跨桶冲突来源。v1、旧版 v2 自然标签缺少来源证明，保留在 legacyGroups，不重写旧分桶。不同 clone、搬迁后的仓库以及脱离 Git 的副本未归并。来源在回放时判定，不能证明查询当时的 Git 历史。
 
 [隔离实测](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/recovery/live-final.log)中主工作树和关联树保留两个查询根，共享一个来源和一个分桶。全局库副本在定时回放时保留三条旧失败，标注一条新记录。[候选回执](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/recovery/copy-cycle.json)仍为 HELD_INSUFFICIENT_EVIDENCE。复验用上一节黑盒命令，覆盖停放、恢复、同文件不同查询根、来源混合和损坏的 Git 元数据。
+
+## 2026-12-12 CLI 调用与值流的编译器对照
+
+[公开黑盒](tests/nn-code-binding.test.mjs)在独立临时 JS 和 TS 项目内用 Node 执行，要求输出序列 42、899、42。TypeScript checker 只读取夹具，独立确定符号声明归属与行列。search 保留字面命中，calls 和 value-flow sink 只承认对应绑定，默认两跳仍保留上层调用。trace 核对每个命中的执行回执。局部同名声明只影响自己所在的词法块，覆盖简单 let、const 和带大括号的 for 循环。未验证任意解构、多声明、无大括号循环或完整语言语义。
+
+同文件同一行有多个同名块级声明时，用 `--anchor-file entry.js --anchor-line 1 --anchor-column 7` 指向声明名首列。无法消歧时保留 `TSJS_LEXICAL_BINDING_UNRESOLVED`，显式回放也使用已记录的列。规则见 TsJsLexicalBinding。关键字属性访问不引入新声明。
+
+复验命令为 `NN_CODE_TEST_BIN="$HOME/.local/bin/nn-code" node --test tests/nn-code-binding.test.mjs`。同一组断言见[旧安装态](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/relation/installed-red.log)与[候选入口](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/relation/staged-green.log)。
+
+[隔离诊断](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/relation/diagnostic.log)区分位点正确和模型完成。修复前旧版对该夹具的调用与去向报 not_found。修复后位点对齐，活动模型有时仍返回 incomplete，保留命中和采样资格。按既有诊断流程拟合并新进程加载后，原样例达到 achieved。编译器对照仅为工程回归，未参与推理或训练。旧 TS/JS 独立评价器需要逐步 judge、root evidence 和 queryCompletion，不能从查询退出码推造这些字段。本轮没有使用留出集或更改活动权重。

@@ -1,8 +1,8 @@
 ---
 module: production-map
 mode: manual
-updated_at: 2026-12-12T10:35:41Z
-verified_commit: d6c2476
+updated_at: 2026-12-12T10:55:36Z
+verified_commit: d32dc02
 source_paths:
   - package.json
   - lib/core/contracts.ts
@@ -146,7 +146,7 @@ source_paths:
 | CLI read | lib/cli-read.ts → read-composition-recursive.ts | cli-read-composition.graph.json and cli-read-multi-source.graph.json describe responsibilities; runtime reuses recursive-goal | explicit regular-file ref/range; byte evidence is not content understanding |
 | CLI property/training | lib/cli-goal.ts; CLI foundation/path entrypoints exported by package.json | cli-file-property.workflow.json and cli-filesystem-training.workflow.json bind actual nodes | explicit command policy/profile; actual OS receipt differs from goal satisfaction; candidate not auto-applied |
 | nn-code single-table | scripts/native/nn_code.rs + table_policy.rs + flywheel.rs + sqlite.rs | `~/.nn-node/nn_code_state.sqlite3` + `~/.nn-node/models/nn-code-policy.nnbin` | STOP_RULES explain terminal actions. REPLAY_RULES keep pending evidence available to manual retries and out of scheduled replay. Query caches use repo_id. Natural training and status share the receipted source_id partition. Exclude legacy, diagnostic, mixed and conflicting sources. Same-verifier proposals lack independent validation. The two-hour daemon records adoption blockers. Stop requires lock release. |
-| Anchored TS/JS calls and value flow | scripts/native/rg_exec.rs and flywheel.rs → ast_verify.rs | TsJsMemberBinding and TsJsModuleBinding | Direct named imports can link a use to the anchor. Separate lexical declarations exclude namesakes. Unresolved bindings retain gaps. Replay requires matching scope, versions and coordinates. |
+| Anchored TS/JS calls and value flow | scripts/native/rg_exec.rs and flywheel.rs → ast_verify.rs | TsJsMemberBinding, TsJsModuleBinding and TsJsLexicalBinding | Direct named imports can link a use to the anchor. Simple let and const declarations shadow within their block. Same-line ambiguous block anchors retain gaps unless the declaration column resolves them. Replay uses the same anchor and requires matching scope, versions and coordinates. |
 | nn-browser single-table | scripts/native/nn_browser.rs + browser_tables.rs + browser_features.rs + browser_flywheel.rs + application/browser-runner/driver.mjs | `~/.nn-node/nn_browser_state.sqlite3` + `~/.nn-node/models/nn-browser-policy.nnbin` | Atomic episode and condition ledger. Persist the decision before dispatch. Missing action receipts retain unknown effects. Evidence storage errors stop the run. Pure viewport `[0, vw] x [0, vh]`, 5-point hit witness, WeakRef freshness, 12 humanized operators and 5-rule promotion gate. |
 | DOM classify / Extension | lib/browser.ts + browser-classify.ts; extension/content.ts → controller.ts | DOM candidate/basic-kind configs; content imports browser-visual-overlay.graph.json 4N3E and browser-capture.graph.json 1N0E | live DOM → candidates → classify → present; capture separate; top document only, iframe/shadow unobserved coverage not claimed |
 | training / model evolution | lib/training.ts; cli-training.ts; cli-goal.ts; scripts/native/browser_flywheel.rs | node-training workflow configs; model-evolution.graph.json and model-conflict-design.graph.json | 5-condition promotion gate (non-empty independent verification, 0 feature collisions, 0 anchor regressions, positive verification gain, reload parity + CAS digest check) |
