@@ -1664,17 +1664,10 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
     }
     if (!this.planningMode &&
       frame.lastAtomicOutcome === "succeeded" &&
-      frame.safeRetrySkill === false
+      frame.safeRetrySkill === false &&
+      !this.needsReadOnlyEvidence(frame)
     ) {
-      const receipt =
-        frame.lastEvaluation === null
-          ? null
-          : {
-              fact: frame.fact,
-              satisfaction: frame.lastEvaluation.satisfaction,
-              evaluatorId: frame.lastEvaluation.evaluatorId,
-            };
-      if (!this.finishUnsatisfiedAtomicFrame(frame, receipt)) {
+      if (!this.finishUnsatisfiedAtomicFrame(frame)) {
         this.stopWithNewDiagnostic(
           frame,
           {
@@ -2067,6 +2060,16 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       }
       return skill;
     });
+    const supplement = this.needsReadOnlyEvidence(frame);
+    if (supplement) {
+      const refs = new Set(frame.atomicResultRefs);
+      const attempted = new Set(this.atomicResults
+        .filter(result => refs.has(result.dispatchId)).map(result => result.skillId));
+      candidates = candidates.filter(skill =>
+        skill.mode === "atomic" && skill.effectClass === "read_only" &&
+        !attempted.has(skill.id) && skill.evaluatorId === frame.evaluatorId &&
+        (frame.expectedMode === null || frame.expectedMode === skill.mode) && this.effectsAllowed(frame, skill));
+    }
     const frameRetry = this.ensureRetryFrame(frame);
     let retryView: RetrySelectionView | undefined;
     if (frameRetry !== null) {
@@ -2102,7 +2105,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
               this.retryControl!.atomicAttemptsUsed,
       });
     }
-    if (candidates.length === 0) {
+    if (candidates.length === 0 && !supplement) {
       throw new ModuleInvariantError(
         `selector ${selector.id} has no candidate after retry filtering`,
       );
@@ -2110,17 +2113,13 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
 
     let coverage = false;
     try {
-      for (const skill of candidates) {
-        if (
-          this.deps.adapter.supports({
-            goal: this.callbackGoal(frame.goal),
-            bindings: this.callbackBindings(frame.bindings),
-            skill: freezeSnapshot(skill),
-          })
-        ) {
-          coverage = true;
-        }
-      }
+      const supported = candidates.filter(skill => this.deps.adapter.supports({
+        goal: this.callbackGoal(frame.goal),
+        bindings: this.callbackBindings(frame.bindings),
+        skill: freezeSnapshot(skill),
+      }));
+      coverage = supported.length > 0;
+      if (supplement) candidates = supported;
     } catch (error) {
       this.stopWithNewDiagnostic(
         frame,
@@ -2138,12 +2137,15 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       return;
     }
     if (!coverage) {
+      if (supplement && this.finishUnsatisfiedAtomicFrame(frame)) return;
       this.stopWithNewDiagnostic(
         frame,
         {
-          code: "capability_missing",
+          code: supplement ? "evidence_unavailable" : "capability_missing",
           stage: "selection",
-          message: "no enabled skill supports the current goal",
+          message: !supplement
+            ? "no enabled skill supports the current goal"
+            : "no untried authorized read-only atomic skill can supply evidence",
           category: "capability_coverage",
         },
         "error",
@@ -3299,7 +3301,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
           projection.executionErrorIds.length > 0 && receipt.effect.knowledge === "none") {
         frame.execution = "failed";
         frame.errorId = primary.errorId;
-        frame.fact = "unknown";
+        this.projectUnknownAfterFailure(frame);
         frame.progressBaseline = null;
         if (this.primaryErrorId === null) this.primaryErrorId = primary.errorId;
         this.synchronizeFailedParentCondition(frame, primary, "unknown");
@@ -3685,25 +3687,27 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
     );
   }
 
+  // Invalidate the pre-action result without asserting a new observation.
+  private projectUnknownAfterFailure(frame: InternalFrame<G, B, C>): EvaluationReceipt {
+    frame.fact = "unknown";
+    frame.lastEvaluationAtTransition = this.transitionsUsed;
+    frame.lastEvaluation = {
+      evaluatorId: frame.evaluatorId,
+      result: "unknown",
+      satisfaction: null,
+      necessaryConditionsMet: false,
+      evidenceRefs: [...frame.evidenceRefs],
+    };
+    return frame.lastEvaluation;
+  }
+
   private markRootUnknownFromAtomicFailure(
     evidenceRefs: readonly string[],
     causeEventRefs: readonly string[] = [],
   ): void {
-    const admittedRefs = mergeStrings(
-      this.rootFrame.evidenceRefs,
-      evidenceRefs,
-    );
-    const receipt: EvaluationReceipt = {
-      evaluatorId: this.rootFrame.evaluatorId,
-      result: "unknown",
-      satisfaction: null,
-      necessaryConditionsMet: false,
-      evidenceRefs: admittedRefs,
-    };
-    this.rootFrame.fact = "unknown";
+    const admittedRefs = mergeStrings(this.rootFrame.evidenceRefs, evidenceRefs);
     this.rootFrame.evidenceRefs = admittedRefs;
-    this.rootFrame.lastEvaluation = receipt;
-    this.rootFrame.lastEvaluationAtTransition = this.transitionsUsed;
+    const receipt = this.projectUnknownAfterFailure(this.rootFrame);
     this.rootEvaluation = {
       state: "evaluated",
       result: "unknown",
@@ -3767,7 +3771,8 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       frame.noProgressCount = 0;
     } else if (
       frame.safeRetrySkill &&
-      frame.lastAttemptEffectKnowledge === "none"
+      frame.lastAttemptEffectKnowledge === "none" &&
+      !this.needsReadOnlyEvidence(frame, current.result)
     ) {
       frame.noProgressCount += 1;
     }
@@ -3900,6 +3905,8 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       }
       return;
     }
+    // A satisfied frame has no pending action whose progress needs a baseline.
+    frame.progressBaseline = null;
     if (frame.frameId === this.rootFrame.frameId) {
       this.rootFrame.execution =
         this.rootFrame.execution === "not_started"
@@ -3933,21 +3940,16 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
     condition.evidenceRefs = [...evaluation.evidenceRefs];
     condition.childFrameId = frame.frameId;
     condition.execution = "completed";
+    frame.execution = "completed";
     condition.errorId = null;
     parent.errorId = null;
     this.stack.pop();
     parent.phase = "await_children";
   }
 
-  private finishUnsatisfiedAtomicFrame(
-    frame: InternalFrame<G, B, C>,
-    evaluation: {
-      readonly fact: RecursiveGoalFact;
-      readonly satisfaction: number | null;
-      readonly evaluatorId: string;
-    } | null,
-  ): boolean {
+  private finishUnsatisfiedAtomicFrame(frame: InternalFrame<G, B, C>): boolean {
     if (frame.frameId === this.rootFrame.frameId) return false;
+    const evaluation = frame.lastEvaluation;
     const parent = this.parentFrame(frame);
     if (
       parent === null ||
@@ -3964,7 +3966,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
         "completed unsatisfied child condition is missing",
       );
     }
-    condition.fact = evaluation.fact;
+    condition.fact = frame.fact;
     condition.satisfaction = evaluation.satisfaction;
     condition.observedEvaluatorId = evaluation.evaluatorId;
     condition.evidenceRefs = [...frame.evidenceRefs];
@@ -4915,7 +4917,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       this.synchronizeFailedParentCondition(
         frame,
         diagnostic,
-        frame.fact === "not_evaluated" ? "unknown" : frame.fact,
+        frame.fact,
       );
     }
     this.propagateDiagnostic(frame, diagnostic);
@@ -5302,6 +5304,20 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
     return aggregateEffectKnowledge(
       this.ledger.filter(effect => effect.frameId === frame.frameId),
     );
+  }
+
+  private needsReadOnlyEvidence(frame: InternalFrame<G, B, C>, fact: RecursiveGoalFact = frame.fact): boolean {
+    if (this.planningMode || this.retryPolicyAppliesToFrame(frame) || fact !== "unknown" ||
+        frame.pendingVerification !== null || frame.conditions.size > 0 || !frame.atomicResultRefs.length) return false;
+    const last = this.atomicResults.find(result => result.dispatchId === frame.atomicResultRefs.at(-1));
+    if (!last) return false;
+    const previous = this.deps.skillsById.get(last.skillId);
+    return previous?.mode === "atomic" && previous.effectClass === "read_only" &&
+      last.outcome === "succeeded" &&
+      last.executionErrorIds.length === 0 && last.verificationErrorIds.length === 0 &&
+      last.effect.knowledge === "none" && last.effect.confirmedEffects.length === 0 &&
+      !this.ledger.some(effect => effect.frameId === frame.frameId &&
+        (effect.knowledge === "unknown" || effect.knowledge === "mixed"));
   }
 
   private evaluationEvidenceFailure(

@@ -231,6 +231,100 @@ test("transition budget stops before selector and dispatch when the sole slot is
   assertResponseReferencesClosed(response);
 });
 
+test("child budget checkpoints resume without inventing evaluations or replaying work", async (t) => {
+  const api = await loadPublicApi();
+  for (const maxTransitions of [2, 3, 4, 5, 6]) {
+    await t.test(`maxTransitions=${maxTransitions}`, async () => {
+      const fixture = createFixtureAdapter({
+        derive: (input) => derivation([
+          condition({
+            id: "leaf",
+            goal: input.goal,
+            bindings: input.bindings,
+            mode: "atomic",
+            selectorId: "leaf-selector",
+          }),
+        ]),
+      });
+      const deps = dependencies(fixture.adapter, {
+        enabledSkills: [
+          skill("compose-root", "composite"),
+          skill("increment-leaf", "atomic"),
+        ],
+        selectors: [
+          selector("root-selector", ["compose-root"]),
+          selector("leaf-selector", ["increment-leaf"]),
+        ],
+      });
+      const request = makeRequest({
+        limits: { maxTransitions, maxDepth: 8, maxDerivedGoals: 16 },
+      });
+      const first = await api.runRecursiveGoal(request, deps);
+      const firstReport = responseReport(first);
+      assert.equal(firstReport.control.outcome, "exceeded");
+      assert.equal(firstReport.control.stopReason, "budget");
+      assert.equal(firstReport.budgetUsed.transitionsUsed, maxTransitions);
+      assert.equal(fixture.calls.executeAtomic, maxTransitions === 6 ? 1 : 0);
+      assertResponseReferencesClosed(first);
+      const workBeforeResume = {
+        evaluate: fixture.calls.evaluate,
+        select: fixture.calls.select,
+        derive: fixture.calls.derive,
+        executeAtomic: fixture.calls.executeAtomic,
+      };
+
+      let checkpoint = firstReport.continuation;
+      for (const jsonRoundTrip of [false, true]) {
+        if (jsonRoundTrip) checkpoint = JSON.parse(JSON.stringify(checkpoint));
+        const resumed = await api.runRecursiveGoal({ ...request, continuation: checkpoint }, deps);
+        assert.equal(resumed.kind, "run_result", JSON.stringify(resumed));
+        const report = responseReport(resumed);
+        assert.equal(report.control.outcome, "exceeded");
+        assert.equal(report.control.stopReason, "budget");
+        assert.deepEqual(report.budgetUsed, firstReport.budgetUsed);
+        for (const [callback, count] of Object.entries(workBeforeResume)) {
+          assert.equal(fixture.calls[callback], count, `${callback} must not replay at exhausted budget`);
+        }
+        assert.deepEqual(report.atomicResults, firstReport.atomicResults);
+        assert.deepEqual(report.effects, firstReport.effects);
+        assertResponseReferencesClosed(resumed);
+        checkpoint = report.continuation;
+      }
+      if (maxTransitions === 3) {
+        const child = firstReport.frames.find((frame) => frame.parentFrameId !== null);
+        const parentCondition = firstReport.frames[0].conditionResults[0];
+        assert.equal(child.fact, "not_evaluated");
+        assert.equal(parentCondition.fact, "not_evaluated");
+        assert.equal(parentCondition.satisfaction, null);
+        assert.equal(parentCondition.evaluatorId, null);
+        assert.deepEqual(parentCondition.evidenceRefs, []);
+        assert.equal(firstReport.continuation.frameControls.find(
+          (control) => control.frameId === child.frameId,
+        ).evaluation, null);
+        assert.equal(firstReport.continuation.dependencies[0].fact, "not_evaluated");
+      }
+
+      const completed = await api.runRecursiveGoal({
+        ...request,
+        limits: { ...request.limits, maxTransitions: 32 },
+        continuation: JSON.parse(JSON.stringify(checkpoint)),
+      }, deps);
+      const completedReport = responseReport(completed);
+      assert.equal(completedReport.control.outcome, "completed");
+      assert.equal(completedReport.rootEvaluation.result, "satisfied");
+      assert.equal(fixture.calls.derive, 1, "saved derivation must not replay");
+      assert.equal(fixture.calls.executeAtomic, 1, "atomic action must execute exactly once");
+      assert.equal(completedReport.budgetUsed.derivedGoalsUsed, 1);
+      assert.ok(completedReport.budgetUsed.transitionsUsed > maxTransitions);
+      // Aggregation consumes one transition without an adapter callback.
+      assert.equal(completedReport.budgetUsed.transitionsUsed,
+        fixture.calls.evaluate + fixture.calls.select + fixture.calls.derive + fixture.calls.executeAtomic + 1);
+      assert.equal(completedReport.atomicResults.length, 1);
+      assertResponseReferencesClosed(completed);
+    });
+  }
+});
+
 test("depth budget blocks a frame before it can dispatch its atomic child", async () => {
   const api = await loadPublicApi();
   const fixture = createFixtureAdapter({
