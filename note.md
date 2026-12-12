@@ -5229,3 +5229,13 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 首轮独立审查复现两处组合错误。读取技能的安全重试声明曾重新开放写入，子任务补证耗尽曾阻断兄弟任务。修正后的选择只提供未尝试的只读技能，子任务耗尽后由父级继续调度。[连续与断点补证](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/engine-retry-green.log)与[独立子任务](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/engine-independent-green.log)均已回归。
 
 复审新增的多次补证问题在 d61d65f 修复。不同只读技能的补证消耗执行预算，不再累计为无进展重试。原有安全重试停止条件保持有效。[独立复核通过](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/engine-explicit/result.md)，[组合回归](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/engine-final-tests.log)及[跨进程续接](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/engine-final-cross.log)均通过。
+
+## 2026-12-12 原生浏览器推理证据验收
+
+原生 `nn-browser run` 解析条件后检查最终 ID。重复 ID（含与自动编号冲突）返回 `INVALID_GOAL_SPEC`，不会打开页面。任务与条件在同一事务中建立。运行期间必要证据必须实际落盘。首次观测状态或决策写入失败不派发动作，动作后持久化失败不重放，返回 `EVIDENCE_WRITE_ERROR`。缺少非终点动作回执时，`trace` 将动作状态标为 `unknown`，效果增量为 null。明确缺证不会作为已完成监督。
+
+本机使用隔离 http-viewport 夹具运行[原生与通用回归](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/native-verified.log)。[nn-code 对账](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/native-code-check/evidence-summary.json)确认已知调用、未决绑定与预算原因能在 trace 中回放。入队不证明已学习。未改模型、晋升策略或真实页面驱动。
+
+浏览器侧仍需处理[默认 Ego 驱动接入](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/native-browser-check/handoff.md)。本机默认入口把文件路径传给只接收脚本文本的命令，驱动在会话建立前退出。当前夹具结果不能代表真实站点或跨域通用续接已经验收。
+
+[独立复核](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/native-ledger-recheck/result.md)确认静默跳过单行写入与 Observing 状态落盘失败均已阻断。全局安装沿浏览器独立安装器完成。[安装态夹具对照](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/native-global-probe.log)确认冲突条件拒绝，两个不同条件实证满足后完成。保留现用浏览器模型和 nn-code 入口。
