@@ -137,8 +137,8 @@ fn extract_quoted_specifier(raw_line: &str) -> Option<String> {
     None
 }
 
-struct MemberBindingRule {
-    fact: bool, // proven independent of the lexical function
+struct BindingRule {
+    fact: bool, // proven independent of the anchored binding
     op: &'static str, // site judgment
     state: &'static str, // binding evidence
     escalation: Option<&'static str>,
@@ -146,20 +146,87 @@ struct MemberBindingRule {
 
 // One row maps a proven-independent property fact to its site judgment.
 // @table:decisions object=TsJsMemberBinding module=ast_verify
-const MEMBER_BINDING_RULES: &[MemberBindingRule] = &[
-    MemberBindingRule {
+const MEMBER_BINDING_RULES: &[BindingRule] = &[
+    BindingRule {
         fact: true,
         op: "verified_non_match",
         state: "independent_property_binding",
         escalation: None,
     },
-    MemberBindingRule {
+    BindingRule {
         fact: false,
         op: "blocking_gap",
         state: "unresolved_member_binding",
         escalation: Some("TSJS_MEMBER_BINDING_UNRESOLVED"),
     },
 ];
+
+// @table:decisions object=TsJsModuleBinding module=ast_verify
+const MODULE_BINDING_RULES: &[BindingRule] = &[
+    BindingRule {
+        fact: true,
+        op: "verified_non_match",
+        state: "module_shadow",
+        escalation: None,
+    },
+    BindingRule {
+        fact: false,
+        op: "blocking_gap",
+        state: "unresolved_module_binding",
+        escalation: Some("TSJS_MODULE_BINDING_UNRESOLVED"),
+    },
+];
+
+enum ModuleBinding { Local, Imported, Unknown }
+
+fn named_import(line: &str, symbol: &str) -> Option<String> {
+    let named = line.trim().strip_prefix("import")?.trim_start().strip_prefix('{')?;
+    let (names, from) = named.split_once('}')?;
+    if !names.split(',').any(|n| n.trim() == symbol) {
+        return None;
+    }
+    let quoted = from.trim_start().strip_prefix("from")?.trim().trim_end_matches(';').trim();
+    let spec = extract_quoted_specifier(quoted)?;
+    (quoted.len() == spec.len() + 2).then_some(spec)
+}
+
+// A module-local declaration owns unqualified uses in this file. Only a
+// direct named import from the anchored file proves a cross-file link.
+fn module_binding(
+    prepared: &PreparedSiteAst, root: &Path, file: &str, lang: Lang, symbol: &str, anchor: &str,
+) -> ModuleBinding {
+    let mut depth = 0usize;
+    let mut boundary = true;
+    for (i, token) in prepared.tokens.iter().enumerate() {
+        if depth == 0 {
+            let rest = &prepared.tokens[i..];
+            let ident = |at| match rest.get(at).map(|t: &Token| &t.kind) {
+                Some(TokKind::Ident(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            let start = usize::from(ident(0) == Some("export"));
+            if (boundary || start == 1) && matches!(ident(start), Some("const" | "let" | "function" | "class"))
+                && ident(start + 1) == Some(symbol) {
+                return ModuleBinding::Local;
+            }
+            if ident(0) == Some("import") {
+                if let Some(spec) = named_import(prepared.lines[token.line - 1], symbol) {
+                    let deps = resolve_module_candidates(root, file, lang, &spec);
+                    if deps.len() == 1 && deps[0] == anchor {
+                        return ModuleBinding::Imported;
+                    }
+                }
+            }
+        }
+        match token.kind {
+            TokKind::Punct('{' | '(' | '[') => depth += 1,
+            TokKind::Punct('}' | ')' | ']') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        boundary = matches!(token.kind, TokKind::Punct(';' | '}'));
+    }
+    ModuleBinding::Unknown
+}
 
 // Deliberately narrow token proof: a const object with an independently created
 // arrow property, no receiver escape/shadow/write, and only direct member calls.
@@ -565,7 +632,9 @@ pub fn verify_prepared_site_ast(
         let is_reexport = trimmed_line.starts_with("export ") || trimmed_line.starts_with("pub use ") || trimmed_line.starts_with("pub mod ");
         let _ = op;
         return SiteAnalysis {
-            fact_state: if matches!(query_kind, QueryKind::Calls) {
+            fact_state: if matches!(query_kind, QueryKind::Calls)
+                || (matches!(lang, Lang::Ts | Lang::Js)
+                    && matches!(query_kind, QueryKind::ValueFlowOrigin | QueryKind::ValueFlowSink)) {
                 "verified_non_match"
             } else {
                 "verified_match"
@@ -595,11 +664,9 @@ pub fn verify_prepared_site_ast(
     let is_member_site = matches!(prev1, Some(TokKind::Punct('.')));
     let is_property_key = matches!(next1, Some(TokKind::Punct(':')))
         && matches!(prev1, Some(TokKind::Punct('{')) | Some(TokKind::Punct(',')));
-    if matches!(lang, Lang::Ts | Lang::Js) && anchor_file.is_some() && (is_member_site || is_property_key) {
-        let independent = anchored_lexical_function
-            && independent_object_property(&tokens, t_idx, target_symbol);
-        let rule = MEMBER_BINDING_RULES.iter().find(|r| r.fact == independent).unwrap();
-        return SiteAnalysis {
+    let binding_result = |rules: &[BindingRule], independent: bool, unrelated_macro_lines| {
+        let rule = rules.iter().find(|r| r.fact == independent).unwrap();
+        SiteAnalysis {
             fact_state: rule.op,
             entity_kind: rule.state.to_string(),
             end_line: line,
@@ -608,8 +675,13 @@ pub fn verify_prepared_site_ast(
             linked_symbol: None,
             resolved_dep_files: Vec::new(),
             gap_code: rule.escalation.map(str::to_string),
-            unrelated_macro_lines: unrelated_macros,
-        };
+            unrelated_macro_lines,
+        }
+    };
+    if matches!(lang, Lang::Ts | Lang::Js) && anchor_file.is_some() && (is_member_site || is_property_key) {
+        let independent = anchored_lexical_function
+            && independent_object_property(tokens, t_idx, target_symbol);
+        return binding_result(MEMBER_BINDING_RULES, independent, unrelated_macros);
     }
 
     let prev_is_decl_kw = matches!(
@@ -666,6 +738,21 @@ pub fn verify_prepared_site_ast(
         || enclosing_fn
             .map(|f| f.start_line == line && f.params_and_locals.contains(target_symbol))
             .unwrap_or(false);
+
+    if let Some(anchor) = anchor_file.filter(|a| *a != rel_path && anchor_line.is_some()) {
+        let relevant = match query_kind {
+            QueryKind::Calls => is_call_expr,
+            QueryKind::ValueFlowOrigin => is_write_site,
+            QueryKind::ValueFlowSink => !prev_is_decl_kw,
+            QueryKind::Symbols => false,
+        };
+        if relevant && matches!(lang, Lang::Ts | Lang::Js) {
+            let binding = module_binding(prepared, repo_root, rel_path, lang, target_symbol, anchor);
+            if !matches!(binding, ModuleBinding::Imported) {
+                return binding_result(MODULE_BINDING_RULES, matches!(binding, ModuleBinding::Local), unrelated_macros);
+            }
+        }
+    }
 
     let decl_end_line = blocks
         .iter()

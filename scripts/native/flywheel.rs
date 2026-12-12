@@ -725,6 +725,7 @@ fn label_receipted_episode(
         // 2. Bounded same-verifier replay; never turn partial observations into labels.
         let mut queue_scopes: Vec<(String, String)> = scopes.iter().map(|s| (s.clone(), sym.clone())).collect();
         let mut visited_scope_sym = BTreeSet::new();
+        let mut verified_files = BTreeSet::new();
         let mut oracle_verified_matches = 0usize;
         let mut oracle_blocking_gaps = 0usize;
 
@@ -748,6 +749,9 @@ fn label_receipted_episode(
             if &actual != expected {
                 return Err(format!("LABEL_EVIDENCE_SCOPE_CHANGED run={run_id} scope={sc}"));
             }
+            // The live verifier skips a dependency hop when discovery already
+            // found this symbol in that file. Reuse only exact, replayed hits.
+            verified_files.extend(hits.iter().map(|h| (h.rel_path.clone(), cur_sym.clone())));
             for h in hits {
                 let src = sources.get(&h.rel_path)
                     .ok_or_else(|| format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id} file={}", h.rel_path))?;
@@ -768,7 +772,7 @@ fn label_receipted_episode(
                     &cur_sym,
                     h.line,
                     h.col,
-                    anchor_f.as_deref(),
+                    anchor_f.as_deref().filter(|_| &cur_sym == sym),
                     *anchor_l,
                 );
                 if ans.fact_state == "verified_match" {
@@ -777,6 +781,12 @@ fn label_receipted_episode(
                     oracle_blocking_gaps += 1;
                 }
                 for dep in ans.resolved_dep_files {
+                    if verified_files.contains(&(dep.clone(), cur_sym.clone())) {
+                        let key = rg_scope_key(&repo_root, &dep, lang)?;
+                        if !discoveries.contains_key(&(key, cur_sym.clone())) {
+                            continue;
+                        }
+                    }
                     queue_scopes.push((dep, cur_sym.clone()));
                 }
             }

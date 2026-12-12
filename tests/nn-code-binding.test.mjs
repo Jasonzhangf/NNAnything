@@ -132,3 +132,69 @@ for (const language of ["ts", "js"]) {
     });
   }
 }
+
+// Run both independent modules. A shared spelling does not create a binding.
+for (const language of ["js", "ts"]) {
+  test(`${language} anchored calls and value flow follow the imported binding, not its namesake`, () => {
+    const repo = mkdtempSync(join(tmpdir(), "nn-module-proof-"));
+    try {
+      const db = join(repo, "state.sqlite3");
+      const source = "source." + language;
+      const entry = "entry." + language;
+      const other = "other." + language;
+      writeFileSync(join(repo,"package.json"), '{"type":"module"}');
+      writeFileSync(join(repo,source), "export const amount = 41;\nexport function bump(n) { return n + 1; }\n");
+      writeFileSync(join(repo,entry), `import { amount, bump } from './${source}';\nconsole.log(bump(amount));\n`);
+      writeFileSync(join(repo,other), "export const amount = 900;\nexport function bump(n) { return n - 1; }\nconsole.log(bump(amount));\n");
+      for (const [file, value] of [[entry, "42"], [other, "899"]]) {
+        const actual = spawnSync(process.execPath, [join(repo,file)], {encoding:"utf8",timeout:5000});
+        assert.equal(actual.status,0,actual.stderr);
+        assert.equal(actual.stdout.trim(),value);
+      }
+      const cases = [
+        [["value-flow","--direction","origin"],"amount",1,source,1,"flow_origin_write"],
+        [["value-flow","--direction","sink"],"amount",1,entry,2,"flow_sink_read"],
+        [["calls"],"bump",2,entry,2,"call_edge"],
+      ];
+      for (const [command,symbol,anchor,file,line,kind] of cases) {
+        const result = run([...command,"--repo",repo,"--scope",".","--language",language,
+          "--symbol",symbol,"--anchor-file",source,"--anchor-line",String(anchor),"--db-path",db,"--full"]);
+        const {verifiedMatches,runId,gaps} = result.json;
+        assert.deepEqual(verifiedMatches.map(m=>[m.file,m.line,m.kind]),[[file,line,kind]]);
+        assert.deepEqual(gaps,[]);
+        const trace=run(["trace","--run-id",runId,"--db-path",db]);
+        assert.deepEqual(trace.json.verifiedMatches,verifiedMatches);
+        const sites=trace.json.receipts.flatMap(r=>r.payload.sites ?? []);
+        assert.ok(sites.some(s=>s.file===other && s.line===3 && s.factState==="verified_non_match"));
+        assert.ok(trace.json.receipts.some(r=>r.receiptId===verifiedMatches[0].receiptId));
+      }
+    } finally { rmSync(repo,{recursive:true,force:true}); }
+  });
+}
+
+test("an indirect module binding stays unknown beside a verified direct call and survives replay", () => {
+  const repo=mkdtempSync(join(tmpdir(),"nn-binding-indirect-"));
+  try {
+    const db=join(repo,"state.sqlite3");
+    writeFileSync(join(repo,"package.json"),'{"type":"module"}');
+    writeFileSync(join(repo,"source.js"),"export function seed() { return 7; }\nseed();\n");
+    writeFileSync(join(repo,"bridge.js"),"export { seed } from './source.js';\n");
+    writeFileSync(join(repo,"entry.js"),"import { seed } from './bridge.js';\nconsole.log(seed());\n");
+    const actual=spawnSync(process.execPath,[join(repo,"entry.js")],{encoding:"utf8",timeout:5000});
+    assert.equal(actual.status,0,actual.stderr);
+    assert.equal(actual.stdout.trim(),"7");
+    const result=run(["calls","--repo",repo,"--scope",".","--language","js","--symbol","seed",
+      "--anchor-file","source.js","--anchor-line","1","--db-path",db,"--full"]);
+    assert.equal(result.status,2,JSON.stringify(result.json));
+    assert.deepEqual(result.json.verifiedMatches.map(m=>[m.file,m.line]),[["source.js",2]]);
+    assert.deepEqual(result.json.gaps.map(g=>[g.file,g.line,g.code]),[["entry.js",2,"TSJS_MODULE_BINDING_UNRESOLVED"]]);
+    assert.equal(result.json.flywheelQueued,true);
+    const label=run(["flywheel","label","--db-path",db]);
+    assert.equal(label.status,0,JSON.stringify(label.json));
+    assert.equal(label.json.labeledEpisodes,1);
+    assert.equal(label.json.independentEvidence,false);
+    const trace=run(["trace","--run-id",result.json.runId,"--db-path",db]);
+    assert.deepEqual(trace.json.gaps,result.json.gaps);
+    assert.deepEqual(trace.json.verifiedMatches,result.json.verifiedMatches);
+  } finally {rmSync(repo,{recursive:true,force:true});}
+});
