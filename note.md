@@ -5261,3 +5261,11 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 在隔离库用 `flywheel tick` 回放 origin、sink 和 calls，同仓样本只进入训练桶，独立验证缺失，候选未晋升。仅诊断时在单独库用 `flywheel tick --force-train-bucket`，或在 label 和 train 两步都显式传同一开关。默认诊断输出 nn-code-policy.diagnostic.nnbin，与常规候选及其 package 分开。诊断候选在新进程重查原样例时，sink 和 calls 从命中后仍 incomplete 改为 achieved，origin 保持 achieved。这只证明原样本回放，不能证明跨仓泛化。
 
 回归命令沿用上节。公开入口用例覆盖同仓重复采样、旧标签与真实冲突的区别、诊断输出保护、候选重载和终态统计。原始记录见[本轮验证目录](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/source)。
+
+## 2026-12-12 定时回放恢复与 Git 关联来源
+
+`nn-code flywheel status` 的 queuedEpisodes 包含待补证记录，readyEpisodes 是下轮定时回放可处理的数量。缺证回放首次失败仍记录原错误。后续两小时轮次保留其 runId、失败时间和恢复条件，仅回放新条目。只有待补证记录时返回 WAITING_FOR_EVIDENCE。手动 tick 和批量 label 仍会重试全部排队项。恢复原始范围、内容和版本证据后，用 `nn-code flywheel label --run-id <runId>` 显式复验。成功后当前待办清除，历史轮次保留。无法恢复时重新查询，旧记录不变。
+
+常规标注按回执覆盖文件归属取 Git common directory。关联工作树共享训练来源，查询缓存仍按 repo_id 隔离。非 Git 文件使用查询根的 repo_id。混合来源或损坏的 Git 元数据会阻止标注。sourceIsolation.naturalSources 统计自然来源，conflictingRepositories 统计跨桶冲突来源。v1、旧版 v2 自然标签缺少来源证明，保留在 legacyGroups，不重写旧分桶。不同 clone、搬迁后的仓库以及脱离 Git 的副本未归并。来源在回放时判定，不能证明查询当时的 Git 历史。
+
+[隔离实测](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/recovery/live-final.log)中主工作树和关联树保留两个查询根，共享一个来源和一个分桶。全局库副本在定时回放时保留三条旧失败，标注一条新记录。[候选回执](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/recovery/copy-cycle.json)仍为 HELD_INSUFFICIENT_EVIDENCE。复验用上一节黑盒命令，覆盖停放、恢复、同文件不同查询根、来源混合和损坏的 Git 元数据。
