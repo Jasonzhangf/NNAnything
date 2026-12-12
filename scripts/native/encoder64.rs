@@ -258,6 +258,40 @@ pub struct CandidateTargetFeatures {
     pub slice_unobserved: bool, // Slot 62 explicit missingness mask
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    HasFullExactRg,
+    LatestRgTruncated,
+    PendingUnverified,
+    VerifiedMatches,
+    PendingDepHops,
+    BlockingGaps,
+    MatchesPendingDep,
+}
+
+struct FeatureSpec {
+    wire: Feature,
+    slot: usize,
+}
+
+// One row per feature shared by encoding and counterfactual replay; slots are persisted.
+// @table:protocols object=Feature module=nn-code-encoder protocol=feature
+const FEATURE_SPECS: &[FeatureSpec] = &[
+    FeatureSpec { wire: Feature::HasFullExactRg, slot: 25 },
+    FeatureSpec { wire: Feature::LatestRgTruncated, slot: 26 },
+    FeatureSpec { wire: Feature::PendingUnverified, slot: 28 },
+    FeatureSpec { wire: Feature::VerifiedMatches, slot: 29 },
+    FeatureSpec { wire: Feature::PendingDepHops, slot: 31 },
+    FeatureSpec { wire: Feature::BlockingGaps, slot: 34 },
+    FeatureSpec { wire: Feature::MatchesPendingDep, slot: 53 },
+];
+
+impl Feature {
+    pub fn slot(self) -> usize {
+        FEATURE_SPECS.iter().find(|row| row.wire == self).expect("shared feature has a spec").slot
+    }
+}
+
 impl Default for CandidateTargetFeatures {
     fn default() -> Self {
         Self {
@@ -328,16 +362,16 @@ pub fn encode_candidate_64(
     let max_s = g.max_steps.max(1) as f64;
     let pending_unverified = g.unverified_hits + g.slice_observed_hits;
     x[24] = clamp01(g.steps_executed as f64 / max_s);
-    x[25] = b01(g.has_full_exact_rg);
-    x[26] = b01(g.latest_rg_truncated);
+    x[Feature::HasFullExactRg.slot()] = b01(g.has_full_exact_rg);
+    x[Feature::LatestRgTruncated.slot()] = b01(g.latest_rg_truncated);
     x[27] = clamp01(pending_unverified as f64 / (g.total_rg_hits.max(1) as f64));
-    x[28] = log_norm(pending_unverified);
-    x[29] = log_norm(g.verified_matches);
+    x[Feature::PendingUnverified.slot()] = log_norm(pending_unverified);
+    x[Feature::VerifiedMatches.slot()] = log_norm(g.verified_matches);
     x[30] = log_norm(g.verified_non_matches);
-    x[31] = log_norm(g.pending_dep_hops);
+    x[Feature::PendingDepHops.slot()] = log_norm(g.pending_dep_hops);
     x[32] = log_norm(g.frontier_call_hops);
     x[33] = b01(g.config_observed);
-    x[34] = log_norm(g.blocking_gaps);
+    x[Feature::BlockingGaps.slot()] = log_norm(g.blocking_gaps);
     x[35] = log_norm(g.unrelated_gaps);
     x[36] = b01(g.anchor_verified);
     x[37] = clamp01(g.remaining_depth_ratio);
@@ -359,7 +393,7 @@ pub fn encode_candidate_64(
         x[50] = b01(t.line_in_comment_or_str_hint);
         x[51] = b01(t.file_is_test);
         x[52] = b01(t.file_is_module_entry);
-        x[53] = b01(t.matches_pending_dep);
+        x[Feature::MatchesPendingDep.slot()] = b01(t.matches_pending_dep);
         x[54] = b01(t.slice_already_read);
         x[55] = b01(t.site_already_verified);
         x[56] = clamp01(t.repeat_count_norm);
@@ -438,5 +472,23 @@ mod operation_spec_tests {
         assert_eq!(slots, (0..4).collect());
         assert_eq!(AtomicOp::from_str("UNKNOWN"), None);
         assert_eq!(QueryKind::from_str("unknown"), None);
+
+        let g = TableGlobalStats {
+            has_full_exact_rg: true, latest_rg_truncated: true,
+            unverified_hits: 2, slice_observed_hits: 3, verified_matches: 4,
+            pending_dep_hops: 6, blocking_gaps: 7, ..Default::default()
+        };
+        let t = CandidateTargetFeatures { matches_pending_dep: true, ..Default::default() };
+        let encoded = encode_candidate_64(QueryKind::Symbols, true, AtomicOp::RgExact, Lang::Ts, &g, &t);
+        slots.clear();
+        for (row, (slot, value)) in FEATURE_SPECS.iter().zip([
+            (25, 1.0), (26, 1.0), (28, log_norm(5)), (29, log_norm(4)),
+            (31, log_norm(6)), (34, log_norm(7)), (53, 1.0),
+        ]) {
+            assert!(slots.insert(row.slot));
+            assert_eq!(row.wire.slot(), slot);
+            assert_eq!(encoded[slot], value);
+        }
+        assert_eq!(slots.len(), 7);
     }
 }

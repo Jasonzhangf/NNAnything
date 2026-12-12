@@ -66,7 +66,7 @@ test("public CLI trace and persisted features preserve operation/query slots and
         assert.equal(trace.json.unverifiedCandidates.length, 0);
         assert.ok(trace.json.decisionPath.length > 0);
         const rows = spawnSync("sqlite3", ["-json", db,
-          `SELECT op, hex(features_blob) AS features FROM decision_steps WHERE run_id='${out.json.runId}'`],
+          `SELECT step_idx, cand_idx, op, hex(features_blob) AS features FROM decision_steps WHERE run_id='${out.json.runId}' ORDER BY step_idx, cand_idx`],
           { encoding: "utf8", timeout: 5_000 });
         assert.ifError(rows.error);
         assert.equal(rows.status, 0, rows.stderr);
@@ -74,10 +74,24 @@ test("public CLI trace and persisted features preserve operation/query slots and
           const blob = Buffer.from(row.features, "hex");
           assert.equal(blob.length, 512);
           const features = Array.from({ length: 64 }, (_, i) => blob.readDoubleLE(i * 8));
+          const decision = trace.json.decisionPath.find(d => d.stepIdx === row.step_idx && d.op === row.op);
+          assert.ok(decision, `trace is missing ${row.step_idx}:${row.op}`);
+          for (const [i, value] of features.entries()) {
+            assert.ok(Number.isFinite(value) && value >= 0 && value <= 1, `slot ${i}: ${value}`);
+          }
           assert.deepEqual(features.slice(0, 4), [0, 1, 2, 3].map(i => Number(i === slot)));
           assert.equal(features[4], Number(mode === "all"));
           assert.ok(OPS.includes(row.op), row.op);
           assert.deepEqual(features.slice(5, 17), OPS.map(op => Number(op === row.op)));
+          assert.deepEqual(features.slice(17, 24), [1, 0, 0, 0, 0, 0, 0]);
+          if (row.step_idx === 0 && row.op === "RG_EXACT") {
+            // Independent cold-state contract, including every aggregate/local slot and missingness.
+            const expected = Array(64).fill(0);
+            for (const i of [slot, 5, 17, 37, 42, 61, 62, 63]) expected[i] = 1;
+            expected[4] = Number(mode === "all");
+            assert.deepEqual(features, expected);
+          }
+          if (features[62] === 1) assert.deepEqual(features.slice(57, 61), [0, 0, 0, 0]);
           if (row.op.startsWith("STOP_")) assert.deepEqual(features.slice(40, 63), Array(23).fill(0));
           assert.equal(features[63], 1);
         }
