@@ -22,7 +22,7 @@ use flywheel::{
 use json::escape_json_str;
 use nnbin::{forward_mlp64, load_nnbin, Model};
 use rg_exec::{
-    execute_atomic_operator, normalize_rel_path, record_file_blob, run_rg_json,
+    execute_atomic_operator, normalize_rel_path, run_rg_json,
     verify_confined_rel_path, EpisodeMeta,
 };
 use sha256::short_id_hex;
