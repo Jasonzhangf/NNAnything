@@ -594,6 +594,57 @@ test("A1 keeps predecessor identity separate from the executed observe step", as
   }
 });
 
+test("A1 call-site reads do not disprove a module binding they did not inspect", async () => {
+  const modelRoot = await mkdtemp(join(tmpdir(), "tsjs-observe-read-coverage-"));
+  try {
+    const start = startEpisode();
+    const next = judgeEpisode();
+    const [binding] = next.observedBindings;
+    const result = await runTsJsUnifiedMultiStepDecision({
+      requestId: start.requestId,
+      packagePath: await writeObserveThenTrueModel(modelRoot),
+      episodes: [start, {
+        ...next,
+        previousExecution: {
+          state: "known",
+          value: {
+            actionRef: "action:observe",
+            receiptRef: "receipt:observe",
+            origin: "source_observation",
+            fromStepId: start.stepId,
+            pendingRelationRef: PENDING_RELATION_REF,
+            optionSemantics: "observe",
+            targetRef: "module:factory.ts",
+            outcome: "success",
+          },
+          evidenceRefs: [],
+        },
+        observedBindings: [{
+          ...binding,
+          targetModule: { ...binding.targetModule, value: "module:entry.ts" },
+        }],
+      }],
+      grantedEffects: ["read_only"],
+      observe: {
+        kind: "constant_computed_property_v1",
+        readSet: {
+          repoRoot: SOURCE_ROOT,
+          callerFile: "entry.ts",
+          language: "typescript",
+          files: ["entry.ts", "factory.ts"],
+          grantedEffects: ["read_only"],
+        },
+      },
+      executor: createTsJsFileBackedStepExecutor({ sourceRoot: SOURCE_ROOT }),
+    });
+    assert.deepEqual(result.steps.map(step => step.candidateChoice.optionSemantics), ["observe", "judge=true"]);
+    assert.equal(result.steps[0].nextStepId, next.stepId);
+    assert.equal(result.rootCompletion.queryCompletion, "incomplete");
+  } finally {
+    await rm(modelRoot, { recursive: true, force: true });
+  }
+});
+
 test("A1 producer observation stays independent of the requested declaration", async () => {
   const modelRoot = await mkdtemp(join(tmpdir(), "tsjs-computed-observe-a1-request-blind-"));
   try {

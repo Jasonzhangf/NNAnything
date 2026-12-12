@@ -13,12 +13,14 @@
 //  - same-name declarations are never merged; parse failures never report an
 //    empty table as success.
 
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { lstat, opendir, readFile, readdir, realpath } from "node:fs/promises";
+import { readConfinedSource, readSourceWithinLimit } from "./source-path.js";
 import path from "node:path";
 
 import ts from "typescript";
 
 import {
+  isTypeScriptSourceName,
   projectTsJsSymbolTableResult,
   spanKey,
   symbolIdFor,
@@ -46,6 +48,7 @@ import {
   type TsJsSymbolKind,
   type TsJsSymbolRecord,
   type TsJsSymbolTableOutcome,
+  type TsJsSymbolTableRequest,
   type TsJsVisibility,
 } from "../../filters/tsjs-symbol-table-policy.js";
 
@@ -53,6 +56,7 @@ type SymbolDraft = Omit<TsJsSymbolRecord, "symbolId" | "parseStatus">;
 
 type ExtractedFile = Readonly<{
   symbols: readonly SymbolDraft[];
+  callGraphEntryDeclarations: readonly SymbolDraft[];
   boundaries: readonly TsJsDynamicMemberBoundary[];
   parseErrors: readonly TsJsParseError[];
   moduleSystem: TsJsModuleSystem;
@@ -215,7 +219,7 @@ function isScopeCreatingNode(node: ts.Node): boolean {
   );
 }
 
-function collectBindingNames(rootName: ts.BindingName, out: Set<string>): void {
+export function collectBindingNames(rootName: ts.BindingName, out: Set<string>): void {
   const stack: ts.BindingName[] = [rootName];
   while (stack.length > 0) {
     const current = stack.pop();
@@ -441,6 +445,58 @@ function makeSpanFn(sourceText: string, lineStarts: readonly number[]) {
       endCol,
     });
   };
+}
+
+function codePointOffset(text: string, start: number, end: number, column: number): number | null {
+  if (!Number.isSafeInteger(column) || column < 1) return null;
+  const characters = Array.from(text.slice(start, end));
+  return column <= characters.length + 1 ? start + characters.slice(0, column - 1).join("").length : null;
+}
+
+/** Translate an editor position without changing the producer's LF-based references. */
+export function tsJsLexicalPosition(text: string, position: { line: number; column: number }):
+  { line: number; column: number } | null {
+  const offset = editorOffset(text, position);
+  if (offset === null) return null;
+  const span = makeSpanFn(text, computeLineStarts(text))(offset, offset);
+  return { line: span.startLine, column: span.startCol };
+}
+
+export function tsJsLexicalSpan(text: string, editor: TsJsSpan): TsJsSpan | null {
+  const start = editorOffset(text, { line: editor.startLine, column: editor.startCol });
+  const end = editorOffset(text, { line: editor.endLine, column: editor.endCol });
+  return start === null || end === null ? null : makeSpanFn(text, computeLineStarts(text))(start, end);
+}
+
+export function editorOffset(text: string, position: { line: number; column: number }): number | null {
+  let line = 1;
+  let start = 0;
+  let end = text.length;
+  for (const boundary of text.matchAll(/\r\n|[\r\n\u2028\u2029]/gu)) {
+    if (line === position.line) {
+      end = boundary.index;
+      break;
+    }
+    start = boundary.index + boundary[0].length;
+    line += 1;
+  }
+  if (line !== position.line) return null;
+  return codePointOffset(text, start, end, position.column);
+}
+
+/** Resolve a producer span against the exact text read by an evidence consumer. */
+export function tsJsCodePointOffsets(text: string, span: TsJsSpan): { offset: number; endOffset: number } | null {
+  const lines = computeLineStarts(text);
+  function offsetAt(line: number, column: number): number | null {
+    if (!Number.isSafeInteger(line) || line < 1) return null;
+    const start = lines[line - 1];
+    if (start === undefined) return null;
+    const next = lines[line];
+    return codePointOffset(text, start, next === undefined ? text.length : next - 1, column);
+  }
+  const offset = offsetAt(span.startLine, span.startCol);
+  const endOffset = offsetAt(span.endLine, span.endCol);
+  return offset === null || endOffset === null || offset >= endOffset ? null : { offset, endOffset };
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,17 +1103,22 @@ type LexicalImportDraft = Readonly<{
   importedName: string;
   moduleSpecifierRaw: string;
   importDeclarationRef: string;
+  typeOnly: boolean;
 }>;
 
 type LexicalDeclDraft = Readonly<{
   name: string;
   ref: string;
+  span: TsJsSpan;
+  nameSpan: TsJsSpan | null;
+  kind: TsJsSymbolKind;
 }>;
 
 type LexicalCallDraft = Readonly<{
   calleeName: string;
   calleeSpan: TsJsSpan;
   outerSpan: TsJsSpan | null;
+  topLevelCallerRef: string | null;
   nearestScopeDeclarations: readonly LexicalDeclDraft[];
 }>;
 
@@ -1067,19 +1128,51 @@ type LexicalFileIndex = Readonly<{
   lineCount: number;
   imports: readonly LexicalImportDraft[];
   calls: readonly LexicalCallDraft[];
+  anchor: ReferenceAnchor | null;
+  localDeclarations: readonly LexicalDeclDraft[];
+  namedDeclarations?: readonly NamedDeclarationObservation[];
+  namedReferenceTokens?: readonly TsJsNamedReferenceToken[];
 }>;
 
-function bindingNameTextsOf(name: ts.BindingName): readonly string[] {
-  if (ts.isIdentifier(name)) return [name.text];
-  const out: string[] = [];
+export type TsJsNamedReferenceToken = ReferenceAnchor & {
+  readonly start: number;
+  readonly end: number;
+  readonly editorSpan: TsJsSpan;
+  readonly sourceToken: string;
+  readonly staticKey: boolean;
+  readonly dotPropertyName: boolean;
+};
+
+interface NamedDeclarationObservation {
+  readonly name: string;
+  readonly sourceToken: string;
+  readonly kind: "variable" | "parameter" | "function" | "class" | "enum" | "interface" | "type_alias";
+  readonly span: TsJsSpan;
+  readonly nameSpan: TsJsSpan;
+}
+
+type ReferenceAnchor = Readonly<{
+  name: string;
+  span: TsJsSpan;
+  role: "value" | "type" | "unsupported";
+  nearest: readonly LexicalDeclDraft[];
+}>;
+
+function bindingNameIdentifiersOf(name: ts.BindingName): readonly ts.Identifier[] {
+  if (ts.isIdentifier(name)) return [name];
+  const out: ts.Identifier[] = [];
   if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
     for (const element of name.elements) {
       if (ts.isBindingElement(element)) {
-        for (const text of bindingNameTextsOf(element.name)) out.push(text);
+        for (const identifier of bindingNameIdentifiersOf(element.name)) out.push(identifier);
       }
     }
   }
   return out;
+}
+
+function bindingNameTextsOf(name: ts.BindingName): readonly string[] {
+  return bindingNameIdentifiersOf(name).map(identifier => identifier.text);
 }
 
 function lexicalDeclDraft(
@@ -1088,21 +1181,29 @@ function lexicalDeclDraft(
   sf: ts.SourceFile,
   spanOf: (s: number, e: number) => TsJsSpan,
 ): LexicalDeclDraft {
+  const span = spanOf(node.getStart(sf), node.getEnd());
+  const nameNode = (node as ts.NamedDeclaration).name;
+  const kind = ts.isClassDeclaration(node) ? "class" : ts.isEnumDeclaration(node) ? "enum"
+    : ts.isFunctionLike(node) ? "function" : "variable";
   return Object.freeze({
     name,
-    ref: runtimeRef("lexical", sf.fileName, spanOf(node.getStart(sf), node.getEnd())),
+    ref: runtimeRef("lexical", sf.fileName, span),
+    span,
+    nameSpan: nameNode && ts.isIdentifier(nameNode) ? spanOf(nameNode.getStart(sf), nameNode.getEnd()) : null,
+    kind,
   });
 }
 
 function collectLexicalImportsOf(
   sf: ts.SourceFile,
   spanOf: (s: number, e: number) => TsJsSpan,
+  includeTypes = false,
 ): readonly LexicalImportDraft[] {
   const imports: LexicalImportDraft[] = [];
   for (const statement of sf.statements) {
     if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
     const clause = statement.importClause;
-    if (clause === undefined || clause.isTypeOnly) continue;
+    if (clause === undefined || (clause.isTypeOnly && !includeTypes)) continue;
     const importDeclarationRef = runtimeRef(
       "import",
       sf.fileName,
@@ -1114,16 +1215,18 @@ function collectLexicalImportsOf(
         importedName: "default",
         moduleSpecifierRaw: statement.moduleSpecifier.text,
         importDeclarationRef,
+        typeOnly: clause.isTypeOnly,
       }));
     }
     if (clause.namedBindings !== undefined && ts.isNamedImports(clause.namedBindings)) {
       for (const element of clause.namedBindings.elements) {
-        if (element.isTypeOnly) continue;
+        if (element.isTypeOnly && !includeTypes) continue;
         imports.push(Object.freeze({
           localName: element.name.text,
           importedName: element.propertyName?.text ?? element.name.text,
           moduleSpecifierRaw: statement.moduleSpecifier.text,
           importDeclarationRef,
+          typeOnly: clause.isTypeOnly || element.isTypeOnly,
         }));
       }
     }
@@ -1147,7 +1250,7 @@ function collectBlockScopedDecls(
     } else if (ts.isEnumDeclaration(statement)) {
       out.push(lexicalDeclDraft(statement.name.text, statement, sf, spanOf));
     } else if (ts.isVariableStatement(statement)) {
-      if ((statement.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0) continue;
+      if ((statement.declarationList.flags & ts.NodeFlags.BlockScoped) === 0) continue;
       for (const declaration of statement.declarationList.declarations) {
         for (const name of bindingNameTextsOf(declaration.name)) {
           out.push(lexicalDeclDraft(name, declaration, sf, spanOf));
@@ -1170,10 +1273,9 @@ function collectVarDeclsRecursive(
     if (child === undefined) continue;
     if (isRuntimeFunctionLikeNode(child)) continue;
     if (
-      ts.isVariableStatement(child)
-      && (child.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0
+      ts.isVariableDeclarationList(child) && (child.flags & ts.NodeFlags.BlockScoped) === 0
     ) {
-      for (const declaration of child.declarationList.declarations) {
+      for (const declaration of child.declarations) {
         for (const name of bindingNameTextsOf(declaration.name)) {
           out.push(lexicalDeclDraft(name, declaration, sf, spanOf));
         }
@@ -1183,10 +1285,50 @@ function collectVarDeclsRecursive(
   }
 }
 
-function collectLexicalCallDrafts(
+function topLevelFunctionImplementations(sf: ts.SourceFile) {
+  const implementations = new Map<string, ts.FunctionDeclaration | null>();
+  if (!sf.isDeclarationFile) {
+    for (const statement of sf.statements) {
+      if (!ts.isFunctionDeclaration(statement) || statement.name === undefined || statement.body === undefined
+        || (ts.getCombinedModifierFlags(statement) & ts.ModifierFlags.Ambient) !== 0) continue;
+      const name = statement.name.text;
+      implementations.set(name, implementations.has(name) ? null : statement);
+    }
+  }
+  return implementations;
+}
+
+export function isTsJsPositionWrite(node: ts.Node, parentOf: (child: ts.Node) => ts.Node | undefined): boolean {
+  let child = node;
+  let parent = parentOf(child);
+  while (parent !== undefined && (
+    ((ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isAsExpression(parent)
+      || ts.isTypeAssertionExpression(parent) || ts.isSatisfiesExpression(parent)) && parent.expression === child)
+    || (ts.isPropertyAssignment(parent) && parent.initializer === child)
+    || (ts.isShorthandPropertyAssignment(parent) && parent.name === child)
+    || ((ts.isSpreadElement(parent) || ts.isSpreadAssignment(parent)) && parent.expression === child)
+    || ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent)
+  )) {
+    child = parent;
+    parent = parentOf(child);
+  }
+  if (parent === undefined) return false;
+  if (ts.isBinaryExpression(parent) && parent.left === child) {
+    return parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+  }
+  if (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) return parent.initializer === child;
+  return (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) && parent.operand === child
+    && (parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken);
+}
+
+function collectLexicalObservations(
   sf: ts.SourceFile,
   spanOf: (s: number, e: number) => TsJsSpan,
-): readonly LexicalCallDraft[] {
+  topLevelFunctions: ReadonlyMap<string, ts.FunctionDeclaration | null>,
+  anchorOffset: number | null,
+  declarationName?: string,
+  referenceCensus = false,
+) {
   const outerByInner = new Map<ts.Node, ts.CallExpression>();
   for (const descendant of descendantsOf(sf)) {
     if (ts.isCallExpression(descendant) && ts.isCallExpression(descendant.expression)) {
@@ -1196,6 +1338,15 @@ function collectLexicalCallDrafts(
 
   const scopeStack: Map<string, LexicalDeclDraft[]>[] = [];
   const calls: LexicalCallDraft[] = [];
+  const declarations = new Map<string, LexicalDeclDraft>();
+  const namedDeclarations: NamedDeclarationObservation[] = [];
+  const namedReferenceTokens: TsJsNamedReferenceToken[] = [];
+  const collectPositionFacts = anchorOffset !== null || referenceCensus;
+  const parents = new Map<ts.Node, ts.Node>();
+  const namedSpanOf = declarationName === undefined ? null : makeSpanFn(sf.text,
+    [0, ...Array.from(sf.text.matchAll(/\r\n|[\r\n\u2028\u2029]/gu), match => match.index + match[0].length)]);
+  const shorthandValues = new WeakSet<ts.Identifier>();
+  let anchor: ReferenceAnchor | null = null;
 
   const resolveNearest = (name: string): readonly LexicalDeclDraft[] => {
     for (let index = scopeStack.length - 1; index >= 0; index -= 1) {
@@ -1217,9 +1368,13 @@ function collectLexicalCallDrafts(
     existing.push(declaration);
   };
 
-  // A function body block belongs to the function scope. Track such blocks so
-  // the iterative walk does not create a duplicate block scope for them.
-  const functionBodyBlocks = new Set<ts.Node>();
+  const addHoistedDeclarations = (scope: Map<string, LexicalDeclDraft[]>, owner: ts.Node): void => {
+    const hoisted: LexicalDeclDraft[] = [];
+    collectVarDeclsRecursive(owner, hoisted, sf, spanOf);
+    for (const declaration of hoisted) addDeclaration(scope, declaration);
+  };
+
+  const functionBodyScopes = new Map<ts.Block, "shared" | "separate">();
 
   const scopeDeclarationsFor = (node: ts.Node): Map<string, LexicalDeclDraft[]> | null => {
     if (ts.isSourceFile(node)) {
@@ -1227,9 +1382,7 @@ function collectLexicalCallDrafts(
       for (const declaration of collectBlockScopedDecls(node.statements, node, spanOf)) {
         addDeclaration(scope, declaration);
       }
-      const hoisted: LexicalDeclDraft[] = [];
-      collectVarDeclsRecursive(node, hoisted, node, spanOf);
-      for (const declaration of hoisted) addDeclaration(scope, declaration);
+      addHoistedDeclarations(scope, node);
       return scope;
     }
     if (ts.isFunctionLike(node)) {
@@ -1243,30 +1396,43 @@ function collectLexicalCallDrafts(
       }
       const body = "body" in node ? (node as { body?: ts.ConciseBody }).body : undefined;
       if (body !== undefined) {
+        // Parameter expressions run before the body bindings are in scope.
+        const separateBody = ts.isBlock(body) && node.parameters.some(parameter =>
+          parameter.initializer !== undefined || descendantsOf(parameter.name).some(part =>
+            ts.isComputedPropertyName(part) || (ts.isBindingElement(part) && part.initializer !== undefined)));
         if (ts.isBlock(body)) {
-          functionBodyBlocks.add(body);
-          for (const declaration of collectBlockScopedDecls(body.statements, sf, spanOf)) {
-            addDeclaration(scope, declaration);
+          functionBodyScopes.set(body, separateBody ? "separate" : "shared");
+          if (!separateBody) {
+            for (const declaration of collectBlockScopedDecls(body.statements, sf, spanOf)) {
+              addDeclaration(scope, declaration);
+            }
           }
         }
-        const hoisted: LexicalDeclDraft[] = [];
-        collectVarDeclsRecursive(body, hoisted, sf, spanOf);
-        for (const declaration of hoisted) addDeclaration(scope, declaration);
+        if (!separateBody) addHoistedDeclarations(scope, body);
+      }
+      // A named expression's self-binding sits outside its parameters and body.
+      if (ts.isFunctionExpression(node) && node.name !== undefined && !scope.has(node.name.text)) {
+        addDeclaration(scope, lexicalDeclDraft(node.name.text, node, sf, spanOf));
       }
       return scope;
     }
-    if (ts.isBlock(node)) {
-      if (functionBodyBlocks.has(node)) return null;
+    if (ts.isBlock(node) || ts.isCaseBlock(node)) {
+      const bodyScope = ts.isBlock(node) ? functionBodyScopes.get(node) : undefined;
+      if (bodyScope === "shared") return null;
+      const statements = ts.isBlock(node) ? node.statements : node.clauses.flatMap(clause => clause.statements);
       const scope = new Map<string, LexicalDeclDraft[]>();
-      for (const declaration of collectBlockScopedDecls(node.statements, sf, spanOf)) {
+      for (const declaration of collectBlockScopedDecls(statements, sf, spanOf)) {
         addDeclaration(scope, declaration);
       }
+      if (bodyScope === "separate") addHoistedDeclarations(scope, node);
       return scope;
     }
     if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
       const scope = new Map<string, LexicalDeclDraft[]>();
-      if (ts.isForStatement(node) && node.initializer !== undefined && ts.isVariableDeclarationList(node.initializer)) {
-        for (const declaration of node.initializer.declarations) {
+      const initializer = node.initializer;
+      if (initializer !== undefined && ts.isVariableDeclarationList(initializer)
+        && (initializer.flags & ts.NodeFlags.BlockScoped) !== 0) {
+        for (const declaration of initializer.declarations) {
           for (const name of bindingNameTextsOf(declaration.name)) {
             addDeclaration(scope, lexicalDeclDraft(name, declaration, sf, spanOf));
           }
@@ -1286,8 +1452,9 @@ function collectLexicalCallDrafts(
     return null;
   };
 
-  type WalkItem = { readonly phase: "enter"; readonly node: ts.Node } | { readonly phase: "leave" };
-  const stack: WalkItem[] = [{ phase: "enter", node: sf }];
+  type WalkItem = { readonly phase: "enter"; readonly node: ts.Node; readonly parent?: ts.Node; readonly topLevelCallerRef: string | null }
+    | { readonly phase: "leave" };
+  const stack: WalkItem[] = [{ phase: "enter", node: sf, topLevelCallerRef: null }];
   while (stack.length > 0) {
     const item = stack.pop();
     if (item === undefined) continue;
@@ -1296,10 +1463,33 @@ function collectLexicalCallDrafts(
       continue;
     }
     const node = item.node;
+    if (collectPositionFacts && item.parent !== undefined) parents.set(node, item.parent);
+    if (namedSpanOf !== null) {
+      const kind = ts.isVariableDeclaration(node) ? "variable" : ts.isParameter(node) ? "parameter"
+        : ts.isFunctionDeclaration(node) ? "function" : ts.isClassDeclaration(node) ? "class"
+          : ts.isEnumDeclaration(node) ? "enum" : ts.isInterfaceDeclaration(node) ? "interface"
+            : ts.isTypeAliasDeclaration(node) ? "type_alias" : undefined;
+      if (kind !== undefined) {
+        const name = (node as ts.NamedDeclaration).name;
+        const identifiers = ts.isVariableDeclaration(node) || ts.isParameter(node)
+          ? bindingNameIdentifiersOf(node.name)
+          : name !== undefined && ts.isIdentifier(name) ? [name] : [];
+        for (const identifier of identifiers) {
+          if (identifier.text !== declarationName) continue;
+          namedDeclarations.push({ name: identifier.text, sourceToken: identifier.getText(sf), kind,
+            span: namedSpanOf(node.getStart(sf), node.end), nameSpan: namedSpanOf(identifier.getStart(sf), identifier.end) });
+        }
+      }
+    }
     const scope = scopeDeclarationsFor(node);
     if (scope !== null) {
       scopeStack.push(scope);
       stack.push({ phase: "leave" });
+      if (collectPositionFacts) {
+        for (const group of scope.values()) {
+          for (const entry of group) declarations.set(`${entry.ref}:${entry.name}`, entry);
+        }
+      }
     }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
       const calleeName = node.expression.text;
@@ -1309,29 +1499,77 @@ function collectLexicalCallDrafts(
         calleeName,
         calleeSpan,
         outerSpan: outer === undefined ? null : spanOf(outer.getStart(sf), outer.getEnd()),
+        topLevelCallerRef: item.topLevelCallerRef,
         nearestScopeDeclarations: resolveNearest(calleeName),
       }));
     }
+    if (collectPositionFacts) {
+      const expression = ts.isVariableDeclaration(node) ? node.initializer
+        : ts.isReturnStatement(node) ? node.expression : undefined;
+      if (expression !== undefined && ts.isObjectLiteralExpression(expression)) {
+        for (const property of expression.properties) {
+          if (ts.isShorthandPropertyAssignment(property) && property.objectAssignmentInitializer === undefined) {
+            shorthandValues.add(property.name);
+          }
+        }
+      }
+    }
+    if (ts.isIdentifier(node) && ((anchorOffset !== null && node.getStart(sf) <= anchorOffset && anchorOffset < node.end)
+      || (referenceCensus && node.text === declarationName))) {
+      const parent = item.parent;
+      const role = isTsJsPositionWrite(node, child => parents.get(child)) ? "unsupported"
+        : parent && ts.isTypeReferenceNode(parent) && parent.typeName === node ? "type"
+        : parent && ((ts.isCallExpression(parent) && (parent.expression === node || parent.arguments.includes(node)))
+          || ((ts.isReturnStatement(parent) || ts.isParenthesizedExpression(parent)) && parent.expression === node)
+          || (ts.isVariableDeclaration(parent) && parent.initializer === node)
+          || (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.PlusToken
+            && (parent.left === node || parent.right === node))
+          || shorthandValues.has(node)) ? "value" : "unsupported";
+      const start = node.getStart(sf);
+      const observation: ReferenceAnchor = { name: node.text, span: spanOf(start, node.end), role,
+        nearest: role === "value" ? resolveNearest(node.text) : [] };
+      if (referenceCensus && node.text === declarationName && namedSpanOf !== null) {
+        namedReferenceTokens.push({ ...observation, start, end: node.end, editorSpan: namedSpanOf(start, node.end),
+          sourceToken: node.getText(sf),
+          staticKey: parent !== undefined && ts.isPropertyAssignment(parent) && parent.name === node,
+          dotPropertyName: parent !== undefined && ts.isPropertyAccessExpression(parent) && parent.name === node });
+      }
+      if (anchorOffset !== null) anchor = observation;
+    }
     const children = childNodesOf(node);
+    const topLevelFunction = ts.isFunctionDeclaration(node) && node.name !== undefined
+      && topLevelFunctions.get(node.name.text) === node ? node : null;
+    const nestedFunction = ts.isFunctionLike(node) || ts.isClassLike(node);
     for (let index = children.length - 1; index >= 0; index -= 1) {
       const child = children[index];
-      if (child !== undefined) stack.push({ phase: "enter", node: child });
+      if (child !== undefined) stack.push({
+        phase: "enter", node: child, parent: node,
+        topLevelCallerRef: topLevelFunction?.body === child
+          ? `decl:${sf.fileName}#top:${topLevelFunction.name!.text}`
+          : nestedFunction ? null : item.topLevelCallerRef,
+      });
     }
   }
-  return Object.freeze(calls);
+  return { calls: Object.freeze(calls), anchor, localDeclarations: [...declarations.values()],
+    ...(referenceCensus ? { namedReferenceTokens } : {}),
+    ...(declarationName === undefined ? {} : { namedDeclarations }) };
 }
 
 function buildLexicalFileIndex(
   sf: ts.SourceFile,
   sourceText: string,
   spanOf: (s: number, e: number) => TsJsSpan,
+  topLevelFunctions: ReadonlyMap<string, ts.FunctionDeclaration | null>,
+  anchorOffset: number | null,
+  declarationName?: string,
+  referenceCensus = false,
 ): LexicalFileIndex {
   return Object.freeze({
     file: sf.fileName,
     textLength: sourceText.length,
     lineCount: computeLineStarts(sourceText).length,
-    imports: collectLexicalImportsOf(sf, spanOf),
-    calls: collectLexicalCallDrafts(sf, spanOf),
+    imports: collectLexicalImportsOf(sf, spanOf, anchorOffset !== null),
+    ...collectLexicalObservations(sf, spanOf, topLevelFunctions, anchorOffset, declarationName, referenceCensus),
   });
 }
 
@@ -1340,10 +1578,17 @@ type LexicalModuleResolution =
   | { readonly kind: "module_not_in_read_set" }
   | { readonly kind: "ambiguous_module" };
 
-function resolveLexicalModuleSpecifier(
+const typescriptSourceExtensions: Readonly<Record<string, readonly string[]>> = {
+  ".js": [".ts", ".tsx"],
+  ".jsx": [".ts", ".tsx"],
+  ".mjs": [".mts"],
+  ".cjs": [".cts"],
+};
+
+export function resolveLexicalModuleSpecifier(
   callerFile: string,
   specifier: string,
-  readSet: ReadonlySet<string>,
+  readSet: Pick<ReadonlySet<string>, "has">,
 ): LexicalModuleResolution {
   if (!specifier.startsWith(".")) return { kind: "module_not_in_read_set" };
   const slashIndex = callerFile.lastIndexOf("/");
@@ -1353,6 +1598,7 @@ function resolveLexicalModuleSpecifier(
   for (const part of parts) {
     if (part === "" || part === ".") continue;
     if (part === "..") {
+      if (out.length === 0) return { kind: "module_not_in_read_set" };
       out.pop();
       continue;
     }
@@ -1360,8 +1606,13 @@ function resolveLexicalModuleSpecifier(
   }
   const base = out.join("/");
   if (base.length === 0) return { kind: "module_not_in_read_set" };
+  const extension = path.posix.extname(base);
+  const sourceExtensions = /\.(?:[cm]?ts|tsx)$/.test(callerFile)
+    ? typescriptSourceExtensions[extension] ?? []
+    : [];
   const candidates = [
     base,
+    ...sourceExtensions.map(sourceExtension => base.slice(0, -extension.length) + sourceExtension),
     `${base}.ts`,
     `${base}.tsx`,
     `${base}.mts`,
@@ -1410,6 +1661,7 @@ function makeLexicalReadReceipt(
 function linkLexicalCallSiteBindings(
   indexes: readonly LexicalFileIndex[],
   readSet: ReadonlySet<string>,
+  workspaceImport?: TsJsSymbolTableAdapterOptions["workspaceImport"],
 ): readonly TsJsLexicalCallSiteBindingObservation[] {
   const indexByFile = new Map<string, LexicalFileIndex>();
   for (const index of indexes) indexByFile.set(index.file, index);
@@ -1497,7 +1749,10 @@ function linkLexicalCallSiteBindings(
       }
 
       const imported = matchingImports[0]!;
-      const resolution = resolveLexicalModuleSpecifier(file, imported.moduleSpecifierRaw, readSet);
+      const resolution = workspaceImport?.callerFile === file && workspaceImport.callSiteRef === callSiteRef
+        && workspaceImport.specifier === imported.moduleSpecifierRaw && readSet.has(workspaceImport.targetFile)
+        ? { kind: "resolved" as const, file: workspaceImport.targetFile }
+        : resolveLexicalModuleSpecifier(file, imported.moduleSpecifierRaw, readSet);
       if (resolution.kind !== "resolved") {
         emitUnresolved(resolution.kind === "ambiguous_module" ? "ambiguous_module" : "module_not_in_read_set");
         continue;
@@ -1711,10 +1966,15 @@ function extractSourceFileSymbols(
   sourceText: string,
   lineStarts: readonly number[],
   scriptKind: ts.ScriptKind,
+  anchorOffset: number | null = null,
+  declarationName?: string,
+  referenceCensus = false,
 ): ExtractedFile {
   const spanOf = makeSpanFn(sourceText, lineStarts);
   const moduleSystem = classifyModuleSystem(relFile, sf);
   const symbols: SymbolDraft[] = [];
+  const callGraphEntryDeclarations: SymbolDraft[] = [];
+  const topLevelFunctions = topLevelFunctionImplementations(sf);
   const boundaries: TsJsDynamicMemberBoundary[] = [];
   const consumed = new Set<ts.Node>();
   const emit: EmitFn = record => {
@@ -1904,22 +2164,22 @@ function extractSourceFileSymbols(
     const nameSpan = named && node.name !== undefined
       ? spanOfNode(node.name)
       : scanDefaultKeywordSpan(node);
-    emit(
-      draft({
-        ctx,
-        name,
-        kind: "function",
-        declSpan: spanOfNode(node),
-        nameSpan,
-        nameSpanSource: named ? "identifier" : "default_keyword",
-        modifiers: orderedModifiers(node),
-        visibility: declarationVisibility(node),
-        declaredIn: ctx.container,
-        ownerType: ctx.ownerType,
-        ownerKind: ctx.ownerKind,
-        labels: ctx.labels,
-      }),
-    );
+    const declaration = draft({
+      ctx,
+      name,
+      kind: "function",
+      declSpan: spanOfNode(node),
+      nameSpan,
+      nameSpanSource: named ? "identifier" : "default_keyword",
+      modifiers: orderedModifiers(node),
+      visibility: declarationVisibility(node),
+      declaredIn: ctx.container,
+      ownerType: ctx.ownerType,
+      ownerKind: ctx.ownerKind,
+      labels: ctx.labels,
+    });
+    emit(declaration);
+    if (topLevelFunctions.get(name) === node) callGraphEntryDeclarations.push(declaration);
   };
 
   const emitClassLike = (node: ts.ClassDeclaration | ts.ClassExpression, ctx: Ctx): void => {
@@ -2545,21 +2805,25 @@ function extractSourceFileSymbols(
 
   return Object.freeze({
     symbols: Object.freeze(symbols),
+    callGraphEntryDeclarations: Object.freeze(callGraphEntryDeclarations),
     boundaries: Object.freeze(boundaries),
     parseErrors: Object.freeze(parseErrors),
     moduleSystem,
     runtimeSelectorIndex: buildRuntimeSelectorFileIndex(sf, sourceText, spanOf),
-    lexicalIndex: buildLexicalFileIndex(sf, sourceText, spanOf),
+    lexicalIndex: buildLexicalFileIndex(sf, sourceText, spanOf, topLevelFunctions, anchorOffset, declarationName, referenceCensus),
   });
 }
 
 export type TsJsSymbolTableAdapterOptions = Readonly<{
   /** Optional override of the recorded compiler version label (tests). */
   compilerVersionLabel?: string;
+  /** Give a position consumer the same admitted text used for lexical observation. */
+  captureSource?: (file: string, text: string) => void;
+  workspaceImport?: Readonly<{ callerFile: string; callSiteRef: string; specifier: string; targetFile: string }>;
 }>;
 
 type FileOutcome =
-  | Readonly<{ kind: "parsed"; extracted: ExtractedFile; invocations: number }>
+  | Readonly<{ kind: "parsed"; extracted: ExtractedFile; invocations: number; sourceBytes: number | undefined }>
   | Readonly<{ kind: "skipped"; reason: string }>
   | Readonly<{ kind: "failed"; reason: string }>;
 
@@ -2606,7 +2870,11 @@ async function checkPathBoundary(
   return { ok: true };
 }
 
-async function processOneFile(repoAbs: string, relFile: string): Promise<FileOutcome> {
+async function processOneFile(
+  repoAbs: string, relFile: string, receiveSource?: (text: string) => void,
+  evidence?: { position?: { line: number; column: number }; declarationName?: string; maxBytes?: number; referenceCensus?: boolean },
+  confined = false,
+): Promise<FileOutcome> {
   const absFile = resolveInRepo(repoAbs, relFile);
   if (!isContained(repoAbs, absFile)) return { kind: "failed", reason: "path_escape" };
   let repoReal: string;
@@ -2623,17 +2891,284 @@ async function processOneFile(repoAbs: string, relFile: string): Promise<FileOut
   }
 
   let sourceText: string;
+  let sourceBytes: number | undefined;
   try {
-    sourceText = await readFile(absFile, "utf8");
+    if (confined) {
+      const bytes = readConfinedSource(repoReal, relFile);
+      sourceText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      sourceBytes = bytes.length;
+    } else if (evidence === undefined) {
+      sourceText = await readFile(absFile, "utf8");
+    } else {
+      const bytes = evidence.maxBytes === undefined ? await readFile(absFile)
+        : await readSourceWithinLimit(absFile, evidence.maxBytes);
+      if (bytes === null) return { kind: "failed", reason: "source_byte_limit_reached" };
+      sourceText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      sourceBytes = bytes.length;
+    }
   } catch (error) {
     return { kind: "failed", reason: `read_failed: ${(error as Error).message}` };
   }
+  receiveSource?.(sourceText);
 
   const scriptKind = scriptKindFor(relFile);
   const lineStarts = computeLineStarts(sourceText);
   const sourceFile = ts.createSourceFile(relFile, sourceText, ts.ScriptTarget.Latest, false, scriptKind);
-  const extracted = extractSourceFileSymbols(sourceFile, relFile, sourceText, lineStarts, scriptKind);
-  return { kind: "parsed", extracted, invocations: 1 };
+  const offset = evidence?.position ? editorOffset(sourceText, evidence.position) : null;
+  const extracted = extractSourceFileSymbols(sourceFile, relFile, sourceText, lineStarts, scriptKind, offset,
+    evidence?.declarationName, evidence?.referenceCensus);
+  return { kind: "parsed", extracted, invocations: 1, sourceBytes };
+}
+
+/** Read a single admitted file and expose local lexical observations for a candidate group. */
+export async function observeTsJsSymbolEvidenceFile(input: {
+  repo: string; scope: readonly string[]; file: string; position?: { line: number; column: number };
+  receiveSource?: (text: string) => void;
+  declarationName?: string;
+  referenceCensus?: boolean;
+  maxBytes?: number;
+}) {
+  const validation = validateTsJsSymbolRequest({ repo: input.repo, scope: input.scope, files: [input.file],
+    language: isTypeScriptSourceName(input.file) ? "typescript" : "javascript" });
+  if (!validation.ok) return { status: "rejected" as const, reason: validation.error.reasonCode };
+  const outcome = await processOneFile(input.repo, validation.request.files[0]!, input.receiveSource, input);
+  if (outcome.kind !== "parsed") return { status: "unavailable" as const, reason: outcome.reason };
+  const { symbols, lexicalIndex, parseErrors } = outcome.extracted;
+  return { status: "observed" as const, symbols, lexicalIndex, parseErrors, sourceBytes: outcome.sourceBytes };
+}
+
+export function observeTsJsReferencesInRetainedSource(file: string, text: string, name: string) {
+  const ast = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, scriptKindFor(file));
+  const span = makeSpanFn(text, computeLineStarts(text));
+  return collectLexicalObservations(ast, span, topLevelFunctionImplementations(ast), null, name, true).namedReferenceTokens ?? [];
+}
+
+export interface TsJsLocalCallObservation {
+  readonly callSiteRef: string;
+  readonly calleeName: string;
+  readonly declarationRef: string;
+  readonly lexicalRef: string;
+  readonly callerSpan: TsJsSpan;
+  readonly callSpan: TsJsSpan;
+  readonly declarationSpan: TsJsSpan;
+  readonly nameSpan: TsJsSpan;
+}
+
+/** Bind a structural editor position to one observed top-level caller and call. */
+export async function observeTsJsCallGraphAnchor(input: {
+  repo: string; scope: readonly string[]; file: string; position: { line: number; column: number };
+}) {
+  const validation = validateTsJsSymbolRequest({ repo: input.repo, scope: input.scope, files: [input.file],
+    language: isTypeScriptSourceName(input.file) ? "typescript" : "javascript" });
+  if (!validation.ok) return { status: "rejected" as const, reason: validation.error.reasonCode };
+  let text = "";
+  const outcome = await processOneFile(input.repo, validation.request.files[0]!, source => { text = source; }, {});
+  if (outcome.kind !== "parsed") return { status: "rejected" as const, reason: outcome.reason };
+  const receipt = { file: input.file, bytes: outcome.sourceBytes };
+  if (outcome.extracted.parseErrors.length > 0) return { status: "rejected" as const, reason: "ANCHOR_PARSE_ERROR", receipt };
+  const editorAnchor = editorOffset(text, input.position);
+  if (editorAnchor === null) return { status: "rejected" as const, reason: "CALL_ANCHOR_NOT_OBSERVED", receipt };
+  const offset = editorAnchor;
+  const sourceFile = ts.createSourceFile(input.file, text, ts.ScriptTarget.Latest, false, scriptKindFor(input.file));
+  let startsAtAnchor = 0;
+  function countStarts(node: ts.Node): void {
+    if (startsAtAnchor > 1 || node.pos > offset || node.end <= offset) return;
+    if (ts.isCallExpression(node) && node.getStart(sourceFile) === offset) startsAtAnchor += 1;
+    ts.forEachChild(node, countStarts);
+  }
+  countStarts(sourceFile);
+  if (startsAtAnchor > 1) return { status: "rejected" as const, reason: "CALL_ANCHOR_AMBIGUOUS", receipt };
+  const spanAtOffset = makeSpanFn(text, computeLineStarts(text))(offset, offset);
+  const position = { line: spanAtOffset.startLine, column: spanAtOffset.startCol };
+  const atPosition = (span: TsJsSpan) => span.startLine === position.line && span.startCol === position.column;
+  const calls = outcome.extracted.lexicalIndex.calls.filter(call => atPosition(call.calleeSpan));
+  if (calls.length > 1) {
+    return { status: "rejected" as const, reason: "CALL_ANCHOR_AMBIGUOUS", receipt };
+  }
+  const call = calls[0];
+  if (startsAtAnchor !== 1 || !call?.topLevelCallerRef) {
+    return { status: "rejected" as const, reason: "CALL_ANCHOR_NOT_OBSERVED", receipt };
+  }
+  return { status: "observed" as const, declarationRef: call.topLevelCallerRef,
+    callSiteRef: runtimeRef("call", input.file, call.calleeSpan), text, receipt };
+}
+
+/** Verify an explicit caller and call-site pair without supplying candidates to the model. */
+export async function observeTsJsCallGraphCoverage(input: {
+  repo: string; scope: readonly string[]; file: string; declarationRef: string;
+  confined?: boolean;
+}) {
+  let text = "";
+  const validation = validateTsJsSymbolRequest({ repo: input.repo, scope: input.scope,
+    language: /\.[cm]?tsx?$/.test(input.file) ? "typescript" : "javascript", files: [input.file] });
+  if (!validation.ok) throw new TypeError("call graph source receipt: invalid source request");
+  const result = await processOneFile(path.resolve(input.repo), input.file, value => { text = value; },
+    undefined, input.confined === true);
+  if (result.kind !== "parsed") throw new TypeError(`call graph source receipt: ${result.reason}`);
+  if (result.extracted.parseErrors.length > 0) {
+    throw new TypeError("call graph source receipt: parse failed");
+  }
+  const declaration = result.extracted.callGraphEntryDeclarations.find(item =>
+    input.declarationRef === `decl:${item.file}#top:${item.name}`);
+  if (!declaration) throw new TypeError("call graph caller declaration is not observed");
+  const sf = ts.createSourceFile(input.file, text, ts.ScriptTarget.Latest, false, scriptKindFor(input.file));
+  const fn = sf.statements.find(node => ts.isFunctionDeclaration(node)
+    && node.name?.text === declaration.name && node.body !== undefined);
+  if (!fn || !ts.isFunctionDeclaration(fn) || !fn.body) throw new TypeError("call graph source receipt: missing body");
+  const calls: string[] = [];
+  const unsupported: string[] = [];
+  const namedImports: { callSiteRef: string; importedName: string; moduleSpecifier: string }[] = [];
+  const localCalls: TsJsLocalCallObservation[] = [];
+  const topLevelFunctions = topLevelFunctionImplementations(sf);
+  const stack: ts.Node[] = [fn.body];
+  const lines = computeLineStarts(text);
+  const span = makeSpanFn(text, lines);
+  for (const param of fn.parameters) {
+    if (param.initializer || ts.isObjectBindingPattern(param.name) || ts.isArrayBindingPattern(param.name)) {
+      unsupported.push(runtimeRef("unsupported", input.file, span(param.getStart(sf), param.getEnd())));
+    }
+  }
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (ts.isClassLike(node)) {
+      unsupported.push(runtimeRef("unsupported", input.file, span(node.getStart(sf), node.getEnd())));
+      continue;
+    }
+    if (node !== fn.body && ts.isFunctionLike(node)) {
+      // A computed method or accessor name is evaluated in its enclosing
+      // expression. Its body belongs to a separate callable.
+      const name = "name" in node ? node.name : undefined;
+      if (name && ts.isComputedPropertyName(name)) stack.push(name.expression);
+      continue;
+    }
+    if (ts.isCallExpression(node)) {
+      const callSpan = span(node.getStart(sf), node.getEnd());
+      const ref = runtimeRef("call", input.file, callSpan);
+      const observed = result.extracted.lexicalIndex.calls.find(call => call.topLevelCallerRef === input.declarationRef
+        && runtimeRef("call", input.file, call.calleeSpan) === ref);
+      calls.push(ref);
+      if (!observed) unsupported.push(ref);
+      if (observed?.nearestScopeDeclarations.length === 0) {
+        const imports = result.extracted.lexicalIndex.imports.filter(item => item.localName === observed.calleeName);
+        if (imports.length === 1) {
+          namedImports.push({ callSiteRef: ref, importedName: imports[0]!.importedName,
+            moduleSpecifier: imports[0]!.moduleSpecifierRaw });
+        }
+      } else if (observed?.nearestScopeDeclarations.length === 1 && !node.questionDotToken && ts.isIdentifier(node.expression)) {
+        const nearest = observed.nearestScopeDeclarations[0]!;
+        const target = topLevelFunctions.get(observed.calleeName);
+        if (target?.name !== undefined) {
+          const declarationSpan = span(target.getStart(sf), target.end);
+          if (nearest.kind === "function" && spanKey(nearest.span) === spanKey(declarationSpan)) {
+            localCalls.push({ callSiteRef: ref, calleeName: observed.calleeName,
+              declarationRef: `decl:${input.file}#top:${observed.calleeName}`, lexicalRef: nearest.ref,
+              callerSpan: declaration.declSpan, callSpan, declarationSpan, nameSpan: span(target.name.getStart(sf), target.name.end) });
+          }
+        }
+      }
+    } else if (ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node)) {
+      unsupported.push(runtimeRef("unsupported", input.file, span(node.getStart(sf), node.getEnd())));
+    }
+    stack.push(...childNodesOf(node));
+  }
+  return { file: input.file, declarationRef: input.declarationRef, declaration, text,
+    bodySpan: [fn.body.getStart(sf), fn.body.getEnd()], callSiteRefs: calls.sort(), unsupported, namedImports, localCalls };
+}
+
+/** Enumerate the authorized source file or directory without following symbolic links. */
+export async function observeTsJsCallGraphScope(repo: string, scope: string): Promise<readonly string[]> {
+  return (await enumerateTsJsSourceScope(repo, scope)).files;
+}
+
+export async function enumerateTsJsSourceScope(repo: string, scope: string, maxEntries = Infinity) {
+  const root = path.resolve(repo);
+  const directory = path.resolve(root, scope);
+  if (!isContained(root, directory)) throw new TypeError("SOURCE_OUTSIDE_SCOPE");
+  const relativeDirectory = path.relative(root, directory);
+  let current = root;
+  for (const part of relativeDirectory.split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    if ((await lstat(current)).isSymbolicLink()) throw new TypeError("SOURCE_OUTSIDE_SCOPE: symbolic scope");
+  }
+  const scopeType = await lstat(directory);
+  if (scopeType.isFile()) {
+    if (!/\.[cm]?[jt]sx?$/.test(relativeDirectory)) throw new TypeError("source scope must be a TS/JS file or directory");
+    return { files: [relativeDirectory.split(path.sep).join("/")], complete: true, kind: "file" as const, entriesVisited: 1 };
+  }
+  if (maxEntries === 0 && scopeType.isDirectory()) {
+    return { files: [], complete: false, kind: "directory" as const, entriesVisited: 0 };
+  }
+  const pending = [directory];
+  const files: string[] = [];
+  let entriesVisited = 0;
+  while (pending.length) {
+    const dir = pending.pop()!;
+    const children = maxEntries === Infinity ? await readdir(dir, { withFileTypes: true }) : await opendir(dir);
+    for await (const item of children) {
+      if (entriesVisited === maxEntries) return { files: files.sort(), complete: false, kind: "directory" as const, entriesVisited };
+      entriesVisited++;
+      if (item.isSymbolicLink()) throw new TypeError("call graph scope contains an unobserved symbolic link");
+      const file = path.join(dir, item.name);
+      if (item.isDirectory()) pending.push(file);
+      else if (item.isFile() && /\.[cm]?[jt]sx?$/.test(item.name)) files.push(path.relative(root, file).split(path.sep).join("/"));
+    }
+  }
+  return { files: files.sort(), complete: true, kind: "directory" as const, entriesVisited };
+}
+
+export async function verifyTsJsAnchoredCallOwner(
+  rawRequest: TsJsSymbolTableRequest, callerFile: string, callSiteRef: string, callerDeclarationRef: string,
+): Promise<boolean> {
+  const { repo, language, scope } = rawRequest;
+  const validation = validateTsJsSymbolRequest({ repo, language, scope, files: [callerFile] });
+  if (!validation.ok) return false;
+  const result = await processOneFile(path.resolve(validation.request.repo), callerFile);
+  if (result.kind !== "parsed" || result.extracted.parseErrors.length > 0) return false;
+  const calls = result.extracted.lexicalIndex.calls.filter(call => runtimeRef("call", callerFile, call.calleeSpan) === callSiteRef);
+  return calls.length === 1 && calls[0]?.topLevelCallerRef === callerDeclarationRef;
+}
+
+/** Read the declared graph entry and return its unique runtime implementation. */
+export async function observeTsJsCallGraphEntry(
+  input: Pick<TsJsSymbolTableRequest, "repo" | "language" | "scope"> & {
+    file: string; declarationRef: string; expectedText?: string;
+  },
+) {
+  const { repo, language, scope, file, declarationRef } = input;
+  const validation = validateTsJsSymbolRequest({ repo, language, scope, files: [file] });
+  if (!validation.ok) {
+    return { status: "incomplete" as const, reason: validation.error.reasonCode, file, declarationRef };
+  }
+  const prefix = `decl:${validation.request.files[0]}#top:`;
+  const declarationName = declarationRef.startsWith(prefix) ? declarationRef.slice(prefix.length) : null;
+  const result = await processOneFile(path.resolve(validation.request.repo), validation.request.files[0]!,
+    input.expectedText === undefined ? undefined : text => {
+      if (text !== input.expectedText) {
+        throw Object.assign(new Error("call graph entry source changed after anchoring"), { code: "SOURCE_OBSERVATION_CHANGED" });
+      }
+    }, declarationName === null ? {} : { declarationName });
+  if (result.kind !== "parsed") {
+    return { status: "incomplete" as const, reason: "MODEL_CALL_ENTRY_READ_UNAVAILABLE", file, declarationRef, detail: result.reason };
+  }
+  const receipt = { file, bytes: result.sourceBytes };
+  if (result.extracted.parseErrors.length > 0) {
+    return { status: "incomplete" as const, reason: "MODEL_CALL_ENTRY_PARSE_ERROR", declarationRef, receipt,
+      parseErrors: result.extracted.parseErrors };
+  }
+  const declaration = result.extracted.callGraphEntryDeclarations.find(symbol => symbol.name === declarationName);
+  if (declaration === undefined) {
+    const declarations = result.extracted.lexicalIndex.namedDeclarations?.map(({ kind, span, nameSpan }) =>
+      ({ kind, declSpan: span, nameSpan })) ?? [];
+    return { status: "incomplete" as const,
+      reason: declarations.length === 0 ? "MODEL_CALL_ENTRY_UNOBSERVED" : "MODEL_CALL_ENTRY_UNSUPPORTED",
+      declarationRef, receipt, declarations };
+  }
+  return Object.freeze({
+    status: "observed" as const,
+    declaration: Object.freeze({ ...declaration,
+      symbolId: symbolIdFor(declaration.file, declaration.name, declaration.declSpan),
+      parseStatus: "complete" as const }),
+  });
 }
 
 type RuntimeFileStatus = "ok" | "failed" | "skipped" | "parse_error";
@@ -3461,7 +3996,9 @@ export async function runTsJsSymbolTable(
   let invocations = 0;
 
   for (const relFile of uniqueFiles) {
-    const outcome = await processOneFile(repoAbs, relFile);
+    const capture = options.captureSource;
+    const outcome = await processOneFile(repoAbs, relFile, capture === undefined ? undefined : text => capture(relFile, text),
+      undefined, options.workspaceImport !== undefined);
     if (outcome.kind === "failed") {
       runtimeSelectorStatus.set(relFile, "failed");
       failed.push({ file: relFile, reason: outcome.reason });
@@ -3541,6 +4078,7 @@ export async function runTsJsSymbolTable(
   const lexicalCallSiteBindings = linkLexicalCallSiteBindings(
     [...lexicalIndexes.values()],
     new Set(lexicalIndexes.keys()),
+    options.workspaceImport,
   );
   const constantComputedProperty = linkConstantComputedPropertyObservations(
     uniqueFiles,

@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import {
   createTsJsFileBackedStepExecutor,
   runTsJsUnifiedMultiStepDecision,
+  type TsJsComputedObserveReadSet,
 } from "../adapters/tsjs-unified-recursive.js";
 import {
   evaluateRelationOracle,
@@ -22,7 +23,11 @@ import {
 } from "./relation-oracle-evaluator.js";
 import type { RelationStepEpisode } from "./unified-step-context-builder.js";
 import { loadStepwiseEpisodeFamily } from "./unified-student-converter.js";
-import { loadGoldFamily, type GoldRecord } from "./unified-supervision-converter.js";
+import {
+  loadGoldFamily,
+  loadStepwiseGoldFamily,
+  type GoldRecord,
+} from "./unified-supervision-converter.js";
 import { loadUnifiedModelPackageFromFile, UnifiedModelPackageError } from "./unified-model-package.js";
 import { monotonicSeconds } from "./unified-timing.js";
 import {
@@ -52,6 +57,10 @@ export interface UnifiedRunnerEvaluateDevConfig {
   readonly admissionsPath: string;
   readonly consumerEntry: string;
   readonly runId: string;
+  readonly observe?: Readonly<{
+    readonly kind: "constant_computed_property_v1";
+    readonly readSet: TsJsComputedObserveReadSet;
+  }>;
 }
 
 type UnifiedEvaluationMode = "independent-verification" | "development";
@@ -66,6 +75,7 @@ interface NormalizedEvaluateConfig {
   readonly admissionsPath: string;
   readonly consumerEntry: string;
   readonly runId: string;
+  readonly observe?: UnifiedRunnerEvaluateDevConfig["observe"];
 }
 
 export type UnifiedRunnerEvaluateErrorCode =
@@ -216,7 +226,7 @@ export interface UnifiedEvaluateReport {
   readonly sampleDetails: readonly UnifiedEvaluateSampleDetail[];
   readonly executionEntries: readonly UnifiedEvaluateExecutionEntry[];
   readonly overall: RelationOracleReport["overall"];
-  readonly unknownRecall: number;
+  readonly unknownRecall: number | null;
   readonly validUnknown: RelationOracleReport["validUnknown"];
   readonly violations: readonly string[];
   readonly unassessed: readonly string[];
@@ -318,6 +328,7 @@ function requireEvaluateDevConfig(
     admissionsPath: config.admissionsPath,
     consumerEntry: config.consumerEntry,
     runId: config.runId,
+    ...(config.observe === undefined ? {} : { observe: config.observe }),
   };
 }
 
@@ -350,12 +361,18 @@ export async function assertStudentInputIsolated(familyDir: string): Promise<voi
   rows.forEach((row, index) => scanStudentLeakage(row, `student[${index}]`));
 }
 
-function goldSourceOf(oracleKind: string): RelationOracleGoldSource {
-  const lower = oracleKind.toLowerCase();
+function goldSourceOf(gold: GoldRecord): RelationOracleGoldSource {
+  const lower = gold.oracleKind.toLowerCase();
   if (lower.includes("typescript-language-service")) return "typescript-language-service";
   if (lower.includes("manual-structural-proof")) return "manual-structural-proof";
   if (lower.includes("tsc")) return "tsc";
-  throw new UnifiedRunnerEvaluateError("GOLD_INVALID", `unsupported oracle kind: ${oracleKind}`);
+  if (
+    gold.oracleKind === "accepted_candidate_enumeration_without_observe"
+    && gold.labelAuthority === "researcher_pre_step_control_proof"
+  ) {
+    return "manual-structural-proof";
+  }
+  throw new UnifiedRunnerEvaluateError("GOLD_INVALID", `unsupported oracle kind: ${gold.oracleKind}`);
 }
 
 function oracleJudgementOf(gold: GoldRecord): OracleJudgement {
@@ -477,7 +494,7 @@ function mapGoldSamples(
       sampleId: gold.sampleId,
       targetRef,
       gold: oracleJudgementOf(gold),
-      goldSource: goldSourceOf(gold.oracleKind),
+      goldSource: goldSourceOf(gold),
       goldEvidence: oracleRefs.map(ref => ({ evidenceRef: ref, typeStep: "receipt" as const })),
       labelMissing: false,
     };
@@ -511,7 +528,7 @@ function mapGoldSamplesForAccounting(
       sampleId: gold.sampleId,
       targetRef,
       gold: oracleJudgementOf(gold),
-      goldSource: goldSourceOf(gold.oracleKind),
+      goldSource: goldSourceOf(gold),
       goldEvidence: oracleRefs.map(ref => ({ evidenceRef: ref, typeStep: "receipt" as const })),
       labelMissing: false,
     });
@@ -557,6 +574,15 @@ function assertGoldStudentMembership(
     if (!episodeSamples.has(gold.sampleId)) {
       throw new UnifiedRunnerEvaluateError("GOLD_MISSING", `gold sample ${gold.sampleId} has no student episode`);
     }
+    if (
+      gold.requestRef !== undefined
+      && episodes.some(episode => episode.sampleId === gold.sampleId && episode.requestId !== gold.requestRef)
+    ) {
+      throw new UnifiedRunnerEvaluateError(
+        "GOLD_INVALID",
+        `gold sample ${gold.sampleId} requestRef ${gold.requestRef} does not match its student request`,
+      );
+    }
   }
   for (const episodeSample of episodeSamples) {
     if (!goldSamples.has(episodeSample)) {
@@ -597,6 +623,21 @@ function failedStepFailureOf(sampleId: string, result: Awaited<ReturnType<typeof
       executionReceiptRef: `receipt:${failedStep.executionReceipt.receiptId}`,
       observedPostStateRef: failedStep.observedPostState.postStateRef,
     },
+  };
+}
+
+function recursiveGoalFailureDetail(
+  result: Awaited<ReturnType<typeof runTsJsUnifiedMultiStepDecision>>,
+): Readonly<Record<string, unknown>> {
+  if (result.recursiveGoal.kind !== "run_result") return {};
+  const report = result.recursiveGoal.report;
+  const primaryError = report.errors.find(error => error.errorId === report.primaryErrorId)
+    ?? report.errors[0]
+    ?? null;
+  return {
+    recursiveGoalControl: report.control,
+    recursiveGoalPrimaryErrorId: report.primaryErrorId,
+    recursiveGoalPrimaryError: primaryError,
   };
 }
 
@@ -667,7 +708,11 @@ function studentRunOfMultiStep(
     throw new UnifiedRunnerEvaluateError("EXECUTION_RECEIPT_MISSING", `sample ${sampleId} did not produce a completed recursive-goal run`);
   }
   if (result.steps.length === 0) {
-    throw new UnifiedRunnerEvaluateError("EXECUTION_RECEIPT_MISSING", `sample ${sampleId} produced no executed steps`);
+    throw new UnifiedRunnerEvaluateError(
+      "EXECUTION_RECEIPT_MISSING",
+      `sample ${sampleId} produced no executed steps`,
+      recursiveGoalFailureDetail(result),
+    );
   }
 
   const root = result.rootEvaluation;
@@ -746,7 +791,13 @@ function studentRunOfMultiStep(
         code: "EXECUTION_RECEIPT_MISSING",
         message: `sample ${sampleId} produced no terminal judge step`,
         affectedStepId: undefined,
-        detail: { stepIds: result.steps.map(step => step.stepId) },
+        detail: {
+          stepIds: result.steps.map(step => step.stepId),
+          queryCompletion: run.queryCompletion,
+          positiveRootGaps: run.positiveRootGaps,
+          completionEvidenceRefs: run.completionEvidenceRefs,
+          ...recursiveGoalFailureDetail(result),
+        },
       },
     };
   }
@@ -879,7 +930,7 @@ function formatMarkdown(report: UnifiedEvaluateReport): string {
     `- Student Predictions: \`${report.studentPrediction.total}\``,
     `- Per-Step: \`${report.perStepEvaluation.correct}/${report.perStepEvaluation.unknown}/${report.perStepEvaluation.incorrect}\``,
     `- Root: \`${report.rootEvaluation.evaluated}/${report.rootEvaluation.satisfied}/${report.rootEvaluation.unsatisfied}/${report.rootEvaluation.unknown}\``,
-    `- Unknown Recall: \`${report.unknownRecall.toFixed(4)}\``,
+    `- Unknown Recall: \`${report.unknownRecall?.toFixed(4) ?? "n/a"}\``,
     `- Valid Unknown: \`correct=${report.validUnknown.correct}, missed=${report.validUnknown.missed}, wrong=${report.validUnknown.wrongTrueOrFalse}, final=${report.validUnknown.finalUnknown}\``,
     `- Overall: \`${report.overall}\``,
     `- Violations: \`${report.violations.length}\``,
@@ -1023,7 +1074,7 @@ async function runUnifiedEvaluation(
       sampleDetails,
       executionEntries: input.executionEntries ?? [],
       overall: oracle.overall,
-      unknownRecall: oracle.unknownRecall,
+      unknownRecall: oracle.gold.unknown > 0 ? oracle.unknownRecall : null,
       validUnknown: oracle.validUnknown,
       violations: oracle.violations,
       unassessed: oracle.perStepEvaluation.entries.filter(entry => entry.outcome === "unknown").map(entry => `${entry.sampleId}:${entry.stepId}`),
@@ -1119,17 +1170,17 @@ async function runUnifiedEvaluation(
     let oracle: RelationOracleReport = EMPTY_ORACLE;
     let sampleDetails: readonly UnifiedEvaluateSampleDetail[] = [];
     let missingRun: readonly string[] = [];
-    const accountingSamples = samples.length > 0
-      ? samples
-      : mapGoldSamplesForAccounting(goldRowsForAccounting, episodes, oracleRefsForAccounting);
-    if (accountingSamples.length > 0) {
-      try {
+    try {
+      const accountingSamples = samples.length > 0
+        ? samples
+        : mapGoldSamplesForAccounting(goldRowsForAccounting, episodes, oracleRefsForAccounting);
+      if (accountingSamples.length > 0) {
         oracle = evaluateRelationOracle(accountingSamples, runs);
         sampleDetails = buildSampleDetails(accountingSamples, episodes, runs, oracle);
         missingRun = missingRunOf(accountingSamples, runs);
-      } catch {
-        // Keep the original execution error; partial accounting is best effort.
       }
+    } catch {
+      // Keep the original execution error; partial accounting is best effort.
     }
     return { oracle, sampleDetails, missingRun };
   };
@@ -1169,13 +1220,20 @@ async function runUnifiedEvaluation(
     // Load and validate independent supervision first. If the student file is
     // absent or malformed, partial accounting keeps the admitted gold
     // denominator and sample identities instead of reporting an empty set.
-    const goldRows = await loadGoldFamily(familyDir);
+    const goldPath = join(familyDir, "labels", "gold.jsonl");
+    const hasGoldFile = existsSync(goldPath);
+    const goldRows = hasGoldFile
+      ? await loadGoldFamily(familyDir)
+      : await loadStepwiseGoldFamily(familyDir);
     assertGoldRowsValid(admission, goldRows);
     goldRowsForAccounting = goldRows;
     const manifestOracleRefs = manifest.oracleRefs;
-    const oracleRefs = Array.isArray(manifestOracleRefs)
+    const declaredOracleRefs = Array.isArray(manifestOracleRefs)
       ? manifestOracleRefs.filter((ref): ref is string => typeof ref === "string")
       : [];
+    const oracleRefs = declaredOracleRefs.length > 0 || admission.evidence === null || hasGoldFile
+      ? declaredOracleRefs
+      : [admission.evidence];
     oracleRefsForAccounting = oracleRefs;
     await assertStudentInputIsolated(familyDir);
     episodes = await loadStepwiseEpisodeFamily(familyDir);
@@ -1199,6 +1257,7 @@ async function runUnifiedEvaluation(
           packagePath,
           episodes: sampleEpisodes,
           grantedEffects: ["read_only"],
+          ...(evaluate.observe === undefined ? {} : { observe: evaluate.observe }),
           executor,
         });
         if (

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createCliSession } from '../dist/cli.js';
 import { readFileRange } from '../dist/adapters/cli/file-content.js';
 import { constants } from 'node:fs';
-import { mkdtemp, writeFile, rm, mkdir, symlink, lstat, open } from 'node:fs/promises';
+import { appendFile, mkdtemp, writeFile, rm, mkdir, symlink, lstat, open } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
@@ -248,6 +248,29 @@ test('P1 open close: a successful read transfers the handle and closes it exactl
   assert.deepEqual(Buffer.from(result.observation.bytes, 'base64'), Buffer.from('payload'));
   assert.equal(closes, 1, 'the caller owns the transferred handle and closes it once');
   assert.equal(openedHandle.fd, -1, 'the real descriptor is closed exactly once');
+});
+
+test('read rejects an append that occurs before the same opened handle finishes reading', async t => {
+  const { root } = await makeScene(t);
+  const file = join(root, 'changing.bin');
+  await writeFile(file, 'payload');
+  const result = await readFileRange(file, 0, 64, {
+    lstat,
+    open: async (path, flags) => {
+      const handle = await open(path, flags);
+      return {
+        stat: options => handle.stat(options),
+        read: async (...args) => {
+          const result = await handle.read(...args);
+          await appendFile(file, 'more');
+          return result;
+        },
+        close: () => handle.close(),
+      };
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'READ_CONTENT_CHANGED');
 });
 
 test('P1 open boundary: the real open refuses a final symlink end-to-end', async t => {

@@ -94,6 +94,24 @@ CLI/浏览器新四头实验沿[统一实验合同](../../../docs/l2-four-head-e
 
 迁移前在领域合同闭合旧入口/权重到目标合同的映射、旧输入拒绝边界、保留的独立概念职责和物理退役清单；新运行不能偷偷回退到旧模型。按名迁移只是离线起点，不证明新softmax或新语义无回归。先完成设计准入，再沿既有开发流程取得公开行为红测、迁移唯一实现、退役旧依赖和回归。训练与独立验收沿[训练Skill](../nnanything-training/SKILL.md)，Git交付沿全局流程；不为迁移新建平行运行链或治理台账。
 
+## 通用四表 FSM 算子化设计方法（适用 CLI 与浏览器多步推理）
+
+新增或重构任何有状态的多步推理能力（代码查询、浏览器搜索/详情采集、自主恢复）时，先按 4 个评估方向拆解，再落盘为最小必要的 4 张表，确保运行时、门禁、训练数据门与独立评估共用唯一真源：
+
+1. 四个评估方向：
+   - 对象与可观测事实（`State` / `R`）：明确核心 Object、真实可观测字段及缺测/不可闭合边界。
+   - 目标达成与诚实边界（`Goal` / `satisfactionThreshold` / `E`）：明确 `achieved`、`not_found` 与 `incomplete/unknown` 的硬判定条件与不可绕过红线。
+   - 动作目的与真实手段（`D` / `A`）：明确每一步缺什么信息、用什么 `Action` 达到什么目的（Expected State Delta），并绑定到单一职责行为算子。
+   - 决策可辨性与训练评估（64 维槽位与四分母）：明确哪些状态存在 2 个及以上合法动作交由 64 维 MLP 排序，确保正反例在 `x[64]` 中可辨。
+
+2. 四张核心表（通过 `object_id`、`state_id`、`action_id`、`operator_id` 关联）：
+   - 表 1 对象与状态表（Object-State Table）：定义不可变状态快照与零 IO 纯事件折叠器 `apply_*_receipt`。
+   - 表 2 状态-动作使能表（FSM Enabled-Operations Table）：唯一 `enabled_*_operations(state)` 返回 `{ op, enabled, reason? }`，同时驱动运行时候选组、转移裁决器 `evaluate_*_transition`（零副作用拒绝非法转移）、训练数据校验门与评估器；禁止在编码器、运行骨架、CLI 入口重复写第二套 `if` 状态判断。
+   - 表 3 动作-目的-算子绑定表（Action-Purpose-Operator Table）：声明每个获准 `Action` 的目标目的与单一职责行为算子映射（如 `VERIFY_OPERATOR_TABLE` / 浏览器交互算子表）。
+   - 表 4 特征槽与监督表（Feature-Slot & Supervision Table）：定义 64 维保序槽位（旧槽位不动、未用槽位锁 `0`）、对比训练组与四分母验收门槛。
+
+3. 唯一薄骨架与单出口：薄骨架只做 `投影状态 -> 查表 2 取合法动作组 -> 64 维 MLP 打分 -> 查表 2 转移裁决 -> 查表 3 派发行为算子 -> 事件折叠更新表 1`，全部退出路径（成功、未决、参数错、运行时异常）必须汇聚到单一 `finalize` 出口完成落盘、样本记录与输出刷新。
+
 ## 浏览器页面 Goal / Action / 逻辑 Anchor 设计与训练沉淀
 
 适用于浏览器的二层语义任务（如搜索采集、详情与结构化评论抓取）沿本节完成 Goal/Action/逻辑 Anchor 设计、训练与评估沉淀；算法与 64 维实现分别由 [L2 搜索合同](../../../docs/l2-search-result-links-design.md) 与 [L2 详情评论合同](../../../docs/l2-detail-comments-design.md) 维护。

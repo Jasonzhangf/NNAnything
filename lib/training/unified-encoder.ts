@@ -212,7 +212,9 @@ export interface CandidateGroup {
   readonly candidates: readonly Candidate[];
 }
 
-export interface StepContext {
+export type DeclarationRequest = Omit<DeclarationIdentity, "declarationRef"> & Readonly<{ declarationRef: Ref | null }>;
+
+export interface StepContext<RequestedDeclaration extends DeclarationRequest = DeclarationIdentity> {
   readonly contextId: Ref;
   readonly requestRef: Ref;
   readonly stepId: string;
@@ -221,7 +223,7 @@ export interface StepContext {
     readonly goalRef: Ref;
     readonly kind: "acquire" | "change" | "verify" | "complete";
     readonly targetRef: Ref;
-    readonly requestedDeclaration?: DeclarationIdentity | null;
+    readonly requestedDeclaration?: RequestedDeclaration | null;
     readonly satisfactionThreshold: Observed<number>;
     readonly constraints: readonly Ref[];
   };
@@ -351,7 +353,7 @@ function isKnown<T>(v: Observed<T>): boolean {
   return v.state === "known";
 }
 
-function findEdge(context: StepContext, candidate: Candidate): BindingEdge | null {
+function findEdge(context: StepContext<DeclarationRequest>, candidate: Candidate): BindingEdge | null {
   if (!candidate.edgeRef) return null;
   return context.bindingEdges.find(e => e.edgeRef === candidate.edgeRef) ?? null;
 }
@@ -520,7 +522,7 @@ function encodeRelationshipProjection(
 }
 
 export function encodeUnifiedCandidate(
-  context: StepContext,
+  context: StepContext<DeclarationRequest>,
   candidate: Candidate,
   thresholds: FeatureThresholds = defaultThresholds(),
 ): EncoderResult {
@@ -686,6 +688,18 @@ export function encodeUnifiedCandidate(
     x[63] = 0.5;
   }
 
+  if (relationshipSlots !== null) {
+    for (const [slotIndex, block, fieldRef] of [
+      [44, "G5", "x[44].visibleBinding"],
+      [45, "G5", "x[45].matchingName"],
+      [46, "G5", "x[46].matchingKind"],
+      [61, "G7", "x[61].matchingModule"],
+      [62, "G7", "x[62].matchingDeclaration"],
+    ] as const) {
+      if (x[slotIndex] === -1) missingMode.push({ slotIndex, block, fieldRef, reason: "not_requested", fill: -1 });
+    }
+  }
+
   return {
     candidateRef: candidate.candidateRef,
     vector: Object.freeze(x),
@@ -694,7 +708,7 @@ export function encodeUnifiedCandidate(
 }
 
 export function encodeUnifiedCandidateGroup(
-  context: StepContext,
+  context: StepContext<DeclarationRequest>,
   thresholds: FeatureThresholds = defaultThresholds(),
 ): readonly EncoderResult[] {
   if (context.candidateGroup.enumeration !== "complete") {

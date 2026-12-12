@@ -663,6 +663,7 @@ export function projectCommandSearchDomain(
   const control = report.control;
   const outcome = typeof control?.outcome === "string" ? control.outcome : null;
   const stopReason = typeof control?.stopReason === "string" ? control.stopReason : null;
+  const executionFailed = report.errors.some(error => error.code === "execution_failed");
   const root = report.rootEvaluation;
   const rootResult =
     isRecord(root) && root.state === "evaluated" && typeof root.result === "string"
@@ -718,8 +719,9 @@ export function projectCommandSearchDomain(
     satisfaction = 0;
     coverage = facts.anyPartial ? "partial" : "complete";
     addReason("no_matching_entries");
-  } else if (outcome === "error") {
+  } else if (outcome === "error" || (outcome === "stalled" && executionFailed)) {
     const codes = new Set(errorCodes(report));
+    if (executionFailed) codes.add("execution_failed");
     const rejected =
       codes.has("effect_denied")
       || codes.has("invalid_binding")
@@ -742,7 +744,7 @@ export function projectCommandSearchDomain(
       coverage = null;
       addReason("rejected");
       for (const code of codes) addReason(code);
-    } else if (derivationClosed) {
+    } else if (derivationClosed && !codes.has("execution_failed")) {
       status = "unknown";
       resolution = hasHit ? "partial" : "insufficient_evidence";
       satisfaction = null;

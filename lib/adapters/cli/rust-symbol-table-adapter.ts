@@ -1,10 +1,10 @@
 // Single-file Rust symbol-table adapter. Backend is exactly
 // `rustc -Z unpretty=ast-tree`: stdout is consumed through `child_process.spawn`
-// one line at a time, so the full AST dump is never retained. File discovery and
+// one line at a time. The call observer can capture a bounded AST dump. File discovery and
 // public CLI wiring are owned by the public entry; this module processes an
 // explicit list of repo-relative `.rs` files.
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { readFile, lstat, realpath } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import path from "node:path";
@@ -27,6 +27,7 @@ import {
 const RUSTC_BOOTSTRAP_ENV = "1";
 const DEFAULT_RUSTC = "rustc";
 const AST_DUMP_ARGS = ["-Z", "unpretty=ast-tree"] as const;
+const OBSERVED_AST_BYTE_LIMIT = 64 * 1024 * 1024;
 
 /** Mutable span used internally before projection. */
 type MutableSpan = {
@@ -58,7 +59,7 @@ function parseSpanTrimming(text: string): MutableSpan | null {
   };
 }
 
-function parseSpanLine(trimmed: string): MutableSpan | null {
+export function parseSpanLine(trimmed: string): MutableSpan | null {
   if (!trimmed.startsWith("span: ")) return null;
   return parseSpanTrimming(trimmed);
 }
@@ -107,6 +108,16 @@ class SourceText {
 type AttrMode = "none" | "attrs" | "attribute";
 type CaptureKind = "implTrait" | "ownerType" | "macroPath";
 
+type RustItemAttribute = {
+  kind: "DocComment" | "Normal" | null;
+  style: "Outer" | "Inner" | null;
+};
+
+type RustItemAttributes = {
+  entries: RustItemAttribute[];
+  complete: boolean;
+};
+
 type Frame = {
   indent: number;
   lexicalScope: string[];
@@ -122,6 +133,10 @@ type Frame = {
   inVis: boolean;
   visKind: RustVisibility;
   kindType: string | null;
+  hasAttributes: boolean | null;
+  declarationAttributes?: RustItemAttributes;
+  attributeFields?: { kind: string[]; style: string[] };
+  functionHeaderFields: string[];
   capture: CaptureKind | null;
   implTraitText: string | null;
   ownerTypeText: string | null;
@@ -144,13 +159,31 @@ const KIND_RE = /^kind: ([A-Za-z0-9_]+)\(/;
 class RustAstTreeStreamParser {
   readonly symbols: RustSymbolRecord[] = [];
   readonly macroBoundaries: RustMacroBoundary[] = [];
+  crateHasAttributes: boolean | null = null;
+  private topLevelList: "unseen" | "open" | "closed" = "unseen";
+  readonly topLevelItems: {
+    kind: string | null; name: string | null; span: RustSpan | null; hasAttributes: boolean | null;
+    functionHeaderFields: readonly string[];
+    declarationAttributes?: RustItemAttributes;
+  }[] = [];
   private readonly stack: Frame[] = [];
   private readonly source: SourceText;
   private readonly relFile: string;
+  private readonly rootAttributeFrame: Frame | undefined;
 
-  constructor(source: SourceText, relFile: string) {
+  get topLevelListComplete(): boolean {
+    return this.topLevelList === "closed" && this.stack.length === 0;
+  }
+
+  constructor(source: SourceText, relFile: string, private readonly captureDeclarationAttributes = false,
+    captureRootAttributes = false) {
     this.source = source;
     this.relFile = relFile;
+    this.rootAttributeFrame = captureRootAttributes ? this.newFrame(0, null) : undefined;
+  }
+
+  get crateAttributes(): RustItemAttributes | undefined {
+    return this.rootAttributeFrame?.declarationAttributes;
   }
 
   pushLine(rawLine: string): void {
@@ -171,10 +204,27 @@ class RustAstTreeStreamParser {
       return;
     }
 
-    if (this.stack.length === 0) return;
+    if (this.stack.length === 0) {
+      if (indent === 4 && trimmed.startsWith("attrs: ")) this.crateHasAttributes = trimmed !== "attrs: [],";
+      const root = this.rootAttributeFrame;
+      if (root && this.topLevelList === "unseen"
+        && (root.attrMode !== "none" || indent === 4 && trimmed.startsWith("attrs: "))) {
+        this.onField(root, indent, trimmed);
+      }
+      if (indent === 4 && trimmed === "items: [") this.topLevelList = "open";
+      if (indent === 4 && (trimmed === "items: []," || trimmed === "]," && this.topLevelList === "open")) {
+        this.topLevelList = "closed";
+      }
+      return;
+    }
     const top = this.stack[this.stack.length - 1];
     if (top === undefined) return;
     if (trimmed === "}," && indent === top.indent) {
+      if (top.indent === 8) {
+        this.topLevelItems.push({ kind: top.kindType, name: top.name, span: top.declSpan, hasAttributes: top.hasAttributes,
+          functionHeaderFields: top.functionHeaderFields,
+          ...(top.declarationAttributes && { declarationAttributes: top.declarationAttributes }) });
+      }
       this.finalize(top);
       this.stack.pop();
       return;
@@ -216,6 +266,8 @@ class RustAstTreeStreamParser {
       inVis: false,
       visKind: "private",
       kindType: null,
+      hasAttributes: null,
+      functionHeaderFields: [],
       capture: null,
       implTraitText: null,
       ownerTypeText: null,
@@ -261,14 +313,31 @@ class RustAstTreeStreamParser {
 
   private onField(frame: Frame, indent: number, trimmed: string): void {
     const fieldIndent = frame.indent + 4;
+    if (indent === fieldIndent && trimmed.startsWith("attrs: ")) {
+      if (frame === this.rootAttributeFrame || this.captureDeclarationAttributes && frame.indent === 8) {
+        frame.declarationAttributes ??= { entries: [], complete: false };
+        if (frame.hasAttributes !== null) frame.declarationAttributes.entries.push({ kind: null, style: null });
+        frame.declarationAttributes.complete = frame.hasAttributes === null && trimmed === "attrs: [],";
+      }
+      frame.hasAttributes = trimmed !== "attrs: [],";
+    }
+    if (frame.kindType === "Fn" && indent === frame.indent + 20
+      && ["constness:", "coroutine_kind:", "safety:", "ext:"].some(field => trimmed.startsWith(field))) {
+      frame.functionHeaderFields.push(trimmed);
+    }
 
     if (frame.attrMode === "attrs") {
       if (indent === fieldIndent + 4 && trimmed === "Attribute {") {
         frame.attrMode = "attribute";
         frame.attributeCfg = false;
         frame.attributeSpan = null;
+        if (frame.declarationAttributes) frame.attributeFields = { kind: [], style: [] };
       } else if (indent === fieldIndent && trimmed === "],") {
+        const attributes = frame.declarationAttributes;
+        if (attributes && attributes.entries.length > 0 && !frame.attributeFields) attributes.complete = true;
         frame.attrMode = "none";
+      } else if (frame.declarationAttributes && indent <= fieldIndent + 4) {
+        frame.declarationAttributes.entries.push({ kind: null, style: null });
       }
       return;
     }
@@ -279,6 +348,10 @@ class RustAstTreeStreamParser {
         return;
       }
       if (indent === fieldIndent + 8) {
+        if (frame.attributeFields) {
+          if (trimmed.startsWith("kind: ")) frame.attributeFields.kind.push(trimmed);
+          if (trimmed.startsWith("style: ")) frame.attributeFields.style.push(trimmed);
+        }
         const span = parseSpanLine(trimmed);
         if (span !== null) {
           frame.attributeSpan = span;
@@ -286,6 +359,18 @@ class RustAstTreeStreamParser {
         return;
       }
       if (indent === fieldIndent + 4 && trimmed === "},") {
+        const fields = frame.attributeFields;
+        if (fields && frame.declarationAttributes) {
+          const [kind] = fields.kind;
+          const [style] = fields.style;
+          frame.declarationAttributes.entries.push({
+            kind: fields.kind.length !== 1 ? null
+              : kind === "kind: DocComment(" ? "DocComment" : kind === "kind: Normal(" ? "Normal" : null,
+            style: fields.style.length !== 1 ? null
+              : style === "style: Outer," ? "Outer" : style === "style: Inner," ? "Inner" : null,
+          });
+          delete frame.attributeFields;
+        }
         if (frame.attributeCfg && frame.attributeSpan !== null) {
           frame.cfgSpans.push(frame.attributeSpan);
         }
@@ -532,6 +617,7 @@ type RustcRun = Readonly<{
   exitCode: number | null;
   stderr: string;
   spawnError: string | null;
+  outputLimited?: true;
 }>;
 
 function runRustcAst(
@@ -540,6 +626,8 @@ function runRustcAst(
   edition: RustEdition,
   parser: RustAstTreeStreamParser,
   timeoutMs: number | undefined,
+  retained?: Buffer,
+  observeLine?: (line: string) => void,
 ): Promise<RustcRun> {
   return new Promise<RustcRun>(resolve => {
     let settled = false;
@@ -553,19 +641,20 @@ function runRustcAst(
       ...AST_DUMP_ARGS,
       `--edition=${edition}`,
       "--error-format=short",
-      absFile,
+      ...(retained === undefined ? [absFile] : ["--crate-name", "nn_code_source", "-"]),
     ];
     const child = spawn(rustcBin, args, {
       env: { ...process.env, RUSTC_BOOTSTRAP: RUSTC_BOOTSTRAP_ENV },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [retained === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     });
 
     let stderr = "";
+    let timedOut = false;
     let timer: NodeJS.Timeout | null = null;
     if (timeoutMs !== undefined && timeoutMs > 0) {
       timer = setTimeout(() => {
+        timedOut = true;
         child.kill("SIGKILL");
-        finish({ exitCode: null, stderr: `${stderr}\nrustc parse timed out after ${timeoutMs}ms`, spawnError: null });
       }, timeoutMs);
     }
 
@@ -573,6 +662,12 @@ function runRustcAst(
       if (timer !== null) clearTimeout(timer);
       finish({ exitCode: null, stderr, spawnError: error.message });
     });
+    if (retained !== undefined) {
+      child.stdin?.on("error", () => {
+        // A parser that closes its input early is reported by its process exit.
+      });
+      child.stdin?.end(retained);
+    }
 
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string | Buffer) => {
@@ -580,9 +675,18 @@ function runRustcAst(
       if (stderr.length > 1_000_000) stderr = stderr.slice(0, 1_000_000);
     });
 
+    let astBytes = 0;
     if (child.stdout !== null) {
+      if (observeLine) child.stdout.on("data", (chunk: Buffer) => {
+        astBytes += chunk.byteLength;
+        if (astBytes > OBSERVED_AST_BYTE_LIMIT) child.kill("SIGKILL");
+      });
       const reader = createInterface({ input: child.stdout, crlfDelay: Number.POSITIVE_INFINITY });
-      reader.on("line", line => parser.pushLine(line));
+      reader.on("line", line => {
+        if (astBytes > OBSERVED_AST_BYTE_LIMIT) return;
+        parser.pushLine(line);
+        observeLine?.(line);
+      });
       reader.on("close", () => {
         // stdout fully drained.
       });
@@ -590,9 +694,36 @@ function runRustcAst(
 
     child.on("close", code => {
       if (timer !== null) clearTimeout(timer);
-      finish({ exitCode: code, stderr, spawnError: null });
+      if (timedOut) {
+        finish({ exitCode: null, stderr: `${stderr}\nrustc parse timed out after ${timeoutMs}ms`, spawnError: null });
+      } else if (astBytes > OBSERVED_AST_BYTE_LIMIT) {
+        finish({ exitCode: null, stderr, spawnError: "rustc AST output exceeded the observation byte limit", outputLimited: true });
+      } else {
+        finish({ exitCode: code, stderr, spawnError: null });
+      }
     });
   });
+}
+
+export async function observeRetainedRustSyntax(file: string, source: Buffer, edition: RustEdition,
+  options?: { rustcBin?: string; observeLine?: (line: string) => void; captureDeclarationAttributes?: boolean;
+    captureRootAttributes?: boolean }) {
+  const sourceText = new TextDecoder("utf-8", { fatal: true }).decode(source);
+  const parser = new RustAstTreeStreamParser(new SourceText(sourceText), file,
+    options?.captureDeclarationAttributes, options?.captureRootAttributes);
+  const rustcBin = options?.rustcBin ?? DEFAULT_RUSTC;
+  const run = await runRustcAst(rustcBin, file, edition, parser, 10000, source, options?.observeLine);
+  if (run.exitCode !== 0 || run.spawnError !== null) {
+    return { status: "parse_failed" as const, reason: run.spawnError ?? run.stderr.trim(),
+      reasonCode: run.outputLimited ? "RUST_AST_OUTPUT_LIMIT" : "RUST_AST_OBSERVATION_FAILED" };
+  }
+  return { status: "observed" as const, symbols: parser.symbols, macroBoundaries: parser.macroBoundaries,
+    sourceLayout: { crateHasAttributes: parser.crateHasAttributes, topLevelItems: parser.topLevelItems,
+      ...(parser.crateAttributes && { crateAttributes: parser.crateAttributes }),
+      topLevelListComplete: parser.topLevelListComplete },
+    parser: { backend: "rustc_ast_unpretty", toolchain: await detectToolchain(rustcBin), edition,
+      invocation: `RUSTC_BOOTSTRAP=1 ${rustcBin} -Z unpretty=ast-tree --edition=${edition} --crate-name nn_code_source -`,
+      semanticBinding: false } };
 }
 
 export async function runRustSymbolTable(
@@ -804,14 +935,8 @@ async function processOneFile(
 
 async function detectToolchain(rustcBin: string): Promise<string> {
   return new Promise<string>(resolve => {
-    const child = spawn(rustcBin, ["--version"], { stdio: ["ignore", "pipe", "pipe"] });
-    let output = "";
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string | Buffer) => {
-      output += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    });
-    child.on("error", () => resolve("unknown"));
-    child.on("close", () => {
+    execFile(rustcBin, ["--version"], { timeout: 2000, maxBuffer: 16384, killSignal: "SIGKILL" }, (error, output) => {
+      if (error) return resolve("unknown");
       const text = output.trim();
       const match = /rustc ([^\s(]+)/.exec(text);
       const version = match?.[1] ?? "unknown";

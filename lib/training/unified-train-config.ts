@@ -16,12 +16,15 @@ import {
   type UnifiedTensors,
 } from "./unified-forward.js";
 import { fullBatchEpochStep, type EncodedCandidate, type EncodedGroup, type EpochResult } from "./group-loss.js";
+import { DISCOVER_VERIFY_ENCODER_VERSION, isLiteralSearchEncoder, literalSearchSlotMap, LITERAL_SEARCH_RECHECK_ENCODER_VERSION } from "./literal-search-encoder.js";
+import { validateLiteralSearchTrainGroups } from "./literal-search-train-data.js";
 import type { StudentGroup } from "./unified-student-converter.js";
 import type { SupervisionRow } from "./unified-supervision-converter.js";
 import {
   createUnifiedModelPackage,
   loadUnifiedModelPackageFromFile,
   saveUnifiedModelPackageAtomic,
+  unifiedTrainingResourceSchemas,
   type ModelRoute,
   type UnifiedModelPackage,
   type UnifiedModelPackageResources,
@@ -172,11 +175,12 @@ export function validateUnifiedTrainConfig(config: UnifiedTrainConfig): void {
   if (typeof config.encoderVersion !== "string" || config.encoderVersion.length === 0) {
     throw new TypeError("encoderVersion must be a non-empty string");
   }
-  if (config.resources.thresholdsSchema !== "nnanything.feature-thresholds.v1") {
-    throw new TypeError("resources.thresholdsSchema must be nnanything.feature-thresholds.v1");
+  const { thresholdsSchema, missingModeSchema } = unifiedTrainingResourceSchemas(config.encoderVersion);
+  if (config.resources.thresholdsSchema !== thresholdsSchema) {
+    throw new TypeError(`resources.thresholdsSchema must be ${thresholdsSchema}`);
   }
-  if (config.resources.missingModeSchema !== "nnanything.unified.missing-mode.v1") {
-    throw new TypeError("resources.missingModeSchema must be nnanything.unified.missing-mode.v1");
+  if (config.resources.missingModeSchema !== missingModeSchema) {
+    throw new TypeError(`resources.missingModeSchema must be ${missingModeSchema}`);
   }
   if (!Number.isFinite(config.learningRate) || config.learningRate <= 0) {
     throw new TypeError("learningRate must be positive and finite");
@@ -360,6 +364,21 @@ export function runUnifiedTraining(
 } {
   validateUnifiedTrainConfig(config);
   if (groups.length === 0) throw new UnifiedTrainDataError("no trainable groups");
+  const version = config.encoderVersion;
+  const literalSearch = isLiteralSearchEncoder(version);
+  if (literalSearch) {
+    try {
+      validateLiteralSearchTrainGroups(groups, version);
+    } catch (error) {
+      throw new UnifiedTrainDataError(error instanceof Error ? error.message : String(error));
+    }
+    if (config.route.domain !== "cli" || config.route.decisionKind !== "A"
+      || (options.warmStartFrom !== undefined && ((version !== LITERAL_SEARCH_RECHECK_ENCODER_VERSION
+        && version !== DISCOVER_VERIFY_ENCODER_VERSION)
+        || options.warmStartFrom.encoderVersion !== version))) {
+      throw new UnifiedTrainDataError("literal search training requires a compatible cli/A initializer");
+    }
+  }
   const epochsThisRun = options.epochsThisRun;
   if (
     epochsThisRun !== undefined
@@ -375,6 +394,16 @@ export function runUnifiedTraining(
     : options.warmStartFrom !== undefined
       ? cloneTensors(options.warmStartFrom.tensors)
       : createXavierTensors(config.seed);
+  if (literalSearch) {
+    const slots = literalSearchSlotMap(version);
+    for (let index = 0; index < tensors.W1.length; index += 1) {
+      if (slots[index % slots.length] !== "reserved") continue;
+      if ((options.resumeFrom !== undefined || options.warmStartFrom !== undefined) && tensors.W1[index] !== 0) {
+        throw new UnifiedTrainDataError("literal search initializer uses reserved input columns");
+      }
+      tensors.W1[index] = 0;
+    }
+  }
   const amendment = config.ceilingAmendment;
   if (amendment !== undefined && options.resumeFrom === undefined) {
     throw new TypeError("ceilingAmendment requires an inherited checkpoint");
@@ -504,6 +533,8 @@ export async function saveUnifiedTrainPackage(
     encoderVersion: config.encoderVersion,
     tensors,
     resources: config.resources,
+    calibration: "uncalibrated",
+    adoption: "not_applied",
   });
   await saveUnifiedModelPackageAtomic(packagePath, pkg);
   return pkg;
@@ -614,7 +645,9 @@ function forbiddenSupervisionFields(record: Readonly<object>): readonly string[]
   return Object.keys(record).filter(field => field === "x" || field === "input");
 }
 
-export async function loadStudentRowsFile(rowsPath: string): Promise<readonly StudentGroup[]> {
+export async function loadStudentRowsFile(
+  rowsPath: string, options: { readonly checkGroupMetadata?: boolean } = {},
+): Promise<readonly StudentGroup[]> {
   const records = parseJsonl(await readFile(rowsPath, "utf8")) as readonly (Record<string, unknown> & {
     readonly group_id: string;
     readonly sampleId: string;
@@ -698,6 +731,12 @@ export async function loadStudentRowsFile(rowsPath: string): Promise<readonly St
         candidates: [],
       };
       groups.set(record.group_id, group);
+    }
+    if (options.checkGroupMetadata && (record.partition !== group.partition
+      || record.sourceGroup !== group.sourceGroup || record.sampleId !== group.sampleId
+      || record.encoderVersion !== group.encoderVersion || record.candidateEnumeration !== group.candidateEnumeration
+      || record.requestRef !== group.requestRef || record.stepId !== group.stepId || record.missingMode === undefined)) {
+      throw new UnifiedTrainDataError(`student row ${record.group_id} candidate ${record.candidateRef} differs from its admitted group`);
     }
     // Historical compatibility path: derive missingMode from x's -1 slots.
     let missingMode: readonly EncoderMissingMode[];

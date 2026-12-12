@@ -11,6 +11,40 @@ import {
   encodeValueFlowRelationshipStudent,
 } from "../dist/training/value-flow-relationship-adapter.js";
 
+test("value-flow observations exclude erased TypeScript syntax and keep runtime expressions", () => {
+  const observation = observeValueFlowSource({ relPath: "types.ts", sourceText: [
+    "let x = 1;",
+    "type X = typeof x;",
+    "declare const erased: typeof x;",
+    "declare function onlyTypes(a: typeof x): void;",
+    "function withOverload(a: typeof x): number;",
+    "function withOverload(a: number) { return a; }",
+    "const runtime = x as typeof x;",
+    "class RuntimeBase extends mixin(x) {}",
+    "withOverload(x);",
+    'import { type x as Imported } from "./types";',
+    "export { type x as Exported };",
+    "type x = number;",
+    "let z = 0;",
+    "interface z { present: number; }",
+    "function generic<x>() {}",
+  ].join("\n") });
+  assert.equal(observation.parseError, null);
+  const xReads = observation.sites.filter(site => site.kind === "read" && site.symbolName === "x");
+  assert.deepEqual(xReads.map(site => site.span.startLine), [7, 8, 9]);
+  assert.equal(observation.sites.some(site => site.symbolName === "erased"), false);
+  assert.equal(observation.sites.some(site => site.kind === "read" && site.symbolName === "z"), false);
+  const params = observation.sites.filter(site => site.kind === "param");
+  assert.deepEqual(params.map(site => site.span.startLine), [6]);
+  const overloadCall = observation.sites.find(site => site.kind === "call_arg" && site.calleeName === "withOverload");
+  assert.equal(overloadCall.calleeDeclRef, params[0].ownerDeclRef);
+  const runtimeReads = enumerateValueFlowCandidates(observation).filter(candidate =>
+    candidate.relationKind === "reaching_def" && xReads.some(read => read.siteRef === candidate.sink.siteRef));
+  assert.equal(runtimeReads.length, xReads.length);
+  const declarations = observeValueFlowSource({ relPath: "types.d.ts", sourceText: "export function signature(a: number): number;" });
+  assert.deepEqual(declarations.sites, []);
+});
+
 const KILL_AND_ORDER = `
 function killOrder() {
   let x = 0;
@@ -362,7 +396,9 @@ function firstReachingCandidate(observations) {
 
 function slots(student) {
   const x = student.xByOption["judge=unknown"];
-  return { x15: x[15], x23: x[23], x31: x[31], x51: x[51], x55: x[55], missingMode: student.missingMode };
+  const relationshipSlots = new Set([15, 23, 31, 51, 55]);
+  return { x15: x[15], x23: x[23], x31: x[31], x51: x[51], x55: x[55],
+    missingMode: student.missingMode.filter(entry => relationshipSlots.has(entry.slotIndex)) };
 }
 
 function reachingProjection(sourceText, sourceLine, sinkLine) {
@@ -601,6 +637,87 @@ test("a normal assignment remains a same-binding intervening write", () => {
   ).projection.orderFlowAndCoverage.value.orderFlowIndex, 1);
 });
 
+test("value-flow observes writes, reads and call effects during if condition evaluation", () => {
+  const observeCondition = condition => observe([
+    "function run(flag, mutate) {",
+    "  let x = 0;",
+    `  if (${condition}) {}`,
+    "  return x;",
+    "}",
+  ].join("\n"));
+  const assignment = observeCondition("(x = x + 3)");
+  const initial = writeSite(assignment, "x", 2);
+  const finalRead = readSite(assignment, "x", 4);
+  assert.equal(projectValueFlowRelationship(
+    reachingDefCandidate(initial, finalRead), assignment,
+  ).projection.orderFlowAndCoverage.value.orderFlowIndex, 2);
+  const stored = writeSite(assignment, "x", 3);
+  const conditionRead = readSite(assignment, "x", 3);
+  assert.equal(stored.declRef, initial.declRef);
+  assert.deepEqual(stored.conditionalKinds, []);
+  assert.equal(projectValueFlowRelationship(
+    reachingDefCandidate(initial, conditionRead), assignment,
+  ).projection.orderFlowAndCoverage.value.orderFlowIndex, 1);
+
+  for (const [condition, reason] of [
+    ["mutate()", "call_effect_out_of_slice"],
+    ["flag && (x = 3)", "assignment_out_of_slice"],
+  ]) {
+    const observation = observeCondition(condition);
+    const candidate = reachingDefCandidate(writeSite(observation, "x", 2), readSite(observation, "x", 4));
+    assert.deepEqual(projectValueFlowRelationship(candidate, observation).admission, {
+      denominatorEligible: false,
+      status: "unsupported",
+      reasons: [reason],
+    });
+  }
+});
+
+test("a return or throw before a read prevents assuming straight-line value flow", () => {
+  for (const exit of ["return x;", "throw x;"]) {
+    const observation = observe([
+      "function run(flag) {",
+      "  let x = 0;",
+      "  if (flag) {",
+      "    x = 1;",
+      `    ${exit}`,
+      "  }",
+      "  return x;",
+      "}",
+    ].join("\n"));
+    const assigned = writeSite(observation, "x", 4);
+    const readDuringExit = readSite(observation, "x", 5);
+    const readAfterExit = readSite(observation, "x", 7);
+    const inside = projectValueFlowRelationship(reachingDefCandidate(assigned, readDuringExit), observation);
+    assert.equal(inside.admission.status, "unsupported");
+    assert.deepEqual(inside.admission.reasons, ["branch_sink_out_of_slice"]);
+    assert.equal(inside.projection.orderFlowAndCoverage.value.orderFlowIndex, 0);
+    for (const write of [writeSite(observation, "x", 2), assigned]) {
+      const later = projectValueFlowRelationship(reachingDefCandidate(write, readAfterExit), observation);
+      assert.deepEqual(later.admission, {
+        denominatorEligible: false,
+        status: "unsupported",
+        reasons: ["control_flow_out_of_slice"],
+      });
+      assert.equal(later.projection.orderFlowAndCoverage.value.orderFlowIndex, 0);
+    }
+  }
+});
+
+test("a return in an uncalled nested function does not limit the enclosing value flow", () => {
+  const observation = observe([
+    "function outer() {",
+    "  let x = 0;",
+    "  function nested() { return 1; }",
+    "  return x;",
+    "}",
+  ].join("\n"));
+  const candidate = reachingDefCandidate(writeSite(observation, "x", 2), readSite(observation, "x", 4));
+  const projected = projectValueFlowRelationship(candidate, observation);
+  assert.equal(projected.admission.status, "eligible");
+  assert.equal(projected.projection.orderFlowAndCoverage.value.orderFlowIndex, 1);
+});
+
 test("a repeated initialized var does not connect to its own initializer read", () => {
   const observations = observe(REPEATED_VAR_OWN_RHS);
   const initial = writeSite(observations, "x", 3);
@@ -624,6 +741,82 @@ test("a repeated initialized var does not connect to its own initializer read", 
     .find(candidate => candidate.relationKind === "reaching_def"
       && candidate.source.siteRef === repeated.siteRef
       && candidate.sink.siteRef === initializerRead.siteRef), undefined);
+});
+
+test("destructured declarations and parameters do not borrow a shadowed value binding", () => {
+  const block = observe([
+    "function run(input) {",
+    "  let x = 1;",
+    '  const key = "part";',
+    "  {",
+    "    const { [key]: [x] } = input;",
+    "    const copy = x;",
+    "  }",
+    "  return x;",
+    "}",
+  ].join("\n"));
+  const outerWrite = writeSite(block, "x", 2);
+  const innerRead = readSite(block, "x", 6);
+  assert.notEqual(innerRead.declRef, outerWrite.declRef);
+  assert.match(innerRead.declRef, /#x@decl\(5:/);
+  assert.equal(readSite(block, "x", 8).declRef, outerWrite.declRef);
+  assert.equal(readSite(block, "key", 5).declRef, writeSite(block, "key", 3).declRef);
+  assert.equal(block.sites.some(site => site.kind === "read" && site.symbolName === "x" && site.span.startLine === 5), false);
+  assert.equal(enumerateValueFlowCandidates(block).some(row =>
+    row.source.siteRef === outerWrite.siteRef && row.sink.siteRef === innerRead.siteRef), false);
+
+  const parameter = observe("const x = 1;\nfunction run({ x }) { return x; }");
+  const inside = parameter.sites.filter(site => site.kind === "read" && site.symbolName === "x");
+  assert.equal(inside.length, 1);
+  assert.match(inside[0].declRef, /#x@decl\(2:/);
+  assert.notEqual(inside[0].declRef, writeSite(parameter, "x", 1).declRef);
+});
+
+test("a destructured var overwrite retains the original binding and blocks a simple value-flow claim", () => {
+  const observation = observe([
+    "function run() {",
+    "  var x = 1;",
+    "  var { field: x } = { field: 2 };",
+    "  return x;",
+    "}",
+  ].join("\n"));
+  const initial = writeSite(observation, "x", 2);
+  const final = readSite(observation, "x", 4);
+  assert.equal(final.declRef, initial.declRef);
+  assert.deepEqual(projectValueFlowRelationship(reachingDefCandidate(initial, final), observation).admission, {
+    denominatorEligible: false,
+    status: "unsupported",
+    reasons: ["assignment_out_of_slice"],
+  });
+});
+
+test("destructured catch bindings shadow the outer declaration only inside the catch", () => {
+  const observation = observe([
+    "function run() {",
+    "  const x = 1;",
+    "  try { throw { x: 9 }; }",
+    "  catch ({ x }) {",
+    "    const copy = x;",
+    "  }",
+    "  return x;",
+    "}",
+  ].join("\n"));
+  assert.match(readSite(observation, "x", 5).declRef, /#x@decl\(4:/);
+  assert.equal(readSite(observation, "x", 7).declRef, writeSite(observation, "x", 2).declRef);
+});
+
+test("destructured lexical loop bindings shadow the outer declaration only inside the loop", () => {
+  const observation = observe([
+    "function run() {",
+    "  const x = 1;",
+    "  for (const { x } of [{ x: 9 }]) {",
+    "    const copy = x;",
+    "  }",
+    "  return x;",
+    "}",
+  ].join("\n"));
+  assert.match(readSite(observation, "x", 4).declRef, /#x@decl\(3:/);
+  assert.equal(readSite(observation, "x", 6).declRef, writeSite(observation, "x", 2).declRef);
 });
 
 test("another declaration write completes before a later read but not inside its own initializer", () => {
@@ -850,6 +1043,80 @@ test("missing argument and parameter facts stay unresolved without inventing ord
     x55: 0.25,
     missingMode: [],
   });
+});
+
+test("arg-to-param admission excludes the first two slots of a higher-arity group", () => {
+  const observation = observe(`
+function two(a, b) { return a; }
+function three(a, b, c) { return a; }
+two(1, 2, 3);
+three(1, 2);
+`);
+  const highArg = argSite(observation, "two", 0);
+  const highParam = paramSite(observation, "three", 0);
+  const regularArg = argSite(observation, "three", 0);
+  const regularParam = paramSite(observation, "two", 0);
+  for (const [arg, param, unsupportedSlot] of [
+    [highArg, regularParam, 23],
+    [regularArg, highParam, 31],
+  ]) {
+    const candidate = argToParamCandidate(arg, param);
+    assert.deepEqual(projectValueFlowRelationship(candidate, observation).admission, {
+      denominatorEligible: false,
+      status: "unsupported",
+      reasons: ["arity_out_of_slice"],
+    });
+    const row = encodeValueFlowRelationshipStudent(candidate, observation);
+    assert.equal(row.xByOption["judge=unknown"][unsupportedSlot], -1);
+    assert.ok(row.missingMode.some(entry =>
+      entry.slotIndex === unsupportedSlot && entry.reason === "unsupported_pattern" && entry.fill === -1));
+  }
+  assert.equal(projectValueFlowRelationship(argToParamCandidate(regularArg, regularParam), observation).admission.status,
+    "eligible");
+});
+
+test("spread arguments and rest parameters keep their evidence outside fixed positional admission", () => {
+  const observation = observe([
+    "function pair(a: number, b: number) { return b; }",
+    "function pack(a: number, ...rest: number[]) { return rest; }",
+    "const first: [number] = [4];",
+    "pair(...first, 6);",
+    "pack(1, 2);",
+  ].join("\n"));
+  const candidates = enumerateValueFlowCandidates(observation);
+  for (const [arg, param, unsupportedSlot] of [
+    [argSite(observation, "pair", 0), paramSite(observation, "pair", 0), 23],
+    [argSite(observation, "pair", 1), paramSite(observation, "pair", 1), 23],
+    [argSite(observation, "pack", 0), paramSite(observation, "pack", 0), 31],
+    [argSite(observation, "pack", 1), paramSite(observation, "pack", 1), 31],
+  ]) {
+    const candidate = candidates.find(row => row.source.siteRef === arg.siteRef && row.sink.siteRef === param.siteRef);
+    assert.ok(candidate, "the observed candidate must remain visible");
+    assert.deepEqual(projectValueFlowRelationship(candidate, observation).admission, {
+      denominatorEligible: false,
+      status: "unsupported",
+      reasons: ["arity_out_of_slice"],
+    });
+    const student = encodeValueFlowRelationshipStudent(candidate, observation);
+    assert.equal(student.xByOption["judge=unknown"][unsupportedSlot], -1);
+    assert.ok(student.missingMode.some(entry =>
+      entry.slotIndex === unsupportedSlot && entry.reason === "unsupported_pattern" && entry.fill === -1));
+  }
+});
+
+test("an erased TypeScript this parameter does not shift runtime positional arguments", () => {
+  const observation = observe([
+    "function pair(this: unknown, a: number, b: number) { return b; }",
+    "pair(4, 6);",
+  ].join("\n"));
+  const params = observation.sites.filter(site => site.kind === "param");
+  assert.deepEqual(params.map(site => [site.symbolName, site.ordinalIndex, site.positionalArity]), [
+    ["a", 0, 2], ["b", 1, 2],
+  ]);
+  for (const param of params) {
+    const arg = argSite(observation, "pair", param.ordinalIndex);
+    assert.equal(projectValueFlowRelationship(argToParamCandidate(arg, param), observation).admission.status, "eligible");
+  }
 });
 
 test("admission isolates out-of-slice ordinals and loop control flow", () => {

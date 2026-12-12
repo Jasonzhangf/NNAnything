@@ -6,6 +6,174 @@ import {
 } from "./unified-forward.js";
 import { UNIFIED_INPUT_SCHEMA, UNIFIED_ENCODER_VERSION } from "./unified-encoder.js";
 import { BA1_ENCODER_VERSION } from "./b-a1-route-encoder.js";
+import { CLI_ENCODER_VERSION, CLI_RAW_ENCODER_VERSION } from "./cli-route-encoder.js";
+import { isLiteralSearchEncoder, LITERAL_SEARCH_RESOURCE_SCHEMAS } from "./literal-search-encoder.js";
+import {
+  isValueFlowBranchEncoder, isValueFlowLocalParameterEncoder, valueFlowBranchModelId,
+  VALUE_FLOW_LOCAL_PARAMETER_EXPERIMENT_ID, VALUE_FLOW_LOCAL_PARAMETER_WIDE_EXPERIMENT_ID,
+  VALUE_FLOW_PROPERTY_ORIGIN_ENCODER_VERSION, VALUE_FLOW_PROPERTY_ORIGIN_EXPERIMENT_ID,
+  VALUE_FLOW_RETURN_ORIGIN_ENCODER_VERSION, VALUE_FLOW_RETURN_ORIGIN_EXPERIMENT_ID,
+} from "./value-flow-branch-encoder.js";
+
+export const SYMBOL_SELECTOR_ENCODER_VERSION = "nnanything.tsjs.symbol-selector.encoder.v1";
+export const SYMBOL_SELECTOR_MODEL_ID = "nn-code.tsjs.symbol-selector.r";
+export const NAMED_DECLARATION_ENCODER_VERSION = "nnanything.tsjs.symbol-selector.named-declaration.encoder.v2";
+export const NAMED_DECLARATION_MODEL_ID = "tsjs.symbol-selector.named-declaration.v2";
+export const NAMED_REEXPORT_ENCODER_VERSION = "nnanything.tsjs.symbol-selector.named-reexport.encoder.v3";
+export const NAMED_REEXPORT_MODEL_ID = "tsjs.symbol-selector.named-reexport.v3";
+export const RUST_DECLARATION_ENCODER_VERSION = "nnanything.rust.declaration.encoder.v1";
+export const RUST_DECLARATION_DOC_ENCODER_VERSION = "nnanything.rust.declaration.encoder.v2";
+export const RUST_DECLARATION_INNER_DOC_ENCODER_VERSION = "nnanything.rust.declaration.encoder.v3";
+export const RUST_DECLARATION_MODEL_ID = "nn-code.rust.declarations.r";
+export const CPP_DECLARATION_ENCODER_VERSION = "nnanything.cpp.declaration.encoder.v1";
+export const CPP_DECLARATION_MODEL_ID = "nn-code.cpp.declarations.r";
+export const SWIFT_QUERY_MODEL_ID = "nn-code.swift.source-query.r";
+export const SWIFT_QUERY_ENCODER_VERSION = "nnanything.swift.source-query.encoder.v1";
+export const SWIFT_QUERY_DIAGNOSTIC_VERSION = "0.1.0-swift-source-query-diagnostic";
+export const SWIFT_QUERY_TRAINED_VERSION = "0.1.0-swift-source-query-candidate";
+export const SWIFT_QUERY_AMBIGUITY_VERSION = "0.1.1-swift-source-query-candidate";
+export const SWIFT_QUERY_CONTRAST_ENCODER_VERSION = "nnanything.swift.source-query.encoder.v2";
+export const SWIFT_QUERY_CONTRAST_TRAINED_VERSION = "0.2.0-swift-source-query-candidate";
+export const CPP_DECLARATION_FROZEN_VERSION = "0.1.0-cpp-declaration-frozen-candidate";
+export const CPP_DECLARATION_DIAGNOSTIC_VERSION = "0.1.0-cpp-declaration-diagnostic";
+export const CPP_DECLARATION_TRAINED_VERSION = "0.2.0-cpp-declaration-candidate";
+export const CPP_DECLARATION_REPLAY_VERSION = "0.3.0-cpp-declaration-replay-candidate";
+export const CPP_DIRECT_CALL_ENCODER_VERSION = "nnanything.cpp.direct-call.encoder.v1";
+export const CPP_DIRECT_CALL_MODEL_ID = "nn-code.cpp.direct-call.r";
+export const CPP_DIRECT_CALL_DIAGNOSTIC_VERSION = "0.1.0-cpp-direct-call-diagnostic";
+export const CPP_DIRECT_CALL_FROZEN_VERSION = "0.1.0-cpp-direct-call-frozen-candidate";
+export const CPP_DIRECT_CALL_TRAINED_VERSION = "0.2.0-cpp-direct-call-candidate";
+export const CPP_TWO_HOP_ENCODER_VERSION = "nnanything.cpp.direct-call-two-hop.encoder.v1";
+export const CPP_TWO_HOP_MODEL_ID = "nn-code.cpp.direct-call-two-hop.r";
+export const CPP_TWO_HOP_DIAGNOSTIC_VERSION = "0.1.0-cpp-direct-call-two-hop-diagnostic";
+export const CPP_TWO_HOP_FROZEN_VERSION = "0.1.0-cpp-direct-call-two-hop-frozen-candidate";
+export const CPP_TWO_HOP_TRAINED_VERSION = "0.2.0-cpp-direct-call-two-hop-candidate";
+export const CPP_NAMED_CALL_REFS_ENCODER_VERSION = "nnanything.cpp.named-direct-references.encoder.v2";
+export const CPP_NAMED_CALL_REFS_MODEL_ID = "nn-code.cpp.named-direct-references.r";
+export const CPP_NAMED_CALL_REFS_DIAGNOSTIC_VERSION = "0.1.1-cpp-named-direct-references-diagnostic";
+export const CPP_NAMED_CALL_REFS_FROZEN_VERSION = "0.1.0-cpp-named-direct-references-frozen-candidate";
+export const CPP_NAMED_CALL_REFS_TRAINED_VERSION = "0.2.0-cpp-named-direct-references-candidate";
+export const CPP_LOCAL_ORIGIN_ENCODER_VERSION = "nnanything.cpp.local-origin.encoder.v2";
+export const CPP_LOCAL_ORIGIN_MODEL_ID = "nn-code.cpp.local-origin.r";
+export const CPP_LOCAL_ORIGIN_DIAGNOSTIC_VERSION = "0.1.1-cpp-local-origin-diagnostic";
+export const CPP_LOCAL_ORIGIN_FROZEN_VERSION = "0.1.0-cpp-local-origin-frozen-candidate";
+export const CPP_LOCAL_ORIGIN_TRAINED_VERSION = "0.2.0-cpp-local-origin-candidate";
+export const CPP_LOCAL_ORIGIN_SCOPE_REPLAY_VERSION = "0.3.0-cpp-local-origin-scope-replay-candidate";
+export const CPP_LOCAL_ORIGIN_TEMPORAL_REPLAY_VERSION = "0.4.0-cpp-local-origin-temporal-replay-candidate";
+export const CPP_LOCAL_ORIGIN_ORDER_ENCODER_VERSION = "nnanything.cpp.local-origin.encoder.v3";
+export const CPP_LOCAL_ORIGIN_ORDER_DIAGNOSTIC_VERSION = "0.1.2-cpp-local-origin-order-diagnostic";
+export const CPP_LOCAL_ORIGIN_ORDER_FROZEN_VERSION = "0.1.0-cpp-local-origin-order-frozen-candidate";
+export const CPP_LOCAL_ORIGIN_ORDER_TRAINED_VERSION = "0.5.0-cpp-local-origin-order-candidate";
+export const CPP_LOCAL_SINK_ENCODER_VERSION = "nnanything.cpp.local-sink.encoder.v1";
+export const CPP_LOCAL_SINK_MODEL_ID = "nn-code.cpp.local-sink.r";
+export const CPP_LOCAL_SINK_DIAGNOSTIC_VERSION = "0.1.0-cpp-local-sink-diagnostic";
+export const CPP_LOCAL_SINK_FROZEN_VERSION = "0.1.0-cpp-local-sink-frozen-candidate";
+export const CPP_LOCAL_SINK_TRAINED_VERSION = "0.2.0-cpp-local-sink-candidate";
+export const CPP_LOCAL_SINK_ORDER_ENCODER_VERSION = "nnanything.cpp.local-sink.encoder.v2";
+export const CPP_LOCAL_SINK_ORDER_DIAGNOSTIC_VERSION = "0.1.1-cpp-local-sink-order-diagnostic";
+export const CPP_LOCAL_SINK_ORDER_FROZEN_VERSION = "0.1.0-cpp-local-sink-order-frozen-candidate";
+export const CPP_LOCAL_SINK_ORDER_TRAINED_VERSION = "0.3.0-cpp-local-sink-order-candidate";
+export const CPP_LOCAL_SINK_ORDER_BALANCED_VERSION = "0.3.1-cpp-local-sink-order-balanced-candidate";
+export const CPP_LOCAL_SINK_SCOPE_REPLAY_VERSION = "0.4.0-cpp-local-sink-scope-replay-candidate";
+export const CPP_LOCAL_SINK_COMPETITION_REPLAY_VERSION = "0.5.0-cpp-local-sink-competition-replay-candidate";
+export const CPP_LOCAL_SINK_BLOCK_ORDER_REPLAY_VERSION = "0.6.0-cpp-local-sink-block-order-replay-candidate";
+export const CPP_LOCAL_SINK_INVARIANT_ENCODER_VERSION = "nnanything.cpp.local-sink.encoder.v3";
+export const CPP_LOCAL_SINK_INVARIANT_DIAGNOSTIC_VERSION = "0.1.2-cpp-local-sink-invariant-diagnostic";
+export const CPP_LOCAL_SINK_INVARIANT_FROZEN_VERSION = "0.1.0-cpp-local-sink-invariant-frozen-candidate";
+export const CPP_LOCAL_SINK_INVARIANT_TRAINED_VERSION = "0.7.0-cpp-local-sink-invariant-candidate";
+export const RUST_CALL_RELATION_ENCODER_VERSION = "nnanything.rust.call-relation.encoder.v1";
+export const RUST_CALL_RELATION_LEXICAL_ENCODER_VERSION = "nnanything.rust.call-relation.encoder.v2";
+export const RUST_CALL_RELATION_MODEL_ID = "nn-code.rust.call-relation.r";
+export const RUST_CALL_RELATION_FROZEN_VERSION = "0.1.0-rust-call-relation-frozen-candidate";
+export const RUST_CALL_RELATION_LEXICAL_FROZEN_VERSION = "0.1.1-rust-call-relation-frozen-candidate";
+export const RUST_CALL_RELATION_LEXICAL_TRAINED_VERSION = "0.2.2-rust-call-relation-candidate";
+export const RUST_CALL_RELATION_PAIRED_VERSION = "0.2.3-rust-call-relation-candidate";
+export const RUST_CALL_RELATION_DIAGNOSTIC_VERSION = "0.1.0-rust-call-relation-diagnostic";
+export const RUST_CALL_RELATION_TRAINED_VERSION = "0.2.0-rust-call-relation-candidate";
+export const RUST_CALL_RELATION_BALANCED_VERSION = "0.2.1-rust-call-relation-candidate";
+export const RUST_PINNED_CALL_ENCODER_VERSION = "nnanything.rust.pinned-call.encoder.v1";
+export const RUST_PINNED_CALL_MODEL_ID = "nn-code.rust.pinned-call.r";
+export const RUST_PINNED_CALL_FROZEN_VERSION = "0.1.0-rust-pinned-call-frozen-candidate";
+export const RUST_PINNED_CALL_DIAGNOSTIC_VERSION = "0.1.0-rust-pinned-call-diagnostic";
+export const RUST_PINNED_CALL_TRAINED_VERSION = "0.2.0-rust-pinned-call-candidate";
+export const RUST_PINNED_CALL_BALANCED_VERSION = "0.2.1-rust-pinned-call-candidate";
+export const RUST_PINNED_CALL_REFINED_VERSION = "0.2.2-rust-pinned-call-candidate";
+export const RUST_PINNED_CALL_STATE_ENCODER_VERSION = "nnanything.rust.pinned-call.encoder.v2";
+export const RUST_PINNED_CALL_STATE_FROZEN_VERSION = "0.1.1-rust-pinned-call-frozen-candidate";
+export const RUST_PINNED_CALL_STATE_DIAGNOSTIC_VERSION = "0.1.1-rust-pinned-call-diagnostic";
+export const RUST_PINNED_CALL_STATE_TRAINED_VERSION = "0.2.3-rust-pinned-call-candidate";
+export const RUST_VALUE_RELATION_ENCODER_VERSION = "nnanything.rust.local-value.encoder.v1";
+export const RUST_VALUE_SCOPE_ENCODER_VERSION = "nnanything.rust.local-value.encoder.v2";
+export const RUST_VALUE_RELATION_MODEL_ID = "nn-code.rust.local-value.r";
+export const RUST_VALUE_RELATION_FROZEN_VERSION = "0.1.0-rust-local-value-frozen-candidate";
+export const RUST_VALUE_SCOPE_FROZEN_VERSION = "0.1.1-rust-local-value-frozen-candidate";
+export const RUST_VALUE_RELATION_TRAINED_VERSION = "0.2.0-rust-local-value-candidate";
+export const RUST_VALUE_RELATION_COVERAGE_VERSION = "0.2.1-rust-local-value-candidate";
+export const RUST_VALUE_SCOPE_TRAINED_VERSION = "0.2.2-rust-local-value-candidate";
+export const RUST_VALUE_SINK_ENCODER_VERSION = "nnanything.rust.local-sink.encoder.v1";
+export const RUST_VALUE_SINK_SCOPE_ENCODER_VERSION = "nnanything.rust.local-sink.encoder.v2";
+export const RUST_VALUE_SINK_MODEL_ID = "nn-code.rust.local-sink.r";
+export const RUST_VALUE_SINK_FROZEN_VERSION = "0.1.0-rust-local-sink-frozen-candidate";
+export const RUST_VALUE_SINK_DIAGNOSTIC_VERSION = "0.1.0-rust-local-sink-diagnostic";
+export const RUST_VALUE_SINK_TRAINED_VERSION = "0.2.0-rust-local-sink-candidate";
+export const RUST_VALUE_SINK_ORDINAL_VERSION = "0.2.1-rust-local-sink-candidate";
+export const RUST_VALUE_SINK_SCOPE_FROZEN_VERSION = "0.1.1-rust-local-sink-frozen-candidate";
+export const RUST_VALUE_SINK_SCOPE_DIAGNOSTIC_VERSION = "0.1.1-rust-local-sink-diagnostic";
+export const RUST_VALUE_SINK_SCOPE_TRAINED_VERSION = "0.2.2-rust-local-sink-candidate";
+export const RUST_MODULE_LAYOUT_ENCODER_VERSION = "nnanything.rust.module-layout.encoder.v1";
+export const RUST_MODULE_LAYOUT_MODEL_ID = "nn-code.rust.module-layout.r";
+export const RUST_MODULE_LAYOUT_FROZEN_VERSION = "0.1.0-rust-module-layout-frozen-candidate";
+export const RUST_MODULE_LAYOUT_DIAGNOSTIC_VERSION = "0.1.0-rust-module-layout-diagnostic";
+export const RUST_MODULE_LAYOUT_TRAINED_VERSION = "0.2.0-rust-module-layout-candidate";
+export const RUST_MODULE_LAYOUT_BALANCED_VERSION = "0.2.1-rust-module-layout-candidate";
+export const RUST_VALUE_RELATION_DIAGNOSTIC_VERSION = "0.1.0-rust-local-value-diagnostic";
+export const RUST_DECLARATION_FROZEN_VERSION = "0.1.0-rust-declarations-r6-frozen-candidate";
+export const RUST_DECLARATION_BALANCED_VERSION = "0.2.2-rust-declarations-candidate";
+export const RUST_DECLARATION_HEADER_CONTRAST_VERSION = "0.2.3-rust-declarations-candidate";
+export const RUST_DECLARATION_DOC_FROZEN_VERSION = "0.2.3-rust-declarations-doc-frozen-candidate";
+export const RUST_DECLARATION_DOC_TRAINED_VERSION = "0.2.4-rust-declarations-doc-candidate";
+export const RUST_DECLARATION_MACRO_REPLAY_VERSION = "0.2.5-rust-declarations-macro-candidate";
+export const RUST_DECLARATION_INNER_DOC_FROZEN_VERSION = "0.2.6-rust-declarations-inner-doc-frozen";
+export const RUST_DECLARATION_INNER_DOC_TRAINED_VERSION = "0.2.6-rust-declarations-inner-doc-candidate";
+export const RUST_DECLARATION_INNER_DOC_BALANCED_VERSION = "0.2.7-rust-declarations-inner-doc-balanced-candidate";
+export const RUST_DECLARATION_TRAINED_VERSIONS: readonly string[] = [
+  "0.2.0-rust-declarations-candidate", "0.2.1-rust-declarations-candidate",
+  RUST_DECLARATION_BALANCED_VERSION, RUST_DECLARATION_HEADER_CONTRAST_VERSION,
+];
+export const PYTHON_SYMBOL_ENCODER_VERSION = "nnanything.python.symbol-selector.encoder.v1";
+export const PYTHON_SYMBOL_MODEL_ID = "python.symbol-selector.v1";
+export const PYTHON_SYMBOL_FROZEN_VERSION = "0.1.0-frozen-candidate";
+export const PYTHON_SYMBOL_TRAINED_VERSION = "0.2.0-python-binding-candidate";
+export const PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION = "nnanything.python.symbol-selector.encoder.v2";
+export const PYTHON_SYMBOL_CONTEXT_MODEL_ID = "python.symbol-selector.v2";
+export const PYTHON_SYMBOL_CONTEXT_FROZEN_VERSION = "0.1.0-lexical-context-frozen-candidate";
+export const PYTHON_SYMBOL_CONTEXT_TRAINED_VERSION = "0.2.0-lexical-context-candidate";
+export const PYTHON_SYMBOL_CONTEXT_ORDER_REPLAY_VERSION = "0.2.1-lexical-context-candidate";
+export const PYTHON_STATIC_ALIAS_ENCODER_VERSION = "nnanything.python.static-alias-selector.encoder.v1";
+export const PYTHON_STATIC_ALIAS_MODEL_ID = "python.static-alias-selector.v1";
+export const PYTHON_STATIC_ALIAS_FROZEN_VERSION = "0.1.0-static-alias-frozen-candidate";
+export const PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION = "nnanything.python.static-alias-selector.encoder.v2";
+export const PYTHON_STATIC_ALIAS_CONTEXT_MODEL_ID = "python.static-alias-selector.v2";
+export const PYTHON_STATIC_ALIAS_CONTEXT_FROZEN_VERSION = "0.1.0-header-static-alias-frozen-candidate";
+export const PYTHON_STATIC_ALIAS_TRAINED_VERSION = "0.2.0-static-alias-candidate";
+export const PYTHON_LOCAL_VALUE_MODEL_ID = "python.local-value-flow.v1";
+export const PYTHON_LOCAL_VALUE_ENCODER_VERSION = "nnanything.python.local-value-flow.encoder.v1";
+export const PYTHON_LOCAL_VALUE_FROZEN_VERSION = "0.1.0-local-value-flow-frozen-candidate";
+export const PYTHON_LOCAL_VALUE_TRAINED_VERSION = "0.2.0-local-value-flow-candidate";
+export const PYTHON_CALL_MODEL_ID = "python.call-frontier.v1";
+export const PYTHON_CALL_ENCODER_VERSION = "nnanything.python.call-frontier.encoder.v1";
+export const PYTHON_CALL_FROZEN_VERSION = "0.1.0-two-hop-frozen-candidate";
+export const PYTHON_CALL_TRAINED_VERSION = "0.2.0-two-hop-call-candidate";
+
+export function pythonAnalysisModel(encoderVersion: string) {
+  if (encoderVersion === PYTHON_CALL_ENCODER_VERSION) {
+    return { id: PYTHON_CALL_MODEL_ID, initial: PYTHON_CALL_FROZEN_VERSION, trained: PYTHON_CALL_TRAINED_VERSION };
+  }
+  if (encoderVersion === PYTHON_LOCAL_VALUE_ENCODER_VERSION) {
+    return { id: PYTHON_LOCAL_VALUE_MODEL_ID, initial: PYTHON_LOCAL_VALUE_FROZEN_VERSION, trained: PYTHON_LOCAL_VALUE_TRAINED_VERSION };
+  }
+  return undefined;
+}
 
 export const BR_ENCODER_VERSION = "nnanything.browser.b-r-basic-kind.encoder.v1";
 export const L2_SEARCH_LINKS_ENCODER_VERSION = "nnanything.browser.l2-search-result-links.encoder.v1";
@@ -44,6 +212,13 @@ export interface UnifiedModelPackageResources {
   readonly slotMapRef?: string;
 }
 
+export function unifiedTrainingResourceSchemas(encoderVersion: string) {
+  return isLiteralSearchEncoder(encoderVersion) ? LITERAL_SEARCH_RESOURCE_SCHEMAS : {
+    thresholdsSchema: "nnanything.feature-thresholds.v1",
+    missingModeSchema: "nnanything.unified.missing-mode.v1",
+  };
+}
+
 export interface UnifiedModelPackage {
   readonly schema: typeof UNIFIED_MODEL_PACKAGE_SCHEMA;
   readonly modelId: string;
@@ -64,6 +239,8 @@ export interface UnifiedModelPackage {
   };
   readonly resources: UnifiedModelPackageResources;
   readonly fixedStages: readonly string[];
+  readonly calibration?: "uncalibrated";
+  readonly adoption?: "not_applied";
 }
 
 export interface ResolvedPackageResources {
@@ -185,8 +362,48 @@ function validateRoute(raw: unknown): ModelRoute {
   return { domain, decisionKind };
 }
 
+export function rustCallRelationFrozenVersion(encoderVersion: string): string | undefined {
+  if (encoderVersion === RUST_CALL_RELATION_ENCODER_VERSION) return RUST_CALL_RELATION_FROZEN_VERSION;
+  if (encoderVersion === RUST_CALL_RELATION_LEXICAL_ENCODER_VERSION) return RUST_CALL_RELATION_LEXICAL_FROZEN_VERSION;
+  return undefined;
+}
+
+export function rustValueRelationFrozenVersion(encoderVersion: string): string | undefined {
+  if (encoderVersion === RUST_VALUE_RELATION_ENCODER_VERSION) return RUST_VALUE_RELATION_FROZEN_VERSION;
+  if (encoderVersion === RUST_VALUE_SCOPE_ENCODER_VERSION) return RUST_VALUE_SCOPE_FROZEN_VERSION;
+  return undefined;
+}
+
+export function isTrainedRustValueRelationVersion(encoderVersion: string, version: string | undefined): boolean {
+  if (encoderVersion === RUST_VALUE_RELATION_ENCODER_VERSION) {
+    return version === RUST_VALUE_RELATION_TRAINED_VERSION || version === RUST_VALUE_RELATION_COVERAGE_VERSION;
+  }
+  return encoderVersion === RUST_VALUE_SCOPE_ENCODER_VERSION && version === RUST_VALUE_SCOPE_TRAINED_VERSION;
+}
+
 function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): void {
   if (encoderVersion === UNIFIED_ENCODER_VERSION) return;
+  if ([SWIFT_QUERY_ENCODER_VERSION, SWIFT_QUERY_CONTRAST_ENCODER_VERSION].includes(encoderVersion)
+    && route.domain === "swift" && route.decisionKind === "R") return;
+  if ([CPP_DECLARATION_ENCODER_VERSION, CPP_DIRECT_CALL_ENCODER_VERSION, CPP_TWO_HOP_ENCODER_VERSION,
+    CPP_NAMED_CALL_REFS_ENCODER_VERSION, CPP_LOCAL_ORIGIN_ENCODER_VERSION, CPP_LOCAL_SINK_ENCODER_VERSION,
+    CPP_LOCAL_ORIGIN_ORDER_ENCODER_VERSION, CPP_LOCAL_SINK_ORDER_ENCODER_VERSION,
+    CPP_LOCAL_SINK_INVARIANT_ENCODER_VERSION].includes(encoderVersion)
+    && route.domain === "cpp" && route.decisionKind === "R") return;
+  if ((encoderVersion === RUST_DECLARATION_ENCODER_VERSION || encoderVersion === RUST_DECLARATION_DOC_ENCODER_VERSION
+    || encoderVersion === RUST_DECLARATION_INNER_DOC_ENCODER_VERSION
+    || rustCallRelationFrozenVersion(encoderVersion)
+    || rustValueRelationFrozenVersion(encoderVersion) || encoderVersion === RUST_MODULE_LAYOUT_ENCODER_VERSION
+    || encoderVersion === RUST_VALUE_SINK_ENCODER_VERSION || encoderVersion === RUST_VALUE_SINK_SCOPE_ENCODER_VERSION
+    || encoderVersion === RUST_PINNED_CALL_ENCODER_VERSION || encoderVersion === RUST_PINNED_CALL_STATE_ENCODER_VERSION)
+    && route.domain === "rust" && route.decisionKind === "R") return;
+  if ((encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION || encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION
+    || encoderVersion === PYTHON_STATIC_ALIAS_ENCODER_VERSION || encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION
+    || encoderVersion === PYTHON_LOCAL_VALUE_ENCODER_VERSION || encoderVersion === PYTHON_CALL_ENCODER_VERSION)
+    && route.domain === "python" && route.decisionKind === "R") return;
+  if ((isValueFlowBranchEncoder(encoderVersion) || encoderVersion === SYMBOL_SELECTOR_ENCODER_VERSION
+    || encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || encoderVersion === NAMED_REEXPORT_ENCODER_VERSION)
+    && route.domain === "tsjs" && route.decisionKind === "R") return;
   if (
     (encoderVersion === BA1_ENCODER_VERSION
       || encoderVersion === BR_ENCODER_VERSION
@@ -195,6 +412,14 @@ function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): vo
       || encoderVersion === L2_DEDUP_ENCODER_VERSION)
     && route.domain === "browser"
     && route.decisionKind === "R"
+  ) {
+    return;
+  }
+  if (
+    (encoderVersion === CLI_ENCODER_VERSION || encoderVersion === CLI_RAW_ENCODER_VERSION
+      || isLiteralSearchEncoder(encoderVersion))
+    && route.domain === "cli"
+    && route.decisionKind === "A"
   ) {
     return;
   }
@@ -309,20 +534,70 @@ export function validateUnifiedModelPackage(raw: unknown): UnifiedModelPackage {
   }
   const route = validateRoute(pkg.route);
   const encoderVersion = assertString(pkg.encoderVersion, "encoderVersion");
-  validateRouteEncoderPair(route, encoderVersion);
-  return {
-    schema: UNIFIED_MODEL_PACKAGE_SCHEMA,
-    modelId: assertString(pkg.modelId, "modelId"),
-    version: assertString(pkg.version, "version"),
-    route,
-    inputSchema: UNIFIED_INPUT_SCHEMA,
-    encoderVersion,
-    architecture: validateArchitecture(pkg.architecture),
-    tensors: validateTensors(pkg.tensors),
-    outputContract: validateOutputContract(pkg.outputContract),
-    resources: validateResources(pkg.resources),
-    fixedStages: validateFixedStages(pkg.fixedStages),
-  };
+  const modelId = assertString(pkg.modelId, "modelId");
+  const version = assertString(pkg.version, "version");
+  const model = { modelId, version, encoderVersion, route };
+  try {
+    validateRouteEncoderPair(route, encoderVersion);
+    if ((encoderVersion === NAMED_DECLARATION_ENCODER_VERSION) !== (modelId === NAMED_DECLARATION_MODEL_ID)) {
+      throw incompatible("named declaration model ID requires its paired encoder");
+    }
+    if ((encoderVersion === NAMED_REEXPORT_ENCODER_VERSION) !== (modelId === NAMED_REEXPORT_MODEL_ID)) {
+      throw incompatible("named re-export model ID requires its paired encoder");
+    }
+    if ((encoderVersion === PYTHON_SYMBOL_ENCODER_VERSION) !== (modelId === PYTHON_SYMBOL_MODEL_ID)) {
+      throw incompatible("Python symbol model ID requires its paired encoder");
+    }
+    if ((encoderVersion === PYTHON_SYMBOL_CONTEXT_ENCODER_VERSION) !== (modelId === PYTHON_SYMBOL_CONTEXT_MODEL_ID)) {
+      throw incompatible("Python contextual symbol model ID requires its paired encoder");
+    }
+    if ((encoderVersion === PYTHON_STATIC_ALIAS_ENCODER_VERSION) !== (modelId === PYTHON_STATIC_ALIAS_MODEL_ID)) {
+      throw incompatible("Python static alias model ID requires its paired encoder");
+    }
+    if ((encoderVersion === PYTHON_STATIC_ALIAS_CONTEXT_ENCODER_VERSION) !== (modelId === PYTHON_STATIC_ALIAS_CONTEXT_MODEL_ID)) {
+      throw incompatible("Python contextual static alias model ID requires its paired encoder");
+    }
+    const pythonAnalysis = pythonAnalysisModel(encoderVersion);
+    if ((pythonAnalysis !== undefined || modelId === PYTHON_CALL_MODEL_ID || modelId === PYTHON_LOCAL_VALUE_MODEL_ID)
+      && modelId !== pythonAnalysis?.id) {
+      throw incompatible("Python call and value-flow models require their paired encoders");
+    }
+    if ((encoderVersion === VALUE_FLOW_PROPERTY_ORIGIN_ENCODER_VERSION) !== (modelId === VALUE_FLOW_PROPERTY_ORIGIN_EXPERIMENT_ID)) {
+      throw incompatible("property origin model ID requires its paired encoder");
+    }
+    if ((encoderVersion === VALUE_FLOW_RETURN_ORIGIN_ENCODER_VERSION) !== (modelId === VALUE_FLOW_RETURN_ORIGIN_EXPERIMENT_ID)) {
+      throw incompatible("return origin model ID requires its paired encoder");
+    }
+    const localParameterEncoder = isValueFlowLocalParameterEncoder(encoderVersion);
+    const localParameterModel = modelId === VALUE_FLOW_LOCAL_PARAMETER_EXPERIMENT_ID || modelId === VALUE_FLOW_LOCAL_PARAMETER_WIDE_EXPERIMENT_ID;
+    if ((localParameterEncoder || localParameterModel) && modelId !== valueFlowBranchModelId(encoderVersion)) {
+      throw incompatible("local parameter model ID requires its paired encoder");
+    }
+    if (pkg.calibration !== undefined && pkg.calibration !== "uncalibrated") {
+      throw incompatible("calibration must be uncalibrated", { actual: pkg.calibration });
+    }
+    if (pkg.adoption !== undefined && pkg.adoption !== "not_applied") {
+      throw incompatible("adoption must be not_applied", { actual: pkg.adoption });
+    }
+    return {
+      schema: UNIFIED_MODEL_PACKAGE_SCHEMA,
+      modelId,
+      version,
+      route,
+      inputSchema: UNIFIED_INPUT_SCHEMA,
+      encoderVersion,
+      architecture: validateArchitecture(pkg.architecture),
+      tensors: validateTensors(pkg.tensors),
+      outputContract: validateOutputContract(pkg.outputContract),
+      resources: validateResources(pkg.resources),
+      fixedStages: validateFixedStages(pkg.fixedStages),
+      ...(pkg.calibration === undefined ? {} : { calibration: "uncalibrated" as const }),
+      ...(pkg.adoption === undefined ? {} : { adoption: "not_applied" as const }),
+    };
+  } catch (error) {
+    if (!(error instanceof UnifiedModelPackageError)) throw error;
+    throw new UnifiedModelPackageError(error.code, error.message, { ...error.detail, model });
+  }
 }
 
 export function createUnifiedModelPackage(input: {
@@ -333,6 +608,8 @@ export function createUnifiedModelPackage(input: {
   readonly tensors: UnifiedTensors;
   readonly resources: UnifiedModelPackageResources;
   readonly fixedStages?: readonly string[];
+  readonly calibration?: "uncalibrated";
+  readonly adoption?: "not_applied";
 }): UnifiedModelPackage {
   const encoderVersion = input.encoderVersion ?? UNIFIED_ENCODER_VERSION;
   return validateUnifiedModelPackage({
@@ -347,6 +624,8 @@ export function createUnifiedModelPackage(input: {
     outputContract: { kind: "scalar-score", groupNormalization: "outside-model" },
     resources: input.resources,
     fixedStages: input.fixedStages ?? [],
+    ...(input.calibration === undefined ? {} : { calibration: input.calibration }),
+    ...(input.adoption === undefined ? {} : { adoption: input.adoption }),
   });
 }
 
@@ -409,10 +688,17 @@ export async function loadUnifiedModelPackageFromFile(
       : resolveResourcePath(resolvedPath, pkg.resources.slotMapRef),
   };
   if (options.verifyResources !== false) {
-    await assertResourceExists(resolvedResources.thresholdsPath, "thresholds");
-    await assertResourceExists(resolvedResources.missingModeTablePath, "missingModeTable");
-    if (resolvedResources.slotMapPath !== null) {
-      await assertResourceExists(resolvedResources.slotMapPath, "slotMap");
+    try {
+      await assertResourceExists(resolvedResources.thresholdsPath, "thresholds");
+      await assertResourceExists(resolvedResources.missingModeTablePath, "missingModeTable");
+      if (resolvedResources.slotMapPath !== null) {
+        await assertResourceExists(resolvedResources.slotMapPath, "slotMap");
+      }
+    } catch (error) {
+      if (!(error instanceof UnifiedModelPackageError)) throw error;
+      const { modelId, version, encoderVersion, route } = pkg;
+      throw new UnifiedModelPackageError(error.code, error.message,
+        { ...error.detail, model: { modelId, version, encoderVersion, route, packageRef: resolvedPath } });
     }
   }
   const bind = (): UnifiedModelPackageBinding => Object.freeze({

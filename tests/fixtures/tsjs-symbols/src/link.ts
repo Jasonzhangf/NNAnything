@@ -1,1 +1,1 @@
-/Volumes/extension/code/NNAnything/tests/fixtures/tsjs-symbols/src/kinds.ts
+/Volumes/extension/playground/nnanything/tsjs-evidence-first-20261201/tests/fixtures/tsjs-symbols/src/kinds.ts

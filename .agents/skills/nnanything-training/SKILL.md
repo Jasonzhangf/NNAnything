@@ -5,6 +5,8 @@ description: NNAnything项目内DOM基础种类与CLI共享命令的训练路由
 
 # NNAnything训练方法
 
+训练前复用 [STABLE](../../../training/STABLE/README.md) 的已验证方法与反例。每轮训练、回载及独立压力复验后，将新的失效方式、修复方法、适用范围和运行回执更新到该页。
+
 CLI共享命令训练沿[文件系统训练合同](../../../docs/cli-filesystem-training.md)，调用边界沿[参数简化合同](../../../docs/cli-call-contract.md)，公开consumer为`demo:command-training`。命令选择只用一份`cli.command-policy.v1`；当前接入能力、词表、维度及退役状态由领域合同维护。动作行扩展、标签迁移、历史回放和逐命令评价以该领域合同为准；命名补零不保证共享softmax无回归。下文DOM样本、特征、迁移参考及`demo:training`命令不直接套用于CLI。
 
 先读项目[AGENTS.md](../../../AGENTS.md)的目录边界。学生输入、wire、标签和训练I/O分别以[基础种类算法](../../../docs/basic-kinds-wiring.md)、[训练合同](../../../docs/training-workflow.md)为准。不要在Skill中另建schema、调度器或权重注册表。
@@ -46,6 +48,17 @@ CLI共享命令训练沿[文件系统训练合同](../../../docs/cli-filesystem-
 ### 失败返回与交付
 
 peer报告须分开列预训练、后训练、开发评价、旧能力回归、新独立验证与新进程回载；给出具名分母和retained/fixed/regressed/unknown，不以exit 0、loss下降或权重文件生成代替通过。发现数据泄漏或上述违规时停止使用受污染结果作为验收依据，保留原记录，报告受影响分区与结论并交owner修正。测试不足、监督不足或方法未通过，明确写INCOMPLETE/FAIL；不能改成PASS。旧能力与新能力无法同时满足时交owner分析表示、数据或优化原因，不授权丢弃旧知识。采用仍沿模型演进合同，不因peer训练完成自动切换。
+
+## 通用四表驱动的 6 阶段标准训练流水线
+
+凡基于唯一 FSM 使能表（`enabled_*_operations`）与 64 维统一模型包（`nnanything.unified.model-package.v1`）开展增量或热启动训练，统一走 6 阶段固定流水线（参考 `scripts/discover-verify-train-pipeline.mjs`），严禁手工零散拼临时评估脚本：
+
+1. `fsm-check`：校验唯一 FSM 使能表在全部决策状态下均产出 `>= 2` 个合法动作且无死锁/冲突状态。
+2. `prepare`：复用同一 FSM 表构造物理分离的 `student.jsonl` 与 `supervision.jsonl`，按独立来源家族先分 `TRAIN / DEV / VERIFICATION`；若从旧包扩展槽位，先做槽位保序迁移与 Epoch-0 旧能力零步回放验证。
+3. `validate-data`：通过官方 `l2-standard-runner validate-data` 数据门（校验 64 维投影一致、无冲突监督、全部支持动作覆盖、保留列全 0）。
+4. `warmstart` / `train`：通过官方 `l2-standard-runner` 固定预算拟合（拟合进程严禁接收 `DEV / VERIFICATION` 路径）。
+5. `evaluate`：在独立新进程回载候选包，逐例评估 `TRAIN / DEV / VERIFICATION`、旧能力零回归与真实公开入口黑盒套件，按四分母出报告。
+6. `package`：仅在第 5 步全部通过后输出自包含候选目录（相对资源引用、更新 `model-catalog.json`，候选保持 `uncalibrated/not_applied` 直至满足采用门禁）。
 
 ## 开始前确定变化的owner
 

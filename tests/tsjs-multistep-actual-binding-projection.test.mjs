@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -49,6 +49,58 @@ function sample(episodes, sampleId) {
   assert.ok(selected.length > 0, `missing sample ${sampleId}`);
   return selected;
 }
+
+test("the file-backed executor keeps module variants in the authorized file set", async t => {
+  const root = await mkdtemp(join(tmpdir(), "tsjs-relation-read-set-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "another"));
+  await writeFile(join(root, "entry.ts"), 'import { main } from "./allowed";\n');
+  await writeFile(join(root, "allowed.ts"), "export function main() {}\n");
+  await writeFile(join(root, "another", "index.ts"), "export function other() {}\n");
+  const executor = createTsJsFileBackedStepExecutor({ sourceRoot: root, files: ["entry.ts", "allowed.ts"] });
+  const input = {
+    requestId: "read-set", stepId: "current", action: "advance",
+    candidateRef: "advance-candidate", targetRef: null, edgeRef: null, pendingRelationRef: "pending",
+    fromFile: "entry.ts", fromStepId: null, moduleRef: null,
+  };
+  const observed = await executor.read({ ...input, specifier: "./allowed" });
+  assert.equal(observed.outcome, "success");
+  assert.deepEqual(observed.coverage.modules, ["allowed.ts", "entry.ts"]);
+  await writeFile(join(root, "entry.ts"),
+    'import { main } from "./allowed.js";\nimport { other } from "./another";\nimport { main as outside } from "../allowed.js";\n');
+  const typed = await executor.read({
+    ...input, specifier: "./allowed.js", moduleRef: "module:allowed.ts", fromFile: "module:entry.ts",
+  });
+  assert.equal(typed.outcome, "success", JSON.stringify(typed.failure));
+  assert.deepEqual(typed.coverage.modules, observed.coverage.modules);
+  const observedImports = typed.moduleFacts.filter(fact => fact.kind === "import");
+  assert.deepEqual(observedImports.map(fact => [fact.moduleSpecifierRaw, fact.resolvedModuleRef]),
+    [["./allowed.js", "allowed.ts"], ["./another", null], ["../allowed.js", null]]);
+  await writeFile(join(root, "allowed.js"), "export function main() {}\n");
+  const ambiguousExecutor = createTsJsFileBackedStepExecutor({ sourceRoot: root, files: ["entry.ts", "allowed.ts", "allowed.js"] });
+  const ambiguous = await ambiguousExecutor.read({
+    ...input, specifier: "./allowed.js", moduleRef: "module:allowed.ts", fromFile: "module:entry.ts",
+  });
+  assert.equal(ambiguous.outcome, "success");
+  assert.equal(ambiguous.moduleFacts.find(fact => fact.moduleSpecifierRaw === "./allowed.js").resolvedModuleRef, null);
+  const unlisted = await executor.read({ ...input, specifier: "./another" });
+  assert.equal(unlisted.outcome, "failed");
+  assert.equal(unlisted.failure.code, "MODULE_NOT_IN_READ_SET");
+  assert.deepEqual(unlisted.evidenceRefs, []);
+  await symlink("another/index.ts", join(root, "alias.ts"));
+  await writeFile(join(root, "entry.ts"), 'import { main } from "./allowed.js";\nimport { other } from "./alias.js";\n');
+  const aliasExecutor = createTsJsFileBackedStepExecutor({ sourceRoot: root, files: ["entry.ts", "allowed.ts", "alias.ts"] });
+  const alongsideAlias = await aliasExecutor.read({
+    ...input, specifier: "./allowed.js", moduleRef: "module:allowed.ts", fromFile: "module:entry.ts",
+  });
+  assert.equal(alongsideAlias.outcome, "success");
+  assert.deepEqual(alongsideAlias.coverage.modules, ["allowed.ts", "entry.ts"]);
+  assert.deepEqual(alongsideAlias.moduleFacts.filter(fact => fact.kind === "import").map(fact => fact.resolvedModuleRef),
+    ["allowed.ts", null]);
+  const alias = await aliasExecutor.read({ ...input, specifier: "./alias" });
+  assert.equal(alias.failure.code, "MODULE_NOT_IN_READ_SET");
+  assert.deepEqual(alias.evidenceRefs, []);
+});
 
 function bindingOf(episode) {
   const value = episode.currentRelation?.binding;
@@ -233,6 +285,67 @@ test("re-export transition preserves the existing supported relation projection"
     assert.equal(result.rootCompletion.queryCompletion, "complete_true");
   } finally {
     await rm(work, { recursive: true, force: true });
+  }
+});
+
+test("actual multi-step reads cannot confirm a value call through type-only bindings", async t => {
+  const episodes = sample(await loadStepwiseEpisodeFamily(ALIAS_STAGED_ROOT), "a-module-positive-alias");
+  const entry = 'import { forwarded as helper } from "./util";\nexport const result = helper(1);\n';
+  for (const [label, file, content] of [
+    ["import clause", "entry-pos.ts", entry.replace("import {", "import type {")],
+    ["import specifier", "entry-pos.ts", entry.replace("{ forwarded", "{ type forwarded")],
+    ["re-export clause", "util.ts", 'export type { helper as forwarded } from "./impl";\n'],
+    ["re-export specifier", "util.ts", 'export { type helper as forwarded } from "./impl";\n'],
+    ["type declaration", "impl.ts", 'export type helper = (n: number) => number;\n'],
+    ["local export of a type", "impl.ts", 'type helper = (n: number) => number;\nexport { helper };\n'],
+    ["ambient declaration", "impl.ts", 'export declare function helper(n: number): number;\n'],
+  ]) {
+    await t.test(label, async tc => {
+      const work = await mkdtemp(join(tmpdir(), "tsjs-multistep-type-only-"));
+      tc.after(() => rm(work, { recursive: true, force: true }));
+      await cp(join(ALIAS_SOURCE_ROOT, "sources"), join(work, "sources"), { recursive: true });
+      await writeFile(join(work, "sources/src", file), content);
+      const { result, captures } = await run(work, episodes, `type-only-${label}`);
+      const actual = result.recursiveGoal.report.states.at(-1).value;
+      tc.diagnostic(JSON.stringify({ decisions: captures.map(capture => capture.chosen),
+        receipts: result.steps.map(step => step.executionReceipt), verifications: actual.bindingVerifications }));
+      assert.equal(captures[0]?.chosen.candidateRef.startsWith("c:advance:"), true);
+      assert.equal(result.rootCompletion.queryCompletion, "incomplete");
+      assert.ok(actual.bindingVerifications.some(verification => !verification.verified));
+      assert.equal(actual.terminalJudgement.startsWith("judge="), false);
+    });
+  }
+});
+
+test("actual multi-step reads require the declaring module at the end of a re-export path", async t => {
+  const episodes = sample(await loadStepwiseEpisodeFamily(ALIAS_STAGED_ROOT), "a-module-positive-alias");
+  for (const [label, body, expected] of [
+    ["local hoisted value", "if (true) { var helper = (n: number) => n; } export { helper };", "complete_true"],
+    ["local hoisted destructured value", "if (true) { var { fns: [, helper] } = { fns: [0, (n: number) => n] }; } export { helper };", "complete_true"],
+    ["direct forwarding", 'export { helper } from "./actual-owner";', "incomplete"],
+    ["imported value forwarding", 'import { helper } from "./actual-owner"; export { helper };', "incomplete"],
+    ["implicitly type-only import", 'import { helper } from "./types"; export { helper };', "incomplete"],
+    ["only a default export", "export default function helper(n: number) { return n; }", "incomplete"],
+    ["default and explicit named export", "export default function helper(n: number) { return n; } export { helper };", "complete_true"],
+    ["block-scoped binding", "if (true) { let helper = (n: number) => n; } export { helper };", "incomplete"],
+    ["function-scoped binding", "function inner() { var helper = (n: number) => n; } export { helper };", "incomplete"],
+  ]) {
+    await t.test(label, async tc => {
+      const work = await mkdtemp(join(tmpdir(), "tsjs-multistep-terminal-owner-"));
+      tc.after(() => rm(work, { recursive: true, force: true }));
+      await cp(join(ALIAS_SOURCE_ROOT, "sources"), join(work, "sources"), { recursive: true });
+      const src = join(work, "sources/src");
+      await writeFile(join(src, "impl.ts"), `${body}\n`);
+      await writeFile(join(src, "actual-owner.ts"), "export function helper(n: number) { return n; }\n");
+      await writeFile(join(src, "types.ts"), "export type helper = (n: number) => number;\n");
+      const { result, captures } = await run(work, episodes, `terminal-owner-${label}`);
+      const actual = result.recursiveGoal.report.states.at(-1).value;
+      tc.diagnostic(JSON.stringify({ completion: result.rootCompletion.queryCompletion,
+        decisions: captures.map(capture => capture.chosen), receipts: result.steps.map(step => step.executionReceipt),
+        terminalFacts: actual.realModuleFacts.filter(fact => fact.moduleRef === "sources/src/impl.ts") }));
+      assert.equal(captures.filter(capture => capture.chosen.candidateRef.startsWith("c:advance:")).length, 2);
+      assert.equal(result.rootCompletion.queryCompletion, expected);
+    });
   }
 });
 

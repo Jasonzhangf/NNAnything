@@ -9,6 +9,7 @@ const required = [
   ["NN_HANDWIRED_ROOT", "directory"],
   ["NN_CLI_COMMAND_PROFILE", "file"],
   ["NN_CWD_RELATION_PROFILE", "file"],
+  ["NN_CODE_TEST_RUST_INNER_DOC_PACKAGE", "file"],
 ];
 const invalid = required.filter(([name, kind]) => {
   const value = process.env[name];
@@ -25,6 +26,7 @@ if (invalid.length > 0) {
   console.error("  NN_HANDWIRED_ROOT=/Volumes/extension/code/handwired");
   console.error("  NN_CLI_COMMAND_PROFILE=<repo>/training/weights/filesystem/command/<run>/candidate.json");
   console.error("  NN_CWD_RELATION_PROFILE=<repo>/training/weights/filesystem/cwd/<run>/relation-candidate.json");
+  console.error("  NN_CODE_TEST_RUST_INNER_DOC_PACKAGE=<nn-code release>/models/rust/declarations/candidate.json");
   process.exit(2);
 }
 

@@ -30,6 +30,7 @@ import type {
 } from "../workflow/recursive-goal/contracts.js";
 import { readAtomicReceipt } from "../workflow/recursive-goal/contracts.js";
 import { runRecursiveGoal } from "../workflow/recursive-goal/module.js";
+import { realpathSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -44,13 +45,17 @@ import type {
   PreviousExecutionProjection,
   StepContext,
 } from "../training/unified-encoder.js";
-import { encodeUnifiedCandidateGroup } from "../training/unified-encoder.js";
+import { encodeUnifiedCandidateGroup, UNIFIED_ENCODER_VERSION } from "../training/unified-encoder.js";
 import { forwardUnifiedScore } from "../training/unified-forward.js";
 import type { UnifiedTensors } from "../training/unified-forward.js";
+import { VALUE_FLOW_EXPERIMENT_ID } from "../training/value-flow-relationship-adapter.js";
+import { VALUE_FLOW_BRANCH_EXPERIMENT_ID, VALUE_FLOW_MIRRORED_EXPERIMENT_ID, VALUE_FLOW_SINGLE_SOURCE_EXPERIMENT_ID } from "../training/value-flow-branch-encoder.js";
 import {
   MODEL_INCOMPATIBLE,
+  SYMBOL_SELECTOR_MODEL_ID,
   UnifiedModelPackageError,
   loadUnifiedModelPackageFromFile,
+  type UnifiedModelPackage,
   type UnifiedModelPackageBinding,
 } from "../training/unified-model-package.js";
 import {
@@ -87,7 +92,7 @@ import {
   loadFeatureThresholdsFromFile,
   loadMissingModeTableFromFile,
 } from "../training/unified-thresholds.js";
-import { runTsJsSymbolTable } from "./cli/tsjs-symbol-table-adapter.js";
+import { collectBindingNames, resolveLexicalModuleSpecifier, runTsJsSymbolTable } from "./cli/tsjs-symbol-table-adapter.js";
 
 const EVALUATOR_ID = "tsjs.unified.relation.root" as const;
 const SELECTOR_ID = "tsjs.unified.relation.selector" as const;
@@ -454,12 +459,15 @@ export interface TsJsUnifiedDecisionResult {
   >;
 }
 
-function assertRoute(binding: UnifiedModelPackageBinding): void {
-  if (binding.route.domain !== "tsjs" || binding.route.decisionKind !== "R") {
+function assertRelationPackage(model: UnifiedModelPackage): void {
+  const dedicatedToAnotherOperation = [VALUE_FLOW_EXPERIMENT_ID, VALUE_FLOW_BRANCH_EXPERIMENT_ID,
+    VALUE_FLOW_MIRRORED_EXPERIMENT_ID, VALUE_FLOW_SINGLE_SOURCE_EXPERIMENT_ID, SYMBOL_SELECTOR_MODEL_ID].includes(model.modelId);
+  if (model.route.domain !== "tsjs" || model.route.decisionKind !== "R"
+    || model.encoderVersion !== UNIFIED_ENCODER_VERSION || dedicatedToAnotherOperation) {
     throw new UnifiedModelPackageError(
       MODEL_INCOMPATIBLE,
-      "tsjs unified decision adapter requires a tsjs/R model package",
-      { route: binding.route },
+      "tsjs unified decision adapter requires a tsjs/R relation model with the unified encoder",
+      { route: model.route, encoderVersion: model.encoderVersion, modelId: model.modelId },
     );
   }
 }
@@ -544,6 +552,7 @@ function stepSelectionCaptureOf(
     optionSemantics: entry.candidate.optionSemantics,
     targetRef: entry.candidate.targetRef,
     edgeRef: entry.candidate.edgeRef,
+    score: entry.score,
     vector: entry.encoded.vector,
     missingMode: entry.encoded.missingMode,
   }));
@@ -778,8 +787,8 @@ export async function runTsJsUnifiedDecision(
   }
 
   const loaded = await loadUnifiedModelPackageFromFile(request.packagePath);
+  assertRelationPackage(loaded.package);
   const binding = loaded.bind();
-  assertRoute(binding);
   const thresholds = await loadFeatureThresholdsFromFile(loaded.resolvedResources.thresholdsPath);
   await loadMissingModeTableFromFile(loaded.resolvedResources.missingModeTablePath);
 
@@ -1121,6 +1130,10 @@ export type TsJsUnifiedObserveExecutionRequest =
       targetRef: string;
     }>
   | Readonly<{
+      kind: "call_site";
+      targetRef: string;
+    }>
+  | Readonly<{
       kind: "constant_computed_property_v1";
       sampleId: string;
       targetRef: string;
@@ -1185,10 +1198,24 @@ export interface TsJsUnifiedStepExecutor {
  * are derived from the parsed source, not from the request.
  */
 export function createTsJsFileBackedStepExecutor(
-  options: Readonly<{ readonly sourceRoot: string }>,
+  options: Readonly<{ readonly sourceRoot: string; readonly files?: readonly string[];
+    readonly admitReads?: (reads: readonly { readonly file: string; readonly text: string }[]) => void }>,
 ): TsJsUnifiedStepExecutor {
-  const read = async (input: TsJsUnifiedStepReadInput): Promise<TsJsUnifiedStepExecution> => {
-    const primaryModulePath = resolveMultiStepModulePath(options.sourceRoot, input);
+  const sourceRoot = resolve(options.sourceRoot);
+  if (options.files?.some(file => !safeReadSetRelativePath(file))) {
+    throw new TypeError("executor files must be repo-relative paths");
+  }
+  const readSet = options.files === undefined
+    ? null
+    : new Set(options.files.map(file => resolve(sourceRoot, file)));
+  const repoFile = (file: string) => relative(sourceRoot, file).split("\\").join("/");
+  const isAuthorizedPhysicalPath = (physicalRoot: string, file: string): boolean => {
+    const pathInRepo = relative(physicalRoot, file);
+    return safeReadSetRelativePath(pathInRepo) && (readSet === null || readSet.has(resolve(sourceRoot, pathInRepo)));
+  };
+
+  const readModule = async (input: TsJsUnifiedStepReadInput, exactCaller: string | null = null): Promise<TsJsUnifiedStepExecution> => {
+    const primaryModulePath = exactCaller === null ? resolveMultiStepModulePath(sourceRoot, input) : resolve(sourceRoot, exactCaller);
     if (primaryModulePath === null) {
       return multiStepExecutorFailure(
         "MODULE_UNRESOLVED",
@@ -1196,8 +1223,8 @@ export function createTsJsFileBackedStepExecutor(
         null,
       );
     }
-    const containingModulePath = resolveMultiStepContainingModulePath(options.sourceRoot, input);
-    if (input.fromFile !== null && containingModulePath === null) {
+    const containingModulePath = exactCaller === null ? resolveMultiStepContainingModulePath(sourceRoot, input) : null;
+    if (exactCaller === null && input.fromFile !== null && containingModulePath === null) {
       return multiStepExecutorFailure(
         "MODULE_UNRESOLVED",
         `cannot resolve containing module for ${input.fromFile}`,
@@ -1215,10 +1242,47 @@ export function createTsJsFileBackedStepExecutor(
       readonly lines: number;
     }[];
     try {
-      moduleReads = await Promise.all(modulePaths.map(async modulePath => {
-        const text = await readFile(modulePath, "utf8");
+      let physicalModulePaths = modulePaths;
+      const physicalRoot = readSet !== null || exactCaller !== null ? await realpath(sourceRoot) : null;
+      if (physicalRoot !== null) {
+        const outsideReadSet = readSet === null ? undefined : modulePaths.find(file => !readSet.has(file));
+        if (outsideReadSet !== undefined) {
+          return multiStepExecutorFailure(
+            "MODULE_NOT_IN_READ_SET",
+            `module is not in the explicit read set: ${relative(sourceRoot, outsideReadSet)}`,
+            null,
+          );
+        }
+        physicalModulePaths = await Promise.all(modulePaths.map(file => realpath(file)));
+        for (const file of physicalModulePaths) {
+          if (!isAuthorizedPhysicalPath(physicalRoot, file)
+            || (exactCaller !== null && file !== resolve(physicalRoot, exactCaller))) {
+            return multiStepExecutorFailure(
+              "MODULE_NOT_IN_READ_SET",
+              "resolved module is not in the explicit read set",
+              null,
+            );
+          }
+        }
+      }
+      const scopedModuleRefs = readSet === null || physicalRoot === null ? null : {
+        has(file: string) {
+          const candidate = resolve(sourceRoot, file);
+          if (!readSet.has(candidate)) return false;
+          try {
+            const physical = realpathSync(candidate);
+            return isAuthorizedPhysicalPath(physicalRoot, physical) && ts.sys.fileExists(physical);
+          } catch {
+            return false;
+          }
+        },
+      };
+      const executedReads = await Promise.all(modulePaths.map(async (modulePath, index) => {
+        const text = await readFile(physicalModulePaths[index]!, "utf8");
+        const moduleRef = repoFile(modulePath);
         return {
-          moduleRef: relative(options.sourceRoot, modulePath).split("\\").join("/"),
+          moduleRef,
+          text,
           facts: collectTsJsModuleFactRecords(
             ts.createSourceFile(
               modulePath,
@@ -1227,13 +1291,18 @@ export function createTsJsFileBackedStepExecutor(
               false,
               scriptKindForPath(modulePath),
             ),
-            relative(options.sourceRoot, modulePath).split("\\").join("/"),
-            modulePath,
-            options.sourceRoot,
+            moduleRef,
+            specifier => {
+              if (scopedModuleRefs === null) return resolveModuleSpecifierRef(sourceRoot, modulePath, specifier);
+              const resolution = resolveLexicalModuleSpecifier(moduleRef, specifier, scopedModuleRefs);
+              return resolution.kind === "resolved" ? resolution.file : null;
+            },
           ),
           lines: text.split("\n").length,
         };
       }));
+      options.admitReads?.(executedReads.map(({ moduleRef, text }) => ({ file: moduleRef, text })));
+      moduleReads = executedReads;
     } catch (error) {
       const nativeCode = typeof (error as { code?: unknown }).code === "string"
         ? (error as { code: string }).code
@@ -1271,7 +1340,14 @@ export function createTsJsFileBackedStepExecutor(
   ): Promise<TsJsUnifiedStepExecution> => {
     const request = input.observe;
     if (request === undefined || request.kind === "legacy_observe") {
-      return read(input);
+      return readModule(input);
+    }
+    if (request.kind === "call_site") {
+      const caller = callerFileFromCallSiteRef(request.targetRef);
+      if (input.action !== "observe" || caller === null || !safeReadSetRelativePath(caller) || caller !== input.moduleRef) {
+        return multiStepExecutorFailure("MODULE_UNRESOLVED", "observe requires the exact caller of the selected call site", null);
+      }
+      return readModule(input, caller);
     }
     if (input.action !== "observe") {
       return multiStepExecutorFailure(
@@ -1299,7 +1375,14 @@ export function createTsJsFileBackedStepExecutor(
         null,
       );
     }
-    const readSetFailure = await validateComputedObserveReadSet(request.readSet);
+    if (readSet !== null && resolve(request.readSet.repoRoot) !== sourceRoot) {
+      return multiStepExecutorFailure(
+        "MODULE_NOT_IN_READ_SET",
+        "computed observe repo differs from the executor source root",
+        null,
+      );
+    }
+    const readSetFailure = await validateComputedObserveReadSet(request.readSet, readSet);
     if (readSetFailure !== null) return readSetFailure;
 
     const producerRequest: TsJsSymbolTableRequest = {
@@ -1400,7 +1483,7 @@ export function createTsJsFileBackedStepExecutor(
       failure: null,
     };
   };
-  return { read, observe };
+  return { read: input => readModule(input), observe };
 }
 
 function callerFileFromCallSiteRef(callSiteRef: string): string | null {
@@ -1419,6 +1502,7 @@ function safeReadSetRelativePath(file: string): boolean {
 
 async function validateComputedObserveReadSet(
   readSet: TsJsComputedObserveReadSet,
+  allowedFiles: ReadonlySet<string> | null,
 ): Promise<TsJsUnifiedStepExecution | null> {
   if (readSet.files.length === 0 || !readSet.files.includes(readSet.callerFile)) {
     return multiStepExecutorFailure(
@@ -1448,6 +1532,13 @@ async function validateComputedObserveReadSet(
         null,
       );
     }
+    if (allowedFiles !== null && !allowedFiles.has(resolve(readSet.repoRoot, file))) {
+      return multiStepExecutorFailure(
+        "MODULE_NOT_IN_READ_SET",
+        `computed module is not in the explicit read set: ${file}`,
+        null,
+      );
+    }
     let resolved: string;
     try {
       resolved = await realpath(resolve(root, file));
@@ -1470,6 +1561,13 @@ async function validateComputedObserveReadSet(
       return multiStepExecutorFailure(
         "MODULE_NOT_IN_READ_SET",
         `computed readSet file escapes the repo root: ${file}`,
+        null,
+      );
+    }
+    if (allowedFiles !== null && !allowedFiles.has(resolve(readSet.repoRoot, relativeToRoot))) {
+      return multiStepExecutorFailure(
+        "MODULE_NOT_IN_READ_SET",
+        `resolved computed module is not in the explicit read set: ${file}`,
         null,
       );
     }
@@ -1587,13 +1685,13 @@ function resolveMultiStepModulePath(
 ): string | null {
   const candidates: string[] = [];
   if (input.moduleRef !== null) {
-    const stripped = input.moduleRef.startsWith("mod:") ? input.moduleRef.slice(4) : input.moduleRef;
+    const stripped = stripModuleScheme(input.moduleRef);
     candidates.push(isAbsolute(stripped) ? stripped : join(sourceRoot, stripped));
   }
   if (input.specifier !== null && input.specifier.startsWith(".")) {
     const fromDirectory = input.fromFile === null
       ? sourceRoot
-      : join(sourceRoot, dirname(input.fromFile));
+      : join(sourceRoot, dirname(stripModuleScheme(input.fromFile)));
     candidates.push(resolve(fromDirectory, input.specifier));
   }
   for (const candidate of candidates) {
@@ -1636,15 +1734,20 @@ function resolveModuleSpecifierRef(
 function collectTsJsModuleFactRecords(
   sourceFile: ts.SourceFile,
   engineRelativePath: string,
-  absoluteModulePath: string,
-  sourceRoot: string,
+  resolveSpecifier: (specifier: string) => string | null,
 ): readonly TsJsModuleFact[] {
+  if (sourceFile.isDeclarationFile) return [];
   const facts: TsJsModuleFact[] = [];
-  const hasExportModifier = (node: ts.Node): boolean =>
-    ts.canHaveModifiers(node)
-      && (ts.getModifiers(node) ?? []).some(
-        modifier => modifier.kind === ts.SyntaxKind.ExportKeyword,
-      );
+  const nestedStatements: ts.Node[] = [];
+  const hasNamedExportModifier = (node: ts.Node): boolean => {
+    const modifiers = ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : [];
+    return modifiers.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword)
+      && !modifiers.some(modifier => modifier.kind === ts.SyntaxKind.DefaultKeyword);
+  };
+  const hasDeclareModifier = (node: ts.Node): boolean =>
+    ts.canHaveModifiers(node) && ts.getModifiers(node)?.some(
+      modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword,
+    ) === true;
   const pushDeclaration = (name: string, exported: boolean): void => {
     facts.push({
       kind: "declaration",
@@ -1673,32 +1776,30 @@ function collectTsJsModuleFactRecords(
       });
     }
   };
+  const pushVariableDeclarations = (list: ts.VariableDeclarationList, exported: boolean): void => {
+    const names = new Set<string>();
+    for (const declaration of list.declarations) {
+      collectBindingNames(declaration.name, names);
+    }
+    for (const name of names) pushDeclaration(name, exported);
+  };
   for (const statement of sourceFile.statements) {
+    if (hasDeclareModifier(statement)) continue;
     if (
-      (ts.isFunctionDeclaration(statement)
+      ((ts.isFunctionDeclaration(statement) && statement.body !== undefined)
         || ts.isClassDeclaration(statement)
-        || ts.isInterfaceDeclaration(statement)
-        || ts.isTypeAliasDeclaration(statement)
         || ts.isEnumDeclaration(statement))
       && statement.name !== undefined
     ) {
-      pushDeclaration(statement.name.text, hasExportModifier(statement));
+      pushDeclaration(statement.name.text, hasNamedExportModifier(statement));
     } else if (ts.isVariableStatement(statement)) {
-      const exported = hasExportModifier(statement);
-      for (const declaration of statement.declarationList.declarations) {
-        if (ts.isIdentifier(declaration.name)) {
-          pushDeclaration(declaration.name.text, exported);
-        }
-      }
+      pushVariableDeclarations(statement.declarationList, hasNamedExportModifier(statement));
     } else if (ts.isImportDeclaration(statement)
       && ts.isStringLiteral(statement.moduleSpecifier)) {
-      const specifier = statement.moduleSpecifier.text;
-      const resolvedModuleRef = resolveModuleSpecifierRef(
-        sourceRoot,
-        absoluteModulePath,
-        specifier,
-      );
       const importClause = statement.importClause;
+      if (importClause?.isTypeOnly) continue;
+      const specifier = statement.moduleSpecifier.text;
+      const resolvedModuleRef = resolveSpecifier(specifier);
       if (importClause === undefined) {
         facts.push({
           kind: "import",
@@ -1743,6 +1844,7 @@ function collectTsJsModuleFactRecords(
           });
         } else if (namedBindings !== undefined && ts.isNamedImports(namedBindings)) {
           for (const element of namedBindings.elements) {
+            if (element.isTypeOnly) continue;
             const sourceName = element.propertyName?.text ?? element.name.text;
             const localName = element.name.text;
             facts.push({
@@ -1763,16 +1865,18 @@ function collectTsJsModuleFactRecords(
         }
       }
     } else if (ts.isExportDeclaration(statement)) {
+      if (statement.isTypeOnly) continue;
       const specifier = statement.moduleSpecifier !== undefined
         && ts.isStringLiteral(statement.moduleSpecifier)
         ? statement.moduleSpecifier.text
         : null;
       const resolvedModuleRef = specifier === null
         ? null
-        : resolveModuleSpecifierRef(sourceRoot, absoluteModulePath, specifier);
+        : resolveSpecifier(specifier);
       if (specifier !== null && statement.exportClause !== undefined
         && ts.isNamedExports(statement.exportClause)) {
         for (const element of statement.exportClause.elements) {
+          if (element.isTypeOnly) continue;
           const sourceName = element.propertyName?.text ?? element.name.text;
           const exportedName = element.name.text;
           facts.push({
@@ -1812,6 +1916,7 @@ function collectTsJsModuleFactRecords(
       } else if (specifier === null && statement.exportClause !== undefined
         && ts.isNamedExports(statement.exportClause)) {
         for (const element of statement.exportClause.elements) {
+          if (element.isTypeOnly) continue;
           const sourceName = element.propertyName?.text ?? element.name.text;
           const exportedName = element.name.text;
           facts.push({
@@ -1828,9 +1933,24 @@ function collectTsJsModuleFactRecords(
           });
         }
       }
+    } else {
+      nestedStatements.push(statement);
     }
   }
-  return facts;
+  // Module-level var declarations can be nested in statements such as if or for.
+  for (let index = 0; index < nestedStatements.length; index += 1) {
+    const node = nestedStatements[index]!;
+    if (hasDeclareModifier(node) || ts.isFunctionLike(node) || ts.isClassLike(node)
+      || ts.isModuleDeclaration(node) || ts.isTypeNode(node)) continue;
+    if (ts.isVariableDeclarationList(node)) {
+      if ((node.flags & ts.NodeFlags.BlockScoped) === 0) pushVariableDeclarations(node, false);
+      continue;
+    }
+    ts.forEachChild(node, child => { nestedStatements.push(child); });
+  }
+  // A local export specifier does not prove that a named import is a runtime value.
+  const localValues = new Set(facts.filter(fact => fact.kind === "declaration").map(fact => fact.name));
+  return facts.filter(fact => fact.kind !== "export" || (fact.sourceName !== null && localValues.has(fact.sourceName)));
 }
 
 /**
@@ -1943,9 +2063,13 @@ function targetDeclarationName(condition: RelationTargetCondition): string | nul
   return condition.name ?? symbolPart(condition.declarationRef);
 }
 
+function stripModuleScheme(ref: string): string {
+  return ref.replace(/^(?:mod|module):/, "");
+}
+
 function normalizeModulePath(ref: string | null): string | null {
   if (ref === null) return null;
-  const withoutScheme = ref.startsWith("mod:") ? ref.slice(4) : ref;
+  const withoutScheme = stripModuleScheme(ref);
   const declarationModule = withoutScheme.split("#", 1)[0]!;
   return declarationModule.replace(/^\.\//, "");
 }
@@ -2205,20 +2329,16 @@ function bindingVerificationForExecution(
 function targetDeclarationReached(
   condition: RelationTargetCondition,
   observations: readonly MultiStepReadObservation[],
-  moduleFacts: readonly TsJsModuleFact[],
   verifications: readonly MultiStepBindingVerification[],
 ): boolean {
   const name = targetDeclarationName(condition);
   const modulePath = targetDeclarationModule(condition);
   if (name === null || modulePath === null) return false;
-  const targetRead = observations.find(observation =>
-    observation.moduleRefs.some(moduleRef => sameModulePath(moduleRef, modulePath))
-    && moduleFactsForModule(observation.moduleFacts ?? [], modulePath)
-      .some(fact => moduleFactExportsName(fact, name)),
-  );
-  if (targetRead === undefined) return false;
-  if (!moduleFactsForModule(moduleFacts, modulePath)
-    .some(fact => moduleFactExportsName(fact, name))) {
+  const targetRead = observations.filter(observation =>
+    observation.moduleRefs.some(moduleRef => sameModulePath(moduleRef, modulePath))).at(-1);
+  const facts = moduleFactsForModule(targetRead?.moduleFacts ?? [], modulePath);
+  if (!facts.some(fact => fact.kind === "declaration" && fact.name === name)
+    || !facts.some(fact => fact.kind === "export" && fact.name === name && fact.sourceName === name)) {
     return false;
   }
   return verifications.some(verification =>
@@ -2294,7 +2414,7 @@ function currentRelationFromRealFacts(
     ? verification
     : null;
   if (currentVerification === null) {
-    const reached = targetDeclarationReached(condition, observations, moduleFacts, verifications);
+    const reached = targetDeclarationReached(condition, observations, verifications);
     if (reached && condition.declarationRef !== null) {
       const declaration: DeclarationIdentity = {
         declarationRef: condition.declarationRef,
@@ -2435,6 +2555,7 @@ function deriveEpisodeFromRealFacts(
   readonly followUpFailure: MultiStepBindingVerification | null;
 } {
   const observedBindings: BindingEdge[] = [];
+  const moduleReads = observations.filter(observation => observation.kind === "module");
   let followUpFailure: MultiStepBindingVerification | null = null;
   for (const edge of nextEpisode.observedBindings ?? []) {
     if (verification !== null && edge.edgeRef === verification.edgeRef) {
@@ -2447,18 +2568,18 @@ function deriveEpisodeFromRealFacts(
       bindingIdentity.sourceModuleRef,
     ].filter((moduleRef): moduleRef is string => moduleRef !== null);
     const everyRequiredModuleObserved = requiredModuleRefs.every(moduleRef =>
-      observations.some(observation =>
+      moduleReads.some(observation =>
         observation.moduleRefs.some(observationRef =>
           sameModulePath(observationRef, moduleRef))));
     if (!everyRequiredModuleObserved) {
       observedBindings.push(edge);
       continue;
     }
-    const readObservation = observations.find(observation =>
+    const readObservation = moduleReads.find(observation =>
       bindingIdentity.sourceModuleRef !== null
       && observation.moduleRefs.some(observationRef =>
         sameModulePath(observationRef, bindingIdentity.sourceModuleRef)))
-      ?? observations.at(-1);
+      ?? moduleReads.at(-1);
     if (readObservation === undefined) {
       observedBindings.push(edge);
       continue;
@@ -2491,7 +2612,6 @@ function deriveEpisodeFromRealFacts(
   const targetReached = targetDeclarationReached(
     condition,
     observations,
-    moduleFacts,
     verifications,
   );
   return {
@@ -2577,6 +2697,7 @@ interface MultiStepPreviousExecution {
 
 interface MultiStepReadObservation {
   readonly stepId: string;
+  readonly kind: "module" | "computed_call_site";
   readonly moduleRef: string | null;
   readonly moduleRefs: readonly string[];
   readonly facts: readonly string[];
@@ -2674,6 +2795,7 @@ export interface TsJsStepSelectionCandidateVector {
   readonly optionSemantics: string;
   readonly targetRef: string | null;
   readonly edgeRef: string | null;
+  readonly score: number;
   readonly vector: readonly number[];
   readonly missingMode: EncoderResult["missingMode"];
 }
@@ -2850,11 +2972,15 @@ function multiStepReadInput(
         obligation.ref === candidate.targetRef);
   const targetArgument = observeObligation?.arguments.find(argument =>
     argument.name === "target");
-  const computedCallSiteRef = targetArgument?.type === "call_site"
+  const selectedCallSiteRef = targetArgument?.type === "call_site"
     && typeof targetArgument.valueRef === "string"
     && targetArgument.valueRef.length > 0
     ? targetArgument.valueRef
     : null;
+  const selectedCaller = action === "observe" && selectedCallSiteRef !== null
+    && selectedCallSiteRef === context.currentRelation?.callSiteRef
+    ? callerFileFromCallSiteRef(selectedCallSiteRef) : null;
+  const observedCaller = selectedCaller !== null && safeReadSetRelativePath(selectedCaller) ? selectedCaller : null;
   const previousExecutionStepId = context.previousExecution?.state === "known"
     ? context.previousExecution.value?.fromStepId ?? null
     : null;
@@ -2866,13 +2992,15 @@ function multiStepReadInput(
     ? {
         kind: "constant_computed_property_v1" as const,
         sampleId: state.sampleId,
-        targetRef: computedCallSiteRef ?? "",
+        targetRef: selectedCallSiteRef ?? "",
         previousExecutionStepId,
         requestedDeclaration,
         readSet: observeRequest.readSet,
         bridge: observeBridge,
       }
-    : undefined;
+    : observedCaller !== null && selectedCallSiteRef !== null
+      ? { kind: "call_site" as const, targetRef: selectedCallSiteRef }
+      : undefined;
   return {
     requestId,
     stepId: context.stepId,
@@ -2885,11 +3013,11 @@ function multiStepReadInput(
     pendingRelationRef: context.localCandidateCursor?.pendingRelationRef ?? context.goal.targetRef,
     moduleRef: observe?.kind === "constant_computed_property_v1"
       ? observe.readSet.callerFile
-      : moduleRef,
+      : moduleRef ?? observedCaller,
     specifier: binding?.moduleSpecifierRaw ?? null,
     fromFile: observe?.kind === "constant_computed_property_v1"
       ? observe.readSet.callerFile
-      : fromFile,
+      : observedCaller ?? fromFile,
     fromStepId: context.stepId,
     ...(observe === undefined ? {} : { observe }),
   };
@@ -6781,7 +6909,6 @@ function evaluateMultiStepRoot(
   const targetReached = targetDeclarationReached(
     goal.relation,
     state.readObservations,
-    state.realModuleFacts,
     state.bindingVerifications,
   );
   const expansionComplete =
@@ -6823,15 +6950,82 @@ function multiStepPayloadOf(result: {
   return value as MultiStepReceiptPayload;
 }
 
-/**
- * Drives every step with a single `runRecursiveGoal` invocation. The engine's
- * controller loop owns the progression: each atomic execution reads the real
- * module, returns the next step derived from that real outcome, and the loop
- * re-evaluates the root until it is satisfied or the request limits are spent.
- */
-export async function runTsJsUnifiedMultiStepDecision(
+async function loadTsJsMultiStepRuntime(packagePath: string) {
+  const loaded = await loadUnifiedModelPackageFromFile(packagePath);
+  assertRelationPackage(loaded.package);
+  const binding = loaded.bind();
+  const thresholds = await loadFeatureThresholdsFromFile(loaded.resolvedResources.thresholdsPath);
+  await loadMissingModeTableFromFile(loaded.resolvedResources.missingModeTablePath);
+  return { binding, thresholds, encoderVersion: loaded.package.encoderVersion };
+}
+
+const multiStepSkills = [
+  { id: MULTI_STEP_RELATION_JUDGE_SKILL_ID, version: "relation.judge.v1", capability: "relation.judge" },
+  { id: MULTI_STEP_RELATION_READ_SKILL_ID, version: "relation.read.v1", capability: "relation.read" },
+  { id: MULTI_STEP_RELATION_OBSERVE_SKILL_ID, version: "relation.observe.v1", capability: "relation.observe" },
+  { id: MULTI_STEP_RELATION_CONTROL_SKILL_ID, version: "relation.control.v1", capability: "relation.control" },
+].map(skill => ({
+  ...skill, mode: "atomic", evaluatorId: MULTI_STEP_ROOT_EVALUATOR_ID,
+  requiredEffects: ["read_only"], allowedEffects: ["read_only"],
+  retry: "completed_no_effect", effectClass: "read_only",
+} as const));
+const multiStepEvaluator = {
+  id: MULTI_STEP_ROOT_EVALUATOR_ID, goalType: "verify",
+  thresholdContract: "0..100", allowsPartialSatisfaction: false,
+} as const;
+const multiStepSelector = { id: MULTI_STEP_ROOT_SELECTOR_ID, skillIds: multiStepSkills.map(skill => skill.id) };
+
+function attachLocalCallProjection(episode: RelationStepEpisode, declaration: DeclarationIdentity): RelationStepEpisode {
+  const edge = episode.observedBindings?.[0];
+  const read = episode.receipts?.find(receipt => receipt.origin === "source_observation" && receipt.action === "read_source");
+  if (edge?.edgeKind !== "local" || read === undefined || declaration.moduleRef === null) {
+    throw new TypeError("local call projection requires the observed caller binding and source receipt");
+  }
+  return {
+    ...episode,
+    observedBindings: [{ ...edge,
+      sourceModule: { state: "known", value: declaration.moduleRef, evidenceRefs: declaration.evidenceRefs },
+      sourceContent: { state: "observed", resultRefs: [read.receiptId], reason: null, evidenceRefs: read.evidenceRefs },
+      visibility: { state: "known", value: "reachable", evidenceRefs: declaration.evidenceRefs } }],
+    observedDeclarations: [declaration],
+  };
+}
+
+/** Supplies relation callbacks to the graph controller without invoking a relation runner. */
+export async function loadTsJsObservedCallGraphRelations(packagePath: string) {
+  const runtime = await loadTsJsMultiStepRuntime(packagePath);
+  return {
+    binding: runtime.binding,
+    skills: multiStepSkills,
+    evaluator: multiStepEvaluator,
+    selector: multiStepSelector,
+    prepare: (request: Omit<TsJsUnifiedMultiStepDecisionRequest, "packagePath">, localDeclaration?: DeclarationIdentity) =>
+      prepareTsJsUnifiedMultiStep({ ...request, packagePath }, () => Promise.resolve(runtime), true, localDeclaration),
+  };
+}
+
+/** A traversal keeps one saved model and its encoder resources for all admitted relation groups. */
+export function createTsJsUnifiedMultiStepRunner(packagePath: string) {
+  let runtime: ReturnType<typeof loadTsJsMultiStepRuntime> | undefined;
+  return (request: Omit<TsJsUnifiedMultiStepDecisionRequest, "packagePath">) => runTsJsUnifiedMultiStepWithRuntime(
+    { ...request, packagePath },
+    () => (runtime ??= loadTsJsMultiStepRuntime(packagePath)),
+  );
+}
+
+/** Drives a saved-model relation rollout through one recursive goal run. */
+export function runTsJsUnifiedMultiStepDecision(
   request: TsJsUnifiedMultiStepDecisionRequest,
 ): Promise<TsJsUnifiedMultiStepDecisionResult> {
+  return runTsJsUnifiedMultiStepWithRuntime(request, () => loadTsJsMultiStepRuntime(request.packagePath));
+}
+
+async function prepareTsJsUnifiedMultiStep(
+  request: TsJsUnifiedMultiStepDecisionRequest,
+  loadRuntime: () => ReturnType<typeof loadTsJsMultiStepRuntime>,
+  continueObservedGraphRelation = false,
+  localDeclaration?: DeclarationIdentity,
+) {
   const grantedEffects = grantedSet(request.grantedEffects);
   if (!grantedEffects.has("read_only")) {
     throw new TypeError("tsjs unified multi-step decision requires the read_only effect");
@@ -6840,11 +7034,7 @@ export async function runTsJsUnifiedMultiStepDecision(
     throw new TypeError("tsjs unified multi-step decision requires at least one episode");
   }
 
-  const loaded = await loadUnifiedModelPackageFromFile(request.packagePath);
-  const binding = loaded.bind();
-  assertRoute(binding);
-  const thresholds = await loadFeatureThresholdsFromFile(loaded.resolvedResources.thresholdsPath);
-  await loadMissingModeTableFromFile(loaded.resolvedResources.missingModeTablePath);
+  const { binding, thresholds, encoderVersion } = await loadRuntime();
 
   const episodes = request.episodes;
   const sampleId = episodes[0]!.sampleId;
@@ -6859,7 +7049,8 @@ export async function runTsJsUnifiedMultiStepDecision(
 
   const startId = multiStepStartStepId(episodes);
   const startEpisode = episodes.find(episode => episode.stepId === startId)!;
-  const startContext = relationStepContext(startEpisode);
+  const startContext = relationStepContext(localDeclaration === undefined
+    ? startEpisode : attachLocalCallProjection(startEpisode, localDeclaration));
   const initialStateValue: MultiStepState = {
     stateRef: `ms:${request.requestId}:${startContext.stepId}`,
     requestId: request.requestId,
@@ -6907,68 +7098,6 @@ export async function runTsJsUnifiedMultiStepDecision(
     contextId: startContext.contextId,
     grantedEffects: [...grantedEffects],
   };
-
-  const skills = [
-    {
-      id: MULTI_STEP_RELATION_JUDGE_SKILL_ID,
-      version: "relation.judge.v1",
-      mode: "atomic",
-      capability: "relation.judge",
-      evaluatorId: MULTI_STEP_ROOT_EVALUATOR_ID,
-      requiredEffects: ["read_only"],
-      allowedEffects: ["read_only"],
-      retry: "completed_no_effect",
-      effectClass: "read_only",
-    },
-    {
-      id: MULTI_STEP_RELATION_READ_SKILL_ID,
-      version: "relation.read.v1",
-      mode: "atomic",
-      capability: "relation.read",
-      evaluatorId: MULTI_STEP_ROOT_EVALUATOR_ID,
-      requiredEffects: ["read_only"],
-      allowedEffects: ["read_only"],
-      retry: "completed_no_effect",
-      effectClass: "read_only",
-    },
-    {
-      id: MULTI_STEP_RELATION_OBSERVE_SKILL_ID,
-      version: "relation.observe.v1",
-      mode: "atomic",
-      capability: "relation.observe",
-      evaluatorId: MULTI_STEP_ROOT_EVALUATOR_ID,
-      requiredEffects: ["read_only"],
-      allowedEffects: ["read_only"],
-      retry: "completed_no_effect",
-      effectClass: "read_only",
-    },
-    {
-      id: MULTI_STEP_RELATION_CONTROL_SKILL_ID,
-      version: "relation.control.v1",
-      mode: "atomic",
-      capability: "relation.control",
-      evaluatorId: MULTI_STEP_ROOT_EVALUATOR_ID,
-      requiredEffects: ["read_only"],
-      allowedEffects: ["read_only"],
-      retry: "completed_no_effect",
-      effectClass: "read_only",
-    },
-  ] as const;
-  const evaluators = [{
-    id: MULTI_STEP_ROOT_EVALUATOR_ID,
-    goalType: "verify",
-    thresholdContract: "0..100",
-    allowsPartialSatisfaction: false,
-  }] as const;
-  const selectors = [{
-    id: MULTI_STEP_ROOT_SELECTOR_ID,
-    skillIds: [
-      MULTI_STEP_RELATION_JUDGE_SKILL_ID,
-      MULTI_STEP_RELATION_READ_SKILL_ID,
-      MULTI_STEP_RELATION_OBSERVE_SKILL_ID,
-      MULTI_STEP_RELATION_CONTROL_SKILL_ID,
-    ],
-  }] as const;
 
   const adapter: MultiStepAdapter = {
     validateRequest: async (envelope: RecursiveGoalRequestEnvelope): Promise<
@@ -7020,7 +7149,7 @@ export async function runTsJsUnifiedMultiStepDecision(
         request.onStepSelection(stepSelectionCaptureOf(
           request,
           binding,
-          loaded.package.encoderVersion,
+          encoderVersion,
           input.state,
           scored,
           chosen,
@@ -7033,7 +7162,16 @@ export async function runTsJsUnifiedMultiStepDecision(
           reason: `candidate ${chosen.candidate.candidateRef} refers to a disabled skill`,
         };
       }
-      return { kind: "selected", skillId: enabled.id };
+      return {
+        kind: "selected",
+        skillId: enabled.id,
+        decision: {
+          stateRef: input.state.stateRef,
+          candidateGroupRef: input.state.candidateGroupRef,
+          candidateRef: chosen.candidate.candidateRef,
+          score: chosen.score,
+        },
+      };
     },
     derive: async (input: DerivationInput<DecisionGoal, MultiStepState, DecisionBindings, MultiStepDecisionEvidence, null>) => ({
       conditions: [],
@@ -7043,30 +7181,22 @@ export async function runTsJsUnifiedMultiStepDecision(
     executeAtomic: async (input: AtomicInput<DecisionGoal, MultiStepState, DecisionBindings, MultiStepDecisionEvidence>) => {
       const state = input.state;
       const runId = `${request.requestId}:run:${state.context.stepId}`;
-      const scored = scoredCandidates(state.context, thresholds, binding.tensors);
-      if (scored.length === 0) {
-        return multiStepAtomicFailure(
-          runId,
-          null,
-          multiStepDiagnostic(
-            "execution_failed",
-            "execution",
-            "no finite candidates in the current candidate group",
-          ),
-        );
-      }
-      const chosen = chooseCandidate(state.context, scored);
-      if (chosen.candidate.skillRef !== input.skill.id) {
+      const decision = input.decision;
+      const score = decision?.score;
+      const candidate = state.context.candidateGroup.candidates.find(item => item.candidateRef === decision?.candidateRef);
+      if (decision?.stateRef !== state.stateRef || decision?.candidateGroupRef !== state.candidateGroupRef
+        || candidate?.skillRef !== input.skill.id || typeof score !== "number" || !Number.isFinite(score)) {
         return multiStepAtomicFailure(
           runId,
           null,
           multiStepDiagnostic(
             "invalid_binding",
             "selection",
-            `selected skill ${input.skill.id} does not match scored candidate ${chosen.candidate.skillRef}`,
+            "selected candidate does not belong to the current state, candidate group and skill",
           ),
         );
       }
+      const chosen = { candidate, score };
 
       const stepId = state.context.stepId;
       const candidateRef = chosen.candidate.candidateRef;
@@ -7292,6 +7422,9 @@ export async function runTsJsUnifiedMultiStepDecision(
         ]);
         readObservation = {
           stepId,
+          // The call-site producer covers its selected expression. Its read
+          // receipt does not establish a module-wide set of binding facts.
+          kind: computedObserve ? "computed_call_site" : "module",
           moduleRef: readInput.moduleRef,
           moduleRefs: executionModuleRefs,
           facts: execution.observedFacts,
@@ -7343,6 +7476,22 @@ export async function runTsJsUnifiedMultiStepDecision(
               new Set(state.stepSequence),
               episodes,
             );
+            const callSiteObservation = readInput.observe?.kind === "call_site" ? readInput.observe.targetRef : null;
+            if (nextEpisode === null && continueObservedGraphRelation && (callSiteObservation !== null || binding !== null)) {
+              executedCallSite = callSiteObservation;
+              nextEpisode = {
+                ...startEpisode,
+                stepId: JSON.stringify([startId, state.ledger.length + 1]),
+                previousExecution: { state: "not_observed", evidenceRefs: [] },
+                observedBindings: state.context.bindingEdges,
+                remainingObligations: (state.context.remainingObligations ?? []).filter(obligation => {
+                  if (obligation.pendingRelationRef !== pendingRelationRef) return true;
+                  if (obligation.kind === "advance") return obligation.ref !== binding?.edgeRef;
+                  return !obligation.arguments.some(argument => argument.name === "target"
+                    && argument.type === "call_site" && argument.valueRef === callSiteObservation);
+                }),
+              };
+            }
           }
           if (nextEpisode === null) {
             if (computedObserve || continuationMode) {
@@ -7358,7 +7507,7 @@ export async function runTsJsUnifiedMultiStepDecision(
             stepId,
             pendingRelationRef,
             optionSemantics: actionKind === "submit_read" ? "advance" : "observe",
-            targetRef: continuationMode ? executedCallSite : executedSourceModule,
+            targetRef: executedCallSite ?? executedSourceModule,
           });
           if (incompatibility !== null) {
             return multiStepAtomicFailure(
@@ -7522,9 +7671,7 @@ export async function runTsJsUnifiedMultiStepDecision(
           fromStepId: stepId,
           pendingRelationRef,
           optionSemantics: actionKind === "submit_read" ? "advance" : "observe",
-          targetRef: continuationMode && executedCallSite !== null
-            ? executedCallSite
-            : executedSourceModuleForNext ?? chosen.candidate.targetRef ?? pendingRelationRef,
+          targetRef: executedCallSite ?? executedSourceModuleForNext ?? chosen.candidate.targetRef ?? pendingRelationRef,
           outcome: "success",
           evidenceRefs: execution.evidenceRefs,
         };
@@ -7645,9 +7792,9 @@ export async function runTsJsUnifiedMultiStepDecision(
     null
   > = {
     adapter,
-    enabledSkills: [...skills],
-    enabledEvaluators: [...evaluators],
-    selectors: [...selectors],
+    enabledSkills: multiStepSkills,
+    enabledEvaluators: [multiStepEvaluator],
+    selectors: [multiStepSelector],
     comparators: {
       sameGoal: (left, right) => jsonEqual(left, right),
       sameBindings: (left, right) => jsonEqual(left, right),
@@ -7672,14 +7819,29 @@ export async function runTsJsUnifiedMultiStepDecision(
     },
   };
 
-  const recursiveGoal = await runRecursiveGoal(envelope, dependencies);
-
   const modelBinding = {
     packageRef: binding.packageRef,
     modelId: binding.modelId,
     version: binding.version,
     route: binding.route,
   };
+  return {
+    envelope, dependencies, modelBinding, sampleId, rootGoal, rootBindings, initialStateValue,
+    admittedInitialEvidence, initialEvidenceInvalidReasons,
+    assess: (state: MultiStepState, evidence: readonly EvidenceRecord<MultiStepDecisionEvidence>[]) =>
+      rootCompletionOf(episodes, state, evidence, rootGoal, admittedInitialEvidence),
+  };
+}
+
+async function runTsJsUnifiedMultiStepWithRuntime(
+  request: TsJsUnifiedMultiStepDecisionRequest,
+  loadRuntime: () => ReturnType<typeof loadTsJsMultiStepRuntime>,
+): Promise<TsJsUnifiedMultiStepDecisionResult> {
+  const {
+    envelope, dependencies, modelBinding, sampleId, initialStateValue,
+    admittedInitialEvidence, initialEvidenceInvalidReasons, assess,
+  } = await prepareTsJsUnifiedMultiStep(request, loadRuntime);
+  const recursiveGoal = await runRecursiveGoal(envelope, dependencies);
   if (recursiveGoal.kind !== "run_result") {
     return {
       modelBinding,
@@ -7691,7 +7853,7 @@ export async function runTsJsUnifiedMultiStepDecision(
         reason: "binding_error",
         blockedByErrorId: null,
       },
-      rootCompletion: rootCompletionOf(episodes, initialStateValue, [], rootGoal, admittedInitialEvidence),
+      rootCompletion: assess(initialStateValue, []),
       admittedInitialEvidence,
       initialEvidenceInvalidReasons,
     };
@@ -7738,7 +7900,7 @@ export async function runTsJsUnifiedMultiStepDecision(
     sampleReceipt: { sampleId, steps },
     steps: stepResults,
     rootEvaluation: recursiveGoal.report.rootEvaluation,
-    rootCompletion: rootCompletionOf(episodes, finalState, finalEvidence, rootGoal, admittedInitialEvidence),
+    rootCompletion: assess(finalState, finalEvidence),
     admittedInitialEvidence,
     initialEvidenceInvalidReasons,
   };

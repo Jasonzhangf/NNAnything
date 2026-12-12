@@ -19,6 +19,7 @@ export interface EncodedGroup {
   readonly groupRef: string;
   readonly candidates: readonly EncodedCandidate[];
   readonly allowedCandidateRefs: readonly string[];
+  readonly weight?: number;
 }
 
 export interface GroupLossResult {
@@ -41,6 +42,9 @@ function logSumExp(values: readonly number[]): number {
 }
 
 export function validateEncodedGroup(group: EncodedGroup): void {
+  if (group.weight !== undefined && (!Number.isFinite(group.weight) || group.weight <= 0)) {
+    throw new TypeError("group weight must be positive and finite");
+  }
   if (group.candidates.length === 0) throw new TypeError("group must contain at least one candidate");
   const seen = new Set<string>();
   for (const c of group.candidates) {
@@ -130,12 +134,37 @@ export interface EpochResult {
   readonly groupLosses: readonly GroupLossResult[];
 }
 
+function batchWeight(groups: readonly EncodedGroup[]): number {
+  const weight = groups.reduce((sum, group) => sum + (group.weight ?? 1), 0);
+  if (!Number.isFinite(weight)) throw new TypeError("batch weight must be finite");
+  return weight;
+}
+
 export function epochLoss(groups: readonly EncodedGroup[], tensors: UnifiedTensors): EpochResult {
   if (groups.length === 0) throw new TypeError("epoch must contain at least one group");
   const ordered = canonicalGroups(groups);
   const groupLosses = ordered.map(g => groupLoss(g, tensors));
-  const loss = groupLosses.reduce((sum, g) => sum + g.loss, 0) / groupLosses.length;
+  const weightSum = batchWeight(ordered);
+  const loss = groupLosses.reduce((sum, result, index) => sum + result.loss * (ordered[index]!.weight ?? 1), 0) / weightSum;
   return { loss, groupLosses };
+}
+
+export function epochParameterGradient(
+  tensors: UnifiedTensors,
+  groups: readonly EncodedGroup[],
+): EpochResult & { readonly gradient: UnifiedTensors } {
+  if (groups.length === 0) throw new TypeError("epoch must contain at least one group");
+  const ordered = canonicalGroups(groups);
+  const weightSum = batchWeight(ordered);
+  const groupLosses: GroupLossResult[] = [];
+  const gradTotal = zeroTensors() as { W1: number[]; b1: number[]; W2: number[]; b2: number[]; W3: number[]; b3: number[] };
+  for (const group of ordered) {
+    const { loss, gradient } = groupParameterGradient(group, tensors);
+    groupLosses.push({ groupRef: group.groupRef, loss, logZAll: 0, logZAllowed: 0 });
+    addTensorsInto(gradTotal, gradient, (group.weight ?? 1) / weightSum);
+  }
+  const loss = groupLosses.reduce((sum, result, index) => sum + result.loss * (ordered[index]!.weight ?? 1), 0) / weightSum;
+  return { loss, groupLosses, gradient: gradTotal };
 }
 
 export function fullBatchEpochStep(
@@ -143,16 +172,7 @@ export function fullBatchEpochStep(
   groups: readonly EncodedGroup[],
   learningRate: number,
 ): EpochResult {
-  if (groups.length === 0) throw new TypeError("epoch must contain at least one group");
-  const ordered = canonicalGroups(groups);
-  const groupLosses: GroupLossResult[] = [];
-  const gradTotal = zeroTensors() as { W1: number[]; b1: number[]; W2: number[]; b2: number[]; W3: number[]; b3: number[] };
-  for (const group of ordered) {
-    const { loss, gradient } = groupParameterGradient(group, tensors);
-    groupLosses.push({ groupRef: group.groupRef, loss, logZAll: 0, logZAllowed: 0 });
-    addTensorsInto(gradTotal, gradient, 1 / ordered.length);
-  }
-  const loss = groupLosses.reduce((sum, g) => sum + g.loss, 0) / groupLosses.length;
-  applyFullBatchSgd(tensors, gradTotal as UnifiedTensors, learningRate);
+  const { loss, groupLosses, gradient } = epochParameterGradient(tensors, groups);
+  applyFullBatchSgd(tensors, gradient, learningRate);
   return { loss, groupLosses };
 }

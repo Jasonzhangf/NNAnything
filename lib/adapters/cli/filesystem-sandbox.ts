@@ -34,6 +34,7 @@ import {
   type PathRef,
 } from "./entry-inspection.js";
 import {
+  findBinaryOnPathFs,
   runDirectorySearchCommand,
   resolveCapabilities,
   type CliCommandFileFilter,
@@ -42,6 +43,7 @@ import {
   type CommandMatchedLineRecord,
   type CommandSearchTool,
   type CommandSpawnLedgerEntry,
+  type RgMatchRecord,
 } from "./directory-command-search.js";
 import type { CliEffect as ObservationEffect, CliFailure, CliResult, PwdObservation } from "./observation.js";
 
@@ -173,6 +175,7 @@ export type SemanticDirectorySearchContentCall = Readonly<{
     session: SessionRef;
     directory: DirectoryRef;
     queryLiteral: string;
+    exactFile?: ObservedObjectRef;
     fileFilter: CliCommandFileFilter | null;
     ignorePolicy: CliCommandIgnorePolicy;
     explicitLimits?: CliCommandSearchLimits;
@@ -352,6 +355,7 @@ export type DirectorySearchContentObservation = Readonly<{
   configuredDirectory: string;
   physicalDirectory: string;
   queryLiteral: string;
+  exactFile?: ObservedObjectRef;
   toolUsed: "rg" | "grep_bsd" | "grep_gnu";
   executable: string;
   argv: readonly string[];
@@ -368,6 +372,7 @@ export type DirectorySearchContentObservation = Readonly<{
   reasons: readonly string[];
   matchedEntries: readonly string[];
   matchedLines: readonly CommandMatchedLineRecord[];
+  rgMatches?: readonly RgMatchRecord[];
   queryMatches: 1;
   spawnLedger: readonly CommandSpawnLedgerEntry[];
 }>;
@@ -421,6 +426,7 @@ type SandboxState = {
   readonly fileReadLinesOptions?: FileReadLinesOptions;
   readonly commandSearchLimits?: CliCommandSearchLimits;
   readonly commandSearchCapabilities?: CommandSearchCapabilities;
+  readonly losslessRgRecords?: boolean;
   readonly boundRefs: Map<string, ObservedObjectRef>;
   readonly issuedDirectoryRefs: Map<string, number>;
   active: boolean;
@@ -639,8 +645,8 @@ function readCommandSearchFileFilter(
 }
 
 function readCommandSearchIgnorePolicy(value: unknown, label: string): CliCommandIgnorePolicy {
-  if (value !== "no_ignore" && value !== "respect_vcs_ignore") {
-    throw new TypeError(`${label} must be no_ignore or respect_vcs_ignore`);
+  if (value !== "no_ignore" && value !== "respect_vcs_ignore" && value !== "ripgrep_default") {
+    throw new TypeError(`${label} must be no_ignore, respect_vcs_ignore, or ripgrep_default`);
   }
   return value;
 }
@@ -703,6 +709,7 @@ function readDirectorySearchParameters(
   session: SessionRef;
   directory: DirectoryRef;
   queryLiteral?: string;
+  exactFile?: ObservedObjectRef;
   fileFilter: CliCommandFileFilter | null;
   ignorePolicy: CliCommandIgnorePolicy;
   explicitLimits?: CliCommandSearchLimits;
@@ -711,7 +718,7 @@ function readDirectorySearchParameters(
   const required = needsQueryLiteral
     ? ["session", "directory", "queryLiteral", "fileFilter", "ignorePolicy"]
     : ["session", "directory", "fileFilter", "ignorePolicy"];
-  const allowed = [...required, "explicitLimits"];
+  const allowed = [...required, "explicitLimits", ...(needsQueryLiteral ? ["exactFile"] : [])];
   if (Object.keys(parameters).length < required.length || Object.keys(parameters).some(key => !allowed.includes(key))) {
     throw new TypeError(`semantic CLI parameters must contain exactly ${allowed.join(", ")} (explicitLimits optional)`);
   }
@@ -734,6 +741,7 @@ function readDirectorySearchParameters(
     session: readSessionRef(parameters.session),
     directory: readDirectoryRef(parameters.directory),
     ...(needsQueryLiteral ? { queryLiteral: queryLiteral as string } : {}),
+    ...(Object.hasOwn(parameters, "exactFile") ? { exactFile: readObservedObjectRef(parameters.exactFile) } : {}),
     fileFilter: readCommandSearchFileFilter(parameters.fileFilter, "semantic CLI parameters.fileFilter"),
     ignorePolicy: readCommandSearchIgnorePolicy(parameters.ignorePolicy, "semantic CLI parameters.ignorePolicy"),
     ...(Object.hasOwn(parameters, "explicitLimits")
@@ -885,6 +893,7 @@ export function readSemanticCliCall(value: unknown): SemanticCliCall {
         session: parameters.session,
         directory: parameters.directory,
         queryLiteral: parameters.queryLiteral as string,
+        ...(parameters.exactFile === undefined ? {} : { exactFile: parameters.exactFile }),
         fileFilter: parameters.fileFilter,
         ignorePolicy: parameters.ignorePolicy,
         ...(parameters.explicitLimits === undefined ? {} : { explicitLimits: parameters.explicitLimits }),
@@ -979,15 +988,6 @@ function sameObservedRef(left: ObservedObjectRef, right: ObservedObjectRef): boo
 function identityMatches(value: number | string | null, observed: bigint | null): boolean {
   if (value === null || observed === null) return false;
   return BigInt(value) === observed;
-}
-
-function sameOsInteger(left: number | string | null, right: number | string): boolean {
-  if (left === null) return false;
-  try {
-    return BigInt(left) === BigInt(right);
-  } catch {
-    return false;
-  }
 }
 
 async function physicalEntryCandidate(state: SandboxState, configuredPath: string): Promise<string> {
@@ -1485,17 +1485,12 @@ async function executeFileRead(state: SandboxState, call: SemanticFileReadCall, 
     return failedReceipt(call, before, state, runId, failureCode(error), error instanceof Error ? error.message : String(error), "authorize", false);
   }
 
-  const result = state.fileReadIo === undefined
-    ? await readFileRange(configuredPath, call.parameters.offset, call.parameters.length)
-    : await readFileRange(configuredPath, call.parameters.offset, call.parameters.length, state.fileReadIo);
+  const result = await readFileRange(
+    configuredPath, call.parameters.offset, call.parameters.length, state.fileReadIo, ref.identity,
+  );
   if (!result.ok) {
     return failedReceipt(call, before, state, runId, result.error.code, result.error.message, result.error.stage, result.error.stage === "observe");
   }
-  if (!sameOsInteger(ref.identity.dev, result.observation.identity.dev)
-    || !sameOsInteger(ref.identity.ino, result.observation.identity.ino)) {
-    return failedReceipt(call, before, state, runId, "STALE_REFERENCE", "Opened file identity no longer matches the trusted reference", "observe", true);
-  }
-
   const observation: FileReadObservation = Object.freeze({
     kind: "file.read",
     ref,
@@ -1613,8 +1608,24 @@ async function executeDirectorySearch(
     return failedReceipt(call, before, state, runId, "binding_identity_missing", "Directory reference was not issued by this sandbox at the current revision", "authorize", false);
   }
   let target: Awaited<ReturnType<typeof resolveDirectory>>;
+  const exactFile = call.operation === "directory.search.content" ? call.parameters.exactFile : undefined;
+  let physicalFile: string | undefined;
   try {
     target = await resolveDirectory(state, directory, true);
+    if (exactFile) {
+      if (exactFile.kind !== "cli.file" || exactFile.type !== "regular" || !sameSession(state, before, exactFile)
+        || call.parameters.fileFilter !== null || state.commandSearchLimits?.maxDepth !== undefined
+        || call.parameters.explicitLimits?.maxDepth !== undefined) {
+        return failedReceipt(call, before, state, runId, "INVALID_FILE_SEARCH_GRANT",
+          "Exact file search requires one regular file in the same session and no recursive filter", "authorize", false);
+      }
+      physicalFile = await physicalEntryCandidate(state, exactFile.absolutePath);
+      if (dirname(physicalFile) !== target.physicalPath) {
+        return failedReceipt(call, before, state, runId, "INVALID_FILE_SEARCH_GRANT",
+          "Exact file search requires the granted file's physical parent", "authorize", false);
+      }
+      validateObservedRef(state, before, exactFile, await readEntrySnapshot(physicalFile, false));
+    }
   } catch (error) {
     return failedReceipt(call, before, state, runId, failureCode(error), error instanceof Error ? error.message : String(error), "authorize", false);
   }
@@ -1624,13 +1635,13 @@ async function executeDirectorySearch(
     if (capabilities === undefined) {
       capabilities = await resolveCapabilities(
         false,
-        call.parameters.ignorePolicy === "respect_vcs_ignore",
+        call.parameters.ignorePolicy !== "no_ignore",
         ledger,
       );
       if (capabilities.rg === null && call.operation === "directory.search.content") {
         capabilities = await resolveCapabilities(
           true,
-          call.parameters.ignorePolicy === "respect_vcs_ignore",
+          call.parameters.ignorePolicy !== "no_ignore",
           ledger,
         );
       }
@@ -1638,12 +1649,14 @@ async function executeDirectorySearch(
     const result = await runDirectorySearchCommand({
       actionKind: call.operation === "directory.search.entries" ? "SEARCH_TARGET" : "SEARCH_LITERAL",
       physicalDirectory: target.physicalPath,
+      ...(physicalFile === undefined ? {} : { physicalFile }),
       queryLiteral: call.operation === "directory.search.content" ? call.parameters.queryLiteral : "",
       fileFilter: call.parameters.fileFilter,
       ignorePolicy: call.parameters.ignorePolicy,
       explicitLimits: mergedCommandSearchLimits(state.commandSearchLimits, call.parameters.explicitLimits),
       capabilities,
       spawnLedger: ledger,
+      losslessRgRecords: state.losslessRgRecords === true,
     });
     const baseObservation = {
       directory,
@@ -1677,8 +1690,10 @@ async function executeDirectorySearch(
             kind: "directory.search.content",
             ...baseObservation,
             queryLiteral: call.parameters.queryLiteral,
+            ...(exactFile === undefined ? {} : { exactFile }),
             toolUsed: result.toolUsed as "rg" | "grep_bsd" | "grep_gnu",
             matchedLines: result.matchedLines,
+            ...(result.rgMatches === undefined ? {} : { rgMatches: result.rgMatches }),
           });
     return Object.freeze({
       call,
@@ -1960,6 +1975,7 @@ export async function createReadOnlyCliFilesystemSandbox(options: {
   readonly scenarioId?: string;
   readonly sessionId?: string;
   readonly allowReadOnlySearch?: boolean;
+  readonly ripgrepOnly?: boolean;
 }): Promise<CliFilesystemSandbox> {
   const input = expectRecord(options, "read-only sandbox options");
   const allowed = [
@@ -1967,6 +1983,7 @@ export async function createReadOnlyCliFilesystemSandbox(options: {
     ...(Object.hasOwn(input, "scenarioId") ? ["scenarioId"] : []),
     ...(Object.hasOwn(input, "sessionId") ? ["sessionId"] : []),
     ...(Object.hasOwn(input, "allowReadOnlySearch") ? ["allowReadOnlySearch"] : []),
+    ...(Object.hasOwn(input, "ripgrepOnly") ? ["ripgrepOnly"] : []),
   ];
   exactKeys(input, allowed, "read-only sandbox options");
   const rootValue = nonEmpty(input.root, "read-only sandbox root");
@@ -1980,6 +1997,9 @@ export async function createReadOnlyCliFilesystemSandbox(options: {
   const allowReadOnlySearch = Object.hasOwn(input, "allowReadOnlySearch")
     ? input.allowReadOnlySearch === true
     : false;
+  const commandSearchCapabilities = options.ripgrepOnly === true
+    ? { rg: findBinaryOnPathFs("rg"), grep: null, grepFlavor: "unprobed" as const, find: null }
+    : undefined;
   const physicalRoot = await realpath(rootValue);
   const rootAttributes = await lstat(physicalRoot);
   if (!rootAttributes.isDirectory()) throw new TypeError("read-only sandbox root must be a directory");
@@ -2002,6 +2022,8 @@ export async function createReadOnlyCliFilesystemSandbox(options: {
     boundRefs: new Map(),
     issuedDirectoryRefs: new Map(),
     active: true,
+    ...(commandSearchCapabilities === undefined ? {} : { commandSearchCapabilities }),
+    ...(options.ripgrepOnly === true ? { losslessRgRecords: true } : {}),
   };
 
   return createSandboxHandle(state, { ownsScenarioRoot: false });

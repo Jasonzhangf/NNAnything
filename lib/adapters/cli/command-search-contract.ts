@@ -499,8 +499,8 @@ function commandSearchFileFilter(value: unknown, label: string): CliCommandFileF
 }
 
 function ignorePolicy(value: unknown, label: string): CliCommandIgnorePolicy {
-  if (value !== "no_ignore" && value !== "respect_vcs_ignore") {
-    throw new TypeError(`${label} must be no_ignore or respect_vcs_ignore`);
+  if (value !== "no_ignore" && value !== "respect_vcs_ignore" && value !== "ripgrep_default") {
+    throw new TypeError(`${label} must be no_ignore, respect_vcs_ignore, or ripgrep_default`);
   }
   return value;
 }

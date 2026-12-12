@@ -29,6 +29,9 @@ import { runRustSymbolTable } from "./adapters/cli/rust-symbol-table-adapter.js"
 import { runJavaSymbolTable } from "./adapters/cli/java-symbol-table-adapter.js";
 import { runSwiftSymbolTable } from "./adapters/cli/swift-symbol-table-adapter.js";
 import { runTsJsSymbolTable } from "./adapters/cli/tsjs-symbol-table-adapter.js";
+import { runPythonSymbolTable } from "./adapters/cli/python-symbol-table-adapter.js";
+import { runCppSymbolTable } from "./adapters/cli/cpp-symbol-table-adapter.js";
+import { validateSyntaxSymbolRequest } from "./filters/syntax-symbol-table-policy.js";
 import { validateKotlinSymbolRequest } from "./filters/kotlin-symbol-table-policy.js";
 import { validateJavaSymbolRequest } from "./filters/java-symbol-table-policy.js";
 import { validateSwiftSymbolRequest } from "./filters/swift-symbol-table-policy.js";
@@ -84,6 +87,8 @@ const SUPPORTED_LANGUAGES = Object.freeze([
   "typescript", "ts",
   "javascript", "js",
   "swift",
+  "python", "py",
+  "cpp", "c++", "cc", "cxx", "hpp", "hh", "h",
 ] as const);
 const EDITIONS: readonly RustEdition[] = Object.freeze(["2015", "2018", "2021", "2024"]);
 const IGNORE_POLICIES = Object.freeze(["no_ignore", "respect_vcs_ignore"] as const);
@@ -567,6 +572,14 @@ async function discoverJavaScopeFiles(
   return discoverScopeFiles(repoAbs, repoReal, scope, isJavaSourceName);
 }
 
+function isPythonSourceName(name: string): boolean {
+  return name.endsWith(".py");
+}
+
+function isCppSourceName(name: string): boolean {
+  return /\.(cpp|cc|cxx|hpp|hh|h|c\+\+)$/i.test(name);
+}
+
 async function discoverSwiftScopeFiles(
   repoAbs: string,
   repoReal: string,
@@ -754,6 +767,9 @@ export async function runCliSymbols(
   const swiftLanguage = language === "swift";
   const tsjsLanguage = language === "typescript" || language === "ts"
     || language === "javascript" || language === "js";
+  const pythonLanguage = language === "python" || language === "py";
+  const cppLanguage = language === "cpp" || language === "c++" || language === "cc"
+    || language === "cxx" || language === "hpp" || language === "hh" || language === "h";
   const requestBase = {
     repo: repoAbs,
     scope: [...args.scope],
@@ -780,11 +796,15 @@ export async function runCliSymbols(
               ...requestBase,
               language: language === "javascript" || language === "js" ? "javascript" : "typescript",
             })
-          : validateRustSymbolRequest({
-              ...requestBase,
-              language: "rust",
-              ...(args.edition === null ? {} : { edition: args.edition }),
-            });
+          : pythonLanguage
+            ? validateSyntaxSymbolRequest({ ...requestBase, language: "python" }, "python")
+            : cppLanguage
+              ? validateSyntaxSymbolRequest({ ...requestBase, language: "cpp" }, "cpp")
+              : validateRustSymbolRequest({
+                  ...requestBase,
+                  language: "rust",
+                  ...(args.edition === null ? {} : { edition: args.edition }),
+                });
   if (!validation.ok) {
     await finishRejected(rejected(validation.error.reasonCode, validation.error.message));
     return;
@@ -832,7 +852,11 @@ export async function runCliSymbols(
           ? (language === "javascript" || language === "js")
             ? await discoverJavaScriptScopeFiles(repoAbs, repoReal, request.scope)
             : await discoverTypeScriptScopeFiles(repoAbs, repoReal, request.scope)
-          : await discoverRustScopeFiles(repoAbs, repoReal, request.scope);
+          : pythonLanguage
+            ? await discoverScopeFiles(repoAbs, repoReal, request.scope, isPythonSourceName)
+            : cppLanguage
+              ? await discoverScopeFiles(repoAbs, repoReal, request.scope, isCppSourceName)
+              : await discoverRustScopeFiles(repoAbs, repoReal, request.scope);
   if (discovered.kind === "rejected") {
     await finishRejected(discovered.error);
     return;
@@ -879,7 +903,25 @@ export async function runCliSymbols(
                 ...(args.symbol === null ? {} : { symbol: args.symbol }),
                 ...(args.file === null ? {} : { file: args.file }),
               })
-            : await runRustSymbolTable({
+            : pythonLanguage
+              ? await runPythonSymbolTable({
+                  repo: repoAbs,
+                  language: "python",
+                  scope: [...request.scope],
+                  files: [...discovery.files],
+                  ...(args.symbol === null ? {} : { symbol: args.symbol }),
+                  ...(args.file === null ? {} : { file: args.file }),
+                })
+              : cppLanguage
+                ? await runCppSymbolTable({
+                    repo: repoAbs,
+                    language: "cpp",
+                    scope: [...request.scope],
+                    files: [...discovery.files],
+                    ...(args.symbol === null ? {} : { symbol: args.symbol }),
+                    ...(args.file === null ? {} : { file: args.file }),
+                  })
+                : await runRustSymbolTable({
                 repo: repoAbs,
                 language: "rust",
                 scope: [...request.scope],

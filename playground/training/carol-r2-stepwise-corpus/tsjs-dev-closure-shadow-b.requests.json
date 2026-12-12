@@ -108,7 +108,7 @@
       },
       "relationObligation": {
         "pendingRelationRef": "pending:c-dev-unknown-dynamic-property",
-        "callSiteRef": "call:sources/src/entry-dynamic.ts:table[computedName]",
+        "callSiteRef": "call:sources/src/entry-dynamic.ts@6:23-6:48",
         "calleeName": "createStepper"
       }
     }

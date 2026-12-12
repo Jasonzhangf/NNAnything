@@ -1,0 +1,125 @@
+[
+  {
+    "sourceGroup": "inner-doc-tide",
+    "name": "tide_interval",
+    "source": "//! Return the measured tide interval.\npub fn tide_interval(values: [u16; 2]) -> u16 { values[1] - values[0] }\n",
+    "shape": "documented",
+    "partition": "TRAIN",
+    "compilerExit": 0,
+    "expectedRelation": "judge=true",
+    "frozenSelections": [
+      "observe",
+      "judge=true",
+      "RETURN"
+    ]
+  },
+  {
+    "sourceGroup": "inner-doc-tide",
+    "name": "tide_interval",
+    "source": "#![cfg(any())]\n//! Return the measured tide interval.\npub fn tide_interval(values: [u16; 2]) -> u16 { values[1] - values[0] }\n",
+    "shape": "disabled",
+    "partition": "TRAIN",
+    "compilerExit": 1,
+    "expectedRelation": "judge=unknown",
+    "frozenSelections": [
+      "observe",
+      "judge=unknown",
+      "DEFER"
+    ]
+  },
+  {
+    "sourceGroup": "inner-doc-tide",
+    "name": "absent_declaration",
+    "source": "//! Return the measured tide interval.\npub fn tide_interval(values: [u16; 2]) -> u16 { values[1] - values[0] }\n",
+    "shape": "missing",
+    "partition": "TRAIN",
+    "compilerExit": 1,
+    "expectedRelation": null,
+    "frozenSelections": [
+      "observe",
+      "RETURN"
+    ]
+  },
+  {
+    "sourceGroup": "inner-doc-display",
+    "name": "display_ready",
+    "source": "/*! Display power policy for a sample device. */\n/// Verifies readiness.\npub fn display_ready(v: bool) -> bool { v }\n",
+    "shape": "documented",
+    "partition": "TRAIN",
+    "compilerExit": 0,
+    "expectedRelation": "judge=true",
+    "frozenSelections": [
+      "observe",
+      "judge=unknown",
+      "DEFER"
+    ]
+  },
+  {
+    "sourceGroup": "inner-doc-display",
+    "name": "display_ready",
+    "source": "#![cfg(any())]\n/*! Display power policy for a sample device. */\n/// Verifies readiness.\npub fn display_ready(v: bool) -> bool { v }\n",
+    "shape": "disabled",
+    "partition": "TRAIN",
+    "compilerExit": 1,
+    "expectedRelation": "judge=unknown",
+    "frozenSelections": [
+      "observe",
+      "judge=unknown",
+      "DEFER"
+    ]
+  },
+  {
+    "sourceGroup": "inner-doc-display",
+    "name": "absent_declaration",
+    "source": "/*! Display power policy for a sample device. */\n/// Verifies readiness.\npub fn display_ready(v: bool) -> bool { v }\n",
+    "shape": "missing",
+    "partition": "TRAIN",
+    "compilerExit": 1,
+    "expectedRelation": null,
+    "frozenSelections": [
+      "observe",
+      "RETURN"
+    ]
+  },
+  {
+    "sourceGroup": "inner-doc-text-check",
+    "name": "sentence_end",
+    "source": "//! Relative text boundary helpers.\n//! Bound to ordinary strings.\npub fn sentence_end(v: &str) -> bool { v.ends_with('.') }\n",
+    "shape": "documented",
+    "partition": "TRAIN",
+    "compilerExit": 0,
+    "expectedRelation": "judge=true",
+    "frozenSelections": [
+      "observe",
+      "judge=true",
+      "RETURN"
+    ]
+  },
+  {
+    "sourceGroup": "inner-doc-text-check",
+    "name": "sentence_end",
+    "source": "#![cfg(any())]\n//! Relative text boundary helpers.\n//! Bound to ordinary strings.\npub fn sentence_end(v: &str) -> bool { v.ends_with('.') }\n",
+    "shape": "disabled",
+    "partition": "TRAIN",
+    "compilerExit": 1,
+    "expectedRelation": "judge=unknown",
+    "frozenSelections": [
+      "observe",
+      "judge=unknown",
+      "DEFER"
+    ]
+  },
+  {
+    "sourceGroup": "inner-doc-text-check",
+    "name": "absent_declaration",
+    "source": "//! Relative text boundary helpers.\n//! Bound to ordinary strings.\npub fn sentence_end(v: &str) -> bool { v.ends_with('.') }\n",
+    "shape": "missing",
+    "partition": "TRAIN",
+    "compilerExit": 1,
+    "expectedRelation": null,
+    "frozenSelections": [
+      "observe",
+      "RETURN"
+    ]
+  }
+]

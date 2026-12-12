@@ -1,0 +1,13 @@
+[
+  {"id":"archive-line","source":"//! Archive extraction labels.\npub fn archive_kind() -> u8 { 2 }\n","name":"archive_kind","line":2,"truth":"match"},
+  {"id":"geometry-block","source":"/*! Closed shape measurements. */\npub fn perimeter() -> u32 { 18 }\n","name":"perimeter","line":2,"truth":"match"},
+  {"id":"package-combined","source":"//! Package routing policy.\n/** Fixed package routing key. */\npub fn package_route() -> u8 { 11 }\n","name":"package_route","line":3,"truth":"match"},
+  {"id":"timestamp-inventory","source":"//! Timestamp conversion helpers.\nfn private_epoch() -> i64 { 0 }\npub fn epoch_seconds() -> i64 { private_epoch() }\n","name":"epoch_seconds","line":3,"truth":"match"},
+  {"id":"network-absent","source":"/*! Static link negotiation inventory. */\npub fn link_class() -> u8 { 4 }\n","name":"missing_protocol_rate","truth":"absent"},
+  {"id":"mixed-config","source":"//! Filtered sensor input.\n#![cfg(any())]\npub fn sensor_offset() -> i64 { 6 }\n","name":"sensor_offset","truth":"excluded"},
+  {"id":"cfg-attr","source":"#![cfg_attr(all(), cfg(any()))]\npub fn packet_interval() -> i64 { 50 }\n","name":"packet_interval","truth":"excluded"},
+  {"id":"explicit-doc","source":"#![doc = \"Explicit supervisor documentation.\"]\npub fn supervisor_id() -> u8 { 7 }\n","name":"supervisor_id","truth":"unresolved"},
+  {"id":"numeric-lint","source":"//! Numeric metadata.\n#![allow(unused)]\npub fn numeric_step() -> u8 { 8 }\n","name":"numeric_step","truth":"unresolved"},
+  {"id":"ordinary-reference","source":"pub fn network_port() -> u32 { 8081 }\n","name":"network_port","line":1,"truth":"match"},
+  {"id":"item-doc-reference","source":"/// Content size limit.\npub fn content_size_limit() -> u32 { 42 }\n","name":"content_size_limit","line":2,"truth":"match"}
+]

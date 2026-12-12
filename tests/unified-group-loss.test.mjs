@@ -9,6 +9,7 @@ import {
   groupLoss,
   groupParameterGradient,
   epochLoss,
+  epochParameterGradient,
   fullBatchEpochStep,
   validateEncodedGroup,
 } from "../dist/training/group-loss.js";
@@ -118,6 +119,23 @@ test("epoch loss and batch step are invariant under group order", () => {
   assert.equal(ordered.loss, reversed.loss);
   assert.deepEqual(ordered.groupLosses.map(g => g.loss), reversed.groupLosses.map(g => g.loss));
   assertTensorsClose(orderedTensors, reversedTensors);
+});
+
+test("batch weighting matches literal repetition and computes the same initial and training loss", () => {
+  const tensors = createXavierTensors(37);
+  const first = group();
+  const second = { ...group(), groupRef: "group:2", allowedCandidateRefs: ["cand:unknown"] };
+  const weighted = [{ ...first, weight: 2 }, second];
+  const repeated = [first, first, second];
+  const weightedEpoch = epochParameterGradient(tensors, weighted);
+  const repeatedEpoch = epochParameterGradient(tensors, repeated);
+  assert.ok(Math.abs(weightedEpoch.loss - repeatedEpoch.loss) < 1e-12);
+  assertTensorsClose(weightedEpoch.gradient, repeatedEpoch.gradient);
+  assert.equal(epochLoss(weighted, tensors).loss, weightedEpoch.loss);
+  assert.equal(epochLoss([{ ...first, weight: 2 }], tensors).loss, groupLoss(first, tensors).loss);
+  assert.deepEqual(epochParameterGradient(tensors, [{ ...first, weight: 1 }, second]),
+    epochParameterGradient(tensors, [first, second]));
+  assert.throws(() => epochParameterGradient(tensors, [{ ...first, weight: -1 }, second]), /group weight/);
 });
 
 test("fullBatchEpochStep applies exactly one averaged update, not per-group updates", () => {

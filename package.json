@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "nn-code": "./dist/bin/nn-code"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -109,6 +112,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/build-kotlin-symbol-jvm.mjs && node scripts/build-java-symbol-jvm.mjs && node scripts/build-native-infer.mjs",
     "build:native": "node scripts/build-native-infer.mjs",
+    "archive:nn-code-samples": "python3 -B scripts/archive-nn-code-samples.py",
+    "build:swift-query": "node scripts/build-swift-query-syntax.mjs",
     "compile:model-bin": "node scripts/compile-model-bin.mjs",
     "build:kotlin-symbol-jvm": "node scripts/build-kotlin-symbol-jvm.mjs",
     "build:java-symbol-jvm": "node scripts/build-java-symbol-jvm.mjs",
@@ -134,11 +139,11 @@
   "dependencies": {
     "flowed": "1.15.0",
     "tree-sitter": "0.22.4",
-    "tree-sitter-rust": "0.24.0"
+    "tree-sitter-rust": "0.24.0",
+    "typescript": "5.9.3"
   },
   "devDependencies": {
     "@types/node": "22.19.19",
-    "esbuild": "^0.28.2",
-    "typescript": "5.9.3"
+    "esbuild": "^0.28.2"
   }
 }

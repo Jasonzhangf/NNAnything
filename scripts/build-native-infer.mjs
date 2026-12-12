@@ -6,10 +6,22 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
-const srcPath = resolve(rootDir, "scripts/native/nn_infer.rs");
 const outDir = resolve(rootDir, "dist/bin");
-const outBin = resolve(outDir, process.platform === "win32" ? "nn-infer.exe" : "nn-infer");
+const targets = [
+  {
+    src: resolve(rootDir, "scripts/native/nn_infer.rs"),
+    bin: resolve(outDir, process.platform === "win32" ? "nn-infer.exe" : "nn-infer"),
+    label: "Rust native inference binary",
+  },
+  {
+    src: resolve(rootDir, "scripts/native/nn_code.rs"),
+    bin: resolve(outDir, process.platform === "win32" ? "nn-code.exe" : "nn-code"),
+    label: "Rust nn-code CLI binary",
+  },
+];
 
 await mkdir(outDir, { recursive: true });
-execFileSync("rustc", ["--edition", "2021", "-O", srcPath, "-o", outBin], { stdio: "inherit" });
-console.log("Built Rust native inference binary:", outBin);
+for (const target of targets) {
+  execFileSync("rustc", ["--edition", "2021", "-O", target.src, "-o", target.bin], { stdio: "inherit" });
+  console.log(`Built ${target.label}:`, target.bin);
+}

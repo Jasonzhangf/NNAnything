@@ -999,6 +999,14 @@ test("evaluate carries the engine root evaluation state instead of inferring fro
     assert.equal(report.sampleDetails[0].root, "unsatisfied");
     assert.ok(report.sampleDetails[0].rootConditionStates.length > 0);
     assert.ok(report.sampleDetails[0].rootEvidenceRefs.length > 0);
+    assert.equal(report.gold.unknown, 0);
+    assert.equal(report.unknownRecall, null);
+    assert.equal(report.error.detail.queryCompletion, "incomplete");
+    assert.ok(report.error.detail.positiveRootGaps.length > 0);
+    assert.ok(report.error.detail.recursiveGoalControl);
+    assert.equal(report.executionEntries[0].outcome, "success");
+    const markdown = await readFile(join(fixture.outputDir, "run-report.md"), "utf8");
+    assert.ok(markdown.includes("Unknown Recall: `n/a`"));
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }

@@ -1195,7 +1195,8 @@ test("evaluate-dev admits a DEV fixture and generic evaluate still rejects it", 
     assert.equal(Array.isArray(report.violations), true);
     assert.equal(Array.isArray(report.unassessed), true);
     assert.equal(Array.isArray(report.missingRun), true);
-    assert.equal(typeof report.unknownRecall, "number");
+    assert.equal(report.gold.unknown, 0);
+    assert.equal(report.unknownRecall, null);
   } finally {
     await rm(devFixture.root, { recursive: true, force: true });
   }

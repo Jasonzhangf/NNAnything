@@ -168,6 +168,7 @@ export async function readFileRange(
   offset: number,
   length: number,
   io: FileReadIo = defaultIo,
+  expectedIdentity?: Readonly<{ dev: number | string | null; ino: number | string | null }>,
 ): Promise<FileReadResult> {
   if (!Number.isSafeInteger(offset) || offset < 0) {
     return failure("validate", "EINVAL", "offset must be a non-negative safe integer");
@@ -179,6 +180,10 @@ export async function readFileRange(
   if (!opened.ok) return failure(opened.error.stage, opened.error.code, opened.error.message);
   const { handle, after } = opened;
   try {
+    if (expectedIdentity !== undefined
+      && (!sameIdentity(expectedIdentity.dev, after.dev) || !sameIdentity(expectedIdentity.ino, after.ino))) {
+      return failure("observe", "STALE_REFERENCE", "Opened file identity no longer matches the trusted reference");
+    }
     if (length === 0) {
       // Legal zero-length read. The target was opened and identity checked.
       const size = Number(after.size);
@@ -186,6 +191,10 @@ export async function readFileRange(
     }
     const buffer = Buffer.allocUnsafe(length);
     const { bytesRead } = await handle.read(buffer, 0, length, offset);
+    const current = await handle.stat({ bigint: true });
+    if (current.size !== after.size || current.mtimeNs !== after.mtimeNs || current.ctimeNs !== after.ctimeNs) {
+      return failure("observe", "READ_CONTENT_CHANGED", "File changed while the opened handle was being read");
+    }
     const bytes = bytesRead > 0 ? buffer.subarray(0, bytesRead) : Buffer.alloc(0);
     const size = Number(after.size);
     return { ok: true, observation: { kind: "read", absolutePath, offset, length, size, bytes: bytes.toString("base64"), bytesRead, eof: bytesRead < length, end_observed: offset + bytesRead >= size, observedRange: { offset, length }, identity: identityOf(after) } };

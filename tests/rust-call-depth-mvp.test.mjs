@@ -314,3 +314,83 @@ test("P1-2: Rust negative fixtures keep every structured unresolved field at the
     }
   }
 });
+
+test("P2-1: expandMacroBoundaries closes known stdlib macros and local concrete macro_rules! while keeping dynamic/external macros honest", () => {
+  const files = new Map([
+    ["src/lib.rs", `
+fn arg_helper() -> i32 { 1 }
+fn macro_body_helper() -> i32 { 2 }
+fn dynamic_target() -> i32 { 3 }
+
+macro_rules! concrete_policy {
+    ($v:expr) => {{
+        let _x = $v;
+        macro_body_helper()
+    }};
+}
+
+macro_rules! dynamic_dispatch {
+    ($f:ident) => {
+        $f()
+    };
+}
+
+pub fn run_closed(flag: Option<i32>) -> String {
+    if matches!(flag, Some(1)) {
+        let _y = concrete_policy!(arg_helper());
+    }
+    format!("val={}", arg_helper())
+}
+
+pub fn run_honest_boundary() -> i32 {
+    let a = dynamic_dispatch!(dynamic_target);
+    let b = unknown_ext_macro!(arg_helper());
+    a + b
+}
+`],
+  ]);
+  const store = makeStore(files);
+  const closed = policy.analyzeRustCalls(store, ["src"], "src/lib.rs", "run_closed", 2, {
+    expandMacroBoundaries: true,
+    resolveUniqueGlobUses: true,
+  });
+  assert.equal(closed.entryResolution, "ok");
+  assert.equal(closed.unresolvedCallsites.length, 0);
+  const closedCallees = new Set(closed.edges.map(e => e.calleeId));
+  assert.ok(closedCallees.has("src/lib.rs#arg_helper"), "extracts call inside format! and macro args");
+  assert.ok(closedCallees.has("src/lib.rs#macro_body_helper"), "extracts concrete call inside local macro_rules!");
+
+  const honest = policy.analyzeRustCalls(store, ["src"], "src/lib.rs", "run_honest_boundary", 2, {
+    expandMacroBoundaries: true,
+  });
+  assert.equal(honest.entryResolution, "ok");
+  const honestMacroNames = honest.unresolvedCallsites
+    .filter(u => u.reasonCode === "RUST_MACRO_INVOCATION_UNEXPANDED")
+    .map(u => u.targetSymbolClue)
+    .sort();
+  assert.deepEqual(honestMacroNames, ["dynamic_dispatch", "unknown_ext_macro"]);
+});
+
+test("P2-2: resolveUniqueGlobUses resolves unique super::* target without fabricating ambiguous edges", () => {
+  const files = new Map([
+    ["src/lib.rs", `
+pub fn parent_helper() -> i32 { 7 }
+`],
+    ["src/child.rs", `
+use super::*;
+pub fn child_entry() -> i32 {
+    parent_helper()
+}
+`],
+  ]);
+  const store = makeStore(files);
+  const result = policy.analyzeRustCalls(store, ["src"], "src/child.rs", "child_entry", 2, {
+    expandMacroBoundaries: true,
+    resolveUniqueGlobUses: true,
+  });
+  assert.equal(result.entryResolution, "ok");
+  assert.equal(result.unresolvedCallsites.length, 0);
+  assert.deepEqual(edgeShapes(result.edges), [
+    ["src/child.rs#child_entry", "src/lib.rs#parent_helper", 4, "cross_file_direct"],
+  ]);
+});
