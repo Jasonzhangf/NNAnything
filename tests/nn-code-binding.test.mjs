@@ -198,3 +198,51 @@ test("an indirect module binding stays unknown beside a verified direct call and
     assert.deepEqual(trace.json.verifiedMatches,result.json.verifiedMatches);
   } finally {rmSync(repo,{recursive:true,force:true});}
 });
+
+for (const [name,body,line,expected] of [
+  ["multiline", "import {\n  seed,\n} from './source.js';\nconsole.log(seed());", 4, "call_edge"],
+  ["same line", "import {seed} from './source.js'; console.log(seed());", 1, "call_edge"],
+  ["forwarded alias", "import {seed as orig} from './source.js';\nexport const seed = orig;\nconsole.log(seed());", 3, "TSJS_MODULE_BINDING_UNRESOLVED"],
+  ["explicit JS extension", "import {seed} from './source.js';\nconsole.log(seed());", 2, "call_edge"],
+]) {
+  test("anchored module evidence: "+name,()=>{
+    const repo=mkdtempSync(join(tmpdir(),"nn-module-edge-"));
+    try {
+      const db=join(repo,"state.sqlite3");
+      writeFileSync(join(repo,"package.json"),'{"type":"module"}');
+      writeFileSync(join(repo,"source.js"),"export function seed() { return 7; }\n");
+      writeFileSync(join(repo,"entry.js"),body+"\n");
+      const actual=spawnSync(process.execPath,[join(repo,"entry.js")],{encoding:"utf8",timeout:5000});
+      assert.equal(actual.status,0,actual.stderr);
+      assert.equal(actual.stdout.trim(),"7");
+      const query=["calls","--repo",repo,"--scope",".","--language","js","--symbol","seed",
+        "--anchor-file","source.js","--anchor-line","1","--db-path",db,"--full"];
+      const first=run(query);
+      if(name==="explicit JS extension"){
+        writeFileSync(join(repo,"source.mts"),"export function seed() { return 9; }\n");
+        const label=run(["flywheel","label","--run-id",first.json.runId,"--db-path",db]);
+        assert.equal(label.status,0,JSON.stringify(label.json));
+      }
+      const result=run(query);
+      if(expected==="call_edge"){
+        assert.deepEqual(result.json.verifiedMatches.map(m=>[m.file,m.line,m.kind]),[["entry.js",line,expected]]);
+        assert.deepEqual(result.json.gaps,[]);
+      } else {
+        assert.equal(result.status,2);
+        assert.deepEqual(result.json.verifiedMatches,[]);
+        assert.ok(result.json.gaps.some(g=>g.file==="entry.js" && g.line===line && g.code===expected));
+      }
+    } finally {rmSync(repo,{recursive:true,force:true});}
+  });
+}
+test("second hop keeps the member binding guard",()=>{
+  const repo=mkdtempSync(join(tmpdir(),"nn-hop-binding-"));
+  try {
+    writeFileSync(join(repo,"entry.js"),"export function seed() {return 1;}\nfunction wrap(){return seed();}\nwrap();\nobj.wrap();\n");
+    const result=run(["calls","--repo",repo,"--scope","entry.js","--language","js","--symbol","seed",
+      "--max-depth","2","--anchor-file","entry.js","--anchor-line","1","--db-path",join(repo,"state.sqlite3"),"--full"]);
+    assert.ok(result.json.verifiedMatches.some(m=>m.line===2));
+    assert.ok(!result.json.verifiedMatches.some(m=>m.line===4));
+    assert.ok(result.json.gaps.some(g=>g.line===4 && g.code==="TSJS_MEMBER_BINDING_UNRESOLVED"),JSON.stringify(result.json));
+  } finally {rmSync(repo,{recursive:true,force:true});}
+});

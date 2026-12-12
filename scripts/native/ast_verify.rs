@@ -70,6 +70,10 @@ pub fn resolve_module_candidates(
             if raw_spec.starts_with('.') {
                 let base = parent_dir.join(raw_spec);
                 push_if_exists(base.clone());
+                // Explicit JS module URLs do not select TypeScript siblings.
+                if lang == Lang::Js && matches!(base.extension().and_then(|s| s.to_str()), Some("js" | "mjs" | "cjs")) {
+                    return out;
+                }
                 let stem = if let Some(s) = raw_spec.strip_suffix(".js") {
                     Some(parent_dir.join(s))
                 } else if let Some(s) = raw_spec.strip_suffix(".mjs") {
@@ -179,15 +183,28 @@ const MODULE_BINDING_RULES: &[BindingRule] = &[
 
 enum ModuleBinding { Local, Imported, Unknown }
 
-fn named_import(line: &str, symbol: &str) -> Option<String> {
-    let named = line.trim().strip_prefix("import")?.trim_start().strip_prefix('{')?;
-    let (names, from) = named.split_once('}')?;
-    if !names.split(',').any(|n| n.trim() == symbol) {
-        return None;
-    }
-    let quoted = from.trim_start().strip_prefix("from")?.trim().trim_end_matches(';').trim();
-    let spec = extract_quoted_specifier(quoted)?;
-    (quoted.len() == spec.len() + 2).then_some(spec)
+struct NamedImport {
+    start: usize,
+    end: usize,
+    spec: String,
+    direct: BTreeSet<String>,
+}
+
+fn named_import(tokens: &[Token], start: usize, lines: &[&str]) -> Option<NamedImport> {
+    if tokens.get(start + 1)?.kind != TokKind::Punct('{') { return None; }
+    let close = find_matching_delim(tokens, start + 1, '{', '}');
+    let from = tokens.get(close + 1)?;
+    if !matches!(&from.kind, TokKind::Ident(s) if s == "from") { return None; }
+    let direct = tokens[start+2..close].split(|t| t.kind == TokKind::Punct(','))
+        .filter_map(|group| match group {
+            [Token { kind: TokKind::Ident(s), .. }] => Some(s.clone()),
+            _ => None,
+        }).collect();
+    let tail: String = lines.get(from.line - 1)?.chars().skip(from.col - 1 + 4).collect();
+    let quoted = tail.trim_start();
+    let quote = quoted.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let spec = quoted[1..].split_once(quote)?.0.to_string();
+    Some(NamedImport { start, end: close, spec, direct })
 }
 
 // A module-local declaration owns unqualified uses in this file. Only a
@@ -195,6 +212,14 @@ fn named_import(line: &str, symbol: &str) -> Option<String> {
 fn module_binding(
     prepared: &PreparedSiteAst, root: &Path, file: &str, lang: Lang, symbol: &str, anchor: &str,
 ) -> ModuleBinding {
+    for import in &prepared.named_imports {
+        if import.direct.contains(symbol) {
+            let deps = resolve_module_candidates(root, file, lang, &import.spec);
+            if deps.len() == 1 && deps[0] == anchor {
+                return ModuleBinding::Imported;
+            }
+        }
+    }
     let mut depth = 0usize;
     let mut boundary = true;
     for (i, token) in prepared.tokens.iter().enumerate() {
@@ -205,16 +230,13 @@ fn module_binding(
                 _ => None,
             };
             let start = usize::from(ident(0) == Some("export"));
-            if (boundary || start == 1) && matches!(ident(start), Some("const" | "let" | "function" | "class"))
-                && ident(start + 1) == Some(symbol) {
-                return ModuleBinding::Local;
-            }
-            if ident(0) == Some("import") {
-                if let Some(spec) = named_import(prepared.lines[token.line - 1], symbol) {
-                    let deps = resolve_module_candidates(root, file, lang, &spec);
-                    if deps.len() == 1 && deps[0] == anchor {
-                        return ModuleBinding::Imported;
-                    }
+            if (boundary || start == 1) && ident(start + 1) == Some(symbol) {
+                let literal = matches!(ident(start), Some("const"))
+                    && matches!(rest.get(start+2).map(|t| &t.kind), Some(TokKind::Punct('=')))
+                    && matches!(rest.get(start+3).map(|t| &t.kind), Some(TokKind::Number))
+                    && matches!(rest.get(start+4).map(|t| &t.kind), None | Some(TokKind::Punct(';')));
+                if literal || matches!(ident(start), Some("function" | "class")) {
+                    return ModuleBinding::Local;
                 }
             }
         }
@@ -317,6 +339,7 @@ pub fn verify_site_ast(
 // Request-local parse only. Its borrowed source cannot outlive or cross the file snapshot.
 pub struct PreparedSiteAst<'a> {
     tokens: Vec<Token>,
+    named_imports: Vec<NamedImport>,
     lines: Vec<&'a str>,
     blocks: Vec<ItemBlock>,
     macro_ranges: Vec<(usize, usize, String)>,
@@ -330,7 +353,11 @@ impl<'a> PreparedSiteAst<'a> {
 
 fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
     let tokens = tokenize(lang.lexer_lang(), src);
-    let lines = src.lines().collect();
+    let lines: Vec<_> = src.lines().collect();
+    let named_imports = tokens.iter().enumerate()
+        .filter(|(_, t)| matches!(lang, Lang::Ts | Lang::Js) && matches!(&t.kind, TokKind::Ident(s) if s == "import"))
+        .filter_map(|(i, _)| named_import(&tokens, i, &lines))
+        .collect();
     let mut blocks: Vec<ItemBlock> = Vec::new();
     let mut macro_ranges = Vec::new();
 
@@ -502,7 +529,7 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
         }
         i += 1;
     }
-    PreparedSiteAst { tokens, lines, blocks, macro_ranges }
+    PreparedSiteAst { tokens, named_imports, lines, blocks, macro_ranges }
 }
 
 pub fn verify_prepared_site_ast(
@@ -605,7 +632,10 @@ pub fn verify_prepared_site_ast(
     let next2 = tokens.get(t_idx + 2).map(|t| &t.kind);
 
     let trimmed_line = raw_line.trim_start();
-    let is_import_or_reexport_stmt = trimmed_line.starts_with("import ")
+    let named = prepared.named_imports.iter().find(|import| (import.start..=import.end).contains(&t_idx));
+    let is_import_or_reexport_stmt = named.is_some()
+        || (trimmed_line.starts_with("import ")
+            && !prepared.named_imports.iter().any(|import| tokens[import.start].line == line))
         || (trimmed_line.starts_with("export ") && trimmed_line.contains(" from "))
         || trimmed_line.starts_with("use ")
         || trimmed_line.starts_with("pub use ")
@@ -616,7 +646,9 @@ pub fn verify_prepared_site_ast(
 
     if is_import_or_reexport_stmt {
         let mut dep_files = Vec::new();
-        if let Some(spec) = extract_quoted_specifier(raw_line) {
+        if let Some(import) = named {
+            dep_files = resolve_module_candidates(repo_root, rel_path, lang, &import.spec);
+        } else if let Some(spec) = extract_quoted_specifier(raw_line) {
             dep_files = resolve_module_candidates(repo_root, rel_path, lang, &spec);
         } else if lang == Lang::Rust {
             if let Some(after_use) = trimmed_line.split("use ").nth(1) {

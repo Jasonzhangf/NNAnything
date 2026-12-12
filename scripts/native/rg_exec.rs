@@ -765,7 +765,7 @@ pub fn execute_atomic_operator(
             let analyses: Vec<_> = sites.iter().map(|&(site_line, site_col)| {
                 (site_line, site_col, verify_prepared_site_ast(
                     &ep.repo_root, rel_path, &prepared, file_lang, ep.query_kind, op,
-                    &active_sym, site_line, site_col, ep.anchor_file.as_deref().filter(|_| active_sym == ep.target_symbol), ep.anchor_line,
+                    &active_sym, site_line, site_col, ep.anchor_file.as_deref(), ep.anchor_line.filter(|_| active_sym == ep.target_symbol),
                 ))
             }).collect();
             let analysis = &analyses.iter().find(|(l, c, _)| *l == line && *c == col).unwrap().2;

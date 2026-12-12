@@ -772,8 +772,8 @@ fn label_receipted_episode(
                     &cur_sym,
                     h.line,
                     h.col,
-                    anchor_f.as_deref().filter(|_| &cur_sym == sym),
-                    *anchor_l,
+                    anchor_f.as_deref(),
+                    anchor_l.filter(|_| &cur_sym == sym),
                 );
                 if ans.fact_state == "verified_match" {
                     oracle_verified_matches += 1;
