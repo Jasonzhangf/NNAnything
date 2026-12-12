@@ -5283,3 +5283,9 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 [隔离诊断](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/relation/diagnostic.log)区分位点正确和模型完成。修复前旧版对该夹具的调用与去向报 not_found。修复后位点对齐，活动模型有时仍返回 incomplete，保留命中和采样资格。按既有诊断流程拟合并新进程加载后，原样例达到 achieved。编译器对照仅为工程回归，未参与推理或训练。旧 TS/JS 独立评价器需要逐步 judge、root evidence 和 queryCompletion，不能从查询退出码推造这些字段。本轮没有使用留出集或更改活动权重。
 
 直接具名导入还要核对声明文件内的具体锚点。选中嵌套块内声明时，其他文件对同名模块导出的调用不计为该局部声明的调用。跨文件核验回执携带 anchorVersion，原文件内容变化会阻止使用旧轨迹标注。参见[跨文件反例](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/relation/cross-red.log)、[修复回归](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/relation/cross-green.log)和[最终候选入口](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/relation/latest-green.log)。
+
+## 2026-12-12 CLI 查询回放与关系评价
+
+`symbols --declarations-only` 曾在跨进程回放时多出调用。现在查询和 trace 都从 episodes 读取筛选条件，完整回执同时展示声明锚点与实际深度、步数上限。历史记录缺失筛选条件时显示 null，保留原有未筛选的历史投影。见[原查询与回放差异](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/bridge/red.log)和[真实旧库升级后回执](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/bridge/legacy.json)。
+
+关系评价只将最后一步的显式 judge 计入最终预测。先判断再观察时保留逐步成绩，最终预测记缺失。[原评价反例](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/bridge/oracle-red.log)与[公开入口回归](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/bridge/green.log)覆盖该行为。JS/TS 工程夹具用编译器辨别导入和遮蔽，再用真实 calls 回执核对动作及执行证据。测试内将轨迹交给既有评价器，未提供逐步状态身份、终态语义判断和根目标证明时仍为 incomplete。未接入正式留出集、未改变训练或采用条件。
