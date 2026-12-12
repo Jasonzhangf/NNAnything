@@ -184,6 +184,9 @@ for (const [table, event, clicks, status] of [
     assert.equal(report.stopReason, "EVIDENCE_WRITE_ERROR");
     if (table === "receipts") {
       assert.equal(report.steps[0].actuationStatus, "unknown");
+      assert.equal(report.steps[0].beforeFrameId, report.frames[0].frameId);
+      assert.equal(report.steps[0].receiptId, null);
+      assert.equal(report.steps[0].afterFrameId, null);
       assert.equal(report.steps[0].noEffect, null);
       assert.equal(report.steps[0].focusAcquired, null);
     }
@@ -272,6 +275,38 @@ test("2. pure viewport zero-leakage: off-screen target (y > vh) is invisible unt
     assert.equal(trace.steps[0].op, "WHEEL_SCROLL");
     assert.ok(trace.steps[0].scrollDelta > 200);
     assert.equal(trace.steps.at(-1).op, "STOP_ACHIEVED");
+    const replay = runNnBrowser(["trace", "--run-id", trace.runId, "--db-path", sb.dbPath]);
+    assert.equal(replay.status, 0);
+    assert.deepEqual(JSON.parse(replay.stdout), trace);
+    assert.equal(trace.frames.length, trace.framesCount);
+    const frames = new Map(trace.frames.map(f => [f.frameId, f]));
+    const rows = spawnSync("sqlite3", ["-json", sb.dbPath,
+      "SELECT receipt_id AS receiptId, before_frame_id AS beforeFrameId, after_frame_id AS afterFrameId FROM receipts WHERE run_id='run-offscreen-1' ORDER BY step_idx"],
+      {encoding:"utf8"});
+    assert.equal(rows.status, 0, rows.stderr);
+    assert.deepEqual(trace.steps.slice(0, -1).map(({receiptId,beforeFrameId,afterFrameId}) =>
+      ({receiptId,beforeFrameId,afterFrameId})), JSON.parse(rows.stdout));
+    for (const [i, step] of trace.steps.entries()) {
+      const before = frames.get(step.beforeFrameId);
+      assert.equal(before.stepIdx, step.stepIdx);
+      if (i === trace.steps.length - 1) {
+        assert.equal(step.receiptId, null);
+        assert.equal(step.afterFrameId, null);
+      } else {
+        assert.equal(step.afterFrameId, trace.steps[i + 1].beforeFrameId);
+        assert.ok(Math.abs(frames.get(step.afterFrameId).scrollY - before.scrollY - step.scrollDelta) < 0.01);
+      }
+    }
+    // A receipt from the same step with a different observation is not evidence.
+    const mismatch = spawnSync("sqlite3", [sb.dbPath,
+      "UPDATE receipts SET before_frame_id=after_frame_id WHERE run_id='run-offscreen-1' AND step_idx=0"]);
+    assert.equal(mismatch.status, 0);
+    const broken = runNnBrowser(["trace", "--run-id", trace.runId, "--db-path", sb.dbPath]);
+    const first = JSON.parse(broken.stdout).steps[0];
+    assert.equal(first.actuationStatus, "unknown");
+    assert.equal(first.receiptId, null);
+    assert.equal(first.afterFrameId, null);
+    assert.equal(first.scrollDelta, null);
   } finally {
     sb.cleanup();
   }
@@ -419,6 +454,8 @@ test("5. same-coordinate SPA DOM replacement between OBSERVE and ACTUATE trigger
     assert.equal(trace.status, "Achieved");
     assert.equal(trace.refusalCount, 1);
     assert.equal(trace.steps[0].actuationStatus, "refused_stale");
+    assert.ok(trace.steps[0].receiptId > 0);
+    assert.equal(trace.steps[0].afterFrameId, trace.steps[1].beforeFrameId);
     assert.equal(trace.steps[0].refusalCode, "TARGET_STALE_AT_ACTUATION");
     assert.equal(trace.steps[1].op, "MOUSE_CLICK_AT");
     assert.equal(trace.steps[1].actuationStatus, "executed");

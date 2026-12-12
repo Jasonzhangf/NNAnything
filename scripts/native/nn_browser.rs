@@ -833,9 +833,11 @@ fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
                 COALESCE(r.scroll_delta, 0.0),
                 COALESCE(r.dom_added_count, 0),
                 COALESCE(r.extracted_delta, 0),
-                COALESCE(r.no_effect, 0)
+                COALESCE(r.no_effect, 0), d.frame_id, r.receipt_id, r.after_frame_id
          FROM decision_steps d
          LEFT JOIN receipts r ON r.run_id = d.run_id AND r.step_idx = d.step_idx
+           AND r.before_frame_id = d.frame_id AND r.chosen_op = d.chosen_op
+           AND r.target_elem_key = d.chosen_elem_key
          WHERE d.run_id = ?1
          ORDER BY d.step_idx ASC, d.decision_id ASC",
         &[SqlParam::Text(run_id.to_string())],
@@ -849,8 +851,12 @@ fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
                 value => value.as_str(),
             };
             let delta = |value: String| if status == "unknown" { "null".to_string() } else { value };
+            let id = |v: &SqlParam| match v {
+                SqlParam::Int(n) => n.to_string(),
+                _ => "null".to_string(),
+            };
             format!(
-                "{{\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{}}}",
+                "{{\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{},\"beforeFrameId\":{},\"receiptId\":{},\"afterFrameId\":{}}}",
                 r[0].as_i64(),
                 escape_json_str(r[1].as_str()),
                 escape_json_str(r[2].as_str()),
@@ -864,6 +870,7 @@ fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
                 delta(r[10].as_i64().to_string()),
                 delta(r[11].as_i64().to_string()),
                 delta((r[12].as_i64() != 0).to_string()),
+                id(&r[13]), id(&r[14]), id(&r[15]),
             )
         })
         .collect();
@@ -872,13 +879,23 @@ fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
         "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1",
         &[SqlParam::Text(run_id.to_string())],
     )?;
-    let frames_count = db.query_i64(
-        "SELECT COUNT(*) FROM viewport_frames WHERE run_id = ?1",
+    // Project observations once per run. Never infer a missing receipt from
+    // adjacent frames, or expose page text and input values in this summary.
+    let frames = db.query(
+        "SELECT frame_id, step_idx, doc_epoch, frame_rev, vw, vh, scroll_x, scroll_y,
+                unassessed_count, unassessed_blocking_gap
+         FROM viewport_frames WHERE run_id = ?1 ORDER BY step_idx, frame_id",
         &[SqlParam::Text(run_id.to_string())],
     )?;
+    let frame_json: Vec<_> = frames.iter().map(|f| format!(
+        r#"{{"frameId":{},"stepIdx":{},"docEpoch":{},"frameRev":{},"vw":{},"vh":{},"scrollX":{},"scrollY":{},"unassessedCount":{},"unassessedBlockingGap":{}}}"#,
+        f[0].as_i64(), f[1].as_i64(), f[2].as_i64(), f[3].as_i64(),
+        f[4].as_f64(), f[5].as_f64(), f[6].as_f64(), f[7].as_f64(),
+        f[8].as_i64(), f[9].as_i64() != 0,
+    )).collect();
 
     Ok(format!(
-        "{{\"ok\":true,\"runId\":{},\"profileId\":{},\"sourceFamily\":{},\"splitBucket\":{},\"goalKind\":{},\"status\":{},\"stopReason\":{},\"boundModelDigest\":{},\"maxSteps\":{},\"stepCount\":{},\"refusalCount\":{},\"observationComplete\":{},\"framesCount\":{},\"extractedItemsCount\":{},\"goalLedger\":[{}],\"steps\":[{}]}}",
+        "{{\"ok\":true,\"runId\":{},\"profileId\":{},\"sourceFamily\":{},\"splitBucket\":{},\"goalKind\":{},\"status\":{},\"stopReason\":{},\"boundModelDigest\":{},\"maxSteps\":{},\"stepCount\":{},\"refusalCount\":{},\"observationComplete\":{},\"framesCount\":{},\"extractedItemsCount\":{},\"goalLedger\":[{}],\"steps\":[{}],\"frames\":[{}]}}",
         escape_json_str(run_id),
         escape_json_str(ep[0].as_str()),
         escape_json_str(ep[1].as_str()),
@@ -891,10 +908,11 @@ fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
         ep[8].as_i64(),
         ep[9].as_i64(),
         if ep[10].as_i64() != 0 { "true" } else { "false" },
-        frames_count,
+        frames.len(),
         extracted_count,
         ledger_json.join(","),
         steps_json.join(","),
+        frame_json.join(","),
     ))
 }
 
