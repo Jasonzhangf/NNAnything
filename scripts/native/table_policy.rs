@@ -424,47 +424,92 @@ pub fn enumerate_table_candidates(
     Ok(out)
 }
 
+struct StopRule {
+    op: AtomicOp,
+    all_only: bool,
+    violated: fn(&TableGlobalStats) -> bool,
+    escalation: &'static str,
+}
+
+// First matching refusal wins. Row order preserves the public error priority.
+// Running -> refused (continue inference) or permitted terminal; no IO here.
+// @table:decisions object=QueryStop module=nn-code-policy
+const STOP_RULES: &[StopRule] = &[
+    StopRule { op: AtomicOp::StopAchieved, all_only: false, violated: |g| g.blocking_gaps > 0, escalation: "REFUSED_PREMATURE_ACHIEVED_BLOCKING_GAP" },
+    StopRule { op: AtomicOp::StopAchieved, all_only: false, violated: |g| g.verified_matches == 0, escalation: "REFUSED_PREMATURE_ACHIEVED_ZERO_VERIFIED" },
+    StopRule { op: AtomicOp::StopAchieved, all_only: true, violated: |g| !g.has_full_exact_rg || g.latest_rg_truncated, escalation: "REFUSED_PREMATURE_ACHIEVED_DISCOVERY_INCOMPLETE" },
+    StopRule { op: AtomicOp::StopAchieved, all_only: true, violated: |g| g.unverified_hits > 0 || g.slice_observed_hits > 0, escalation: "REFUSED_PREMATURE_ACHIEVED_UNVERIFIED_SITES_REMAIN" },
+    StopRule { op: AtomicOp::StopAchieved, all_only: true, violated: |g| g.pending_dep_hops > 0, escalation: "REFUSED_PREMATURE_ACHIEVED_PENDING_DEP_HOPS" },
+    StopRule { op: AtomicOp::StopNotFound, all_only: false, violated: |g| !g.has_full_exact_rg || g.latest_rg_truncated, escalation: "REFUSED_PREMATURE_NOT_FOUND_DISCOVERY_INCOMPLETE" },
+    StopRule { op: AtomicOp::StopNotFound, all_only: false, violated: |g| g.verified_matches > 0, escalation: "REFUSED_PREMATURE_NOT_FOUND_HAS_MATCHES" },
+    StopRule { op: AtomicOp::StopNotFound, all_only: false, violated: |g| g.unverified_hits > 0 || g.slice_observed_hits > 0 || g.pending_dep_hops > 0, escalation: "REFUSED_PREMATURE_NOT_FOUND_UNVERIFIED_REMAIN" },
+    StopRule { op: AtomicOp::StopNotFound, all_only: false, violated: |g| g.blocking_gaps > 0, escalation: "REFUSED_PREMATURE_NOT_FOUND_BLOCKING_GAP" },
+];
+
 pub fn check_soundness_gate(
     ep: &EpisodeMeta,
     g: &TableGlobalStats,
     op: AtomicOp,
 ) -> Result<(), &'static str> {
-    match op {
-        AtomicOp::StopAchieved => {
-            if g.blocking_gaps > 0 {
-                return Err("REFUSED_PREMATURE_ACHIEVED_BLOCKING_GAP");
-            }
-            if g.verified_matches == 0 {
-                return Err("REFUSED_PREMATURE_ACHIEVED_ZERO_VERIFIED");
-            }
-            if ep.result_mode_all {
-                if !g.has_full_exact_rg || g.latest_rg_truncated {
-                    return Err("REFUSED_PREMATURE_ACHIEVED_DISCOVERY_INCOMPLETE");
-                }
-                if g.unverified_hits > 0 || g.slice_observed_hits > 0 {
-                    return Err("REFUSED_PREMATURE_ACHIEVED_UNVERIFIED_SITES_REMAIN");
-                }
-                if g.pending_dep_hops > 0 {
-                    return Err("REFUSED_PREMATURE_ACHIEVED_PENDING_DEP_HOPS");
-                }
-            }
-            Ok(())
+    STOP_RULES.iter()
+        .find(|row| row.op == op && (!row.all_only || ep.result_mode_all) && (row.violated)(g))
+        .map_or(Ok(()), |row| Err(row.escalation))
+}
+
+#[cfg(test)]
+mod operation_spec_tests {
+    use super::*;
+    use crate::encoder64::Lang;
+
+    #[test]
+    fn stop_gate_priority_and_modes() {
+        let mut ep = EpisodeMeta {
+            run_id: String::new(), repo_id: String::new(), repo_root: Default::default(),
+            query_kind: QueryKind::Symbols, target_symbol: "seed".into(), lang: Lang::Ts,
+            authorized_scopes: vec![], result_mode_all: true, anchor_file: None,
+            anchor_line: None, anchor_col: None, max_depth: 2, max_steps: 48, steps_executed: 1,
+        };
+        let mut g = TableGlobalStats { blocking_gaps: 1, ..Default::default() };
+        let check = |ep: &EpisodeMeta, g: &TableGlobalStats, op, code| {
+            assert_eq!(check_soundness_gate(ep, g, op), Err(code));
+        };
+        check(&ep, &g, AtomicOp::StopAchieved, "REFUSED_PREMATURE_ACHIEVED_BLOCKING_GAP");
+        g.blocking_gaps = 0;
+        check(&ep, &g, AtomicOp::StopAchieved, "REFUSED_PREMATURE_ACHIEVED_ZERO_VERIFIED");
+        g.verified_matches = 1;
+        check(&ep, &g, AtomicOp::StopAchieved, "REFUSED_PREMATURE_ACHIEVED_DISCOVERY_INCOMPLETE");
+        g.has_full_exact_rg = true;
+        g.latest_rg_truncated = true;
+        check(&ep, &g, AtomicOp::StopAchieved, "REFUSED_PREMATURE_ACHIEVED_DISCOVERY_INCOMPLETE");
+        g.latest_rg_truncated = false;
+        g.slice_observed_hits = 1;
+        g.pending_dep_hops = 1;
+        check(&ep, &g, AtomicOp::StopAchieved, "REFUSED_PREMATURE_ACHIEVED_UNVERIFIED_SITES_REMAIN");
+        g.slice_observed_hits = 0;
+        check(&ep, &g, AtomicOp::StopAchieved, "REFUSED_PREMATURE_ACHIEVED_PENDING_DEP_HOPS");
+        ep.result_mode_all = false;
+        g.has_full_exact_rg = false;
+        g.unverified_hits = 1;
+        assert_eq!(check_soundness_gate(&ep, &g, AtomicOp::StopAchieved), Ok(()));
+        for all in [false, true] {
+            ep.result_mode_all = all;
+            g.blocking_gaps = 1;
+            check(&ep, &g, AtomicOp::StopNotFound, "REFUSED_PREMATURE_NOT_FOUND_DISCOVERY_INCOMPLETE");
+            g.has_full_exact_rg = true;
+            check(&ep, &g, AtomicOp::StopNotFound, "REFUSED_PREMATURE_NOT_FOUND_HAS_MATCHES");
+            g.verified_matches = 0;
+            check(&ep, &g, AtomicOp::StopNotFound, "REFUSED_PREMATURE_NOT_FOUND_UNVERIFIED_REMAIN");
+            g.unverified_hits = 0;
+            g.pending_dep_hops = 0;
+            check(&ep, &g, AtomicOp::StopNotFound, "REFUSED_PREMATURE_NOT_FOUND_BLOCKING_GAP");
+            g.blocking_gaps = 0;
+            assert_eq!(check_soundness_gate(&ep, &g, AtomicOp::StopNotFound), Ok(()));
+            assert_eq!(check_soundness_gate(&ep, &g, AtomicOp::StopIncomplete), Ok(()));
+            assert_eq!(check_soundness_gate(&ep, &g, AtomicOp::ReadSlice), Ok(()));
+            g.has_full_exact_rg = false;
+            g.verified_matches = 1;
+            g.unverified_hits = 1;
+            g.pending_dep_hops = 1;
         }
-        AtomicOp::StopNotFound => {
-            if !g.has_full_exact_rg || g.latest_rg_truncated {
-                return Err("REFUSED_PREMATURE_NOT_FOUND_DISCOVERY_INCOMPLETE");
-            }
-            if g.verified_matches > 0 {
-                return Err("REFUSED_PREMATURE_NOT_FOUND_HAS_MATCHES");
-            }
-            if g.unverified_hits > 0 || g.slice_observed_hits > 0 || g.pending_dep_hops > 0 {
-                return Err("REFUSED_PREMATURE_NOT_FOUND_UNVERIFIED_REMAIN");
-            }
-            if g.blocking_gaps > 0 {
-                return Err("REFUSED_PREMATURE_NOT_FOUND_BLOCKING_GAP");
-            }
-            Ok(())
-        }
-        _ => Ok(()),
     }
 }
