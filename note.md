@@ -1,5 +1,9 @@
 # 当前任务
 
+## 2026-12-12 独立视觉服务
+
+[nn-vision](application/vision-client/README.md) 是独立 Node 客户端。外部服务由本机 video/serving 管理，沿用 GET /health、GET /v1/services 与 POST /v1/infer。客户端不安装或启动服务，无模型目录或推理依赖。独立包已在临时安装目录调用隔离网关，验证普通图像检测、掩码、空结果、错误透传和原有 DeepLabV3 分割。服务端原件与 [本轮记录](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/vision-api/plan.md) 分开保存。当前检测采用已有 SAM 3 Q8 单次进程，未加载额外候选或替换已有默认模型。
+
 ## 2026-12-12 浏览器基础操作与中止
 
 当前顺序见 [基础语义计划](docs/browser-foundation-plan.md)。本地 Chrome 普通音量控件可用人工给定的刻度执行一次拖动，已验证正向、反向和单格移动。离线页面不接收外部 URL。风控只中止，不执行验证。单表引擎的受控列表一次完成 200 条去重回放，另一运行遇提示停在 11 条。通过真实 Chrome 本地页面复验不可点击但可见的提示和遮挡对照，未使用个人 Profile。详见 [浏览器黑盒](tests/nn-browser-single-table.test.mjs) 和 [本地证据](file:///Volumes/extension/playground/nnanything-runs/query-reliability-20261211/foundation/)。
