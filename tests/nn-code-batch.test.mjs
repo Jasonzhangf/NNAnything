@@ -56,6 +56,65 @@ test("calls rejects discovery whose complete hit set predates the recorded file 
   }
 });
 
+for (const scenario of ["zero-file-edit", "all-zero-edit", "file-added", "file-deleted"]) {
+  test(`directory discovery rejects ${scenario} after rg reads its input`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "nn-code-zero-coverage-"));
+    try {
+      const repo = join(dir, "repo");
+      mkdirSync(repo);
+      const db = join(dir, "state.sqlite3");
+      const source = join(repo, "zero.ts");
+      const initial = "export const other = 1;\n";
+      writeFileSync(source, initial);
+      if (scenario !== "all-zero-edit") writeFileSync(join(repo, "hit.ts"), "export function seed() {}\nseed();\n");
+      const mutation = scenario === "file-added"
+        ? `fs.writeFileSync(${JSON.stringify(join(repo, "added.ts"))}, 'seed();\\n');`
+        : scenario === "file-deleted" ? "fs.unlinkSync(file);" : "fs.appendFileSync(file, 'seed();\\n');";
+      const pre = join(dir, "read-then-edit");
+      writeFileSync(pre, `#!${process.execPath}\nconst fs = require('node:fs');\n` +
+        `const file = process.argv[2]; const before = fs.readFileSync(file);\n` +
+        `if (file.endsWith('zero.ts') && before.toString() === ${JSON.stringify(initial)}) { ${mutation} }\n` +
+        "process.stdout.write(before);\n", { mode: 0o755 });
+      const config = join(dir, "rg-config");
+      writeFileSync(config, `--threads=1\n--pre=${pre}\n`);
+      const result = run(["calls", "--repo", repo, "--scope", ".", "--language", "ts",
+        "--symbol", "seed", "--model", MODEL, "--db-path", db, "--full"], { RIPGREP_CONFIG_PATH: config });
+      assert.equal(result.status, 4, JSON.stringify(result.json));
+      assert.match(result.json.message, /RG_SOURCE_VERSION_MISMATCH/);
+      const state = spawnSync("sqlite3", [db, "SELECT COUNT(*) FROM receipts WHERE op LIKE 'VERIFY_%';"],
+        { encoding: "utf8", timeout: 5_000 });
+      assert.ifError(state.error);
+      assert.equal(state.status, 0, state.stderr);
+      assert.equal(state.stdout.trim(), "0");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("directory discovery records zero-hit versions in the same glob scope", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-code-zero-proof-"));
+  try {
+    const repo = join(dir, "repo");
+    mkdirSync(repo);
+    writeFileSync(join(repo, "zero.ts"), "export const other = 1;\n");
+    writeFileSync(join(repo, "line\nbreak.ts"), "// no target\n");
+    writeFileSync(join(repo, "excluded.py"), "seed()\n");
+    mkdirSync(join(repo, "node_modules"));
+    writeFileSync(join(repo, "node_modules", "excluded.ts"), "seed();\n");
+    const result = run(["calls", "--repo", repo, "--scope", "./", "--language", "ts",
+      "--symbol", "seed", "--model", MODEL, "--db-path", join(dir, "state.sqlite3"), "--full"]);
+    assert.equal(result.status, 1, JSON.stringify(result.json));
+    const receipt = result.json.receipts.find(r => r.op === "RG_EXACT");
+    assert.deepEqual(receipt.payload.fileVersions.map(v => v.file).sort(), ["line\nbreak.ts", "zero.ts"]);
+    assert.ok(receipt.payload.fileVersions.every(v => v.version.length > 0));
+    assert.equal(receipt.payload.coverageVersion, 1);
+    assert.equal(receipt.payload.scopeKey, "ts:.");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("81 call positions finish within the default budget with traceable batch evidence", () => {
   const dir = mkdtempSync(join(tmpdir(), "nn-code-batch-"));
   try {

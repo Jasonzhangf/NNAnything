@@ -227,6 +227,59 @@ for (const scenario of ["missing-version", "missing-scope", "new-file"]) {
   });
 }
 
+for (const scenario of ["delete-zero-dependency", "edit-zero-dependency", "add-zero-file", "delete-zero-file", "legacy-coverage"]) {
+  test(`replay preserves unresolved ${scenario} while a valid queued episode continues`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "nn-replay-zero-"));
+    try {
+      const repo = join(dir, "repo");
+      mkdirSync(repo);
+      const db = join(dir, "state.sqlite3");
+      writeFileSync(join(repo, "entry.ts"), 'export { seed } from "./dep.js";\n');
+      writeFileSync(join(repo, "dep.ts"), "export const other = 1;\n");
+      const scope = scenario.includes("dependency") ? "entry.ts" : ".";
+      const bad = run(["discover-verify", "--repo", repo, "--scope", scope, "--language", "ts",
+        "--symbol", "seed", "--model", MODEL, "--db-path", db, "--full"]);
+      assert.ok([0, 1, 2].includes(bad.status), bad.stdout);
+      assert.ok(bad.json.receipts.some(r => r.op === "RG_EXACT" && r.payload.hitCount === 0) || scope === ".", bad.stdout);
+      if (scenario.startsWith("delete")) rmSync(join(repo, "dep.ts"));
+      else if (scenario === "edit-zero-dependency") writeFileSync(join(repo, "dep.ts"), "export const other = 2;\n");
+      else if (scenario === "add-zero-file") writeFileSync(join(repo, "new.ts"), "export const other = 3;\n");
+      else {
+        const corrupt = spawnSync("sqlite3", [db,
+          "UPDATE receipts SET raw_payload = json_remove(raw_payload, '$.coverageVersion', '$.scopeKey') WHERE op LIKE 'RG_%';"],
+        { encoding: "utf8", timeout: 5_000 });
+        assert.ifError(corrupt.error);
+        assert.equal(corrupt.status, 0, corrupt.stderr);
+      }
+      const label = run(["flywheel", "label", "--run-id", bad.json.runId, "--db-path", db]);
+      assert.equal(label.status, 4, label.stdout);
+      assert.match(label.json.message, /LABEL_EVIDENCE_(READ_FAILED|VERSION_CHANGED|SCOPE_CHANGED|COVERAGE_MISSING)/);
+      const pending = run(["flywheel", "status", "--db-path", db]);
+      assert.equal(pending.json.labeledCandidateRows, 0);
+      assert.equal(pending.json.replayFailures[0].status, "pending_evidence");
+      assert.ok(pending.json.replayFailures[0].recoveryCondition.length > 0);
+      writeFileSync(join(repo, "good.ts"), "export function valid() {}\n");
+      const good = run(["discover-verify", "--repo", repo, "--scope", "good.ts", "--language", "ts",
+        "--symbol", "valid", "--max-steps", "1", "--model", MODEL, "--db-path", db]);
+      assert.equal(good.status, 2, good.stdout);
+      const mixed = run(["flywheel", "label", "--db-path", db]);
+      assert.equal(mixed.status, 4, mixed.stdout);
+      const after = run(["flywheel", "status", "--db-path", db]);
+      assert.ok(after.json.labeledCandidateRows > 0);
+      assert.equal(after.json.replayFailures.length, 1);
+      assert.equal(after.json.replayFailures[0].runId, bad.json.runId);
+      const noBadLabels = spawnSync("sqlite3", [db,
+        `SELECT COUNT(*) FROM decision_steps WHERE run_id = '${bad.json.runId}' AND oracle_allowed IS NOT NULL;`],
+      { encoding: "utf8", timeout: 5_000 });
+      assert.ifError(noBadLabels.error);
+      assert.equal(noBadLabels.status, 0, noBadLabels.stderr);
+      assert.equal(noBadLabels.stdout.trim(), "0");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 for (const scenario of ["truncated", "missing-scope", "invalid-utf8"]) {
   test(`Flywheel refuses ${scenario} replay evidence before writing labels`, () => {
     const dir = mkdtempSync(join(tmpdir(), "nn-label-evidence-"));
