@@ -59,9 +59,9 @@ for (const language of ["ts", "js"]) {
         assert.deepEqual(result.json.verifiedMatches.map(m => m.line), command === "calls" ? [4] : [1, 4]);
         assert.deepEqual(result.json.gaps, []);
         const trace = run(["trace", "--run-id", result.json.runId, "--db-path", db]);
-        const receipts = trace.json.receipts.map(r => r.payload);
+        const receipts = trace.json.receipts.flatMap(r => r.payload.sites ?? []);
         for (const line of [2, 3]) {
-          assert.ok(receipts.some(p => p.line === line && p.factState === "verified_non_match"
+          assert.ok(receipts.some(p => p.file === file && p.symbol === "seed" && p.line === line && p.factState === "verified_non_match"
             && p.entityKind === "independent_property_binding"), JSON.stringify(receipts));
         }
       } finally {
