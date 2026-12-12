@@ -833,11 +833,15 @@ fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
                 COALESCE(r.scroll_delta, 0.0),
                 COALESCE(r.dom_added_count, 0),
                 COALESCE(r.extracted_delta, 0),
-                COALESCE(r.no_effect, 0), d.frame_id, r.receipt_id, r.after_frame_id
+                COALESCE(r.no_effect, 0), pre.frame_id, r.receipt_id, post.frame_id
          FROM decision_steps d
+         LEFT JOIN viewport_frames pre ON pre.frame_id = d.frame_id
+           AND pre.run_id = d.run_id AND pre.step_idx = d.step_idx
          LEFT JOIN receipts r ON r.run_id = d.run_id AND r.step_idx = d.step_idx
-           AND r.before_frame_id = d.frame_id AND r.chosen_op = d.chosen_op
+           AND r.before_frame_id = pre.frame_id AND r.chosen_op = d.chosen_op
            AND r.target_elem_key = d.chosen_elem_key
+         LEFT JOIN viewport_frames post ON post.frame_id = r.after_frame_id
+           AND post.run_id = d.run_id AND post.step_idx = d.step_idx + 1
          WHERE d.run_id = ?1
          ORDER BY d.step_idx ASC, d.decision_id ASC",
         &[SqlParam::Text(run_id.to_string())],
@@ -850,7 +854,11 @@ fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
                 SqlParam::Null => "unknown",
                 value => value.as_str(),
             };
-            let delta = |value: String| if status == "unknown" { "null".to_string() } else { value };
+            // A recorded action can survive a lost observation. Keep the
+            // receipt identity, but never present an unsupported effect.
+            let delta = |value: String| if matches!(r[15], SqlParam::Null) || status == "unknown" {
+                "null".to_string()
+            } else { value };
             let id = |v: &SqlParam| match v {
                 SqlParam::Int(n) => n.to_string(),
                 _ => "null".to_string(),

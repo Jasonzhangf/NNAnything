@@ -297,9 +297,28 @@ test("2. pure viewport zero-leakage: off-screen target (y > vh) is invisible unt
         assert.ok(Math.abs(frames.get(step.afterFrameId).scrollY - before.scrollY - step.scrollDelta) < 0.01);
       }
     }
+    const other = runNnBrowser(["run", "--run-id", "other-run", "--db-path", sb.dbPath,
+      "--model-path", sb.modelPath, "--goal", JSON.stringify({
+        profileId:"iso-scroll-worker", url:fixtureUrl,
+        conditions:[{id:"click", kind:"click_target", expectedValue:"Activate License"}],
+      })]);
+    assert.equal(other.status, 0, other.stderr || other.stdout);
+    const foreignFrame = JSON.parse(other.stdout).steps[0].afterFrameId;
+    assert.ok(foreignFrame > 0);
+    for (const id of [-1, foreignFrame, trace.steps[0].beforeFrameId]) {
+      const changed = spawnSync("sqlite3", [sb.dbPath,
+        "UPDATE receipts SET after_frame_id=" + id + " WHERE run_id='run-offscreen-1' AND step_idx=0"]);
+      assert.equal(changed.status, 0);
+      const replay = runNnBrowser(["trace", "--run-id", trace.runId, "--db-path", sb.dbPath]);
+      assert.equal(replay.status, 0);
+      const step = JSON.parse(replay.stdout).steps[0];
+      assert.equal(step.afterFrameId, null);
+      assert.equal(step.receiptId, trace.steps[0].receiptId);
+      assert.equal(step.scrollDelta, null);
+    }
     // A receipt from the same step with a different observation is not evidence.
     const mismatch = spawnSync("sqlite3", [sb.dbPath,
-      "UPDATE receipts SET before_frame_id=after_frame_id WHERE run_id='run-offscreen-1' AND step_idx=0"]);
+      "UPDATE receipts SET before_frame_id=-1 WHERE run_id='run-offscreen-1' AND step_idx=0"]);
     assert.equal(mismatch.status, 0);
     const broken = runNnBrowser(["trace", "--run-id", trace.runId, "--db-path", sb.dbPath]);
     const first = JSON.parse(broken.stdout).steps[0];
