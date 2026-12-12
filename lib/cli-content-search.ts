@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { findTableDecision } from "./core/table-engine.js";
 import { runRecursiveGoal } from "./workflow/recursive-goal/module.js";
 import {
   createContentSearchAdapter,
@@ -494,15 +495,7 @@ type AuthoritativeRoot =
   | Readonly<{ kind: "evaluated"; result: "satisfied" | "unsatisfied" | "unknown"; satisfaction: number | null }>
   | Readonly<{ kind: "not_evaluated" }>;
 
-const BUDGET_CODES = new Set(["budget_exceeded"]);
 const INTERRUPT_CODES = new Set(["cancelled", "no_progress", "stalled"]);
-const PARTIAL_CODES = new Set([
-  "evidence_unavailable",
-  "precondition_unsatisfied",
-  "effect_outcome_unknown",
-  "derivation_cycle",
-  "adapter_contract_invalid",
-]);
 const REJECT_CODES = new Set([
   "invalid_request", "invalid_binding", "effect_denied",
   "capability_missing", "policy_error", "policy_deferred",
@@ -558,36 +551,42 @@ function projectionStatus(
   resolution: ContentSearchDomainProjection["resolution"];
   satisfaction: number | null;
 }> {
-  if (budgetStopped || (primaryCode !== null && BUDGET_CODES.has(primaryCode))) {
-    return Object.freeze({ status: "unknown", resolution: "budget_exhausted", satisfaction: null });
-  }
-  if (interrupted) {
-    return Object.freeze({ status: "unknown", resolution: "interrupted", satisfaction: null });
-  }
-  if (primaryCode !== null && INTERRUPT_CODES.has(primaryCode)) {
-    return Object.freeze({ status: "unknown", resolution: "interrupted", satisfaction: null });
-  }
-  if (root.kind === "evaluated") {
-    if (root.result === "satisfied") {
-      return Object.freeze({ status: "achieved", resolution: "matched", satisfaction: root.satisfaction ?? 100 });
-    }
-    if (root.result === "unsatisfied") {
-      return Object.freeze({ status: "unmet", resolution: "not_found", satisfaction: root.satisfaction ?? 0 });
-    }
-  }
-  if (primaryCode !== null && REJECT_CODES.has(primaryCode)) {
-    return Object.freeze({ status: "rejected", resolution: "rejected", satisfaction: null });
-  }
-  if (primaryCode === "execution_failed") {
-    return Object.freeze({ status: "failed", resolution: "failed", satisfaction: null });
-  }
-  if (primaryCode !== null && PARTIAL_CODES.has(primaryCode)) {
-    return Object.freeze({ status: "unknown", resolution: hasMatches ? "partial" : "insufficient_evidence", satisfaction: null });
-  }
-  if (hasMatches) {
-    return Object.freeze({ status: "unknown", resolution: "partial", satisfaction: null });
-  }
-  return Object.freeze({ status: "unknown", resolution: "insufficient_evidence", satisfaction: null });
+  const fact = contentTerminalFact(root, interrupted, budgetStopped, primaryCode, hasMatches);
+  const row = findTableDecision(CONTENT_OUTCOMES, "content", fact);
+  if (row === undefined) throw new TypeError(`missing content search outcome: ${fact}`);
+  return Object.freeze({
+    status: row.status,
+    resolution: row.resolution,
+    satisfaction: row.satisfaction === null ? null
+      : root.kind === "evaluated" ? root.satisfaction ?? row.satisfaction : row.satisfaction,
+  });
+}
+
+// @table:decisions object=CliContentSearch module=cli-content-search
+const CONTENT_OUTCOMES = [
+  { state: "content", fact: "budget", op: "project", status: "unknown", resolution: "budget_exhausted", satisfaction: null },
+  { state: "content", fact: "interrupted", op: "project", status: "unknown", resolution: "interrupted", satisfaction: null },
+  { state: "content", fact: "satisfied", op: "project", status: "achieved", resolution: "matched", satisfaction: 100 },
+  { state: "content", fact: "unsatisfied", op: "project", status: "unmet", resolution: "not_found", satisfaction: 0 },
+  { state: "content", fact: "rejected", op: "project", status: "rejected", resolution: "rejected", satisfaction: null },
+  { state: "content", fact: "execution_failed", op: "project", status: "failed", resolution: "failed", satisfaction: null },
+  { state: "content", fact: "partial_with_hit", op: "project", status: "unknown", resolution: "partial", satisfaction: null },
+  { state: "content", fact: "insufficient_evidence", op: "project", status: "unknown", resolution: "insufficient_evidence", satisfaction: null },
+] as const;
+
+function contentTerminalFact(
+  root: AuthoritativeRoot,
+  interrupted: boolean,
+  budgetStopped: boolean,
+  primaryCode: string | null,
+  hasMatches: boolean,
+): (typeof CONTENT_OUTCOMES)[number]["fact"] {
+  if (budgetStopped || primaryCode === "budget_exceeded") return "budget";
+  if (interrupted || (primaryCode !== null && INTERRUPT_CODES.has(primaryCode))) return "interrupted";
+  if (root.kind === "evaluated" && (root.result === "satisfied" || root.result === "unsatisfied")) return root.result;
+  if (primaryCode !== null && REJECT_CODES.has(primaryCode)) return "rejected";
+  if (primaryCode === "execution_failed") return "execution_failed";
+  return hasMatches ? "partial_with_hit" : "insufficient_evidence";
 }
 
 function budgetUsed(response: unknown): ContentSearchDomainProjection["budgetUsed"] {

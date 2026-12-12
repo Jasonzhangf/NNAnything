@@ -6,7 +6,8 @@ import {readAtomicReceipt,type RecursiveGoalAdapter,type EnabledSkill,type Adapt
 import {resolveBrowserSearchDecision,runBrowserSearchEpisode} from '../../nodes/browser-search.js';
 import {assertSearchBindings,captureSubmissionBaseline,readBrowserSearchObservation,readBrowserSearchRequest,
   readBrowserSearchState,searchPhaseFact} from './search-observation.js';
-import type {BrowserSearchAction,BrowserSearchGoal,BrowserSearchState,BrowserSearchBindings,
+import {BROWSER_SEARCH_PHASES,BROWSER_SEARCH_ACTIONS,browserSearchPhase} from '../../filters/browser-search-phase.js';
+import type {BrowserSearchGoal,BrowserSearchState,BrowserSearchBindings,
   BrowserSearchResources,BrowserSearchEpisode} from './search-contract.js';
 
 const evaluator='browser.search.fact.v1',selector='browser.search.phase.v1';
@@ -15,7 +16,6 @@ type Effect={action:string;source:string};
 type Adapter=RecursiveGoalAdapter<BrowserSearchGoal,BrowserSearchState,BrowserSearchBindings,Evidence,Effect,BrowserSearchEpisode,null>;
 function evidenceFor(state:BrowserSearchState,stateId:string){return state.observation.evidence.map(item=>({id:`${state.observation.observationId}:${item.id}`,stateRef:stateId,
   payload:{originalId:item.id,observationId:state.observation.observationId,source:item.source,fact:item.fact},validity:'valid' as const}));}
-const skillId=(phase:string)=>`browser.search.${phase}`;
 
 export function measureBrowserSearchProgress(input:{
   goal:BrowserSearchGoal;before:BrowserSearchState;after:BrowserSearchState;
@@ -44,7 +44,8 @@ export async function runBrowserSearchGoal(raw:unknown,resources:BrowserSearchRe
   if(control.documentRef!==initial.documentRef||control.observationId!==initial.observationId||control.revision!==initial.revision)throw Error('Initial search observation is stale');
   const rootGoal:BrowserSearchGoal={...request.goal,phase:'root'};
   const state:BrowserSearchState={observation:initial,checkedObservationId:null,submissionBaseline:captureSubmissionBaseline(initial)};
-  const rootAllowed=['browser.read','browser.nativeInputText','browser.nativeSubmit','browser.nativeExpandRange','filesystem.write']
+  const rootRole=browserSearchPhase('root');
+  const rootAllowed=rootRole.allowedEffects
     .filter(effect=>resources.grantedEffects.has(effect));
   const isModel=resources.decision.source==='model';
   // Explicit range-expansion permission boundary: expansion is only enabled when
@@ -58,29 +59,18 @@ export async function runBrowserSearchGoal(raw:unknown,resources:BrowserSearchRe
   }
   const canExpandRange=isModel&&expandGranted&&expandExecutor;
   const skills:EnabledSkill[]=[
-    {id:'browser.search.root',version:'0.1.0',mode:'composite',capability:'browser.search.root',evaluatorId:evaluator,
+    {id:rootRole.skillId,version:'0.1.0',mode:rootRole.op,capability:rootRole.capability,evaluatorId:evaluator,
       requiredEffects:[],allowedEffects:rootAllowed,retry:'never',effectClass:'none'},
-    {id:'browser.search.input',version:'0.1.0',mode:'atomic',capability:'browser.search.input',evaluatorId:evaluator,
-      requiredEffects:['browser.read','browser.nativeInputText','filesystem.write'],
-      allowedEffects:['browser.read','browser.nativeInputText','filesystem.write'],retry:'never',effectClass:'mutating'},
-    {id:'browser.search.submitted',version:'0.1.0',mode:'atomic',capability:'browser.search.submitted',evaluatorId:evaluator,
-      requiredEffects:['browser.read','browser.nativeSubmit','filesystem.write'],
-      allowedEffects:['browser.read','browser.nativeSubmit','filesystem.write'],retry:'never',effectClass:'mutating'},
-    {id:'browser.search.results',version:'0.1.0',mode:'atomic',capability:'browser.search.results',evaluatorId:evaluator,
-      requiredEffects:['browser.read','filesystem.write'],allowedEffects:['browser.read','filesystem.write'],
-      retry:canExpandRange?'completed_no_effect':'never',effectClass:'read_only'},
-    ...(canExpandRange?[{
-      id:'browser.search.results.expand',version:'0.1.0',mode:'atomic',capability:'browser.search.results',evaluatorId:evaluator,
-      requiredEffects:['browser.read','browser.nativeExpandRange','filesystem.write'],
-      allowedEffects:['browser.read','browser.nativeExpandRange','filesystem.write'],retry:'completed_no_effect' as const,effectClass:'mutating' as const,
-    } satisfies EnabledSkill]:[]),
-    {id:'browser.search.results.noop',version:'0.1.0',mode:'atomic',capability:'browser.search.results',evaluatorId:evaluator,
-      requiredEffects:['browser.read','filesystem.write'],allowedEffects:['browser.read','filesystem.write'],retry:'never',effectClass:'none'},
+    ...BROWSER_SEARCH_ACTIONS.filter(row=>!row.expandOnly||canExpandRange).map((row):EnabledSkill=>({
+      id:row.skillId,version:'0.1.0',mode:'atomic',capability:browserSearchPhase(row.state).capability,evaluatorId:evaluator,
+      requiredEffects:[...row.requiredEffects],allowedEffects:[...row.allowedEffects],effectClass:row.effectClass,
+      retry:canExpandRange?row.retry:row.retryWithoutExpand,
+    })),
   ];
   const adapter:Adapter={
     async validateRequest(envelope){return {requestId:envelope.requestId,rootGoal,satisfactionThreshold:100,rootBindings:request.bindings,state,
       rootEvaluatorId:evaluator,rootSelectorId:selector,...(envelope.limits===undefined?{}:{limits:envelope.limits}),initialObservation:{stateId:initial.observationId,evidence:evidenceFor(state,initial.observationId)},continuation:null};},
-    supports:input=>input.goal.kind==='BrowserSearch'&&input.skill.capability===skillId(input.goal.phase),
+    supports:input=>input.goal.kind==='BrowserSearch'&&input.skill.capability===browserSearchPhase(input.goal.phase).capability,
     async evaluate(input){
       const refs=input.evidence.filter(item=>item.validity==='valid'&&item.payload.observationId===input.state.observation.observationId).map(item=>item.id);
       let fact=searchPhaseFact(input.goal,input.state.observation,input.state.checkedObservationId,input.state.submissionBaseline);
@@ -93,35 +83,32 @@ export async function runBrowserSearchGoal(raw:unknown,resources:BrowserSearchRe
       return {evaluatorId:evaluator,result:fact,satisfaction:fact==='unknown'?null:fact==='satisfied'?100:0,necessaryConditionsMet:fact!=='unknown',evidenceRefs:refs};
     },
     async select(input){
-      if(input.goal.phase==='root')return input.candidates.some(skill=>skill.id==='browser.search.root')
-        ?{kind:'selected',skillId:'browser.search.root'}:{kind:'no_capability',searchedSkillIds:input.candidates.map(skill=>skill.id)};
+      if(input.goal.phase==='root')return input.candidates.some(skill=>skill.id===rootRole.skillId)
+        ?{kind:'selected',skillId:rootRole.skillId}:{kind:'no_capability',searchedSkillIds:input.candidates.map(skill=>skill.id)};
       if(!isModel){
-        const id=skillId(input.goal.phase);
+        const id=browserSearchPhase(input.goal.phase).skillId;
         return input.candidates.some(skill=>skill.id===id)?{kind:'selected',skillId:id}
           :{kind:'no_capability',searchedSkillIds:input.candidates.map(skill=>skill.id)};
       }
       const decision=await resolveBrowserSearchDecision({goal:input.goal,state:input.state,bindings:input.bindings},resources.decision);
       if(decision.kind==='defer'||decision.step?.head==='DEFER')
         return {kind:'defer',reason:decision.step?`model:${decision.step.head}`:'policy_deferred'};
-      const targetSkillId=input.goal.phase==='input'?'browser.search.input':
-        input.goal.phase==='submitted'?'browser.search.submitted':
-        decision.step?.head==='NOOP'?'browser.search.results.noop':
-        decision.action==='expand_range'?'browser.search.results.expand':'browser.search.results';
+      const role=browserSearchPhase(input.goal.phase);
+      const selectedAction=BROWSER_SEARCH_ACTIONS.find(row=>row.state===role.state&&
+        (decision.step?.head==='NOOP'?row.action==='noop':row.action===decision.action));
+      const targetSkillId=selectedAction?.skillId??role.skillId;
       return input.candidates.some(skill=>skill.id===targetSkillId)?{kind:'selected',skillId:targetSkillId}
         :{kind:'no_capability',searchedSkillIds:input.candidates.map(skill=>skill.id)};
     },
-    async derive(input){return {conditions:(['input','submitted','results'] as const).map((phase,index)=>({id:phase,goal:{...input.goal,phase},
+    async derive(input){return {conditions:BROWSER_SEARCH_PHASES.filter(role=>role.op==='atomic').map(role=>({id:role.state,goal:{...input.goal,phase:role.state},
       bindings:input.bindings,satisfactionThreshold:100,evaluatorId:evaluator,selectorId:selector,mode:'atomic',
-      dependsOn:index===0?[]:[index===1?'input':'submitted'],lifetime:'stage',activation:'required',
-      allowedEffects:(phase==='input'?['browser.read','browser.nativeInputText','filesystem.write']:
-        phase==='submitted'?['browser.read','browser.nativeSubmit','filesystem.write']:
-        ['browser.read','browser.nativeExpandRange','filesystem.write']).filter(effect=>input.skill.allowedEffects.includes(effect))})),
+      dependsOn:[...role.dependsOn],lifetime:'stage',activation:'required',
+      allowedEffects:role.allowedEffects.filter(effect=>input.skill.allowedEffects.includes(effect))})),
       nextCursor:null,expansion:'closed'};},
     async executeAtomic(input){
-      const expectedSkillAction:BrowserSearchAction|'noop'=input.skill.id==='browser.search.input'?'input':
-        input.skill.id==='browser.search.submitted'?'submit':
-        input.skill.id==='browser.search.results.expand'?'expand_range':
-        input.skill.id==='browser.search.results.noop'?'noop':'read';
+      const actionRow=BROWSER_SEARCH_ACTIONS.find(row=>row.skillId===input.skill.id);
+      if(!actionRow)throw new TypeError(`Unknown BrowserSearch atomic skill: ${input.skill.id}`);
+      const expectedSkillAction=actionRow.action;
       const checkedObservation=input.state.checkedObservationId===input.state.observation.observationId
         ?input.state.observation:null;
       const result=await runBrowserSearchEpisode({goal:input.goal,bindings:input.bindings,maxResultReads:request.maxResultReads??3,

@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { constants } from "node:fs";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   assertResponseReferencesClosed,
@@ -101,6 +106,39 @@ function completedNoEffectReceipt(sequence) {
     },
   };
 }
+
+test("a workflow that ends before reporting preserves the last trusted availability", async () => {
+  const root = await mkdtemp(join(tmpdir(), "recursive-goal-fault-"));
+  const source = (path) => new URL(`../${path}`, import.meta.url);
+  try {
+    await mkdir(join(root, "workflows"));
+    for (const path of ["dist", "package.json", "workflows/recursive-goal.workflow.json"]) {
+      await cp(source(path), join(root, path), { recursive: true, mode: constants.COPYFILE_FICLONE });
+    }
+    await symlink(fileURLToPath(source("node_modules")), join(root, "node_modules"), "dir");
+    const { runRecursiveGoal } = await import(pathToFileURL(join(root, "dist/recursive-goal.js")));
+    const graph = JSON.parse(await readFile(source("workflows/recursive-goal.graph.json"), "utf8"));
+    for (const count of [1, 2]) {
+      const nodes = graph.nodes.slice(0, count);
+      const cutGraph = { ...graph, nodes, edges: graph.edges.slice(0, count - 1),
+        outputs: [nodes.at(-1).output.id] };
+      await writeFile(join(root, "workflows/recursive-goal.graph.json"), JSON.stringify(cutGraph));
+      const fixture = createFixtureAdapter();
+      const response = await runRecursiveGoal(makeRequest({ limits: { maxTransitions: 1 } }),
+        dependencies(fixture.adapter, {
+          enabledSkills: [skill("compose-root", "composite")],
+          selectors: [selector("root-selector", ["compose-root"])],
+        }));
+      assert.equal(response.kind, "module_fault");
+      assert.deepEqual(response.report?.unavailableSections,
+        count === 1 ? ["final-report", "cleanup", "collection"] : []);
+      assert.equal(fixture.calls.cleanup, 0);
+      assert.equal(fixture.calls.collect, 0);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("derived-goal budget is shared across the tree and no excess atomic work starts", async () => {
   const api = await loadPublicApi();
