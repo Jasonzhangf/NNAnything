@@ -309,13 +309,69 @@ test("a ready subset remains visible when a pending sibling fails, without false
   const { request, deps, fixture } = createSubsetHarness({ failBlocked: true });
   const response = await runRecursiveGoal(request, deps);
   const report = responseReport(response);
+  const originalError = report.errors.find(
+    (error) => error.source.nativeCode === "E_BLOCKED_SIBLING",
+  );
+  const failedFrame = report.frames.find(
+    (frame) => frame.fulfillsConditionId === "needs-work",
+  );
 
   assert.equal(fixture.calls.executeAtomic, 1);
   assert.equal(conditionFact(report, "ready").fact, "satisfied");
-  assert.notEqual(conditionFact(report, "needs-work").fact, "satisfied");
-  assert.equal(report.control.outcome, "error");
-  assert.notEqual(report.rootEvaluation.result, "satisfied");
+  assert.equal(conditionFact(report, "needs-work").fact, "unknown");
+  assert.deepEqual(conditionFact(report, "ready").evidenceRefs, ["evidence-ready"]);
+  assert.ok(report.evidence.some(
+    (item) => item.id === "evidence-ready" && item.validity === "valid",
+  ));
+  assert.equal(report.control.outcome, "stalled");
+  assert.equal(report.control.stopReason, "no_progress");
+  assert.ok(originalError, "the sibling's original typed error must remain");
+  assert.equal(report.primaryErrorId, originalError.errorId);
+  assert.ok(failedFrame, "the failed sibling frame must remain visible");
+  assert.equal(failedFrame.execution, "failed");
+  assert.equal(failedFrame.fact, "unknown");
+  assert.equal(failedFrame.errorId, originalError.errorId);
+  assert.equal(report.atomicResults.length, 1);
+  assert.equal(report.atomicResults[0].skillId, "finish-blocked");
+  assert.equal(report.atomicResults[0].outcome, "failed");
+  assert.equal(report.atomicResults[0].effect.knowledge, "none");
+  assert.deepEqual(report.atomicResults[0].executionErrorIds, [originalError.errorId]);
+  assert.deepEqual(report.atomicResults[0].verificationErrorIds, []);
+  assert.equal(report.rootEvaluation.state, "evaluated");
+  assert.equal(report.rootEvaluation.result, "unsatisfied");
+  assert.ok(report.continuation, "stalled work must expose continuation state");
+
+  const { initialObservation, ...continuationRequest } = request;
+  const resumed = await runRecursiveGoal(
+    { ...continuationRequest, continuation: report.continuation },
+    deps,
+  );
+  assert.equal(
+    resumed.kind,
+    "run_result",
+    `the emitted continuation must be accepted: ${JSON.stringify(resumed)}`,
+  );
+  const resumedReport = responseReport(resumed);
+  assert.equal(
+    fixture.calls.executeAtomic,
+    1,
+    "same-state continuation must not replay the failed sibling",
+  );
+  assert.equal(resumedReport.control.outcome, "stalled");
+  assert.equal(resumedReport.control.stopReason, "no_progress");
+  assert.deepEqual(resumedReport.atomicResults, report.atomicResults);
+  assert.deepEqual(conditionFact(resumedReport, "ready"), conditionFact(report, "ready"));
+  assert.equal(conditionFact(resumedReport, "needs-work").fact, "unknown");
+  assert.equal(resumedReport.rootEvaluation.result, "unsatisfied");
+  assert.equal(resumedReport.primaryErrorId, originalError.errorId);
+  assert.ok(
+    resumedReport.errors.some(
+      (error) => error.source.nativeCode === "E_BLOCKED_SIBLING",
+    ),
+    "continuation must retain the original sibling error",
+  );
   assertResponseReferencesClosed(response);
+  assertResponseReferencesClosed(resumed);
 });
 
 function createPrerequisiteHarness({ supplyPrerequisite }) {
