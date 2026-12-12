@@ -462,7 +462,7 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
                 current_value: ev.field_str("currentValue").unwrap_or("").to_string(),
                 target_slot_name: ev.field_str("targetSlotName").unwrap_or("").to_string(),
                 goal_match_score: ev.field_f64("goalMatchScore").unwrap_or(0.0),
-                item_key: ev.field_str("itemKey").unwrap_or("").to_string(),
+                item_key: ev.field_str("itemKey").unwrap_or("").trim().to_string(),
                 item_fields_json: ev.field_str("itemFieldsJson").unwrap_or("{}").to_string(),
             });
         }

@@ -172,7 +172,7 @@ async function openEgoBrowserBackend(profileId, url, goal) {
   let cursorPos = { x: 64, y: 64 };
 
   const observeInPage = async () => {
-    return page.evaluate(({goalSpec, riskSource}) => {
+    return page.evaluate(async ({goalSpec, riskSource}) => {
       const prompt = new RegExp(riskSource, "i");
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 800;
@@ -292,16 +292,34 @@ async function openEgoBrowserBackend(profileId, url, goal) {
       for (let t; (t = walker.nextNode());) {
         if (!prompt.test(t.data.trim())) continue;
         const el = t.parentElement;
-        if (!el?.checkVisibility({opacityProperty:true, visibilityProperty:true})) continue;
+        if (!el || effOpacity(el) <= 0.05) continue;
         const range = document.createRange();
         range.selectNodeContents(t);
-        if ([...range.getClientRects()].some(r => {
+        const inView = [...range.getClientRects()].some(r => {
           const x = r.left + r.width / 2, y = r.top + r.height / 2;
-          return x >= 0 && x < vw && y >= 0 && y < vh && document.elementFromPoint(x, y) === el;
-        })) {
-          hasCaptchaBarrier = true;
-          break;
+          return x >= 0 && x < vw && y >= 0 && y < vh;
+        });
+        if (!inView) continue;
+        if (getComputedStyle(el).pointerEvents === "none") {
+          // Hit testing skips noninteractive text. Check painted visibility separately.
+          if (!("isVisible" in IntersectionObserverEntry.prototype)) throw new Error("RISK_VISIBILITY_UNKNOWN");
+          hasCaptchaBarrier = await new Promise((resolve, reject) => {
+            const observer = new IntersectionObserver(([entry]) => {
+              clearTimeout(deadline);
+              observer.disconnect();
+              resolve(entry.isIntersecting && entry.isVisible);
+            }, {trackVisibility:true, delay:100});
+            const deadline = setTimeout(() => {
+              observer.disconnect();
+              reject(new Error("RISK_VISIBILITY_UNKNOWN"));
+            }, 1500);
+            observer.observe(el);
+          });
+        } else {
+          hasCaptchaBarrier = [...range.getClientRects()].some(r =>
+            document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === el);
         }
+        if (hasCaptchaBarrier) break;
       }
 
       for (const el of allNodes) {

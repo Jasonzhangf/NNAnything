@@ -530,7 +530,7 @@ test("one run collects 200 distinct foreground items and exports only witnessed 
   try {
     const nodes = Array.from({length: 201}, (_, i) => {
       const rank = i === 100 ? 100 : i < 100 ? i + 1 : i;
-      return {id: "card-" + i, tag: "article", surfaceKind: "item", itemKey: "post-" + rank,
+      return {id: "card-" + i, tag: "article", surfaceKind: "item", itemKey: i === 100 ? "post-100" : " post-" + rank + " ",
         label: "文章 " + rank, itemFields: {rank, title: "文章 " + rank},
         x: 30, y: 20 + i * 64, w: 630, h: 52};
     });
@@ -575,6 +575,35 @@ test("one run collects 200 distinct foreground items and exports only witnessed 
       assert.equal(item.fieldsJson, null);
     }
     assert.equal(changed.items[1].evidenceStatus, "observed");
+  } finally { sb.cleanup(); }
+});
+
+test("offline Chrome distinguishes painted notices from covered noninteractive text", {
+  skip: !process.env.NN_TEST_PLAYWRIGHT && "set NN_TEST_PLAYWRIGHT to an absolute Playwright module path",
+}, () => {
+  const sb = makeSandbox("risk-chrome");
+  try {
+    const preload = join(sb.dir, "local-page.cjs");
+    writeFileSync(preload, `
+      const {chromium} = require(process.env.NN_TEST_PLAYWRIGHT);
+      globalThis.taskSpace = async () => {
+        const browser = await chromium.launch({channel:"chrome",headless:true});
+        const page = await browser.newPage({offline:true});
+        return {page,finish:()=>browser.close()};
+      };
+    `);
+    const page = join(sb.dir, "notice.html");
+    for (const covered of [false, true]) {
+      writeFileSync(page, '<meta charset="utf-8"><h1>搜索结果</h1>' +
+        '<div style="position:absolute;top:150px;pointer-events:none">访问异常</div>' +
+        (covered ? '<div style="position:fixed;inset:100px 0 0;background:white"></div>' : ''));
+      const goal = {profileId:"iso-risk-chrome",url:pathToFileURL(page).href,
+        conditions:[{id:"ready",kind:"reach_text",expectedValue:"搜索结果"}]};
+      const result = runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
+        "--goal",JSON.stringify(goal)], {NODE_OPTIONS:'--require="' + preload + '"'});
+      assert.equal(result.status, covered ? 0 : 3, result.stderr);
+      assert.equal(JSON.parse(result.stdout).stopReason, covered ? "GOAL_ACHIEVED" : "RISK_CONTROL_DETECTED");
+    }
   } finally { sb.cleanup(); }
 });
 
