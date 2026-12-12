@@ -1,5 +1,6 @@
 import ts from "typescript";
 import { posix } from "node:path";
+import { scriptLanguages } from "./inputs.mjs";
 
 const opaqueSyntax = new Map([
   [ts.SyntaxKind.ImportEqualsDeclaration, "AUDIT_IMPORT_SCOPE_UNRESOLVED"],
@@ -8,9 +9,7 @@ const opaqueSyntax = new Map([
 ]);
 
 const dynamicNames = new Set(["eval", "Function", "AsyncFunction", "GeneratorFunction", "globalThis"]);
-const moduleExtensions = new Map([
-  [".ts", ts.Extension.Ts], [".tsx", ts.Extension.Tsx], [".js", ts.Extension.Js], [".mjs", ts.Extension.Mjs],
-]);
+const commonJsExtensions = new Set([".cjs", ".cts"]);
 const maxModules = 32;
 const maxSourceBytes = 8 * 1024 * 1024;
 const maxExportLookups = 256;
@@ -76,7 +75,7 @@ export async function observeTsjs({ file, effectFile, source, names, read }) {
   const path = "/" + file;
   const options = {
     allowJs: true, checkJs: true, noLib: true, noResolve: true, types: [],
-    target: ts.ScriptTarget.Latest, module: ts.ModuleKind.ESNext,
+    target: ts.ScriptTarget.Latest, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.Preserve,
     moduleDetection: ts.ModuleDetectionKind.Force,
   };
   const sourceOptions = {
@@ -119,8 +118,11 @@ export async function observeTsjs({ file, effectFile, source, names, read }) {
           throw new Error("Expected an exact relative ESM file");
         }
         const rel = posix.join(posix.dirname(name.slice(1)), specifier.text);
-        const extension = moduleExtensions.get(posix.extname(rel));
-        if (!extension) throw new Error("Expected an explicit supported source extension");
+        const extension = posix.extname(rel);
+        if (!scriptLanguages.has(extension)) throw new Error("Expected an explicit supported source extension");
+        if (commonJsExtensions.has(extension) || commonJsExtensions.has(posix.extname(name))) {
+          throw new Error("CommonJS module links require runtime binding evidence");
+        }
         const target = "/" + rel;
         if (!sources.has(target)) capture(target, read(rel));
         edges.set(specifier, { resolvedFileName: target, extension });

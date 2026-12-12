@@ -1,16 +1,15 @@
 import { extname, isAbsolute, posix } from "node:path";
-import { git, python, worktreeBinding } from "./inputs.mjs";
+import { git, python, scriptLanguages, worktreeBinding } from "./inputs.mjs";
 
 const schema = "nnanything.nn-code.table-call-boundary.v1";
 const symbolName = /^[A-Za-z_$][A-Za-z0-9_$]*$/u;
 const rustSymbolName = /^(?:[A-Za-z_][A-Za-z0-9_]*::)?[A-Za-z_][A-Za-z0-9_]*$/u;
+const loadTsjsObserver = () => import("./audit-tsjs.mjs").then(module => module.observeTsjs);
 const observerRoutes = new Map([
-  [".ts", ["ts", () => import("./audit-tsjs.mjs").then(module => module.observeTsjs)]],
-  [".tsx", ["ts", () => import("./audit-tsjs.mjs").then(module => module.observeTsjs)]],
-  [".js", ["js", () => import("./audit-tsjs.mjs").then(module => module.observeTsjs)]],
-  [".mjs", ["js", () => import("./audit-tsjs.mjs").then(module => module.observeTsjs)]],
+  ...[...scriptLanguages].map(([extension, language]) => [extension, [language, loadTsjsObserver]]),
   [".rs", ["rust", () => import("./audit-rust.mjs").then(module => module.observeRust)]],
   [".py", ["python", () => import("./audit-python.mjs").then(module => module.observePython)]],
+  [".c", ["cpp", () => import("./audit-compiled.mjs").then(module => module.observeC)]],
   [".cc", ["cpp", () => import("./audit-compiled.mjs").then(module => module.observeCpp)]],
   [".cpp", ["cpp", () => import("./audit-compiled.mjs").then(module => module.observeCpp)]],
   [".cxx", ["cpp", () => import("./audit-compiled.mjs").then(module => module.observeCpp)]],
