@@ -20,6 +20,64 @@ function run(args) {
   return { status: result.status, json: JSON.parse(result.stdout) };
 }
 
+test("Swift protocol requirements stop before the next type and executable function", () => {
+  const repo = mkdtempSync(join(tmpdir(), "nn-swift-requirement-"));
+  try {
+    const file = "Proof.swift";
+    const db = join(repo, "state.sqlite3");
+    writeFileSync(join(repo, file), [
+      "protocol Store {",
+      "    func exportCSV() throws",
+      "}",
+      "struct MirrorFrame {}",
+      "func show() -> MirrorFrame {",
+      "    MirrorFrame()",
+      "}",
+    ].join("\n") + "\n");
+    const query = ["--repo", repo, "--scope", file, "--language", "swift", "--symbol", "MirrorFrame", "--db-path", db];
+    const declarations = run(["symbols", ...query, "--declarations-only"]);
+    assert.equal(declarations.status, 0, JSON.stringify(declarations.json));
+    assert.deepEqual(declarations.json.verifiedMatches.map(m => [m.line, m.kind, m.caller]), [[4, "declaration", null]]);
+
+    const symbols = run(["discover-verify", ...query]);
+    assert.equal(symbols.status, 0, JSON.stringify(symbols.json));
+    assert.deepEqual(symbols.json.verifiedMatches.map(m => [m.line, m.kind, m.caller]), [
+      [4, "declaration", null], [5, "reference", "show"], [6, "call_reference", "show"],
+    ]);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("Swift enum cases are declarations while same-named switch patterns are references", () => {
+  const repo = mkdtempSync(join(tmpdir(), "nn-swift-enum-case-"));
+  try {
+    const file = "Proof.swift";
+    const db = join(repo, "state.sqlite3");
+    writeFileSync(join(repo, file), [
+      "enum Operation {",
+      "    case idle, record(Int)",
+      "    func isRecord() -> Bool {",
+      "        switch self {",
+      "        case .record: return true",
+      "        case .idle: return false",
+      "        }",
+      "    }",
+      "}",
+    ].join("\n") + "\n");
+    const query = ["--repo", repo, "--scope", file, "--language", "swift", "--symbol", "record", "--db-path", db];
+    const declarations = run(["symbols", ...query, "--declarations-only"]);
+    assert.equal(declarations.status, 0, JSON.stringify(declarations.json));
+    assert.deepEqual(declarations.json.verifiedMatches.map(m => [m.line, m.kind]), [[2, "declaration"]]);
+
+    const symbols = run(["discover-verify", ...query]);
+    assert.equal(symbols.status, 0, JSON.stringify(symbols.json));
+    assert.deepEqual(symbols.json.verifiedMatches.map(m => [m.line, m.kind]), [[2, "declaration"], [5, "reference"]]);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 for (const language of ["ts", "js"]) {
   for (const command of ["calls", "discover-verify"]) {
     test(`${language} ${command}: anchored re-export traversal preserves lexical bindings`, () => {

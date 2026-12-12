@@ -346,11 +346,54 @@ pub struct PreparedSiteAst<'a> {
     lines: Vec<&'a str>,
     blocks: Vec<ItemBlock>,
     macro_ranges: Vec<(usize, usize, String)>,
+    swift_enum_cases: BTreeSet<usize>,
 }
 
 impl<'a> PreparedSiteAst<'a> {
     pub fn new(src: &'a str, lang: Lang) -> Self {
         prepare_site_ast(src, lang)
+    }
+}
+
+fn collect_swift_enum_cases(
+    tokens: &[Token],
+    body_open: usize,
+    body_close: usize,
+    declarations: &mut BTreeSet<usize>,
+) {
+    let mut index = body_open + 1;
+    while index < body_close {
+        match &tokens[index].kind {
+            TokKind::Punct('{') => {
+                // A case pattern in a method or nested type is outside this enum body.
+                index = find_matching_delim(tokens, index, '{', '}') + 1;
+            }
+            TokKind::Ident(keyword) if keyword == "case" => {
+                index += 1;
+                while index < body_close && matches!(tokens[index].kind, TokKind::Ident(_)) {
+                    declarations.insert(index);
+                    index += 1;
+                    if index < body_close && tokens[index].kind == TokKind::Punct('(') {
+                        index = find_matching_delim(tokens, index, '(', ')') + 1;
+                    }
+                    if index < body_close && tokens[index].kind == TokKind::Punct('=') {
+                        index += 1;
+                        if index < body_close && matches!(tokens[index].kind, TokKind::Punct('+' | '-')) {
+                            index += 1;
+                        }
+                        // The lexer represents Swift string and numeric literals as Number.
+                        if index < body_close && tokens[index].kind == TokKind::Number {
+                            index += 1;
+                        }
+                    }
+                    if index >= body_close || tokens[index].kind != TokKind::Punct(',') {
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            _ => index += 1,
+        }
     }
 }
 
@@ -363,6 +406,7 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
         .collect();
     let mut blocks: Vec<ItemBlock> = Vec::new();
     let mut macro_ranges = Vec::new();
+    let mut swift_enum_cases = BTreeSet::new();
 
     let mut i = 0usize;
     let mut pending_cfg_non_test = false;
@@ -458,6 +502,13 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
                     } else {
                         let mut b_idx = p_idx;
                         while b_idx < tokens.len() && tokens[b_idx].line <= s_line + 6 {
+                            // Swift protocol requirements end before the next member or closing brace.
+                            if lang == Lang::Swift && (tokens[b_idx].kind == TokKind::Punct('}')
+                                || matches!(&tokens[b_idx].kind, TokKind::Ident(next) if matches!(next.as_str(),
+                                    "func" | "var" | "let" | "init" | "deinit" | "subscript" | "typealias" | "associatedtype")))
+                            {
+                                break;
+                            }
                             if tokens[b_idx].kind == TokKind::Punct('{') {
                                 let close_b = find_matching_delim(&tokens, b_idx, '{', '}');
                                 e_line = tokens[close_b].line;
@@ -512,6 +563,9 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
                         if tokens[b_idx].kind == TokKind::Punct('{') {
                             let close_b = find_matching_delim(&tokens, b_idx, '{', '}');
                             e_line = tokens[close_b].line;
+                            if lang == Lang::Swift && kw == "enum" {
+                                collect_swift_enum_cases(&tokens, b_idx, close_b, &mut swift_enum_cases);
+                            }
                             break;
                         } else if tokens[b_idx].kind == TokKind::Punct(';') {
                             e_line = tokens[b_idx].line;
@@ -532,7 +586,7 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
         }
         i += 1;
     }
-    PreparedSiteAst { tokens, named_imports, lines, blocks, macro_ranges }
+    PreparedSiteAst { tokens, named_imports, lines, blocks, macro_ranges, swift_enum_cases }
 }
 
 pub fn verify_prepared_site_ast(
@@ -731,7 +785,8 @@ pub fn verify_prepared_site_ast(
     ) || (matches!(prev1, Some(TokKind::Ident(k)) if k == "mut")
         && matches!(prev2, Some(TokKind::Ident(k)) if k == "let"));
 
-    let is_top_or_type_decl = (prev_is_decl_kw
+    let is_swift_enum_case = prepared.swift_enum_cases.contains(&t_idx);
+    let is_top_or_type_decl = is_swift_enum_case || (prev_is_decl_kw
         && (enclosing_fn.is_none()
             || enclosing_fn.map(|f| f.start_line == line && f.name == target_symbol).unwrap_or(false)))
         || (lang == Lang::Python && tokens[t_idx].indent == 0 && matches!(next1, Some(TokKind::Punct('='))))
@@ -867,7 +922,7 @@ pub fn verify_prepared_site_ast(
             unrelated_macro_lines: unrelated_macros,
         },
         QueryKind::ValueFlowSink => {
-            let is_pure_decl = prev_is_decl_kw && !is_call_expr;
+            let is_pure_decl = (prev_is_decl_kw || is_swift_enum_case) && !is_call_expr;
             SiteAnalysis {
                 fact_state: if !is_pure_decl { "verified_match" } else { "verified_non_match" },
                 entity_kind: if is_call_expr {
