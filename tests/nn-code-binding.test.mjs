@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const BIN = process.env.NN_CODE_TEST_BIN ?? fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
 const MODEL = fileURLToPath(new URL("../dist/models/nn-code-policy.nnbin", import.meta.url));
@@ -189,6 +190,95 @@ for (const language of ["ts", "js"]) {
       }
     });
   }
+}
+
+// The checker sees only fixture source. No query receipt or model decision
+// contributes to the expected sites.
+function compilerBindings(repo, source, entry) {
+  const program = ts.createProgram([source, entry].map(f => join(repo, f)), {
+    allowJs: true, checkJs: true, allowImportingTsExtensions: true, noEmit: true,
+    module: ts.ModuleKind.NodeNext, types: [], skipLibCheck: true,
+  });
+  const errors = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
+  assert.deepEqual(errors.map(e => ts.flattenDiagnosticMessageText(e.messageText, "\n")), []);
+  const checker = program.getTypeChecker();
+  const file = program.getSourceFile(join(repo, entry));
+  const sites = [];
+  function visit(node) {
+    if (ts.isIdentifier(node) && (["bump", "amount"].includes(node.text)
+        || (node.text === "run" && ts.isCallExpression(node.parent))) && !ts.isImportSpecifier(node.parent)) {
+      const sym = checker.getSymbolAtLocation(node);
+      assert.ok(sym);
+      const target = sym.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(sym) : sym;
+      assert.ok(target.valueDeclaration);
+      const pos = file.getLineAndCharacterOfPosition(node.getStart(file));
+      sites.push({name: node.text, line: pos.line + 1, col: pos.character + 1,
+        imported: target.valueDeclaration.getSourceFile() === program.getSourceFile(join(repo, source))});
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(file);
+  return sites;
+}
+
+for (const language of ["js", "ts"]) {
+  test(language + " compiler checks block shadow boundaries for calls and value flow", () => {
+    const repo = mkdtempSync(join(tmpdir(), "nn-block-proof-"));
+    try {
+      const source = "source." + language;
+      const entry = "entry." + language;
+      const db = join(repo, "state.db");
+      writeFileSync(join(repo, "package.json"), '{"type":"module"}');
+      writeFileSync(join(repo, source), "export const amount = 41;\nexport function bump(n) { return n + 1; }\n");
+      writeFileSync(join(repo, entry), [
+        "import { amount, bump } from './" + source + "';",
+        "function run() {",
+        "  const first = bump(amount);",
+        "  let middle;",
+        "  { const bump = n => n - 1; let amount = 900; middle = bump(amount); }",
+        "  for (const amount of [middle]) { if (amount !== 899) throw Error(); } return [first, middle, bump(amount)];",
+        "}",
+        "if (run().join(',') !== '42,899,42') throw Error('runtime binding mismatch');",
+      ].join("\n"));
+      const execution = spawnSync(process.execPath, [join(repo,entry)], {encoding:"utf8", timeout:5000});
+      assert.equal(execution.status, 0, execution.stderr);
+      const sites = compilerBindings(repo, source, entry);
+      const observed = [], expected = [];
+      for (const [symbol, anchor, command, kind] of [
+        ["amount", "1", ["value-flow", "--direction", "sink"], "flow_sink_read"],
+        ["bump", "2", ["calls"], "call_edge"],
+      ]) {
+        const args = ["--repo",repo,"--db-path",db];
+        const occurrences = sites.filter(s => s.name === symbol);
+        const found = run(["search",...args,"--scope",entry,"--pattern",symbol]);
+        assert.equal(found.status,0);
+        assert.deepEqual(found.json.matches.filter(m=>m.line>1).map(m=>[m.line,m.col]),
+          occurrences.map(s=>[s.line,s.col]));
+        const imported = occurrences.filter(s=>s.imported);
+        assert.equal(imported.length,2);
+        expected.push(...imported.map(s=>[entry,s.line,s.col,kind]));
+        // The default two-hop calls query also includes the call to run().
+        if (kind === "call_edge") {
+          const callers = sites.filter(s=>s.name === "run");
+          assert.equal(callers.length, 1);
+          expected.push(...callers.map(s=>[entry,s.line,s.col,kind]));
+        }
+        const result = run([...command,...args,"--language",language,"--scope",".","--symbol",symbol,
+          "--anchor-file",source,"--anchor-line",anchor,"--full"]);
+        observed.push(...result.json.verifiedMatches.map(m=>[m.file,m.line,m.col,m.kind]));
+        assert.deepEqual(result.json.gaps,[]);
+        const trace = run(["trace","--db-path",db,"--run-id",result.json.runId]).json;
+        assert.deepEqual(trace.verifiedMatches,result.json.verifiedMatches);
+        for (const match of trace.verifiedMatches) assert.ok(trace.receipts.some(r=>r.receiptId===match.receiptId));
+        const evidence = trace.receipts.flatMap(r=>r.payload.sites ?? []);
+        for (const local of occurrences.filter(s=>!s.imported)) {
+          assert.ok(evidence.some(s=>s.file===entry && s.line===local.line && s.col===local.col
+            && s.factState==="verified_non_match" && s.entityKind==="local_shadow"));
+        }
+      }
+      assert.deepEqual(observed, expected);
+    } finally { rmSync(repo,{recursive:true,force:true}); }
+  });
 }
 
 // Run both independent modules. A shared spelling does not create a binding.

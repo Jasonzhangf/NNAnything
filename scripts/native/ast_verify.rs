@@ -2,7 +2,7 @@
 
 use crate::encoder64::{AtomicOp, Lang, QueryKind};
 use crate::lexer::{tokenize, TokKind, Token};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -342,11 +342,58 @@ pub fn verify_site_ast(
 // Request-local parse only. Its borrowed source cannot outlive or cross the file snapshot.
 pub struct PreparedSiteAst<'a> {
     tokens: Vec<Token>,
+    lexical: BTreeMap<String, Vec<LocalBinding>>,
     named_imports: Vec<NamedImport>,
     lines: Vec<&'a str>,
     blocks: Vec<ItemBlock>,
     macro_ranges: Vec<(usize, usize, String)>,
     swift_enum_cases: BTreeSet<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct LocalBinding {
+    declaration: usize,
+    scope: std::ops::Range<usize>,
+}
+
+// Block declarations bind throughout their own braces, including the
+// temporal dead zone. Retain token positions for adjacent blocks on one line.
+fn lexical_bindings(tokens: &[Token]) -> BTreeMap<String, Vec<LocalBinding>> {
+    let mut bindings: BTreeMap<String, Vec<LocalBinding>> = BTreeMap::new();
+    let mut blocks: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match &token.kind {
+            TokKind::Punct('{') => blocks.push((i, Vec::new())),
+            TokKind::Punct('}') => {
+                if let Some((open, declarations)) = blocks.pop() {
+                    for declaration in declarations {
+                        if let TokKind::Ident(name) = &tokens[declaration].kind {
+                            bindings.entry(name.clone()).or_default().push(LocalBinding {
+                                declaration, scope: open..i,
+                            });
+                        }
+                    }
+                }
+            }
+            TokKind::Ident(kw) if matches!(kw.as_str(), "let" | "const") => {
+                let Some(TokKind::Ident(name)) = tokens.get(i + 1).map(|t| &t.kind) else { continue };
+                if i >= 2 && tokens[i-1].kind == TokKind::Punct('(')
+                    && matches!(&tokens[i-2].kind, TokKind::Ident(s) if s == "for") {
+                    let body = find_matching_delim(tokens, i-1, '(', ')') + 1;
+                    if matches!(tokens.get(body).map(|t| &t.kind), Some(TokKind::Punct('{'))) {
+                        let end = find_matching_delim(tokens, body, '{', '}');
+                        bindings.entry(name.clone()).or_default().push(LocalBinding {
+                            declaration: i + 1, scope: i..end,
+                        });
+                        continue;
+                    }
+                }
+                if let Some((_, declarations)) = blocks.last_mut() { declarations.push(i+1); }
+            }
+            _ => {}
+        }
+    }
+    bindings
 }
 
 impl<'a> PreparedSiteAst<'a> {
@@ -514,7 +561,8 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
                                 e_line = tokens[close_b].line;
                                 for k in b_idx + 1..close_b {
                                     if let TokKind::Ident(lk) = &tokens[k].kind {
-                                        if matches!(lk.as_str(), "let" | "const" | "var") {
+                                        if lk == "var" || (!matches!(lang, Lang::Ts | Lang::Js)
+                                            && matches!(lk.as_str(), "let" | "const")) {
                                             let next_idx = if tokens
                                                 .get(k + 1)
                                                 .and_then(|t| match &t.kind {
@@ -586,7 +634,8 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
         }
         i += 1;
     }
-    PreparedSiteAst { tokens, named_imports, lines, blocks, macro_ranges, swift_enum_cases }
+    let lexical = if matches!(lang, Lang::Ts | Lang::Js) { lexical_bindings(&tokens) } else { BTreeMap::new() };
+    PreparedSiteAst { tokens, lexical, named_imports, lines, blocks, macro_ranges, swift_enum_cases }
 }
 
 pub fn verify_prepared_site_ast(
@@ -797,26 +846,32 @@ pub fn verify_prepared_site_ast(
             && matches!(prev1, Some(TokKind::Ident(_)))
             && matches!(next1, Some(TokKind::Punct('('))));
 
-    if let Some(fn_blk) = enclosing_fn {
+    let block_shadow = prepared.lexical.get(target_symbol).is_some_and(|locals| {
+        let site = locals.iter().filter(|b| b.scope.contains(&t_idx)).max_by_key(|b| b.scope.start);
+        let anchor = locals.iter().find(|b| anchor_file == Some(rel_path)
+            && Some(tokens[b.declaration].line) == anchor_line);
+        (anchor_file.is_some() || enclosing_fn.is_some())
+            && site.map(|b| b.declaration) != anchor.map(|b| b.declaration)
+    });
+    let function_shadow = enclosing_fn.is_some_and(|fn_blk| {
         let anchor_is_inside_same_fn = anchor_file == Some(rel_path)
             && anchor_line.map(|al| al >= fn_blk.start_line && al <= fn_blk.end_line).unwrap_or(false);
-        if fn_blk.name != target_symbol
+        fn_blk.name != target_symbol
             && fn_blk.params_and_locals.contains(target_symbol)
             && !anchor_is_inside_same_fn
-            && !matches!(prev1, Some(TokKind::Punct('.')) | Some(TokKind::DoubleColon))
-        {
-            return SiteAnalysis {
-                fact_state: "verified_non_match",
-                entity_kind: "local_shadow".to_string(),
-                end_line: line,
-                end_col: tokens[t_idx].col + target_symbol.chars().count(),
-                caller_symbol: Some(fn_blk.name.clone()),
-                linked_symbol: None,
-                resolved_dep_files: Vec::new(),
-                gap_code: None,
-                unrelated_macro_lines: unrelated_macros,
-            };
-        }
+    });
+    if (block_shadow || function_shadow) && !is_member_site && !matches!(prev1, Some(TokKind::DoubleColon)) {
+        return SiteAnalysis {
+            fact_state: "verified_non_match",
+            entity_kind: "local_shadow".to_string(),
+            end_line: line,
+            end_col: tokens[t_idx].col + target_symbol.chars().count(),
+            caller_symbol: enclosing_fn.map(|f| f.name.clone()),
+            linked_symbol: None,
+            resolved_dep_files: Vec::new(),
+            gap_code: None,
+            unrelated_macro_lines: unrelated_macros,
+        };
     }
 
     let is_call_expr = !is_top_or_type_decl
