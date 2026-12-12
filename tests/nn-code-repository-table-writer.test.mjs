@@ -10,7 +10,7 @@ import test from "node:test";
 import { loadSnapshot, publishSnapshot } from "../application/repository-table/storage.mjs";
 
 const exec = promisify(execFile);
-const bin = fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
+const bin = process.env.NN_CODE_TABLE_TEST_BIN ?? fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
 
 async function fixture(t) {
   const root = await mkdtemp("/tmp/nn-writer-");

@@ -38,7 +38,8 @@ function connect(path) {
         if (mode !== "wal") throw new Error("SQLite journal mode did not become WAL: " + mode);
         break;
       } catch (error) {
-        if (error.errcode !== 5 || performance.now() >= deadline) throw error;
+        // SQLite's low byte is the primary result, including BUSY_RECOVERY (261).
+        if ((error.errcode & 0xff) !== 5 || performance.now() >= deadline) throw error;
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
       }
     }
