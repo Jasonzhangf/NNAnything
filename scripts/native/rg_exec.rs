@@ -118,26 +118,8 @@ pub fn record_file_blob(
     let size_bytes = meta.len() as i64;
     let mtime_ns = meta.mtime_nsec() ^ (meta.mtime().wrapping_mul(1_000_000_000));
 
-    let cached: Option<(i64, i64, String)> = {
-        let stmt = db.prepare(
-            "SELECT size_bytes, mtime_ns, blake3_hex FROM file_blobs WHERE repo_id = ?1 AND rel_path = ?2",
-        )?;
-        stmt.bind_text(1, repo_id)?.bind_text(2, rel_path)?;
-        if stmt.step()? == SQLITE_ROW {
-            Some((stmt.col_i64(0), stmt.col_i64(1), stmt.col_text(2)))
-        } else {
-            None
-        }
-    };
-
     let bytes = fs::read(&abs).map_err(|e| format!("read {rel_path}: {e}"))?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
-    if let Some((sz, mt, digest)) = cached {
-        if sz == size_bytes && mt == mtime_ns {
-            return Ok((digest, text));
-        }
-    }
-
     let digest = sha256_hex(&bytes);
     let lang = Lang::detect_from_path(rel_path);
     let up = db.prepare(

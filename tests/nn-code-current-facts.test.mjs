@@ -28,10 +28,12 @@ function fixture(action) {
     const db = join(dir, "state.sqlite3");
     const source = join(repo, "entry.ts");
     writeFileSync(source, "export function seed() { return 1; }\n");
-    const query = () => run(["symbols", "--repo", repo, "--scope", "entry.ts", "--language", "ts", "--symbol", "seed", "--model", MODEL], db);
+    const timestamp = new Date("2026-01-01T00:00:00.000Z");
+    utimesSync(source, timestamp, timestamp);
+    const query = (symbol = "seed") => run(["symbols", "--repo", repo, "--scope", "entry.ts", "--language", "ts", "--symbol", symbol, "--model", MODEL], db);
     const first = query();
     assert.equal(first.verifiedCount, 1);
-    const table = (extra = []) => run(["table", "query", "--repo", repo, "--symbol", "seed", ...extra], db);
+    const table = (extra = [], symbol = "seed") => run(["table", "query", "--repo", repo, "--symbol", symbol, ...extra], db);
     action({ repo, db, source, first, query, table });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -81,10 +83,35 @@ test("current source verification reads bytes even when size and mtime are uncha
   writeFileSync(source, "export function gone() { return 1; }\n");
   utimesSync(source, metadata.atime, metadata.mtime);
   assert.equal(statSync(source).size, metadata.size);
+  assert.equal(statSync(source).mtimeMs, metadata.mtimeMs);
   const current = table();
   assert.deepEqual(current.verifiedFacts, []);
   assert.ok(current.gaps.some(g => g.code === "SOURCE_VERSION_CHANGED"));
 }));
+
+for (const extra of [[], ["--file", "entry.ts"]]) {
+  test(`re-querying an equal-size equal-mtime rename records new facts (${extra.length ? "file" : "repository"} view)`, () => fixture(({ source, first, query, table }) => {
+    const metadata = statSync(source, { bigint: true });
+    writeFileSync(source, "export function gone() { return 1; }\n");
+    const timestamp = new Date("2026-01-01T00:00:00.000Z");
+    utimesSync(source, timestamp, timestamp);
+    const changed = statSync(source, { bigint: true });
+    assert.equal(changed.size, metadata.size);
+    assert.equal(changed.mtimeNs, metadata.mtimeNs);
+
+    const second = query("gone");
+    assert.equal(second.verifiedCount, 1);
+    const current = table(extra, "gone");
+    assert.equal(current.verifiedFacts.length, 1);
+    assert.equal(current.verifiedFacts[0].receiptId, second.verifiedMatches[0].receiptId);
+    assert.equal(current.verifiedFacts[0].fileBlake3, second.verifiedMatches[0].fileBlake3);
+    assert.notEqual(second.verifiedMatches[0].fileBlake3, first.verifiedMatches[0].fileBlake3);
+
+    const previous = table(extra);
+    assert.deepEqual(previous.verifiedFacts, []);
+    assert.ok(previous.gaps.some(g => g.code === "SOURCE_VERSION_CHANGED" && g.receiptId === first.verifiedMatches[0].receiptId));
+  }));
+}
 
 function editDatabase(db, sql) {
   // Reuse the existing single-table suite's sqlite3 fixture boundary. Query
