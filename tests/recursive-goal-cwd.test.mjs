@@ -84,8 +84,9 @@ test("public recursive-goal module runs the two-layer cwd consumer", async t => 
     assert.equal(run.profile.contract, "cli.command-policy.v1");
     assert.equal(run.profile.calibration, "uncalibrated");
     assert.equal(run.profile.adoption, "not_applied");
-    assert.equal(run.profile.heads, 11);
-    assert.equal(run.profile.wires, 34);
+    // The public consumer migrates the saved profile to Stage 2 before use.
+    assert.equal(run.profile.heads, 13);
+    assert.equal(run.profile.wires, 38);
 
     await t.test("same cwd uses one pwd and no cd", () => {
       const scenario = scenarioByName(run, "same");
