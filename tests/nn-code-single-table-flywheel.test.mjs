@@ -93,6 +93,37 @@ test("literal search reports a failed receipt write and leaves no episode behind
   }
 });
 
+test("post-state write failure keeps the executed receipt and rejects the run without training", t => {
+  const repo = mkdtempSync(join(tmpdir(), "nn-state-write-"));
+  try {
+    const db = join(repo, "state.db");
+    writeFileSync(join(repo, "entry.ts"), "export function seed() {}\n");
+    assert.equal(run(["table", "status", "--db-path", db]).status, 0);
+    const setup = spawnSync("sqlite3", [db, "CREATE TRIGGER fail_state BEFORE INSERT ON policy_states " +
+      "WHEN NEW.boundary_idx = 1 BEGIN SELECT RAISE(ABORT, 'state fixture'); END"], {encoding:"utf8"});
+    if (setup.error?.code === "ENOENT") return t.skip("sqlite3 CLI unavailable");
+    assert.equal(setup.status, 0, setup.stderr);
+    const q = run(["symbols", "--repo", repo, "--scope", "entry.ts", "--language", "ts",
+      "--symbol", "seed", "--db-path", db]);
+    assert.equal(q.status, 4, q.stdout);
+    assert.match(q.json.message, /state fixture/);
+    const id = spawnSync("sqlite3", [db, "SELECT run_id FROM episodes"], {encoding:"utf8"}).stdout.trim();
+    const trace = run(["trace", "--db-path", db, "--run-id", id]).json;
+    assert.equal(trace.status, "rejected");
+    assert.equal(q.json.runId, id);
+    assert.equal(trace.terminalReason, "POLICY_STATE_FAILED");
+    assert.equal(trace.flywheelQueued, false);
+    assert.equal(trace.stepsExecuted, 1);
+    assert.equal(trace.receipts.length, 1);
+    const selected = trace.decisionPath.find(d => d.selected);
+    assert.equal(selected.receiptId, trace.receipts[0].receiptId);
+    assert.equal(selected.preStateRef, trace.policyStates[0].stateRef);
+    assert.equal(selected.postStateRef, null);
+  } finally {
+    rmSync(repo, {recursive:true, force:true});
+  }
+});
+
 test("full trace preserves observed policy states through verification and budget exhaustion", () => {
   const repo = mkdtempSync(join(tmpdir(), "nn-policy-state-"));
   try {

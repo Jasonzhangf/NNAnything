@@ -306,8 +306,9 @@ fn run_single_symbol_episode(
     let mut had_refusal = false;
     let mut decision_idx: usize = 0;
     let mut previous_post = None;
+    let mut state_error = None;
 
-    while ep.steps_executed < ep.max_steps {
+    'steps: while ep.steps_executed < ep.max_steps {
         let mut blocked_this_turn = BTreeSet::new();
         let mut dispatched_or_terminated = false;
 
@@ -352,7 +353,7 @@ fn run_single_symbol_episode(
             let cur_step = decision_idx;
             decision_idx += 1;
 
-            db.with_tx(|| {
+            let recorded = db.with_tx(|| {
                 if needs_snapshot {
                     save_policy_state(db, &ep.run_id, cur_step, &g_stats)?;
                 }
@@ -380,7 +381,11 @@ fn run_single_symbol_episode(
                         .exec_done()?;
                 }
                 Ok(())
-            })?;
+            });
+            if let Err(error) = recorded {
+                state_error = Some(error);
+                break 'steps;
+            }
 
             if refusal_code.is_some() {
                 had_refusal = true;
@@ -417,18 +422,23 @@ fn run_single_symbol_episode(
                 now_ms(),
             )?;
             ep.steps_executed += 1;
-            let post = query_table_global_stats(db, &ep)?;
-            db.with_tx(|| {
-                let up_d = db.prepare(
-                    "UPDATE decision_steps SET receipt_id = ?1 WHERE run_id = ?2 AND step_idx = ?3 AND is_selected = 1",
-                )?;
-                up_d.bind_text(1, &receipt_id)?
-                    .bind_text(2, &ep.run_id)?
-                    .bind_i64(3, cur_step as i64)?
-                    .exec_done()?;
-                save_policy_state(db, &ep.run_id, decision_idx, &post)
-            })?;
-            previous_post = Some(post);
+            // The operator already committed its receipt. A failed observation
+            // must not roll back the link to the action that actually ran.
+            db.prepare("UPDATE decision_steps SET receipt_id = ?1 WHERE run_id = ?2 AND step_idx = ?3 AND is_selected = 1")?
+                .bind_text(1, &receipt_id)?
+                .bind_text(2, &ep.run_id)?
+                .bind_i64(3, cur_step as i64)?
+                .exec_done()?;
+            match query_table_global_stats(db, &ep).and_then(|post| {
+                save_policy_state(db, &ep.run_id, decision_idx, &post)?;
+                Ok(post)
+            }) {
+                Ok(post) => previous_post = Some(post),
+                Err(error) => {
+                    state_error = Some(error);
+                    break 'steps;
+                }
+            }
             dispatched_or_terminated = true;
             break;
         }
@@ -440,7 +450,10 @@ fn run_single_symbol_episode(
         }
     }
 
-    if ep.steps_executed >= ep.max_steps && final_status == "incomplete" && terminal_reason.is_none() {
+    if state_error.is_some() {
+        final_status = "rejected";
+        terminal_reason = Some("POLICY_STATE_FAILED".to_string());
+    } else if ep.steps_executed >= ep.max_steps && final_status == "incomplete" && terminal_reason.is_none() {
         terminal_reason = Some("STEP_BUDGET_EXHAUSTED".to_string());
     }
 
@@ -449,6 +462,7 @@ fn run_single_symbol_episode(
         "achieved" => (0, had_refusal),
         "not_found" => (1, had_refusal),
         "incomplete" => (2, true),
+        "rejected" => (4, false),
         _ => return Err(format!("invalid final query status: {final_status}")),
     };
     let duration_ms = (now_ms() - started).max(0);
@@ -468,6 +482,12 @@ fn run_single_symbol_episode(
             .exec_done()?;
     }
 
+    if let Some(error) = state_error {
+        return Ok((format!(
+            r#"{{"schema":"nnanything.nn-code.single-table.v1","runId":{},"status":"rejected","reasonCode":"EPISODE_EXECUTION_FAILED","message":{}}}"#,
+            escape_json_str(&ep.run_id), escape_json_str(&error),
+        ), exit_u8));
+    }
     let json_out = render_episode_response(db, db_path, &ep.run_id, full_output)?;
     Ok((json_out, exit_u8))
 }
