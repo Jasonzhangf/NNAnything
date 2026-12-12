@@ -1,6 +1,6 @@
 // Self-Evolving Data Flywheel:
 // 1. Anchor curriculum & baseline NNBIN001 bootstrap trainer
-// 2. Counterfactual Exhaustive Oracle auto-labeler (snapshot hash guard + source-family hash bucketing)
+// 2. Same-verifier counterfactual supervision (snapshot guard + source-family bucketing)
 // 3. Inherited L_group post-trainer with strict zero-regression promotion gate
 // 4. Periodic 2-hour (7200s) self-evolution daemon, non-overlapping flock tick, and SQLite cycle audit log
 
@@ -500,9 +500,8 @@ fn dequeue_mutated_episode(db: &Db, run_id: &str) {
     }
 }
 
-/// Counterfactual Exhaustive Oracle:
-/// Verifies snapshot blake3 digests, solves true ground-truth closure G* / U* without step limits,
-/// and backfills `decision_steps.oracle_allowed` & `partition_bucket`.
+/// Same-verifier replay proposals, not compiler truth or independent verification.
+/// Incomplete replay evidence fails before any labels for that episode are written.
 pub fn run_flywheel_label_outcome(
     db: &Db,
     only_run_id: Option<&str>,
@@ -600,7 +599,7 @@ pub fn run_flywheel_label_outcome(
             })
             .unwrap_or_else(|| vec![".".to_string()]);
 
-        // 2. Exhaustive Counterfactual Oracle: unbounded RG + transitive dep expansion + AST verify
+        // 2. Bounded same-verifier replay; never turn partial observations into labels.
         let mut queue_scopes: Vec<(String, String)> = scopes.iter().map(|s| (s.clone(), sym.clone())).collect();
         let mut visited_scope_sym = BTreeSet::new();
         let mut oracle_verified_matches = 0usize;
@@ -610,12 +609,17 @@ pub fn run_flywheel_label_outcome(
             if !visited_scope_sym.insert((sc.clone(), cur_sym.clone())) {
                 continue;
             }
-            let Ok((hits, _, _)) = run_rg_json(&repo_root, &sc, lang, true, &cur_sym) else {
-                continue;
-            };
+            let (hits, truncated, exit_code) = run_rg_json(&repo_root, &sc, lang, true, &cur_sym)
+                .map_err(|e| format!("LABEL_EVIDENCE_SEARCH_FAILED run={run_id} scope={sc}: {e}"))?;
+            if exit_code != 0 && exit_code != 1 {
+                return Err(format!("LABEL_EVIDENCE_SEARCH_FAILED run={run_id} scope={sc} exit={exit_code}"));
+            }
+            if truncated {
+                return Err(format!("LABEL_EVIDENCE_TRUNCATED run={run_id} scope={sc}"));
+            }
             for h in hits {
-                let Ok(bytes) = fs::read(repo_root.join(&h.rel_path)) else { continue };
-                let src = String::from_utf8_lossy(&bytes);
+                let src = fs::read_to_string(repo_root.join(&h.rel_path))
+                    .map_err(|e| format!("LABEL_EVIDENCE_READ_FAILED run={run_id} file={}: {e}", h.rel_path))?;
                 let fl = {
                     let dl = Lang::detect_from_path(&h.rel_path);
                     if dl == Lang::ConfigOrOther { lang } else { dl }
@@ -716,7 +720,7 @@ pub fn run_flywheel_label_outcome(
 
                     let up = db.prepare(
                         "UPDATE decision_steps
-                         SET oracle_allowed = ?1, oracle_source = 'exhaustive_compiler_oracle_v1', partition_bucket = ?2
+                         SET oracle_allowed = ?1, oracle_source = 'same_verifier_counterfactual_v1', partition_bucket = ?2
                          WHERE run_id = ?3 AND step_idx = ?4 AND cand_idx = ?5",
                     )?;
                     up.bind_i64(1, if allowed { 1 } else { 0 })?
@@ -750,7 +754,7 @@ pub fn run_flywheel_label(
 ) -> Result<String, String> {
     let out = run_flywheel_label_outcome(db, only_run_id, force_train_bucket)?;
     Ok(format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-label.v1\",\"status\":\"ok\",\"labeledEpisodes\":{},\"labeledGroups\":{},\"skippedSourceMutated\":{}}}",
+        "{{\"schema\":\"nnanything.nn-code.flywheel-label.v1\",\"status\":\"ok\",\"supervisionSource\":\"same_verifier_counterfactual_v1\",\"independentEvidence\":false,\"labeledEpisodes\":{},\"labeledGroups\":{},\"skippedSourceMutated\":{}}}",
         out.labeled_episodes, out.labeled_groups, out.skipped_mutated
     ))
 }
@@ -838,6 +842,42 @@ pub struct TrainCycleResult {
     pub json: String,
 }
 
+#[derive(Clone, Copy)]
+enum AdoptionFact {
+    TrainingFit,
+    OldCapabilities,
+    IndependentEvidence,
+    RuntimeCompatibility,
+    ConflictFree,
+    IndependentImprovement,
+}
+
+struct AdoptionRule {
+    fact: AdoptionFact,
+    op: &'static str,
+    escalation: &'static str,
+}
+
+// One row is one required condition from model-evolution §4, keyed by fact.
+// Candidate -> evaluate all conditions -> held or ready -> optional local promotion.
+// @table:decisions object=FlywheelCandidate module=nn-code-adoption
+const ADOPTION_RULES: &[AdoptionRule] = &[
+    AdoptionRule { fact: AdoptionFact::TrainingFit, op: "HELD_REGRESSION_OR_LOSS", escalation: "TRAINING_OR_REGRESSION_GATE_FAILED" },
+    AdoptionRule { fact: AdoptionFact::OldCapabilities, op: "HELD_INSUFFICIENT_EVIDENCE", escalation: "REQUIRED_OLD_CAPABILITIES_UNASSESSED" },
+    AdoptionRule { fact: AdoptionFact::IndependentEvidence, op: "HELD_INSUFFICIENT_EVIDENCE", escalation: "INDEPENDENT_EVIDENCE_INCOMPLETE" },
+    AdoptionRule { fact: AdoptionFact::RuntimeCompatibility, op: "HELD_INSUFFICIENT_EVIDENCE", escalation: "RUNTIME_COMPATIBILITY_UNASSESSED" },
+    AdoptionRule { fact: AdoptionFact::ConflictFree, op: "HELD_INSUFFICIENT_EVIDENCE", escalation: "CONFLICTS_UNASSESSED" },
+    AdoptionRule { fact: AdoptionFact::IndependentImprovement, op: "HELD_NO_IMPROVEMENT", escalation: "INDEPENDENT_IMPROVEMENT_UNASSESSED" },
+];
+
+fn assess_adoption(facts: &[bool; 6]) -> (&'static str, Vec<&'static str>) {
+    let failed: Vec<_> = ADOPTION_RULES.iter().filter(|r| !facts[r.fact as usize]).collect();
+    (
+        failed.first().map(|r| r.op).unwrap_or("READY_FOR_ADOPTION"),
+        failed.iter().map(|r| r.escalation).collect(),
+    )
+}
+
 pub fn run_flywheel_train_outcome(
     db: &Db,
     base_model_path: &Path,
@@ -900,7 +940,18 @@ pub fn run_flywheel_train_outcome(
     let ver_reg = count_regressions(&base_model, &outcome.model, &db_ver);
     let new_train_eval = evaluate_groups(&outcome.model, &db_train);
     let total_reg = anchor_reg + dev_reg + ver_reg;
-    let gate_passed = total_reg == 0 && new_train_eval.accuracy >= 0.999 && outcome.final_loss <= 0.01;
+    // Bucketing same-verifier proposals does not create independent evidence.
+    // Anchor groups were replayed in fitting; their zero regressions cover only that replay.
+    // No independent evaluation/coverage/compatibility/conflict contract is connected here yet.
+    let (status_str, adoption_blockers) = assess_adoption(&[
+        total_reg == 0 && new_train_eval.accuracy >= 0.999 && outcome.final_loss <= 0.01,
+        false, // Required old capabilities have not been independently evaluated.
+        false, // No independent paired verification, including nonempty required coverage.
+        false, // No independent real-entry compatibility assessment.
+        false, // No independent conflict assessment.
+        false, // Training fit is not a verified capability improvement.
+    ]);
+    let gate_passed = adoption_blockers.is_empty();
 
     let saved_cand = save_nnbin_atomic(candidate_out_nnbin, &outcome.model)?;
     if let Some(pkg) = candidate_out_pkg {
@@ -921,14 +972,8 @@ pub fn run_flywheel_train_outcome(
         }
     }
 
-    let status_str = if gate_passed {
-        "READY_FOR_ADOPTION"
-    } else {
-        "HELD_REGRESSION_OR_LOSS"
-    };
-
     let json = format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-train.v1\",\"status\":{},\"baseModel\":{},\"candidateModel\":{},\"candidateAdoption\":\"not_applied\",\"dbTrainGroups\":{},\"dbDevGroups\":{},\"dbVerificationGroups\":{},\"anchorGroups\":{},\"epochsRun\":{},\"initialLoss\":{:.6},\"finalLoss\":{:.6},\"newTrainAccuracy\":{:.4},\"regressions\":{{\"anchor\":{anchor_reg},\"dev\":{dev_reg},\"verification\":{ver_reg}}},\"gatePassed\":{gate_passed},\"promoted\":{promoted}}}",
+        "{{\"schema\":\"nnanything.nn-code.flywheel-train.v1\",\"status\":{},\"baseModel\":{},\"candidateModel\":{},\"candidateAdoption\":\"not_applied\",\"dbTrainGroups\":{},\"dbDevGroups\":{},\"dbVerificationGroups\":{},\"anchorGroups\":{},\"epochsRun\":{},\"initialLoss\":{:.6},\"finalLoss\":{:.6},\"newTrainAccuracy\":{:.4},\"regressions\":{{\"anchor\":{anchor_reg},\"dev\":{dev_reg},\"verification\":{ver_reg}}},\"gatePassed\":{gate_passed},\"promoted\":{promoted},\"independentEvidence\":false,\"adoptionBlockers\":[{}]}}",
         escape_json_str(status_str),
         escape_json_str(&base_model_path.to_string_lossy()),
         escape_json_str(&candidate_out_nnbin.to_string_lossy()),
@@ -940,6 +985,7 @@ pub fn run_flywheel_train_outcome(
         outcome.initial_loss,
         outcome.final_loss,
         new_train_eval.accuracy,
+        adoption_blockers.iter().map(|s| escape_json_str(s)).collect::<Vec<_>>().join(","),
     );
 
     Ok(TrainCycleResult {
