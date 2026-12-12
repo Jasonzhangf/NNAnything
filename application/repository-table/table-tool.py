@@ -13,20 +13,30 @@ MAX_SOURCE_BYTES = 16 * 1024 * 1024
 
 
 def serve():
-    # The kernel releases this lock on any exit, including forced termination.
     lock, executable, *args = sys.argv[2:]
-    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.exit(73)
-    # Publish the owner's endpoint under the same kernel lock. A contender at
-    # that endpoint may wait for startup; another runtime home must fail.
     binding = json.loads(args[-1])
-    os.ftruncate(fd, 0)
-    os.write(fd, json.dumps({"socket": binding["socket"]}).encode("utf-8"))
-    os.set_inheritable(fd, True)
-    os.execv(executable, [executable, *args])
+    # Both locks survive exec and cover socket unlink, listen and close. Never
+    # unlink lock files: every contender must lock the same inode. Endpoint
+    # ownership is independent of the database/workspace publication lock.
+    locks = ((binding["socket"] + ".lock", 74), (lock, 73))
+    acquired = []
+    try:
+        for path, busy in locks:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            acquired.append(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sys.exit(busy)
+            os.ftruncate(fd, 0)
+            os.write(fd, json.dumps({"socket": binding["socket"]}).encode("utf-8"))
+            os.set_inheritable(fd, True)
+        os.execv(executable, [executable, *args])
+    finally:
+        # Failed admission/exec releases partial acquisitions. After successful
+        # exec the kernel releases both descriptors when the service exits.
+        for fd in reversed(acquired):
+            os.close(fd)
 
 
 def capture(root_fd, path):

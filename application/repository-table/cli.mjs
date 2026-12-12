@@ -89,7 +89,9 @@ async function ensureService(binding, runId) {
         throw new Error("Repository index writer is already active for this database and workspace");
       }
     }
-    if (exit !== undefined && exit !== 73) {
+    // Endpoint contention (74) waits for the same API to identify its store;
+    // a matching store reuses it, a different store is rejected before routing.
+    if (exit !== undefined && exit !== 73 && exit !== 74) {
       const log = await readFile(logfile, "utf8");
       throw new Error("Index service exited (" + exit + "): " + log.slice(-2000).trim());
     }
