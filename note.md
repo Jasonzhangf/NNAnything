@@ -5239,3 +5239,9 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 浏览器侧仍需处理[默认 Ego 驱动接入](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/native-browser-check/handoff.md)。本机默认入口把文件路径传给只接收脚本文本的命令，驱动在会话建立前退出。当前夹具结果不能代表真实站点或跨域通用续接已经验收。
 
 [独立复核](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/native-ledger-recheck/result.md)确认静默跳过单行写入与 Observing 状态落盘失败均已阻断。全局安装沿浏览器独立安装器完成。[安装态夹具对照](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/native-global-probe.log)确认冲突条件拒绝，两个不同条件实证满足后完成。保留现用浏览器模型和 nn-code 入口。
+
+## 2026-12-12 · CLI 未知采样和候选回放
+
+带声明锚点的 `nn-code calls` 对直接调用保留已验证位置，对未解析成员保留缺口。候选在新进程主动选 `STOP_INCOMPLETE`，即使没有门禁拒绝也会入队。[黑盒红测](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/cli-loop-red.log)与[安装态复验](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/cli-loop-installed-tests.log)覆盖该路径。周期历史保留训练回执和未采用原因。停止守护进程须确认锁释放，缺 PID 显式报错。
+
+[隔离自然分桶](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/cli-isolated/tick.json)生成了候选，缺独立证据，保持未采用。[安装后新样本](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/installed-loop/probe.log)进入开发集，未参与拟合。同一核验器的反事实提案不提供独立真值。历史未保留文件版本的回执仍缺证。下一步由研究员定义按来源隔离的调用与值流真值，独立审核后再验证候选相对现用版本的增益与旧能力保持。
