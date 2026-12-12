@@ -86,7 +86,9 @@ nn-code table audit --repo "$REPO" --rules .appsdk/call-boundaries.json --staged
 
 单次审计可以处理同一规则文件中的 Rust 和 TS/JS 条目。TS/JS 通过 TypeScript 编译器绑定核验带扩展名的相对 ESM 导入、静态重导出、具名别名和命名空间直调。规则只审计 `file` 中的调用。未解析模块、动态目标、仅类型导入和无实际绑定的裸调用进入 `gaps`。冲突的星号重导出和无法绑定的显式导出会附上来源位置。遇到循环或超出遍历预算的导出路径时，相关调用保持未决。只有能沿导入路径绑定到唯一声明的调用才会出具证据。
 
-Rust 核对生产源码的局部自由函数调用、同一固有 `impl` 类型的 `self.method()` 和 `Self::method(...)`。精确 `#[cfg(test)]` 的项目排除在生产范围外。无法观察的宏、其他 `cfg`、任意接收者或跨 crate 调用保留缺口。受管操作和允许入口如果绑定到同一声明，以未决报告。同文件没有缺口时使用 rustc 在隔离目录检查编译。Python、C++ 和 Swift 继续使用各自工具链核验同文件的普通顶层函数。确定的绕行边随未决缺口一同保留。
+TS/JS 的调用方文件与索引使用相同的扩展名集合，包括 `.ts`、`.tsx`、`.mts`、`.cts`、`.js`、`.jsx`、`.mjs` 和 `.cjs`。`.cts` 和 `.cjs` 可核验同文件静态绑定，跨 CommonJS 模块的绑定保留为未决。
+
+Rust 核对生产源码的局部自由函数调用、同一固有 `impl` 类型的 `self.method()` 和 `Self::method(...)`。精确 `#[cfg(test)]` 的项目排除在生产范围外。无法观察的宏、其他 `cfg`、任意接收者或跨 crate 调用保留缺口。受管操作和允许入口如果绑定到同一声明，以未决报告。同文件没有缺口时使用 rustc 在隔离目录检查编译。Python、C/C++ 和 Swift 使用各自工具链核验同文件的普通顶层函数。`.c` 用 Clang C17 模式核验，与 C++ 共用 AST 证据合同。缺失编译上下文的头文件和预处理路径仍保留缺口。确定的绕行边随未决缺口一同保留。
 
 默认读取当前工作区的规则和源码快照，输出前复核这些输入。加 `--staged` 后规则、调用方和成功捕获的导入都读 Git 暂存区的 blob，回执提供 blob 标识。`coverage.files` 列受管调用方，`coverage.sources` 列实际捕获的源码。每条规则的回执包含 `permitted`、`violations` 和 `gaps`，分类为 `facade_only`、`bypass_only`、`both`、`no_paths` 或 `unresolved`。退出 0 表示声明范围闭合且无绕行，1 表示确认绕行，2 表示证据未决，4 表示输入拒绝。
 

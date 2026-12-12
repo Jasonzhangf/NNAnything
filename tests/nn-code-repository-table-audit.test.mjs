@@ -84,6 +84,42 @@ for (const language of languages) {
   });
 }
 
+test("one audit checks C syntax and the TS/JS source suffixes used by the index", async t => {
+  const files = ["kernel.c", "types.cts", "caller.jsx", "script.cjs"];
+  const { root, audit } = await setup(t, files);
+  await writeFile(join(root, "kernel.c"),
+    "static int new;\nstatic void effect(void) { new = 1; }\nvoid facade(void) { effect(); }\nvoid entry(void) { effect(); }\n");
+  await writeFile(join(root, "types.cts"), "function effect(): void {}\nfunction facade() { effect(); }\n");
+  await writeFile(join(root, "script.cjs"), "function effect() {}\nfunction facade() { effect(); }\n");
+  await writeFile(join(root, "effects.mts"), "export function effect(): void {}\n");
+  await writeFile(join(root, "caller.jsx"),
+    "import { effect as apply } from './effects.mts';\nfunction facade() { apply(); return <section />; }\n");
+
+  const policy = JSON.parse(await readFile(join(root, ruleFile), "utf8"));
+  policy.boundaries.find(rule => rule.file === "caller.jsx").effectFile = "effects.mts";
+  await writeFile(join(root, ruleFile), JSON.stringify(policy));
+  await run("git", ["-C", root, "add", "."]);
+
+  const checked = await audit("--staged");
+  assert.equal(checked.exit, 1, JSON.stringify(checked.body));
+  assert.deepEqual(checked.body.results.map(rule => [rule.file, rule.language, rule.classification]), [
+    ["kernel.c", "cpp", "both"], ["types.cts", "ts", "facade_only"],
+    ["caller.jsx", "js", "facade_only"], ["script.cjs", "js", "facade_only"],
+  ]);
+  assert.deepEqual(checked.body.results[0].violations.map(call => call.caller), ["entry"]);
+  assert.equal(checked.body.results[2].permitted[0].calleeFile, "effects.mts");
+  assert.ok(checked.body.coverage.blobs["effects.mts"]);
+
+  await writeFile(join(root, "script.cjs"),
+    "const { effect } = require('./effects.cjs');\nfunction facade() { effect(); }\n");
+  await writeFile(join(root, "effects.cjs"), "exports.effect = function effect() {};\n");
+  const unresolved = await audit();
+  const dynamic = unresolved.body.results.find(rule => rule.file === "script.cjs");
+  assert.equal(dynamic.classification, "unresolved");
+  assert.equal(dynamic.violations.length, 0);
+  assert.ok(dynamic.gaps.some(gap => gap.code === "AUDIT_CALL_TARGET_UNRESOLVED"));
+});
+
 test("table audit pins both its rules and source to the staged Git blobs", async t => {
   const { root, audit } = await setup(t, ["module.rs"]);
   const [lang] = languages.filter(language => language.id === "rust");

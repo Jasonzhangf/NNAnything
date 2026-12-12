@@ -203,17 +203,23 @@ function observeSwiftAst(ast, names, { result, position, gap }) {
   }
 }
 
-const routes = {
-  cpp: {
-    command: "clang++",
-    overlay: "isolated-sources.json",
-    args: ["-fsyntax-only", "-std=c++17", "-fno-modules", "-nostdinc", "-nostdinc++",
-      "-ivfsoverlay", "isolated-sources.json", "-Xclang", "-ast-dump=json", "-x", "c++", "-"],
+function clangRoute(command, language, standard, extraArgs = []) {
+  const overlay = "isolated-sources.json";
+  return {
+    command,
+    overlay,
+    args: ["-fsyntax-only", "-std=" + standard, "-fno-modules", "-nostdinc", ...extraArgs,
+      "-ivfsoverlay", overlay, "-Xclang", "-ast-dump=json", "-x", language, "-"],
     outsideSlice: /#|%:|\?\?[=/]|\\|\b(?:_Pragma|__pragma)\b/u,
     sliceGap: "CPP_PREPROCESSOR_UNASSESSED",
     compilerGap: "CPP_COMPILER_AST_UNAVAILABLE",
     observe: observeCppAst,
-  },
+  };
+}
+
+const routes = {
+  c: clangRoute("clang", "c", "c17"),
+  cpp: clangRoute("clang++", "c++", "c++17", ["-nostdinc++"]),
   swift: {
     command: "swiftc",
     args: ["-dump-ast", "-Xfrontend", "-dump-ast-format", "-Xfrontend", "json",
@@ -225,5 +231,6 @@ const routes = {
   },
 };
 
+export const observeC = input => observeUnit(input, routes.c);
 export const observeCpp = input => observeUnit(input, routes.cpp);
 export const observeSwift = input => observeUnit(input, routes.swift);

@@ -8,7 +8,11 @@ export const bridge = fileURLToPath(new URL("./table-tool.py", import.meta.url))
 const bundled = fileURLToPath(new URL("./extractor.py", import.meta.url));
 export const extractor = process.env.NN_CODE_TABLE_EXTRACTOR
   ?? (existsSync(bundled) ? bundled : join(homedir(), ".agents/skills/table-driven-architecture/scripts/table_tool.py"));
-export const scriptExtensions = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+export const scriptLanguages = new Map([
+  [".ts", "ts"], [".tsx", "ts"], [".mts", "ts"], [".cts", "ts"],
+  [".js", "js"], [".jsx", "js"], [".mjs", "js"], [".cjs", "js"],
+]);
+export const scriptExtensions = [...scriptLanguages.keys()];
 export const isConfig = path => /^(?:package|(?:ts|js)config(?:\.[^.]+)*)\.json$/.test(basename(path));
 
 const utf8 = new TextDecoder("utf-8", { fatal: true });
