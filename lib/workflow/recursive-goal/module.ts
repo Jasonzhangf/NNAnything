@@ -5325,7 +5325,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
     if (!last) return false;
     const previous = this.deps.skillsById.get(last.skillId);
     return previous?.mode === "atomic" && previous.effectClass === "read_only" &&
-      previous.retry !== "completed_no_effect" && last.outcome === "succeeded" &&
+      last.outcome === "succeeded" &&
       last.executionErrorIds.length === 0 && last.verificationErrorIds.length === 0 &&
       last.effect.knowledge === "none" && last.effect.confirmedEffects.length === 0 &&
       !this.ledger.some(effect => effect.frameId === frame.frameId &&

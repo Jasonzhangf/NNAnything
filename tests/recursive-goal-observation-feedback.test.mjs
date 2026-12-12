@@ -115,6 +115,26 @@ for(const variant of ['no-candidate','write','composite','none','denied','unsupp
   });
 }
 
+for(const maxTransitions of [6,32]) test(`retryable read cannot reopen writes or repeat a spent read at budget ${maxTransitions}`,async()=>{
+  const extra=[
+    skill('safe','atomic',{effectClass:'read_only',retry:'completed_no_effect'}),
+    skill('write','atomic',{effectClass:'mutating',requiredEffects:['fixture.write'],allowedEffects:['fixture.write']}),
+  ];
+  const h=evidenceHarness({extra,emptyIds:['read-empty','safe'],choose:(_,n)=>['read-empty','safe','write'][n-1]});
+  h.dependencies.grantedEffects.add('fixture.write');
+  const request=makeRequest({limits:{maxTransitions,maxDepth:8,maxDerivedGoals:16}});
+  let report=responseReport(await runRecursiveGoal(request,h.dependencies));
+  if(maxTransitions===6){
+    assert.equal(report.control.outcome,'exceeded');
+    const continuation=JSON.parse(JSON.stringify(report.continuation));
+    report=responseReport(await runRecursiveGoal(makeRequest({continuation}),h.dependencies));
+  }
+  assert.deepEqual(h.actions,['read-empty','safe']);
+  assert.deepEqual(h.selections,[['read-empty','safe','write'],['safe']]);
+  assert.equal(report.rootEvaluation.result,'unknown');
+  assert.ok(report.errors.some(e=>e.code==='evidence_unavailable'));
+});
+
 for(const maxTransitions of [2,3,4,5,6]){
   test(`read evidence continuation keeps budget and never replays completed observation: ${maxTransitions}`,async()=>{
     const extra=[skill('read','atomic',{effectClass:'read_only'})];
