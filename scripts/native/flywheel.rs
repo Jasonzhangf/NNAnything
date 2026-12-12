@@ -15,7 +15,7 @@ use crate::nnbin::{
     save_unified_package_json_atomic, train_group_loss_inherited, Model, TrainCandidate,
     TrainGroup,
 };
-use crate::rg_exec::run_rg_json;
+use crate::rg_exec::{run_rg_json, verify_confined_rel_path};
 use crate::sha256::sha256_hex;
 use crate::sqlite::{Db, SQLITE_ROW};
 use std::collections::{BTreeMap, BTreeSet};
@@ -492,12 +492,33 @@ pub struct LabelOutcome {
     pub labeled_episodes: usize,
     pub labeled_groups: usize,
     pub skipped_mutated: usize,
+    pub failures: Vec<String>,
 }
 
-fn dequeue_mutated_episode(db: &Db, run_id: &str) {
-    if let Ok(st) = db.prepare("UPDATE episodes SET flywheel_queued = 0 WHERE run_id = ?1") {
-        let _ = st.bind_text(1, run_id).and_then(|s| s.exec_done());
+const REPLAY_RECOVERY: &str = "Restore the original receipted source and complete scope/version evidence, or collect a new query; retry labeling only after evidence is complete.";
+
+struct ReplayCycleRule {
+    fact: (bool, bool), // (has failures, has labeled episodes)
+    op: Option<&'static str>, // None preserves the training outcome
+}
+
+// @table:decisions object=FlywheelReplayCycle module=flywheel
+const REPLAY_CYCLE_RULES: &[ReplayCycleRule] = &[
+    ReplayCycleRule { fact: (false, false), op: None },
+    ReplayCycleRule { fact: (false, true), op: None },
+    ReplayCycleRule { fact: (true, false), op: Some("REPLAY_FAILED") },
+    ReplayCycleRule { fact: (true, true), op: Some("PARTIAL_REPLAY_FAILURE") },
+];
+
+fn replay_failures_json(db: &Db) -> Result<String, String> {
+    let st = db.prepare("SELECT run_id, checked_at_ms, error, recovery_condition, status FROM flywheel_replay_failures ORDER BY run_id")?;
+    let mut rows = Vec::new();
+    while st.step()? == SQLITE_ROW {
+        rows.push(format!("{{\"runId\":{},\"checkedAtMs\":{},\"error\":{},\"recoveryCondition\":{},\"status\":{}}}",
+            escape_json_str(&st.col_text(0)), st.col_i64(1), escape_json_str(&st.col_text(2)),
+            escape_json_str(&st.col_text(3)), escape_json_str(&st.col_text(4))));
     }
+    Ok(format!("[{}]", rows.join(",")))
 }
 
 /// Same-verifier replay proposals, not compiler truth or independent verification.
@@ -507,19 +528,46 @@ pub fn run_flywheel_label_outcome(
     only_run_id: Option<&str>,
     force_train_bucket: bool,
 ) -> Result<LabelOutcome, String> {
+    let mut run_ids = Vec::new();
+    let st = db.prepare(if only_run_id.is_some() {
+        "SELECT run_id FROM episodes WHERE run_id = ?1"
+    } else {
+        "SELECT run_id FROM episodes WHERE flywheel_queued = 1 ORDER BY run_id"
+    })?;
+    if let Some(run_id) = only_run_id { st.bind_text(1, run_id)?; }
+    while st.step()? == SQLITE_ROW { run_ids.push(st.col_text(0)); }
+    if only_run_id.is_some() && run_ids.is_empty() {
+        return Err("LABEL_EVIDENCE_RUN_NOT_FOUND".to_string());
+    }
+    let mut out = LabelOutcome { labeled_episodes: 0, labeled_groups: 0, skipped_mutated: 0, failures: Vec::new() };
+    for run_id in run_ids {
+        match label_receipted_episode(db, &run_id, force_train_bucket) {
+            Ok(labeled) => {
+                out.labeled_episodes += labeled.labeled_episodes;
+                out.labeled_groups += labeled.labeled_groups;
+            }
+            Err(error) => {
+                let save = db.prepare("INSERT INTO flywheel_replay_failures (run_id, checked_at_ms, error, recovery_condition, status)
+                    VALUES (?1, ?2, ?3, ?4, 'pending_evidence') ON CONFLICT(run_id) DO UPDATE SET
+                    checked_at_ms = excluded.checked_at_ms, error = excluded.error, recovery_condition = excluded.recovery_condition, status = excluded.status")?;
+                save.bind_text(1, &run_id)?.bind_i64(2, now_ms())?.bind_text(3, &error)?.bind_text(4, REPLAY_RECOVERY)?.exec_done()?;
+                out.failures.push(error);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn label_receipted_episode(
+    db: &Db,
+    run_id: &str,
+    force_train_bucket: bool,
+) -> Result<LabelOutcome, String> {
     let mut episodes_to_label = Vec::new();
     {
-        let sql = if only_run_id.is_some() {
-            "SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, anchor_file, anchor_line
-             FROM episodes WHERE run_id = ?1"
-        } else {
-            "SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, anchor_file, anchor_line
-             FROM episodes WHERE flywheel_queued = 1"
-        };
-        let st = db.prepare(sql)?;
-        if let Some(rid) = only_run_id {
-            st.bind_text(1, rid)?;
-        }
+        let st = db.prepare("SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, anchor_file, anchor_line
+             FROM episodes WHERE run_id = ?1")?;
+        st.bind_text(1, run_id)?;
         while st.step()? == SQLITE_ROW {
             episodes_to_label.push((
                 st.col_text(0),
@@ -537,67 +585,102 @@ pub fn run_flywheel_label_outcome(
     }
 
     let mut labeled_episodes = 0usize;
-    let mut skipped_mutated = 0usize;
     let mut labeled_groups = 0usize;
 
     for (run_id, repo_id, repo_root_s, qk_s, sym, lang_s, scopes_json, mode_s, anchor_f, anchor_l) in &episodes_to_label {
         let repo_root = PathBuf::from(repo_root_s);
         if !repo_root.is_dir() {
-            dequeue_mutated_episode(db, run_id);
-            skipped_mutated += 1;
-            continue;
+            return Err(format!("LABEL_EVIDENCE_SEARCH_FAILED run={run_id}: repository missing"));
         }
 
-        // 1. Snapshot mutation check on all single-file receipts of this run
-        let mut mutated = false;
+        // Original discovery coverage and versions are authoritative for this run.
+        // Keep the exact checked bytes in memory; the verifier never re-reads source.
+        let mut versions = BTreeMap::<String, String>::new();
+        let mut discoveries = BTreeMap::new();
         {
             let st = db.prepare(
-                "SELECT target_arg, file_blake3 FROM receipts WHERE run_id = ?1 AND file_blake3 IS NOT NULL",
+                "SELECT op, target_arg, file_blake3, truncated, exit_code, raw_payload FROM receipts WHERE run_id = ?1 ORDER BY step_idx",
             )?;
             st.bind_text(1, run_id)?;
             while st.step()? == SQLITE_ROW {
-                let targ = st.col_text(0);
-                let expected_hash = st.col_text(1);
-                if let Ok(v) = parse_json(&targ) {
-                    if let Some(rel_f) = v.field_str("file") {
-                        match fs::read(repo_root.join(rel_f)) {
-                            Ok(bytes) => {
-                                if sha256_hex(&bytes) != expected_hash {
-                                    mutated = true;
-                                    break;
-                                }
-                            }
-                            Err(_) => {
-                                mutated = true;
-                                break;
-                            }
+                let op = st.col_text(0);
+                let arg = parse_json(&st.col_text(1)).map_err(|_| format!("LABEL_EVIDENCE_INVALID_RECEIPT run={run_id}"))?;
+                let payload = parse_json(&st.col_text(5)).map_err(|_| format!("LABEL_EVIDENCE_INVALID_RECEIPT run={run_id}"))?;
+                let mut observed = Vec::new();
+                if let Some(version) = st.col_opt_text(2) {
+                    let file = arg.field_str("file").ok_or_else(|| format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id}"))?;
+                    observed.push((file.to_string(), version));
+                }
+                if op.starts_with("RG_") && op != "RG_CONFIG" {
+                    if st.col_i64(3) != 0 {
+                        return Err(format!("LABEL_EVIDENCE_TRUNCATED run={run_id}"));
+                    }
+                    if ![0, 1].contains(&st.col_i64(4)) {
+                        return Err(format!("LABEL_EVIDENCE_SEARCH_FAILED run={run_id} exit={}", st.col_i64(4)));
+                    }
+                    let file_versions = payload.field("fileVersions").and_then(|v| v.as_arr())
+                        .ok_or_else(|| format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id}"))?;
+                    for v in file_versions {
+                        let file = v.field_str("file").ok_or_else(|| format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id}"))?;
+                        let version = v.field_str("version").filter(|s| !s.is_empty())
+                            .ok_or_else(|| format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id} file={file}"))?;
+                        observed.push((file.to_string(), version.to_string()));
+                    }
+                    let hits = payload.field("hits").and_then(|v| v.as_arr())
+                        .ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id}"))?;
+                    let mut coordinates = BTreeSet::new();
+                    for hit in hits {
+                        let file = hit.field_str("file").ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id}"))?;
+                        if !observed.iter().any(|(f, _)| f == file) {
+                            return Err(format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id} file={file}"));
                         }
+                        let line = hit.field_i64("line").ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id}"))?;
+                        let col = hit.field_i64("col").ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id}"))?;
+                        coordinates.insert((file.to_string(), line as usize, col as usize));
+                    }
+                    if op == "RG_EXACT" {
+                        let scope = arg.field_str("scope").ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id}"))?;
+                        let symbol = arg.field_str("symbol").ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id}"))?;
+                        let key = (scope.to_string(), symbol.to_string());
+                        if let Some(prior) = discoveries.insert(key, coordinates.clone()) {
+                            if prior != coordinates { return Err(format!("LABEL_EVIDENCE_SCOPE_CHANGED run={run_id}")); }
+                        }
+                    }
+                }
+                for (file, version) in observed {
+                    if let Some(prior) = versions.insert(file.clone(), version.clone()) {
+                        if prior != version { return Err(format!("LABEL_EVIDENCE_VERSION_CONFLICT run={run_id} file={file}")); }
                     }
                 }
             }
         }
-        if mutated {
-            dequeue_mutated_episode(db, run_id);
-            skipped_mutated += 1;
-            continue;
+        let mut sources = BTreeMap::new();
+        for (file, version) in &versions {
+            let path = verify_confined_rel_path(&repo_root, file)
+                .map_err(|e| format!("LABEL_EVIDENCE_READ_FAILED run={run_id} file={file}: {e}"))?;
+            let bytes = fs::read(path).map_err(|e| format!("LABEL_EVIDENCE_READ_FAILED run={run_id} file={file}: {e}"))?;
+            if sha256_hex(&bytes) != *version {
+                return Err(format!("LABEL_EVIDENCE_VERSION_CHANGED run={run_id} file={file}"));
+            }
+            let source = String::from_utf8(bytes).map_err(|e| format!("LABEL_EVIDENCE_READ_FAILED run={run_id} file={file}: {e}"))?;
+            sources.insert(file.clone(), source);
         }
 
-        let Some(qk) = QueryKind::from_str(qk_s) else {
-            dequeue_mutated_episode(db, run_id);
-            continue;
-        };
-        let lang = Lang::from_alias(lang_s).unwrap_or(Lang::Ts);
+        let qk = QueryKind::from_str(qk_s).ok_or_else(|| format!("LABEL_EVIDENCE_QUERY_INVALID run={run_id}"))?;
+        let lang = Lang::from_alias(lang_s).ok_or_else(|| format!("LABEL_EVIDENCE_LANGUAGE_INVALID run={run_id}"))?;
         let mode_all = mode_s == "all";
         let scopes: Vec<String> = parse_json(scopes_json)
             .ok()
             .and_then(|v| {
                 v.as_arr().map(|arr| {
                     arr.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect()
+                        .map(|x| x.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
                 })
             })
-            .unwrap_or_else(|| vec![".".to_string()]);
+            .flatten()
+            .filter(|s: &Vec<String>| !s.is_empty())
+            .ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id}"))?;
 
         // 2. Bounded same-verifier replay; never turn partial observations into labels.
         let mut queue_scopes: Vec<(String, String)> = scopes.iter().map(|s| (s.clone(), sym.clone())).collect();
@@ -617,9 +700,18 @@ pub fn run_flywheel_label_outcome(
             if truncated {
                 return Err(format!("LABEL_EVIDENCE_TRUNCATED run={run_id} scope={sc}"));
             }
+            let expected = discoveries.get(&(sc.clone(), cur_sym.clone()))
+                .ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id} scope={sc}"))?;
+            let actual: BTreeSet<_> = hits.iter().map(|h| (h.rel_path.clone(), h.line, h.col)).collect();
+            if &actual != expected {
+                return Err(format!("LABEL_EVIDENCE_SCOPE_CHANGED run={run_id} scope={sc}"));
+            }
             for h in hits {
-                let src = fs::read_to_string(repo_root.join(&h.rel_path))
-                    .map_err(|e| format!("LABEL_EVIDENCE_READ_FAILED run={run_id} file={}: {e}", h.rel_path))?;
+                let src = sources.get(&h.rel_path)
+                    .ok_or_else(|| format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id} file={}", h.rel_path))?;
+                if src.lines().nth(h.line.saturating_sub(1)).map(|s| s.trim_end_matches('\r')) != Some(h.snippet.as_str()) {
+                    return Err(format!("LABEL_EVIDENCE_VERSION_CHANGED run={run_id} file={}", h.rel_path));
+                }
                 let fl = {
                     let dl = Lang::detect_from_path(&h.rel_path);
                     if dl == Lang::ConfigOrOther { lang } else { dl }
@@ -627,7 +719,7 @@ pub fn run_flywheel_label_outcome(
                 let ans = verify_site_ast(
                     &repo_root,
                     &h.rel_path,
-                    &src,
+                    src,
                     fl,
                     qk,
                     AtomicOp::VerifyRefAt,
@@ -645,6 +737,15 @@ pub fn run_flywheel_label_outcome(
                 for dep in ans.resolved_dep_files {
                     queue_scopes.push((dep, cur_sym.clone()));
                 }
+            }
+        }
+
+        // Catch edits during discovery, including edits after the initial version check.
+        for (file, version) in &versions {
+            let bytes = fs::read(verify_confined_rel_path(&repo_root, file)?)
+                .map_err(|e| format!("LABEL_EVIDENCE_READ_FAILED run={run_id} file={file}: {e}"))?;
+            if sha256_hex(&bytes) != *version {
+                return Err(format!("LABEL_EVIDENCE_VERSION_CHANGED run={run_id} file={file}"));
             }
         }
 
@@ -735,6 +836,8 @@ pub fn run_flywheel_label_outcome(
 
             let done_ep = db.prepare("UPDATE episodes SET flywheel_queued = 0 WHERE run_id = ?1")?;
             done_ep.bind_text(1, run_id)?.exec_done()?;
+            let clear = db.prepare("DELETE FROM flywheel_replay_failures WHERE run_id = ?1")?;
+            clear.bind_text(1, run_id)?.exec_done()?;
             Ok(())
         })?;
         labeled_episodes += 1;
@@ -743,7 +846,8 @@ pub fn run_flywheel_label_outcome(
     Ok(LabelOutcome {
         labeled_episodes,
         labeled_groups,
-        skipped_mutated,
+        skipped_mutated: 0,
+        failures: Vec::new(),
     })
 }
 
@@ -753,6 +857,7 @@ pub fn run_flywheel_label(
     force_train_bucket: bool,
 ) -> Result<String, String> {
     let out = run_flywheel_label_outcome(db, only_run_id, force_train_bucket)?;
+    if !out.failures.is_empty() { return Err(out.failures.join("; ")); }
     Ok(format!(
         "{{\"schema\":\"nnanything.nn-code.flywheel-label.v1\",\"status\":\"ok\",\"supervisionSource\":\"same_verifier_counterfactual_v1\",\"independentEvidence\":false,\"labeledEpisodes\":{},\"labeledGroups\":{},\"skippedSourceMutated\":{}}}",
         out.labeled_episodes, out.labeled_groups, out.skipped_mutated
@@ -1137,6 +1242,9 @@ pub fn run_flywheel_tick(
         .map(|m| m.digest)
         .unwrap_or_default();
 
+    let mut replay_errors = Vec::new();
+    let mut labeled = (0usize, 0usize, 0usize);
+    let outcome = (|| -> Result<_, String> {
     let (lbl_ep, lbl_grp, skip_mut, train_status, init_l, fin_l, train_acc, reg_tot, promoted, active_digest) =
         if queued_before == 0 && !force_train {
             (
@@ -1149,10 +1257,12 @@ pub fn run_flywheel_tick(
                 None,
                 None,
                 false,
-                initial_digest,
+                initial_digest.clone(),
             )
         } else {
             let lbl = run_flywheel_label_outcome(&db, None, force_train_bucket)?;
+            replay_errors = lbl.failures;
+            labeled = (lbl.labeled_episodes, lbl.labeled_groups, lbl.skipped_mutated);
             if lbl.labeled_groups == 0 && !force_train {
                 (
                     lbl.labeled_episodes,
@@ -1164,7 +1274,7 @@ pub fn run_flywheel_tick(
                     None,
                     None,
                     false,
-                    initial_digest,
+                    initial_digest.clone(),
                 )
             } else {
                 let cand_out = candidate_model_path_for(db_path);
@@ -1192,10 +1302,25 @@ pub fn run_flywheel_tick(
                 )
             }
         };
+        Ok((lbl_ep, lbl_grp, skip_mut, train_status, init_l, fin_l, train_acc, reg_tot, promoted, active_digest))
+    })();
+    let (lbl_ep, lbl_grp, skip_mut, training_status, init_l, fin_l, train_acc, reg_tot, promoted, active_digest) =
+        match outcome {
+            Ok(out) => out,
+            Err(error) => {
+                replay_errors.push(error);
+                (labeled.0, labeled.1, labeled.2, "CYCLE_FAILED".to_string(), None, None, None, None, false, initial_digest)
+            }
+        };
+    let train_status = REPLAY_CYCLE_RULES.iter()
+        .find(|rule| rule.fact == (!replay_errors.is_empty(), lbl_ep > 0))
+        .ok_or("FLYWHEEL_CYCLE_STATE_UNDEFINED")?
+        .op.unwrap_or(training_status.as_str());
+    let failures_json = replay_failures_json(&db)?;
 
     let dur = (now_ms() - started).max(0);
     let detail_json = format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-tick.v1\",\"checkedAtMs\":{started},\"triggerMode\":{},\"queuedBefore\":{queued_before},\"labeledEpisodes\":{lbl_ep},\"labeledGroups\":{lbl_grp},\"skippedSourceMutated\":{skip_mut},\"status\":{},\"initialLoss\":{},\"finalLoss\":{},\"newTrainAccuracy\":{},\"regressionsTotal\":{},\"promoted\":{promoted},\"activeModelDigest\":{},\"durationMs\":{dur}}}",
+        "{{\"schema\":\"nnanything.nn-code.flywheel-tick.v1\",\"checkedAtMs\":{started},\"triggerMode\":{},\"queuedBefore\":{queued_before},\"labeledEpisodes\":{lbl_ep},\"labeledGroups\":{lbl_grp},\"skippedSourceMutated\":{skip_mut},\"status\":{},\"initialLoss\":{},\"finalLoss\":{},\"newTrainAccuracy\":{},\"regressionsTotal\":{},\"promoted\":{promoted},\"activeModelDigest\":{},\"durationMs\":{dur},\"trainingStatus\":{},\"replayFailures\":{failures_json},\"errors\":[{}]}}",
         escape_json_str(trigger_mode),
         escape_json_str(&train_status),
         init_l.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".to_string()),
@@ -1203,16 +1328,18 @@ pub fn run_flywheel_tick(
         train_acc.map(|v| format!("{v:.4}")).unwrap_or_else(|| "null".to_string()),
         reg_tot.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string()),
         escape_json_str(&active_digest),
+        escape_json_str(&training_status),
+        replay_errors.iter().map(|e| escape_json_str(e)).collect::<Vec<_>>().join(","),
     );
 
-    if let Ok(ins) = db.prepare(
+    let ins = db.prepare(
         "INSERT INTO flywheel_cycles (
            checked_at_ms, trigger_mode, queued_before, labeled_episodes, labeled_groups,
            skipped_mutated, train_status, initial_loss, final_loss, new_train_acc,
            regressions_total, promoted, active_model_hash, duration_ms, detail_json
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-    ) {
-        let _ = ins
+    )?;
+    ins
             .bind_i64(1, started)
             .and_then(|s| s.bind_text(2, trigger_mode))
             .and_then(|s| s.bind_i64(3, queued_before as i64))
@@ -1228,10 +1355,10 @@ pub fn run_flywheel_tick(
             .and_then(|s| s.bind_text(13, &active_digest))
             .and_then(|s| s.bind_i64(14, dur))
             .and_then(|s| s.bind_text(15, &detail_json))
-            .and_then(|s| s.exec_done());
-    }
+            .and_then(|s| s.exec_done())?;
 
     append_flywheel_log_line(db_path, &detail_json);
+    if !replay_errors.is_empty() { return Err(replay_errors.join("; ")); }
     Ok(detail_json)
 }
 
@@ -1474,7 +1601,7 @@ pub fn daemon_run_loop(
 
         let due_ms = last_checked.map(|lc| lc + interval_ms).unwrap_or(0);
         if now_ms() >= due_ms {
-            let _ = run_flywheel_tick(
+            let tick_result = run_flywheel_tick(
                 db_path,
                 base_model_path,
                 "periodic_daemon",
@@ -1482,6 +1609,16 @@ pub fn daemon_run_loop(
                 false,
                 false,
             );
+            if let Err(error) = tick_result {
+                // Replay errors have a persisted cycle anchor. Storage failures do not;
+                // stop explicitly instead of repeatedly retrying an expired anchor.
+                let db = Db::open_unified(db_path)?;
+                let st = db.prepare("SELECT checked_at_ms FROM flywheel_cycles ORDER BY cycle_id DESC LIMIT 1")?;
+                if st.step()? != SQLITE_ROW || st.col_i64(0) < due_ms {
+                    let _ = fs::remove_file(&pid_path);
+                    return Err(error);
+                }
+            }
         }
 
         // Wake up at least every 5s to re-evaluate wall-clock due_ms (handles macOS sleep/wake cleanly)
@@ -1501,13 +1638,19 @@ pub fn query_flywheel_history(db: &Db, limit: i64) -> Result<String, String> {
     let st = db.prepare(
         "SELECT cycle_id, checked_at_ms, trigger_mode, queued_before, labeled_episodes,
                 labeled_groups, skipped_mutated, train_status, initial_loss, final_loss,
-                new_train_acc, regressions_total, promoted, COALESCE(active_model_hash, ''), duration_ms
+                new_train_acc, regressions_total, promoted, COALESCE(active_model_hash, ''), duration_ms, detail_json
          FROM flywheel_cycles
          ORDER BY cycle_id DESC
          LIMIT ?1",
     )?;
     st.bind_i64(1, limit.max(1))?;
     while st.step()? == SQLITE_ROW {
+        // New cycles retain all failure details; old cycles keep their original projection.
+        let detail = st.col_text(15);
+        if parse_json(&detail).ok().and_then(|v| v.field_str("trainingStatus").map(str::to_string)).is_some() {
+            rows.push(format!("{{\"cycleId\":{},{}", st.col_i64(0), &detail[1..]));
+            continue;
+        }
         rows.push(format!(
             "{{\"cycleId\":{},\"checkedAtMs\":{},\"triggerMode\":{},\"queuedBefore\":{},\"labeledEpisodes\":{},\"labeledGroups\":{},\"skippedSourceMutated\":{},\"status\":{},\"initialLoss\":{},\"finalLoss\":{},\"newTrainAccuracy\":{},\"regressionsTotal\":{},\"promoted\":{},\"activeModelDigest\":{},\"durationMs\":{}}}",
             st.col_i64(0),
@@ -1585,9 +1728,10 @@ pub fn query_flywheel_status(
     };
 
     let daemon_json = daemon_status_json(db, db_path);
+    let replay_failures = replay_failures_json(db)?;
 
     Ok(format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-status.v1\",\"totalEpisodes\":{total_ep},\"queuedEpisodes\":{queued_ep},\"gateRefusals\":{ref_steps},\"labeledCandidateRows\":{labeled_rows},\"buckets\":{{\"trainGroups\":{},\"devGroups\":{},\"verificationGroups\":{}}},\"activeModel\":{model_json},\"daemon\":{daemon_json}}}",
+        "{{\"schema\":\"nnanything.nn-code.flywheel-status.v1\",\"totalEpisodes\":{total_ep},\"queuedEpisodes\":{queued_ep},\"gateRefusals\":{ref_steps},\"labeledCandidateRows\":{labeled_rows},\"buckets\":{{\"trainGroups\":{},\"devGroups\":{},\"verificationGroups\":{}}},\"activeModel\":{model_json},\"daemon\":{daemon_json},\"replayFailures\":{replay_failures}}}",
         count_bucket("train"),
         count_bucket("dev"),
         count_bucket("verification"),

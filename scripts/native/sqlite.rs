@@ -192,6 +192,14 @@ CREATE TABLE IF NOT EXISTS flywheel_cycles (
   detail_json       TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS flywheel_replay_failures (
+  run_id             TEXT PRIMARY KEY REFERENCES episodes(run_id) ON DELETE CASCADE,
+  checked_at_ms      INTEGER NOT NULL,
+  error              TEXT NOT NULL,
+  recovery_condition TEXT NOT NULL,
+  status             TEXT NOT NULL CHECK (status = 'pending_evidence')
+);
+
 CREATE INDEX IF NOT EXISTS idx_receipts_run ON receipts(run_id, step_idx);
 CREATE INDEX IF NOT EXISTS idx_site_facts_run_state ON site_facts(run_id, fact_state);
 CREATE INDEX IF NOT EXISTS idx_decision_steps_flywheel ON decision_steps(partition_bucket, oracle_allowed);

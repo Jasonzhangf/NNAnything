@@ -107,6 +107,126 @@ function writeBrokenEarlyStopModel(outPath) {
   writeFileSync(outPath, src);
 }
 
+test("RG-only replay rejects changed bytes and persists recovery evidence without labels", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-label-rg-version-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    const source = join(dir, "source.ts");
+    writeFileSync(source, "export function dispatchJob() { return 1; }\n");
+    const query = run(["discover-verify", "--repo", dir, "--scope", "source.ts", "--language", "ts",
+      "--symbol", "dispatchJob", "--model", MODEL, "--max-steps", "1", "--db-path", db]);
+    assert.equal(query.status, 2, query.stdout);
+    const trace = run(["trace", "--run-id", query.json.runId, "--db-path", db]);
+    assert.equal(trace.json.receipts.length, 1);
+    assert.equal(trace.json.receipts[0].op, "RG_EXACT");
+    assert.ok(trace.json.receipts[0].payload.fileVersions.length > 0);
+    writeFileSync(source, "export function dispatchJob() { return 2; }\n");
+    const label = run(["flywheel", "label", "--run-id", query.json.runId, "--db-path", db]);
+    assert.equal(label.status, 4, label.stdout);
+    assert.match(label.json.message, /LABEL_EVIDENCE_VERSION_CHANGED/);
+    const status = run(["flywheel", "status", "--db-path", db, "--base-model", MODEL]);
+    assert.equal(status.json.labeledCandidateRows, 0);
+    assert.equal(status.json.queuedEpisodes, 1);
+    const failure = status.json.replayFailures.find(f => f.runId === query.json.runId);
+    assert.match(failure.error, /LABEL_EVIDENCE_VERSION_CHANGED/);
+    assert.ok(failure.recoveryCondition.length > 0);
+    assert.equal(failure.status, "pending_evidence");
+    writeFileSync(source, "export function dispatchJob() { return 1; }\n");
+    const retry = run(["flywheel", "label", "--run-id", query.json.runId, "--db-path", db]);
+    assert.equal(retry.status, 0, retry.stdout);
+    const recovered = run(["flywheel", "status", "--db-path", db, "--base-model", MODEL]);
+    assert.equal(recovered.json.queuedEpisodes, 0);
+    assert.deepEqual(recovered.json.replayFailures, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mixed tick isolates truncated replay, trains the valid item, and records its next schedule anchor", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-label-mixed-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    const live = join(dir, "live.nnbin");
+    writeBrokenEarlyStopModel(live);
+    const originalModel = readFileSync(live);
+    writeFileSync(join(dir, "bad.ts"), "dispatchJob();\n".repeat(513));
+    writeFileSync(join(dir, "good.ts"), "export function processBatch() {}\n");
+    const bad = run(["discover-verify", "--repo", dir, "--scope", "bad.ts", "--language", "ts",
+      "--symbol", "dispatchJob", "--model", MODEL, "--max-steps", "1", "--db-path", db]);
+    const good = run(["discover-verify", "--repo", dir, "--scope", "good.ts", "--language", "ts",
+      "--symbol", "processBatch", "--model", live, "--db-path", db]);
+    assert.equal(bad.json.flywheelQueued, true);
+    assert.equal(good.json.flywheelQueued, true);
+    const tick = run(["flywheel", "tick", "--db-path", db, "--base-model", live,
+      "--promote-local", "--force-train-bucket"]);
+    assert.equal(tick.status, 4, tick.stdout);
+    assert.match(tick.json.message, /LABEL_EVIDENCE_TRUNCATED/);
+    const status = run(["flywheel", "status", "--db-path", db, "--base-model", live]);
+    assert.equal(status.json.queuedEpisodes, 1);
+    assert.ok(status.json.labeledCandidateRows > 0);
+    const trace = run(["trace", "--run-id", bad.json.runId, "--db-path", db]);
+    assert.ok(trace.json.decisionPath.every(d => d.oracleAllowed === null));
+    assert.equal(status.json.replayFailures[0].runId, bad.json.runId);
+    const hist = run(["flywheel", "history", "--db-path", db]);
+    assert.equal(hist.json.cycles[0].status, "PARTIAL_REPLAY_FAILURE");
+    assert.equal(hist.json.cycles[0].trainingStatus, "HELD_INSUFFICIENT_EVIDENCE");
+    assert.equal(hist.json.cycles[0].labeledEpisodes, 1);
+    assert.equal(hist.json.cycles[0].replayFailures[0].runId, bad.json.runId);
+    assert.ok(hist.json.cycles[0].checkedAtMs > 0);
+    assert.equal(hist.json.cycles[0].promoted, false);
+    assert.deepEqual(readFileSync(live), originalModel);
+    assert.equal(run(["flywheel", "daemon", "start", "--db-path", db, "--base-model", live,
+      "--interval-sec", "7200"]).status, 0);
+    const daemon = run(["flywheel", "daemon", "status", "--db-path", db]).json.daemon;
+    assert.equal(daemon.lastCycleStatus, "PARTIAL_REPLAY_FAILURE");
+    assert.equal(daemon.nextCheckDueAtMs, hist.json.cycles[0].checkedAtMs + 7_200_000);
+    const candidate = join(dir, "models-candidate", "nn-code-policy.candidate.nnbin");
+    assert.equal(run(["discover-verify", "--repo", dir, "--scope", "good.ts", "--language", "ts",
+      "--symbol", "processBatch", "--candidate-model", candidate, "--db-path", db]).status, 0);
+  } finally {
+    try {
+      assert.equal(run(["flywheel", "daemon", "stop", "--db-path", join(dir, "state.sqlite3")]).status, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+for (const scenario of ["missing-version", "missing-scope", "new-file"]) {
+  test(`replay rejects ${scenario} evidence without manufacturing supervision`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "nn-label-coverage-"));
+    try {
+      const db = join(dir, "state.sqlite3");
+      const repo = join(dir, "repo");
+      mkdirSync(repo);
+      writeFileSync(join(repo, "source.ts"), "export function dispatchJob() {}\n");
+      const query = run(["discover-verify", "--repo", repo, "--scope", ".", "--language", "ts",
+        "--symbol", "dispatchJob", "--model", MODEL, "--max-steps", "1", "--db-path", db]);
+      assert.equal(query.status, 2, query.stdout);
+      if (scenario === "new-file") {
+        writeFileSync(join(repo, "new.ts"), "dispatchJob();\n");
+      } else {
+        // Corrupt only the historical evidence, leaving the observed source unchanged.
+        const sql = scenario === "missing-version"
+          ? "UPDATE receipts SET raw_payload = json_remove(raw_payload, '$.fileVersions')"
+          : "UPDATE episodes SET authorized_scopes = '[]'";
+        const corrupt = spawnSync("sqlite3", [db, sql], { encoding: "utf8", timeout: 5_000 });
+        assert.ifError(corrupt.error);
+        assert.equal(corrupt.status, 0, corrupt.stderr);
+      }
+      const label = run(["flywheel", "label", "--run-id", query.json.runId, "--db-path", db]);
+      assert.equal(label.status, 4, label.stdout);
+      assert.match(label.json.message, /LABEL_EVIDENCE_(VERSION_MISSING|SCOPE_MISSING|SCOPE_CHANGED)/);
+      const status = run(["flywheel", "status", "--db-path", db]);
+      assert.equal(status.json.labeledCandidateRows, 0);
+      assert.equal(status.json.queuedEpisodes, 1);
+      assert.equal(status.json.replayFailures[0].runId, query.json.runId);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 for (const scenario of ["truncated", "missing-scope", "invalid-utf8"]) {
   test(`Flywheel refuses ${scenario} replay evidence before writing labels`, () => {
     const dir = mkdtempSync(join(tmpdir(), "nn-label-evidence-"));
@@ -137,6 +257,10 @@ for (const scenario of ["truncated", "missing-scope", "invalid-utf8"]) {
       assert.equal(tick.status, 4, tick.stdout);
       assert.equal(tick.json.reasonCode, "FLYWHEEL_TICK_FAILED");
       assert.match(tick.json.message, /LABEL_EVIDENCE_(TRUNCATED|SEARCH_FAILED|READ_FAILED)/);
+      const history = run(["flywheel", "history", "--db-path", db]);
+      assert.equal(history.json.cycles[0].status, "REPLAY_FAILED");
+      assert.equal(history.json.cycles[0].replayFailures[0].runId, query.json.runId);
+      assert.equal(history.json.cycles[0].promoted, false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -244,15 +368,14 @@ test("Flywheel trains and reloads a repaired candidate but holds adoption withou
     writeFileSync(mf, "export const v = 2;\n");
 
     const lbl = run(["flywheel", "label", "--db-path", db, "--force-train-bucket"]);
-    assert.equal(lbl.status, 0);
-    assert.equal(lbl.json.labeledEpisodes, 1);
-    assert.equal(lbl.json.skippedSourceMutated, 1);
-    assert.equal(lbl.json.supervisionSource, "same_verifier_counterfactual_v1");
-    assert.equal(lbl.json.independentEvidence, false);
+    assert.equal(lbl.status, 4, lbl.stdout);
+    assert.match(lbl.json.message, /LABEL_EVIDENCE_VERSION_CHANGED/);
 
-    // Mutated episode must also be dequeued so periodic ticks never re-poll it endlessly
+    // Changed evidence stays pending; the independent valid episode was still labeled.
     const stAfterLabel = run(["flywheel", "status", "--db-path", db, "--base-model", broken]);
-    assert.equal(stAfterLabel.json.queuedEpisodes, 0);
+    assert.equal(stAfterLabel.json.queuedEpisodes, 1);
+    assert.equal(stAfterLabel.json.replayFailures.length, 1);
+    assert.ok(stAfterLabel.json.labeledCandidateRows > 0);
 
     const trn = run(["flywheel", "train", "--db-path", db, "--base-model", broken, "--out", cand, "--package-out", candPkg, "--promote-local"]);
     assert.equal(trn.status, 0, trn.stdout);
