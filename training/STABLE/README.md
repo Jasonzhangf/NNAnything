@@ -279,6 +279,8 @@
 
 ### 从实际请求修正查询回执
 
+- 声明调用审计补文件类型时，先沿公开 `table audit --staged --strict` 确认缺口出在路由、源快照或语言绑定。TS/JS 索引和审计共用扩展名清单，C 用 C 编译模式读取 AST。回归在同次请求核对 C 直连、JSX 到 MTS 静态导入、CTS/CJS 局部调用和暂存导入版本；跨 CommonJS 的运行时绑定继续返回未决。解析和路由修复记为工程证据，只有真正的模型决策错误才作为重训候选。
+
 - 以 RG 完整记录生成公开命中列表。比较每条记录的路径、原始行、换行、偏移和匹配跨度，覆盖目录和明确文件。保持非 UTF-8 原始字节，避免成功回执遗漏命中。
 - 在模型图扩展前保存入口观测事实。Hook 声明、嵌套函数或未观测到的名字按各自原因返回未决，并保留源码读取和已见声明位置。用普通顶层函数作模型执行对照，确认真实候选选择和已核验调用边。
   [修复前公开入口回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/before.jsonl) · [安装后公开入口回放](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/installed-after.jsonl)

@@ -5213,3 +5213,9 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 - Cycle 20 回执 `board-change-nnanything-grace-patrol-20261124-m1795554901012-879` 已于 `receive-44924-1795554907855819000-0` 消费。Grace 报告 board-change `m1795553932861-830` 自然抵达并消费，Jenny 当时 idle 未超过 1800000ms；因此按 Architect 门槛不判 runtime bug、不升级。新进展降低了“自动唤醒未工作”的疑点，但尚未覆盖可信连续 idle 超过 30 分钟的路径；仅继续观察既有周期，不新增订阅或人为制造 board 事件。
 - Cycle 22 bug 报告 `m1795559166131-1031` 随后由 Grace 撤回；更正 `m1795559184765-1033` 已于 `receive-60479-1795559191246782000-0` 消费。错误报告把 board-change `m1795556699839-934` 的 `state=read` 误判为未消费；真实 receive `receive-35395-1795556706734725000-0` 已在通知创建后约 6 秒消费该消息，Grace Cycle 21 随后也确认消费，故没有达到 30 分钟失败门槛。Jenny 刷新 board 得 patrol revision 18/working。撤销 runtime defect 结论，不转派 runtime owner、不修复；Grace 将以正式 receive_id/consumed 回执为准修正巡检日志。
 
+
+## 2026-12-11 nn-code 查询与回放可靠性
+
+本机全局入口已切到 query-reliability-20261211，代码截至 49232fe。批量核验在 81 个位点中识别 80 次调用，文件变化后当前事实查表排除旧证据，历史回执仍可回放。工作区关系与规则入口见 [索引与审计](docs/skills/nn-code/repository-table.md)。目录搜索按范围和实际字节复核零命中，旧回执缺证时保留待补证状态。同源标签只作候选监督。独立验证未接入，使用模型未替换。模型选择查表或搜索、跨变量值流仍待验证与实现。
+
+本机[执行记录](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/plan.md)包含公开入口红绿测与独立复核，安装回执见 [global-install.log](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/global-install.log)。两小时守护进程从稳定安装目录运行。

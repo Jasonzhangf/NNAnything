@@ -137,6 +137,98 @@ fn extract_quoted_specifier(raw_line: &str) -> Option<String> {
     None
 }
 
+struct MemberBindingRule {
+    fact: bool, // proven independent of the lexical function
+    op: &'static str, // site judgment
+    state: &'static str, // binding evidence
+    escalation: Option<&'static str>,
+}
+
+// One row maps a proven-independent property fact to its site judgment.
+// @table:decisions object=TsJsMemberBinding module=ast_verify
+const MEMBER_BINDING_RULES: &[MemberBindingRule] = &[
+    MemberBindingRule {
+        fact: true,
+        op: "verified_non_match",
+        state: "independent_property_binding",
+        escalation: None,
+    },
+    MemberBindingRule {
+        fact: false,
+        op: "blocking_gap",
+        state: "unresolved_member_binding",
+        escalation: Some("TSJS_MEMBER_BINDING_UNRESOLVED"),
+    },
+];
+
+// Deliberately narrow token proof: a const object with an independently created
+// arrow property, no receiver escape/shadow/write, and only direct member calls.
+// Anything outside this closed shape stays unresolved; this is not alias analysis.
+fn independent_object_property(tokens: &[Token], site: usize, symbol: &str) -> bool {
+    // A name after a dot belongs to the preceding receiver, even when it has
+    // the same spelling as our lexical const (holder.other / holder?.other).
+    let is_direct_member_receiver = |idx: usize| {
+        (idx == 0 || tokens[idx - 1].kind != TokKind::Punct('.'))
+            && tokens.get(idx + 1).map(|t| &t.kind) == Some(&TokKind::Punct('.'))
+            && tokens.get(idx + 2).map(|t| &t.kind) == Some(&TokKind::Ident(symbol.to_string()))
+            && tokens.get(idx + 3).map(|t| &t.kind) == Some(&TokKind::Punct('('))
+    };
+    let mut brace_depth = 0usize;
+    for start in 0..tokens.len().saturating_sub(4) {
+        match tokens[start].kind {
+            TokKind::Punct('{') => brace_depth += 1,
+            TokKind::Punct('}') => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        if brace_depth != 0 {
+            continue;
+        }
+        let TokKind::Ident(keyword) = &tokens[start].kind else { continue };
+        let TokKind::Ident(receiver) = &tokens[start + 1].kind else { continue };
+        if keyword != "const"
+            || tokens[start + 2].kind != TokKind::Punct('=')
+            || tokens[start + 3].kind != TokKind::Punct('{')
+        {
+            continue;
+        }
+        let close = find_matching_delim(tokens, start + 3, '{', '}');
+        let property = start + 4;
+        if tokens.get(property).map(|t| &t.kind) != Some(&TokKind::Ident(symbol.to_string()))
+            || tokens.get(property + 1).map(|t| &t.kind) != Some(&TokKind::Punct(':'))
+            || tokens.get(property + 2).map(|t| &t.kind) != Some(&TokKind::Punct('('))
+        {
+            continue;
+        }
+        let params_end = find_matching_delim(tokens, property + 2, '(', ')');
+        // Accept only a single literal-returning arrow property. Spreads, getters,
+        // duplicate keys and executable initializers require stronger binding proof.
+        if params_end != property + 3
+            || tokens.get(params_end + 1).map(|t| &t.kind) != Some(&TokKind::Arrow)
+            || tokens.get(params_end + 2).map(|t| &t.kind) != Some(&TokKind::Number)
+            || close != params_end + 3
+        {
+            continue;
+        }
+        let is_member_site = site >= 2
+            && tokens[site - 2].kind == TokKind::Ident(receiver.clone())
+            && is_direct_member_receiver(site - 2);
+        if site != property && !is_member_site {
+            continue;
+        }
+        let receiver_is_closed = tokens.iter().enumerate().all(|(idx, token)| {
+            if token.kind != TokKind::Ident(receiver.clone()) || idx == start + 1 {
+                return true;
+            }
+            idx > close
+                && is_direct_member_receiver(idx)
+        });
+        if receiver_is_closed {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn verify_site_ast(
     repo_root: &Path,
     rel_path: &str,
@@ -150,13 +242,30 @@ pub fn verify_site_ast(
     anchor_file: Option<&str>,
     anchor_line: Option<usize>,
 ) -> SiteAnalysis {
-    let tokens = tokenize(lang.lexer_lang(), src);
-    let lines: Vec<&str> = src.lines().collect();
-    let raw_line = lines.get(line.saturating_sub(1)).copied().unwrap_or("");
+    let prepared = PreparedSiteAst::new(src, lang);
+    verify_prepared_site_ast(repo_root, rel_path, &prepared, lang, query_kind, op,
+        target_symbol, line, col, anchor_file, anchor_line)
+}
 
+// Request-local parse only. Its borrowed source cannot outlive or cross the file snapshot.
+pub struct PreparedSiteAst<'a> {
+    tokens: Vec<Token>,
+    lines: Vec<&'a str>,
+    blocks: Vec<ItemBlock>,
+    macro_ranges: Vec<(usize, usize, String)>,
+}
+
+impl<'a> PreparedSiteAst<'a> {
+    pub fn new(src: &'a str, lang: Lang) -> Self {
+        prepare_site_ast(src, lang)
+    }
+}
+
+fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
+    let tokens = tokenize(lang.lexer_lang(), src);
+    let lines = src.lines().collect();
     let mut blocks: Vec<ItemBlock> = Vec::new();
-    let mut unrelated_macros: Vec<usize> = Vec::new();
-    let mut target_inside_macro: Option<String> = None;
+    let mut macro_ranges = Vec::new();
 
     let mut i = 0usize;
     let mut pending_cfg_non_test = false;
@@ -201,11 +310,7 @@ pub fn verify_site_ast(
                                     | "assert_ne" | "debug_assert" | "matches" | "panic" | "format_args"
                             );
                             if !is_std_expr_macro {
-                                if line >= s_line && line <= e_line && mac_name != target_symbol {
-                                    target_inside_macro = Some(mac_name.clone());
-                                } else {
-                                    unrelated_macros.push(s_line);
-                                }
+                                macro_ranges.push((s_line, e_line, mac_name.clone()));
                             }
                         }
                     }
@@ -330,6 +435,34 @@ pub fn verify_site_ast(
         }
         i += 1;
     }
+    PreparedSiteAst { tokens, lines, blocks, macro_ranges }
+}
+
+pub fn verify_prepared_site_ast(
+    repo_root: &Path,
+    rel_path: &str,
+    prepared: &PreparedSiteAst<'_>,
+    lang: Lang,
+    query_kind: QueryKind,
+    op: AtomicOp,
+    target_symbol: &str,
+    line: usize,
+    col: usize,
+    anchor_file: Option<&str>,
+    anchor_line: Option<usize>,
+) -> SiteAnalysis {
+    let tokens = &prepared.tokens;
+    let blocks = &prepared.blocks;
+    let raw_line = prepared.lines.get(line.saturating_sub(1)).copied().unwrap_or("");
+    let mut unrelated_macros = Vec::new();
+    let mut target_inside_macro = None;
+    for (start, end, name) in &prepared.macro_ranges {
+        if line >= *start && line <= *end && name != target_symbol {
+            target_inside_macro = Some(name.clone());
+        } else {
+            unrelated_macros.push(*start);
+        }
+    }
 
     let mut hit_tok_idx: Option<usize> = None;
     let mut best_dist = usize::MAX;
@@ -448,6 +581,33 @@ pub fn verify_site_ast(
             linked_symbol: Some(target_symbol.to_string()),
             resolved_dep_files: dep_files,
             gap_code: None,
+            unrelated_macro_lines: unrelated_macros,
+        };
+    }
+
+    let anchored_lexical_function = matches!(lang, Lang::Ts | Lang::Js)
+        && anchor_file == Some(rel_path)
+        && tokens.windows(2).any(|pair| {
+            anchor_line == Some(pair[1].line)
+                && pair[0].kind == TokKind::Ident("function".to_string())
+                && pair[1].kind == TokKind::Ident(target_symbol.to_string())
+        });
+    let is_member_site = matches!(prev1, Some(TokKind::Punct('.')));
+    let is_property_key = matches!(next1, Some(TokKind::Punct(':')))
+        && matches!(prev1, Some(TokKind::Punct('{')) | Some(TokKind::Punct(',')));
+    if matches!(lang, Lang::Ts | Lang::Js) && anchor_file.is_some() && (is_member_site || is_property_key) {
+        let independent = anchored_lexical_function
+            && independent_object_property(&tokens, t_idx, target_symbol);
+        let rule = MEMBER_BINDING_RULES.iter().find(|r| r.fact == independent).unwrap();
+        return SiteAnalysis {
+            fact_state: rule.op,
+            entity_kind: rule.state.to_string(),
+            end_line: line,
+            end_col: tokens[t_idx].col + target_symbol.chars().count(),
+            caller_symbol: enclosing_fn.map(|f| f.name.clone()),
+            linked_symbol: None,
+            resolved_dep_files: Vec::new(),
+            gap_code: rule.escalation.map(str::to_string),
             unrelated_macro_lines: unrelated_macros,
         };
     }

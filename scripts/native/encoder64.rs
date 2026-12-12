@@ -9,98 +9,99 @@ pub enum QueryKind {
     ValueFlowSink,
 }
 
+struct QuerySpec {
+    wire: QueryKind,
+    canonical: &'static str,
+    aliases: &'static [&'static str],
+    slot: usize,
+}
+
+// One row per query kind; aliases and model slots share the canonical identity.
+// @table:protocols object=QueryKind module=nn-code-encoder protocol=query
+const QUERY_SPECS: &[QuerySpec] = &[
+    QuerySpec { wire: QueryKind::Symbols, canonical: "symbols", aliases: &[], slot: 0 },
+    QuerySpec { wire: QueryKind::Calls, canonical: "calls", aliases: &["call-depth"], slot: 1 },
+    QuerySpec { wire: QueryKind::ValueFlowOrigin, canonical: "value_flow_origin", aliases: &[], slot: 2 },
+    QuerySpec { wire: QueryKind::ValueFlowSink, canonical: "value_flow_sink", aliases: &[], slot: 3 },
+];
+
 impl QueryKind {
+    fn spec(&self) -> &'static QuerySpec {
+        QUERY_SPECS.iter().find(|row| row.wire == *self).expect("query kind has a spec")
+    }
+
     pub fn as_str(&self) -> &'static str {
-        match self {
-            QueryKind::Symbols => "symbols",
-            QueryKind::Calls => "calls",
-            QueryKind::ValueFlowOrigin => "value_flow_origin",
-            QueryKind::ValueFlowSink => "value_flow_sink",
-        }
+        self.spec().canonical
     }
 
     pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "symbols" => Some(QueryKind::Symbols),
-            "calls" | "call-depth" => Some(QueryKind::Calls),
-            "value_flow_origin" => Some(QueryKind::ValueFlowOrigin),
-            "value_flow_sink" => Some(QueryKind::ValueFlowSink),
-            _ => None,
-        }
+        QUERY_SPECS.iter().find(|row| row.canonical == s || row.aliases.contains(&s)).map(|row| row.wire)
+    }
+
+    pub fn slot(&self) -> usize {
+        self.spec().slot
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AtomicOp {
-    RgExact,        // slot 5
-    RgDeclPattern,  // slot 6
-    RgImportExport, // slot 7
-    RgCallsite,     // slot 8
-    RgConfig,       // slot 9
-    ReadSlice,      // slot 10
-    VerifyDeclAt,   // slot 11
-    VerifyRefAt,    // slot 12
-    VerifyCallAt,   // slot 13
-    StopAchieved,   // slot 14
-    StopNotFound,   // slot 15
-    StopIncomplete, // slot 16
+    RgExact,
+    RgDeclPattern,
+    RgImportExport,
+    RgCallsite,
+    RgConfig,
+    ReadSlice,
+    VerifyDeclAt,
+    VerifyRefAt,
+    VerifyCallAt,
+    StopAchieved,
+    StopNotFound,
+    StopIncomplete,
 }
 
+struct OperationSpec {
+    wire: AtomicOp,
+    canonical: &'static str,
+    slot: usize,
+    terminal: bool,
+}
+
+// The model wire order is a persisted contract, independent of enum order.
+// @table:protocols object=AtomicOp module=nn-code-encoder protocol=operation
+const OPERATION_SPECS: &[OperationSpec] = &[
+    OperationSpec { wire: AtomicOp::RgExact, canonical: "RG_EXACT", slot: 5, terminal: false },
+    OperationSpec { wire: AtomicOp::RgDeclPattern, canonical: "RG_DECL_PATTERN", slot: 6, terminal: false },
+    OperationSpec { wire: AtomicOp::RgImportExport, canonical: "RG_IMPORT_EXPORT", slot: 7, terminal: false },
+    OperationSpec { wire: AtomicOp::RgCallsite, canonical: "RG_CALLSITE", slot: 8, terminal: false },
+    OperationSpec { wire: AtomicOp::RgConfig, canonical: "RG_CONFIG", slot: 9, terminal: false },
+    OperationSpec { wire: AtomicOp::ReadSlice, canonical: "READ_SLICE", slot: 10, terminal: false },
+    OperationSpec { wire: AtomicOp::VerifyDeclAt, canonical: "VERIFY_DECL_AT", slot: 11, terminal: false },
+    OperationSpec { wire: AtomicOp::VerifyRefAt, canonical: "VERIFY_REF_AT", slot: 12, terminal: false },
+    OperationSpec { wire: AtomicOp::VerifyCallAt, canonical: "VERIFY_CALL_AT", slot: 13, terminal: false },
+    OperationSpec { wire: AtomicOp::StopAchieved, canonical: "STOP_ACHIEVED", slot: 14, terminal: true },
+    OperationSpec { wire: AtomicOp::StopNotFound, canonical: "STOP_NOT_FOUND", slot: 15, terminal: true },
+    OperationSpec { wire: AtomicOp::StopIncomplete, canonical: "STOP_INCOMPLETE", slot: 16, terminal: true },
+];
+
 impl AtomicOp {
+    fn spec(&self) -> &'static OperationSpec {
+        OPERATION_SPECS.iter().find(|row| row.wire == *self).expect("atomic op has a spec")
+    }
+
     pub fn as_str(&self) -> &'static str {
-        match self {
-            AtomicOp::RgExact => "RG_EXACT",
-            AtomicOp::RgDeclPattern => "RG_DECL_PATTERN",
-            AtomicOp::RgImportExport => "RG_IMPORT_EXPORT",
-            AtomicOp::RgCallsite => "RG_CALLSITE",
-            AtomicOp::RgConfig => "RG_CONFIG",
-            AtomicOp::ReadSlice => "READ_SLICE",
-            AtomicOp::VerifyDeclAt => "VERIFY_DECL_AT",
-            AtomicOp::VerifyRefAt => "VERIFY_REF_AT",
-            AtomicOp::VerifyCallAt => "VERIFY_CALL_AT",
-            AtomicOp::StopAchieved => "STOP_ACHIEVED",
-            AtomicOp::StopNotFound => "STOP_NOT_FOUND",
-            AtomicOp::StopIncomplete => "STOP_INCOMPLETE",
-        }
+        self.spec().canonical
     }
 
     pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "RG_EXACT" => Some(AtomicOp::RgExact),
-            "RG_DECL_PATTERN" => Some(AtomicOp::RgDeclPattern),
-            "RG_IMPORT_EXPORT" => Some(AtomicOp::RgImportExport),
-            "RG_CALLSITE" => Some(AtomicOp::RgCallsite),
-            "RG_CONFIG" => Some(AtomicOp::RgConfig),
-            "READ_SLICE" => Some(AtomicOp::ReadSlice),
-            "VERIFY_DECL_AT" => Some(AtomicOp::VerifyDeclAt),
-            "VERIFY_REF_AT" => Some(AtomicOp::VerifyRefAt),
-            "VERIFY_CALL_AT" => Some(AtomicOp::VerifyCallAt),
-            "STOP_ACHIEVED" => Some(AtomicOp::StopAchieved),
-            "STOP_NOT_FOUND" => Some(AtomicOp::StopNotFound),
-            "STOP_INCOMPLETE" => Some(AtomicOp::StopIncomplete),
-            _ => None,
-        }
+        OPERATION_SPECS.iter().find(|row| row.canonical == s).map(|row| row.wire)
     }
 
     pub fn slot(&self) -> usize {
-        match self {
-            AtomicOp::RgExact => 5,
-            AtomicOp::RgDeclPattern => 6,
-            AtomicOp::RgImportExport => 7,
-            AtomicOp::RgCallsite => 8,
-            AtomicOp::RgConfig => 9,
-            AtomicOp::ReadSlice => 10,
-            AtomicOp::VerifyDeclAt => 11,
-            AtomicOp::VerifyRefAt => 12,
-            AtomicOp::VerifyCallAt => 13,
-            AtomicOp::StopAchieved => 14,
-            AtomicOp::StopNotFound => 15,
-            AtomicOp::StopIncomplete => 16,
-        }
+        self.spec().slot
     }
 
     pub fn is_terminal(&self) -> bool {
-        matches!(self, AtomicOp::StopAchieved | AtomicOp::StopNotFound | AtomicOp::StopIncomplete)
+        self.spec().terminal
     }
 }
 
@@ -257,6 +258,40 @@ pub struct CandidateTargetFeatures {
     pub slice_unobserved: bool, // Slot 62 explicit missingness mask
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    HasFullExactRg,
+    LatestRgTruncated,
+    PendingUnverified,
+    VerifiedMatches,
+    PendingDepHops,
+    BlockingGaps,
+    MatchesPendingDep,
+}
+
+struct FeatureSpec {
+    wire: Feature,
+    slot: usize,
+}
+
+// One row per feature shared by encoding and counterfactual replay; slots are persisted.
+// @table:protocols object=Feature module=nn-code-encoder protocol=feature
+const FEATURE_SPECS: &[FeatureSpec] = &[
+    FeatureSpec { wire: Feature::HasFullExactRg, slot: 25 },
+    FeatureSpec { wire: Feature::LatestRgTruncated, slot: 26 },
+    FeatureSpec { wire: Feature::PendingUnverified, slot: 28 },
+    FeatureSpec { wire: Feature::VerifiedMatches, slot: 29 },
+    FeatureSpec { wire: Feature::PendingDepHops, slot: 31 },
+    FeatureSpec { wire: Feature::BlockingGaps, slot: 34 },
+    FeatureSpec { wire: Feature::MatchesPendingDep, slot: 53 },
+];
+
+impl Feature {
+    pub fn slot(self) -> usize {
+        FEATURE_SPECS.iter().find(|row| row.wire == self).expect("shared feature has a spec").slot
+    }
+}
+
 impl Default for CandidateTargetFeatures {
     fn default() -> Self {
         Self {
@@ -314,12 +349,7 @@ pub fn encode_candidate_64(
     let mut x = [0.0f64; 64];
 
     // Slots 0..4: Query Contract
-    match query_kind {
-        QueryKind::Symbols => x[0] = 1.0,
-        QueryKind::Calls => x[1] = 1.0,
-        QueryKind::ValueFlowOrigin => x[2] = 1.0,
-        QueryKind::ValueFlowSink => x[3] = 1.0,
-    }
+    x[query_kind.slot()] = 1.0;
     x[4] = b01(result_mode_all);
 
     // Slots 5..16: Candidate Atomic Operator one-hot
@@ -332,16 +362,16 @@ pub fn encode_candidate_64(
     let max_s = g.max_steps.max(1) as f64;
     let pending_unverified = g.unverified_hits + g.slice_observed_hits;
     x[24] = clamp01(g.steps_executed as f64 / max_s);
-    x[25] = b01(g.has_full_exact_rg);
-    x[26] = b01(g.latest_rg_truncated);
+    x[Feature::HasFullExactRg.slot()] = b01(g.has_full_exact_rg);
+    x[Feature::LatestRgTruncated.slot()] = b01(g.latest_rg_truncated);
     x[27] = clamp01(pending_unverified as f64 / (g.total_rg_hits.max(1) as f64));
-    x[28] = log_norm(pending_unverified);
-    x[29] = log_norm(g.verified_matches);
+    x[Feature::PendingUnverified.slot()] = log_norm(pending_unverified);
+    x[Feature::VerifiedMatches.slot()] = log_norm(g.verified_matches);
     x[30] = log_norm(g.verified_non_matches);
-    x[31] = log_norm(g.pending_dep_hops);
+    x[Feature::PendingDepHops.slot()] = log_norm(g.pending_dep_hops);
     x[32] = log_norm(g.frontier_call_hops);
     x[33] = b01(g.config_observed);
-    x[34] = log_norm(g.blocking_gaps);
+    x[Feature::BlockingGaps.slot()] = log_norm(g.blocking_gaps);
     x[35] = log_norm(g.unrelated_gaps);
     x[36] = b01(g.anchor_verified);
     x[37] = clamp01(g.remaining_depth_ratio);
@@ -363,7 +393,7 @@ pub fn encode_candidate_64(
         x[50] = b01(t.line_in_comment_or_str_hint);
         x[51] = b01(t.file_is_test);
         x[52] = b01(t.file_is_module_entry);
-        x[53] = b01(t.matches_pending_dep);
+        x[Feature::MatchesPendingDep.slot()] = b01(t.matches_pending_dep);
         x[54] = b01(t.slice_already_read);
         x[55] = b01(t.site_already_verified);
         x[56] = clamp01(t.repeat_count_norm);
@@ -410,4 +440,55 @@ pub fn blob_to_features(blob: &[u8]) -> Result<[f64; 64], String> {
         out[i] = v;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod operation_spec_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn names_aliases_and_slots_are_unique_and_round_trip() {
+        let mut names = BTreeSet::new();
+        let mut slots = BTreeSet::new();
+        for row in OPERATION_SPECS {
+            assert!(names.insert(row.canonical));
+            assert!(slots.insert(row.slot));
+            assert_eq!(AtomicOp::from_str(row.wire.as_str()), Some(row.wire));
+            assert_eq!(row.wire.slot(), row.slot);
+            assert_eq!(row.wire.is_terminal(), row.terminal);
+        }
+        assert_eq!(slots, (5..17).collect());
+        names.clear();
+        slots.clear();
+        for row in QUERY_SPECS {
+            assert!(slots.insert(row.slot));
+            for name in std::iter::once(&row.canonical).chain(row.aliases.iter()) {
+                assert!(names.insert(name));
+                assert_eq!(QueryKind::from_str(name), Some(row.wire));
+            }
+            assert_eq!(row.wire.as_str(), row.canonical);
+        }
+        assert_eq!(slots, (0..4).collect());
+        assert_eq!(AtomicOp::from_str("UNKNOWN"), None);
+        assert_eq!(QueryKind::from_str("unknown"), None);
+
+        let g = TableGlobalStats {
+            has_full_exact_rg: true, latest_rg_truncated: true,
+            unverified_hits: 2, slice_observed_hits: 3, verified_matches: 4,
+            pending_dep_hops: 6, blocking_gaps: 7, ..Default::default()
+        };
+        let t = CandidateTargetFeatures { matches_pending_dep: true, ..Default::default() };
+        let encoded = encode_candidate_64(QueryKind::Symbols, true, AtomicOp::RgExact, Lang::Ts, &g, &t);
+        slots.clear();
+        for (row, (slot, value)) in FEATURE_SPECS.iter().zip([
+            (25, 1.0), (26, 1.0), (28, log_norm(5)), (29, log_norm(4)),
+            (31, log_norm(6)), (34, log_norm(7)), (53, 1.0),
+        ]) {
+            assert!(slots.insert(row.slot));
+            assert_eq!(row.wire.slot(), slot);
+            assert_eq!(encoded[slot], value);
+        }
+        assert_eq!(slots.len(), 7);
+    }
 }
