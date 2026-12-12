@@ -485,16 +485,37 @@ fn label_source(diagnostic: bool) -> &'static str {
 }
 
 // Resolve local Git metadata only during replay. Query caches stay scoped to repo_id.
-fn training_source(root: &Path, repo_id: &str) -> Result<String, String> {
-    for parent in root.ancestors() {
-        match parent.join(".git").symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("LABEL_EVIDENCE_SOURCE_UNAVAILABLE: {e}")),
-            Ok(_) => {}
+fn training_source(root: &Path, repo_id: &str, versions: &BTreeMap<String, String>,
+                   coverage: &BTreeMap<String, (String, BTreeMap<String, String>)>) -> Result<String, String> {
+    let mut directories = BTreeSet::new();
+    for file in versions.keys() {
+        let path = root.join(file);
+        directories.insert(path.parent().ok_or("LABEL_EVIDENCE_SOURCE_UNAVAILABLE")?.to_owned());
+    }
+    for (scope, files) in coverage.values() {
+        if files.is_empty() && root.join(scope).is_dir() { directories.insert(root.join(scope)); }
+    }
+    if directories.is_empty() { return Err("LABEL_EVIDENCE_SOURCE_UNAVAILABLE: no covered path".into()); }
+    let mut git_roots = BTreeSet::new();
+    let mut families = BTreeSet::new();
+    for dir in &directories {
+        let mut owner = None;
+        for parent in dir.ancestors() {
+            match parent.join(".git").symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("LABEL_EVIDENCE_SOURCE_UNAVAILABLE: {e}")),
+                Ok(_) => { owner = Some(parent); break; }
+            }
         }
+        match owner {
+            Some(parent) => { git_roots.insert(parent); }
+            None => { families.insert(repo_id.to_owned()); }
+        }
+    }
+    for parent in git_roots {
         let git = Command::new("git").current_dir(parent)
             .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_COMMON_DIR")
-            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .args(["--git-dir=.git", "rev-parse", "--path-format=absolute", "--git-common-dir"])
             .output().map_err(|e| format!("LABEL_EVIDENCE_SOURCE_UNAVAILABLE: {e}"))?;
         let invalid = "LABEL_EVIDENCE_SOURCE_UNAVAILABLE: invalid Git common directory";
         if !git.status.success() { return Err(invalid.into()); }
@@ -502,9 +523,10 @@ fn training_source(root: &Path, repo_id: &str) -> Result<String, String> {
         let path = Path::new(output.trim_end_matches(['\r', '\n']));
         if !path.is_absolute() || !path.is_dir() { return Err(invalid.into()); }
         let common = path.canonicalize().map_err(|_| invalid)?;
-        return Ok(format!("git:{}", sha256_hex(common.as_os_str().as_encoded_bytes())));
+        families.insert(format!("git:{}", sha256_hex(common.as_os_str().as_encoded_bytes())));
     }
-    Ok(repo_id.to_owned())
+    if families.len() > 1 { return Err("LABEL_EVIDENCE_MIXED_SOURCES".into()); }
+    families.pop_first().ok_or_else(|| "LABEL_EVIDENCE_SOURCE_UNAVAILABLE".into())
 }
 
 fn deterministic_partition_bucket(source_id: &str, force_train: bool) -> &'static str {
@@ -876,7 +898,10 @@ fn label_receipted_episode(
             }
         }
 
-        let family = if force_train_bucket { None } else { Some(training_source(&repo_root, repo_id)?) };
+        let family = if force_train_bucket { None } else {
+            Some(training_source(&repo_root, repo_id, &versions, &coverage)
+                .map_err(|e| format!("{e} run={run_id}"))?)
+        };
         let bucket = deterministic_partition_bucket(family.as_deref().unwrap_or(repo_id), force_train_bucket);
         let source = label_source(force_train_bucket);
 

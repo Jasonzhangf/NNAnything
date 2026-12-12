@@ -646,6 +646,41 @@ test("Periodic tick retains the active model without independent evidence, recor
   }
 });
 
+test("training follows receipted files across query roots and parks mixed or broken Git sources", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-parent-query-"));
+  try {
+    const db = join(dir,"state.sqlite3");
+    const label = id => run(["flywheel","label","--run-id",id,"--db-path",db]);
+    const query = (repo, scope) => {
+      const q = run(["symbols","--repo",repo,"--scope",scope,"--language","ts","--symbol","needle",
+        "--max-steps","1","--db-path",db]);
+      assert.equal(q.status,2,q.stdout);
+      return q.json.runId;
+    };
+    for (const name of ["one","two"]) {
+      const repo = join(dir,name);
+      const init = spawnSync("git",["init","-q",repo],{encoding:"utf8"});
+      assert.equal(init.status,0,init.stderr);
+      writeFileSync(join(repo,"lib.ts"),"export function needle() {}\n");
+    }
+    assert.equal(label(query(join(dir,"one"),"lib.ts")).status,0);
+    assert.equal(label(query(dir,"one/lib.ts")).status,0);
+    const status = () => run(["flywheel","status","--db-path",db]).json;
+    const first = status();
+    assert.equal(first.sourceIsolation.naturalSources,1);
+    const mixed = label(query(dir,"."));
+    assert.equal(mixed.status,4,mixed.stdout);
+    assert.match(mixed.json.message,/LABEL_EVIDENCE_MIXED_SOURCES/);
+    const broken = query(dir,"two/lib.ts");
+    writeFileSync(join(dir,"two",".git","HEAD"),"invalid\n");
+    const refused = label(broken);
+    assert.equal(refused.status,4,refused.stdout);
+    assert.match(refused.json.message,/LABEL_EVIDENCE_SOURCE_UNAVAILABLE/);
+    assert.equal(status().labeledCandidateRows,first.labeledCandidateRows);
+    assert.equal(status().sourceIsolation.pendingEvidenceEpisodes,2);
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
 test("shared Git metadata isolates query roots but joins training sources across paths", () => {
   const dir = mkdtempSync(join(tmpdir(), "nn-shared-git-"));
   try {
