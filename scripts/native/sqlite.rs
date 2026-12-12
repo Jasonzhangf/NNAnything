@@ -48,7 +48,7 @@ extern "C" {
     fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int;
     fn sqlite3_bind_null(stmt: *mut sqlite3_stmt, idx: c_int) -> c_int;
     fn sqlite3_bind_int64(stmt: *mut sqlite3_stmt, idx: c_int, val: i64) -> c_int;
-    fn sqlite3_bind_double(stmt: *mut sqlite3_stmt, idx: c_int, val: c_double) -> c_int;
+    fn sqlite3_bind_double(stmt: *mut sqlite3_stmt, idx: c_int, val: f64) -> c_int;
     fn sqlite3_bind_text(
         stmt: *mut sqlite3_stmt,
         idx: c_int,
@@ -173,9 +173,29 @@ CREATE TABLE IF NOT EXISTS decision_steps (
   PRIMARY KEY (run_id, step_idx, cand_idx)
 );
 
+CREATE TABLE IF NOT EXISTS flywheel_cycles (
+  cycle_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  checked_at_ms     INTEGER NOT NULL,
+  trigger_mode      TEXT NOT NULL,
+  queued_before     INTEGER NOT NULL,
+  labeled_episodes  INTEGER NOT NULL,
+  labeled_groups    INTEGER NOT NULL,
+  skipped_mutated   INTEGER NOT NULL,
+  train_status      TEXT NOT NULL,
+  initial_loss      REAL,
+  final_loss        REAL,
+  new_train_acc     REAL,
+  regressions_total INTEGER,
+  promoted          INTEGER NOT NULL DEFAULT 0,
+  active_model_hash TEXT,
+  duration_ms       INTEGER NOT NULL DEFAULT 0,
+  detail_json       TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_receipts_run ON receipts(run_id, step_idx);
 CREATE INDEX IF NOT EXISTS idx_site_facts_run_state ON site_facts(run_id, fact_state);
 CREATE INDEX IF NOT EXISTS idx_decision_steps_flywheel ON decision_steps(partition_bucket, oracle_allowed);
+CREATE INDEX IF NOT EXISTS idx_flywheel_cycles_time ON flywheel_cycles(checked_at_ms DESC);
 ";
 
 pub struct Db {
@@ -308,6 +328,13 @@ impl<'a> Stmt<'a> {
         Ok(self)
     }
 
+    pub fn bind_opt_f64(&self, idx: i32, val: Option<f64>) -> Result<&Self, String> {
+        match val {
+            Some(v) => self.bind_f64(idx, v),
+            None => self.bind_null(idx),
+        }
+    }
+
     pub fn bind_text(&self, idx: i32, val: &str) -> Result<&Self, String> {
         let rc = unsafe {
             sqlite3_bind_text(
@@ -383,6 +410,14 @@ impl<'a> Stmt<'a> {
 
     pub fn col_f64(&self, idx: i32) -> f64 {
         unsafe { sqlite3_column_double(self.raw, idx) }
+    }
+
+    pub fn col_opt_f64(&self, idx: i32) -> Option<f64> {
+        if self.col_is_null(idx) {
+            None
+        } else {
+            Some(self.col_f64(idx))
+        }
     }
 
     pub fn col_text(&self, idx: i32) -> String {

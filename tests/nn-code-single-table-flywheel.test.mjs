@@ -11,15 +11,18 @@ const BIN = join(ROOT, "dist", "bin", process.platform === "win32" ? "nn-code.ex
 const MODEL = join(ROOT, "dist", "models", "nn-code-policy.nnbin");
 
 function run(args) {
-  const res = spawnSync(BIN, args, { cwd: ROOT, encoding: "utf8", timeout: 20_000 });
+  const res = spawnSync(BIN, args, {
+    cwd: ROOT,
+    encoding: "utf8",
+    timeout: 25_000,
+    env: { ...process.env, NN_CODE_NO_AUTO_DAEMON: "1" },
+  });
   assert.ifError(res.error);
   const out = res.stdout.trim();
   return { status: res.status, stdout: out, stderr: res.stderr.trim(), json: out ? JSON.parse(out) : null };
 }
 
 function writeBrokenEarlyStopModel(outPath) {
-  // Take real live 64-unit baseline model and corrupt weights feeding slot 14 (STOP_ACHIEVED)
-  // so the model hallucinates premature STOP_ACHIEVED before verifying RG hits!
   const src = Buffer.from(readFileSync(MODEL));
   const metaLen = src.readUInt32LE(24);
   const off = 28 + metaLen;
@@ -139,6 +142,10 @@ test("Self-Evolving Flywheel: Soundness Gate refuses premature stop -> Oracle la
     assert.equal(lbl.json.labeledEpisodes, 1);
     assert.equal(lbl.json.skippedSourceMutated, 1);
 
+    // Mutated episode must also be dequeued so periodic ticks never re-poll it endlessly
+    const stAfterLabel = run(["flywheel", "status", "--db-path", db, "--base-model", broken]);
+    assert.equal(stAfterLabel.json.queuedEpisodes, 0);
+
     const trn = run(["flywheel", "train", "--db-path", db, "--base-model", broken, "--out", cand, "--package-out", candPkg]);
     assert.equal(trn.status, 0, trn.stdout);
     assert.equal(trn.json.status, "READY_FOR_ADOPTION");
@@ -152,6 +159,59 @@ test("Self-Evolving Flywheel: Soundness Gate refuses premature stop -> Oracle la
     assert.equal(fixed.json.gateRefusals.length, 0);
     assert.equal(fixed.json.flywheelQueued, false);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Periodic self-evolution tick & daemon lifecycle: NOOP when clean, auto-promotes on failure, records history, and stops deterministically", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-daemon-"));
+  const db = join(dir, "d.sqlite3");
+  const liveModel = join(dir, "live.nnbin");
+  try {
+    writeBrokenEarlyStopModel(liveModel);
+
+    // 1. Clean queue -> tick records NOOP_QUEUE_EMPTY in <5ms
+    const noopTick = run(["flywheel", "tick", "--db-path", db, "--base-model", liveModel, "--promote-local"]);
+    assert.equal(noopTick.status, 0);
+    assert.equal(noopTick.json.status, "NOOP_QUEUE_EMPTY");
+    assert.equal(noopTick.json.promoted, false);
+
+    // 2. Trigger failure on broken liveModel -> queuedEpisodes becomes 1
+    const repo = join(dir, "repo");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    writeFileSync(join(repo, "src", "worker.ts"), "export function processBatch(n: number) { return n * 2; }\n");
+    const bad = run(["discover-verify", "--repo", repo, "--scope", "src", "--language", "ts", "--symbol", "processBatch", "--model", liveModel, "--db-path", db]);
+    assert.equal(bad.json.flywheelQueued, true);
+
+    // 3. Atomic tick labels, retrains, passes 0-regression gate, and promotes liveModel in-place
+    const evolveTick = run(["flywheel", "tick", "--db-path", db, "--base-model", liveModel, "--promote-local", "--force-train-bucket"]);
+    assert.equal(evolveTick.status, 0, evolveTick.stdout);
+    assert.equal(evolveTick.json.status, "READY_FOR_ADOPTION");
+    assert.equal(evolveTick.json.promoted, true);
+
+    // 4. Promoted liveModel now succeeds with 0 gate refusals
+    const good = run(["discover-verify", "--repo", repo, "--scope", "src", "--language", "ts", "--symbol", "processBatch", "--model", liveModel, "--db-path", db]);
+    assert.equal(good.status, 0);
+    assert.equal(good.json.gateRefusals.length, 0);
+
+    // 5. Start background daemon, verify status & history, then deterministically stop in finally
+    const dStart = run(["flywheel", "daemon", "start", "--db-path", db, "--base-model", liveModel, "--interval-sec", "7200"]);
+    assert.equal(dStart.status, 0);
+    assert.equal(dStart.json.status, "started");
+    assert.equal(dStart.json.intervalSec, 7200);
+
+    const st = run(["flywheel", "status", "--db-path", db, "--base-model", liveModel]);
+    assert.equal(st.json.daemon.running, true);
+    assert.equal(st.json.daemon.intervalSec, 7200);
+
+    const hist = run(["flywheel", "history", "--db-path", db, "--limit", "10"]);
+    assert.equal(hist.status, 0);
+    assert.ok(hist.json.count >= 2);
+  } finally {
+    const dStop = run(["flywheel", "daemon", "stop", "--db-path", db]);
+    assert.equal(dStop.status, 0);
+    const stStopped = run(["flywheel", "daemon", "status", "--db-path", db]);
+    assert.equal(stStopped.json.daemon.running, false);
     rmSync(dir, { recursive: true, force: true });
   }
 });

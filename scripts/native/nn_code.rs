@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 // Unified Table-Driven `nn-code` Native Engine (Rust + SQLite WAL + 64-dim NNBIN001 MLP + 12 Atomic RG/AST Ops + Self-Evolving Flywheel)
-// Zero Node/Python/Shell bypasses. Every state transition, tool receipt, and training vector lives in one SQLite database.
+// Zero Node/Python/Shell bypasses. Every state transition, tool receipt, training vector, and 2-hour self-evolution cycle lives in one SQLite database.
 
 mod ast_verify;
 mod encoder64;
@@ -15,7 +15,9 @@ mod table_policy;
 
 use encoder64::{encode_candidate_64, features_to_blob, AtomicOp, Lang, QueryKind};
 use flywheel::{
-    bootstrap_baseline_policy, query_flywheel_status, run_flywheel_label, run_flywheel_train,
+    bootstrap_baseline_policy, daemon_run_loop, daemon_start, daemon_status_json, daemon_stop,
+    ensure_periodic_daemon_alive, query_flywheel_history, query_flywheel_status,
+    run_flywheel_label, run_flywheel_tick, run_flywheel_train, DEFAULT_FLYWHEEL_INTERVAL_SEC,
 };
 use json::escape_json_str;
 use nnbin::{forward_mlp64, load_nnbin, Model};
@@ -49,7 +51,6 @@ fn resolve_home_dir() -> PathBuf {
     if let Some(h) = env::var_os("HOME") {
         let pb = PathBuf::from(&h);
         let s = pb.to_string_lossy();
-        // If running inside an agent sub-home like /Users/<u >/.gemini/users/..., prefer real /Users/<u>/.nn-node if accessible
         if let Some(idx) = s.find("/.gemini/") {
             let real_home = PathBuf::from(&s[..idx]);
             if real_home.is_dir() {
@@ -68,6 +69,21 @@ fn resolve_nn_node_home() -> PathBuf {
     resolve_home_dir().join(".nn-node")
 }
 
+fn default_global_db_path() -> PathBuf {
+    resolve_nn_node_home().join("nn_code_state.sqlite3")
+}
+
+fn default_global_model_path() -> PathBuf {
+    resolve_nn_node_home().join("models").join("nn-code-policy.nnbin")
+}
+
+fn is_using_default_global_db(explicit: Option<&str>) -> bool {
+    explicit.map(|s| s.trim().is_empty()).unwrap_or(true)
+        && env::var_os("NN_CODE_DB_PATH")
+            .map(|s| s.is_empty())
+            .unwrap_or(true)
+}
+
 fn resolve_db_path(explicit: Option<&str>) -> PathBuf {
     if let Some(p) = explicit {
         if !p.trim().is_empty() {
@@ -79,7 +95,7 @@ fn resolve_db_path(explicit: Option<&str>) -> PathBuf {
             return PathBuf::from(p);
         }
     }
-    resolve_nn_node_home().join("nn_code_state.sqlite3")
+    default_global_db_path()
 }
 
 fn resolve_model_path(explicit: Option<&str>) -> Result<PathBuf, String> {
@@ -95,7 +111,7 @@ fn resolve_model_path(explicit: Option<&str>) -> Result<PathBuf, String> {
             return Ok(pb);
         }
     }
-    let home_model = resolve_nn_node_home().join("models").join("nn-code-policy.nnbin");
+    let home_model = default_global_model_path();
     if home_model.is_file() {
         return Ok(home_model);
     }
@@ -136,32 +152,44 @@ fn split_csv(items: &[String]) -> Vec<String> {
 
 fn print_help() {
     println!(
-        "nn-code {CLI_VERSION} — Single-Table Driven Neural Code Reasoning & Self-Evolving Flywheel
+        "nn-code {CLI_VERSION} — Single-Table Driven Neural Code Reasoning & 2-Hour Self-Evolving Flywheel
 
 Usage:
-  nn-code <discover-verify|query|symbols|calls|value-flow|search> --repo <dir> --symbol <name> [options]
-  nn-code trace --run-id <run_id> [--db-path <sqlite>]
-  nn-code table <status|query|episodes|forget> [--repo <dir>] [--file <rel>] [--symbol <name>]
-  nn-code flywheel <bootstrap|status|label|train> [options]
+  nn-code discover-verify --repo <dir> --scope <rel_path> --language <lang> --symbol <name[,name2]> [options]
+  nn-code symbols         --repo <dir> --scope <rel_path> --language <lang> --symbol <name[,name2]> [--declarations-only]
+  nn-code calls           --repo <dir> --scope <rel_path> --language <lang> --symbol <callee> [--max-depth <n>]
+  nn-code value-flow      --repo <dir> --scope <rel_path> --language <lang> --symbol <var> --direction <origin|sink>
+  nn-code search          --repo <dir> --scope <rel_path> --pattern <literal> [--language <lang>]
+  nn-code trace           --run-id <run_id> [--db-path <sqlite>]
+  nn-code table           <status|query|episodes|forget> [--repo <dir>] [--file <rel_path>] [--symbol <name>] [--limit <n>]
+  nn-code flywheel        <status|history|tick|daemon|label|train|bootstrap> [options]
   nn-code --version
 
 Core Query Options:
   --repo <dir>                   Repository root (default: .)
-  --scope <path[,path2]>         Authorized directory or file scope(s) (default: .)
+  --scope <path[,path2]>         Authorized repo-relative directory or file scope(s) (default: .)
   --symbol <name[,name2]>        Target symbol name (aliases: --entry-symbol, --anchor-symbol, --pattern)
-  --language <ts|js|rust|python|cpp|swift>
+  --language <ts|js|rust|python|cpp|swift> (required for directory scopes)
   --kind <symbols|calls|value-flow>
   --direction <origin|sink>      Value-flow direction (default: origin)
   --result-mode <all|one>        Closure mode (default: all)
-  --anchor-file <rel_path>       Optional anchor file
+  --anchor-file <rel_path>       Optional repo-relative anchor file
   --anchor-line <line>           Optional 1-based anchor line
   --max-depth <n>                Call / import hop depth (default: 2)
   --max-steps <n>                Maximum model-driven atomic tool steps (default: 48)
+  --declarations-only            Filter verifiedMatches to declarations & re-export bindings
+  --full                         Include full per-step decision vectors, scores, and raw receipts inline
   --model <path.nnbin>           Explicit 64-dim NNBIN001 policy weights
   --candidate-model <path.nnbin> Evaluate an unapplied candidate policy model
   --db-path <sqlite3>            Override unified SQLite WAL database path
-  --declarations-only            Filter verified output to declarations
-  --full                         Include full per-step decision vectors, scores, and receipts inline"
+
+Self-Evolving Flywheel Options:
+  nn-code flywheel status                           Inspect sample pool, buckets, active model & 2h daemon state
+  nn-code flywheel history [--limit <n>]            Inspect periodic 2-hour check & training cycle history
+  nn-code flywheel tick [--promote-local]           Run one atomic non-overlapping check -> label -> zero-reg train cycle
+  nn-code flywheel daemon <start|stop|status> [--interval-sec 7200]
+  nn-code flywheel label [--force-train-bucket]     Run offline Counterfactual Exhaustive Oracle auto-labeling
+  nn-code flywheel train [--promote-local]          Run inherited L_group post-training with zero-regression gate"
     );
 }
 
@@ -255,8 +283,6 @@ fn run_single_symbol_episode(
         let mut blocked_this_turn = BTreeSet::new();
         let mut dispatched_or_terminated = false;
 
-        // Inner loop handles immediate Soundness Gate refusal without bypass:
-        // refused premature STOP_* is recorded as a negative decision_step and masked so the model picks its next action.
         for _attempt in 0..4 {
             let g_stats = query_table_global_stats(db, &ep)?;
             let candidates = enumerate_table_candidates(db, &ep, &g_stats, &blocked_this_turn)?;
@@ -343,7 +369,6 @@ fn run_single_symbol_episode(
                         final_status = "incomplete";
                         let g_now = query_table_global_stats(db, &ep)?;
                         if g_now.blocking_gaps == 0 {
-                            // Model chose STOP_INCOMPLETE even though no blocking gap forced it -> queue for flywheel!
                             flywheel_queued = true;
                             terminal_reason = Some("MODEL_CHOSE_STOP_INCOMPLETE_WITHOUT_BLOCKING_GAP".to_string());
                         } else {
@@ -625,11 +650,18 @@ fn handle_table_subcommand(args: &[String]) -> ExitCode {
             "--symbol" if i + 1 < args.len() => { sym_raw = Some(args[i + 1].clone()); i += 2; }
             "--db-path" if i + 1 < args.len() => { db_raw = Some(args[i + 1].clone()); i += 2; }
             "--limit" if i + 1 < args.len() => { limit = args[i + 1].parse().unwrap_or(20); i += 2; }
-            _ => { i += 1; }
+            other => {
+                return reject_json("ARGUMENTS_INVALID", &format!("unrecognized or incomplete table flag: {other}"));
+            }
         }
     }
 
     let db_path = resolve_db_path(db_raw.as_deref());
+    if is_using_default_global_db(db_raw.as_deref()) {
+        if let Ok(mp) = resolve_model_path(None) {
+            ensure_periodic_daemon_alive(&db_path, &mp);
+        }
+    }
     let db = match Db::open_unified(&db_path) {
         Ok(d) => d,
         Err(e) => return reject_json("DB_OPEN_FAILED", &e),
@@ -640,7 +672,7 @@ fn handle_table_subcommand(args: &[String]) -> ExitCode {
     });
 
     match action {
-        "status" | "ensure" => {
+        "status" => {
             let count_of = |sql: &str| -> i64 {
                 db.prepare(sql)
                     .ok()
@@ -648,13 +680,14 @@ fn handle_table_subcommand(args: &[String]) -> ExitCode {
                     .unwrap_or(0)
             };
             println!(
-                "{{\"schema\":\"nnanything.nn-code.table-status.v1\",\"status\":\"ready\",\"dbPath\":{},\"fileBlobs\":{},\"episodes\":{},\"receipts\":{},\"verifiedFacts\":{},\"flywheelQueued\":{}}}",
+                "{{\"schema\":\"nnanything.nn-code.table-status.v1\",\"status\":\"ready\",\"dbPath\":{},\"fileBlobs\":{},\"episodes\":{},\"receipts\":{},\"verifiedFacts\":{},\"flywheelQueued\":{},\"flywheelCycles\":{}}}",
                 escape_json_str(&db_path.to_string_lossy()),
                 count_of("SELECT COUNT(*) FROM file_blobs"),
                 count_of("SELECT COUNT(*) FROM episodes"),
                 count_of("SELECT COUNT(*) FROM receipts"),
                 count_of("SELECT COUNT(*) FROM site_facts WHERE fact_state = 'verified_match'"),
                 count_of("SELECT COUNT(*) FROM episodes WHERE flywheel_queued = 1"),
+                count_of("SELECT COUNT(*) FROM flywheel_cycles"),
             );
             ExitCode::SUCCESS
         }
@@ -758,21 +791,34 @@ fn handle_table_subcommand(args: &[String]) -> ExitCode {
                 reject_json("INVALID_REPO", "--repo <valid_dir> is required for table forget")
             }
         }
-        _ => reject_json("UNKNOWN_TABLE_ACTION", &format!("unknown table action: {action}")),
+        _ => reject_json("UNKNOWN_TABLE_ACTION", &format!("unknown table action: {action} (valid: status, query, episodes, forget)")),
     }
 }
 
 fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
     let action = args.first().map(String::as_str).unwrap_or("status");
+    let mut daemon_sub_action: Option<String> = None;
     let mut db_raw: Option<String> = None;
     let mut out_raw: Option<String> = None;
     let mut pkg_raw: Option<String> = None;
     let mut base_raw: Option<String> = None;
     let mut run_id_raw: Option<String> = None;
+    let mut interval_sec: u64 = DEFAULT_FLYWHEEL_INTERVAL_SEC;
+    let mut limit: i64 = 20;
     let mut promote_local = false;
+    let mut force_train = false;
     let mut force_train_bucket = false;
 
     let mut i = 1usize;
+    if action == "daemon" {
+        if let Some(sub) = args.get(1) {
+            if !sub.starts_with("--") {
+                daemon_sub_action = Some(sub.clone());
+                i = 2;
+            }
+        }
+    }
+
     while i < args.len() {
         match args[i].as_str() {
             "--db-path" if i + 1 < args.len() => { db_raw = Some(args[i + 1].clone()); i += 2; }
@@ -780,9 +826,20 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
             "--package-out" if i + 1 < args.len() => { pkg_raw = Some(args[i + 1].clone()); i += 2; }
             "--base-model" if i + 1 < args.len() => { base_raw = Some(args[i + 1].clone()); i += 2; }
             "--run-id" if i + 1 < args.len() => { run_id_raw = Some(args[i + 1].clone()); i += 2; }
+            "--interval-sec" if i + 1 < args.len() => {
+                interval_sec = args[i + 1].parse().unwrap_or(DEFAULT_FLYWHEEL_INTERVAL_SEC).max(1);
+                i += 2;
+            }
+            "--limit" if i + 1 < args.len() => {
+                limit = args[i + 1].parse().unwrap_or(20).max(1);
+                i += 2;
+            }
             "--promote-local" => { promote_local = true; i += 1; }
+            "--force-train" => { force_train = true; i += 1; }
             "--force-train-bucket" => { force_train_bucket = true; i += 1; }
-            _ => { i += 1; }
+            other => {
+                return reject_json("ARGUMENTS_INVALID", &format!("unrecognized or incomplete flywheel flag: {other}"));
+            }
         }
     }
 
@@ -790,7 +847,7 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
         "bootstrap" => {
             let out_path = out_raw
                 .map(PathBuf::from)
-                .unwrap_or_else(|| resolve_nn_node_home().join("models").join("nn-code-policy.nnbin"));
+                .unwrap_or_else(default_global_model_path);
             let pkg_path = pkg_raw.map(PathBuf::from);
             match bootstrap_baseline_policy(&out_path, pkg_path.as_deref()) {
                 Ok(j) => {
@@ -806,12 +863,99 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
                 Ok(d) => d,
                 Err(e) => return reject_json("DB_OPEN_FAILED", &e),
             };
-            match query_flywheel_status(&db) {
+            let active_m = resolve_model_path(base_raw.as_deref()).ok();
+            match query_flywheel_status(&db, &db_path, active_m.as_deref()) {
                 Ok(j) => {
                     println!("{j}");
                     ExitCode::SUCCESS
                 }
                 Err(e) => reject_json("FLYWHEEL_STATUS_FAILED", &e),
+            }
+        }
+        "history" => {
+            let db_path = resolve_db_path(db_raw.as_deref());
+            let db = match Db::open_unified(&db_path) {
+                Ok(d) => d,
+                Err(e) => return reject_json("DB_OPEN_FAILED", &e),
+            };
+            match query_flywheel_history(&db, limit) {
+                Ok(j) => {
+                    println!("{j}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => reject_json("FLYWHEEL_HISTORY_FAILED", &e),
+            }
+        }
+        "tick" => {
+            let db_path = resolve_db_path(db_raw.as_deref());
+            let base_path = match resolve_model_path(base_raw.as_deref()) {
+                Ok(p) => p,
+                Err(e) => return reject_json("BASE_MODEL_NOT_FOUND", &e),
+            };
+            match run_flywheel_tick(
+                &db_path,
+                &base_path,
+                "manual_tick",
+                promote_local,
+                force_train,
+                force_train_bucket,
+            ) {
+                Ok(j) => {
+                    println!("{j}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => reject_json("FLYWHEEL_TICK_FAILED", &e),
+            }
+        }
+        "daemon" => {
+            let sub_act = daemon_sub_action.as_deref().unwrap_or("status");
+            let db_path = resolve_db_path(db_raw.as_deref());
+            match sub_act {
+                "status" => {
+                    let db = match Db::open_unified(&db_path) {
+                        Ok(d) => d,
+                        Err(e) => return reject_json("DB_OPEN_FAILED", &e),
+                    };
+                    println!(
+                        "{{\"schema\":\"nnanything.nn-code.flywheel-daemon.v1\",\"daemon\":{}}}",
+                        daemon_status_json(&db, &db_path)
+                    );
+                    ExitCode::SUCCESS
+                }
+                "start" => {
+                    let base_path = match resolve_model_path(base_raw.as_deref()) {
+                        Ok(p) => p,
+                        Err(e) => return reject_json("BASE_MODEL_NOT_FOUND", &e),
+                    };
+                    match daemon_start(&db_path, &base_path, interval_sec) {
+                        Ok(j) => {
+                            println!("{j}");
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => reject_json("DAEMON_START_FAILED", &e),
+                    }
+                }
+                "stop" => match daemon_stop(&db_path) {
+                    Ok(j) => {
+                        println!("{j}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => reject_json("DAEMON_STOP_FAILED", &e),
+                },
+                "run" => {
+                    let base_path = match resolve_model_path(base_raw.as_deref()) {
+                        Ok(p) => p,
+                        Err(e) => return reject_json("BASE_MODEL_NOT_FOUND", &e),
+                    };
+                    match daemon_run_loop(&db_path, &base_path, interval_sec) {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(e) => reject_json("DAEMON_RUN_FAILED", &e),
+                    }
+                }
+                other => reject_json(
+                    "UNKNOWN_DAEMON_ACTION",
+                    &format!("unknown daemon action: {other} (valid: start, stop, status)"),
+                ),
             }
         }
         "label" => {
@@ -847,7 +991,7 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
                 Some(cand_out.with_extension("package.json"))
             });
             let promote_target = if promote_local {
-                Some(resolve_nn_node_home().join("models").join("nn-code-policy.nnbin"))
+                Some(base_path.clone())
             } else {
                 None
             };
@@ -865,7 +1009,10 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
                 Err(e) => reject_json("FLYWHEEL_TRAIN_FAILED", &e),
             }
         }
-        _ => reject_json("UNKNOWN_FLYWHEEL_ACTION", &format!("unknown flywheel action: {action}")),
+        _ => reject_json(
+            "UNKNOWN_FLYWHEEL_ACTION",
+            &format!("unknown flywheel action: {action} (valid: status, history, tick, daemon, label, train, bootstrap)"),
+        ),
     }
 }
 
@@ -876,7 +1023,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(argv[0].as_str(), "--version" | "-V" | "version") {
-        println!("{{\"name\":\"nn-code\",\"version\":{},\"architecture\":\"single-sqlite-table+64dim-nnbin-mlp+12-atomic-ops\"}}", escape_json_str(CLI_VERSION));
+        println!("{{\"name\":\"nn-code\",\"version\":{},\"architecture\":\"single-sqlite-table+64dim-nnbin-mlp+12-atomic-ops+2h-flywheel\"}}", escape_json_str(CLI_VERSION));
         return ExitCode::SUCCESS;
     }
 
@@ -901,7 +1048,9 @@ fn main() -> ExitCode {
                 "--run-id" if i + 1 < argv.len() => { run_id = Some(argv[i + 1].clone()); i += 2; }
                 "--db-path" if i + 1 < argv.len() => { db_raw = Some(argv[i + 1].clone()); i += 2; }
                 _ if !argv[i].starts_with("--") && run_id.is_none() => { run_id = Some(argv[i].clone()); i += 1; }
-                _ => { i += 1; }
+                other => {
+                    return reject_json("ARGUMENTS_INVALID", &format!("unrecognized trace flag: {other}"));
+                }
             }
         }
         let Some(rid) = run_id else {
@@ -972,10 +1121,8 @@ fn main() -> ExitCode {
                 max_steps = argv[i + 1].parse().unwrap_or(48).max(1);
                 i += 2;
             }
-            "--model" | "--candidate-model" | "--model-package" if i + 1 < argv.len() => {
-                if argv[i + 1].ends_with(".nnbin") || argv[i] != "--model-package" {
-                    model_raw = Some(argv[i + 1].clone());
-                }
+            "--model" | "--candidate-model" if i + 1 < argv.len() => {
+                model_raw = Some(argv[i + 1].clone());
                 i += 2;
             }
             "--db-path" if i + 1 < argv.len() => { db_raw = Some(argv[i + 1].clone()); i += 2; }
@@ -983,9 +1130,6 @@ fn main() -> ExitCode {
             "--full" => { full_output = true; i += 1; }
             "--include-references" | "--no-log" | "--compact" | "--fixed-strings" | "--case-sensitive" => {
                 i += 1;
-            }
-            "--models-dir" | "--model-server" | "--log-dir" | "--edge-model-package" | "--call-model-package" if i + 1 < argv.len() => {
-                i += 2;
             }
             other => {
                 return reject_json("ARGUMENTS_INVALID", &format!("unrecognized or incomplete flag: {other}"));
@@ -1032,12 +1176,20 @@ fn main() -> ExitCode {
     }
 
     let db_path = resolve_db_path(db_raw.as_deref());
+    let model_path = match resolve_model_path(model_raw.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return reject_json("MODEL_LOAD_FAILED", &e),
+    };
+
+    if is_using_default_global_db(db_raw.as_deref()) && model_raw.is_none() {
+        ensure_periodic_daemon_alive(&db_path, &model_path);
+    }
+
     let db = match Db::open_unified(&db_path) {
         Ok(d) => d,
         Err(e) => return reject_json("DB_OPEN_FAILED", &e),
     };
 
-    // Pure literal `search` subcommand also writes its episode + receipt into the Single Unified SQLite Table!
     if sub == "search" {
         let sym = &symbols[0];
         let lang = lang_raw
@@ -1117,7 +1269,7 @@ fn main() -> ExitCode {
     let lang = if let Some(ref lr) = lang_raw {
         match Lang::from_alias(lr) {
             Some(l) if l != Lang::ConfigOrOther => l,
-            _ => return reject_json("UNSUPPORTED_LANGUAGE", &format!("unsupported --language: {lr}")),
+            _ => return reject_json("UNSUPPORTED_LANGUAGE", &format!("unsupported --language: {lr} (supported: ts, js, rust, python, cpp, swift)")),
         }
     } else if let Some(ref af) = norm_anchor_file {
         let dl = Lang::detect_from_path(af);
@@ -1147,10 +1299,6 @@ fn main() -> ExitCode {
         other => return reject_json("INVALID_QUERY_KIND", &format!("unsupported --kind: {other}")),
     };
 
-    let model_path = match resolve_model_path(model_raw.as_deref()) {
-        Ok(p) => p,
-        Err(e) => return reject_json("MODEL_LOAD_FAILED", &e),
-    };
     let model = match load_nnbin(&model_path) {
         Ok(m) => m,
         Err(e) => return reject_json("MODEL_LOAD_FAILED", &e),

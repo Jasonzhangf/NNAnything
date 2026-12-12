@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, copyFile, lstat, mkdir, symlink, unlink } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, realpath, symlink, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
 const IN_GEMINI_SANDBOX = homedir().includes("/.gemini/");
+const DEFAULT_FLYWHEEL_INTERVAL_SEC = 7200;
 
 function resolveRealUserHome() {
   if (process.env.NN_CODE_USER_HOME && existsSync(process.env.NN_CODE_USER_HOME)) {
@@ -30,14 +31,20 @@ function parseArgs(argv) {
   const opts = {
     binDir: process.env.NN_CODE_INSTALL_DIR || join(USER_HOME, ".local", "bin"),
     nnNodeHome: process.env.NN_CODE_HOME || join(USER_HOME, ".nn-node"),
+    intervalSec: Number(process.env.NN_CODE_FLYWHEEL_INTERVAL_SEC || DEFAULT_FLYWHEEL_INTERVAL_SEC) || DEFAULT_FLYWHEEL_INTERVAL_SEC,
     skipBuild: false,
     installSkill: true,
+    startDaemon: true,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--skip-build") opts.skipBuild = true;
     else if (arg === "--no-skill") opts.installSkill = false;
-    else if (arg === "--bin-dir" && argv[i + 1]) {
+    else if (arg === "--no-daemon") opts.startDaemon = false;
+    else if (arg === "--interval-sec" && argv[i + 1]) {
+      opts.intervalSec = Math.max(1, Number(argv[i + 1]) || DEFAULT_FLYWHEEL_INTERVAL_SEC);
+      i += 1;
+    } else if (arg === "--bin-dir" && argv[i + 1]) {
       opts.binDir = resolve(argv[i + 1]);
       i += 1;
     } else if (arg === "--nn-node-home" && argv[i + 1]) {
@@ -56,6 +63,40 @@ async function replaceSymlink(target, linkPath) {
     // linkPath does not exist yet
   }
   await symlink(target, linkPath);
+}
+
+function renderLaunchAgentPlist(nnCodeBin, dbPath, modelPath, intervalSec) {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.nnanything.nn-code-flywheel</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${nnCodeBin}</string>
+    <string>flywheel</string>
+    <string>tick</string>
+    <string>--db-path</string>
+    <string>${dbPath}</string>
+    <string>--base-model</string>
+    <string>${modelPath}</string>
+    <string>--promote-local</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${dirname(nnCodeBin)}</string>
+    <key>NN_CODE_USER_HOME</key>
+    <string>${USER_HOME}</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>${intervalSec}</integer>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+`;
 }
 
 async function main() {
@@ -97,7 +138,7 @@ async function main() {
     execFileSync(
       nnCodeInstalledBin,
       ["flywheel", "bootstrap", "--out", srcModelBin, "--package-out", srcModelPkg],
-      { cwd: REPO_ROOT, stdio: "inherit", env },
+      { cwd: REPO_ROOT, stdio: "inherit", env: { ...env, NN_CODE_NO_AUTO_DAEMON: "1" } },
     );
   }
   await copyFile(srcModelBin, destModelBin);
@@ -106,6 +147,48 @@ async function main() {
   }
 
   const dbPath = join(opts.nnNodeHome, "nn_code_state.sqlite3");
+
+  const plistContent = renderLaunchAgentPlist(nnCodeInstalledBin, dbPath, destModelBin, opts.intervalSec);
+  const stagedPlistPath = join(opts.nnNodeHome, "com.nnanything.nn-code-flywheel.plist");
+  await writeFile(stagedPlistPath, plistContent, "utf8");
+  let launchAgentPlist = stagedPlistPath;
+  if (!IN_GEMINI_SANDBOX && process.platform === "darwin") {
+    try {
+      const laDir = join(USER_HOME, "Library", "LaunchAgents");
+      await mkdir(laDir, { recursive: true });
+      const laTarget = join(laDir, "com.nnanything.nn-code-flywheel.plist");
+      await writeFile(laTarget, plistContent, "utf8");
+      launchAgentPlist = laTarget;
+    } catch {
+      // Keep staged plist in ~/.nn-node if ~/Library/LaunchAgents is restricted
+    }
+  }
+
+  let daemonStatus = null;
+  if (opts.startDaemon) {
+    execFileSync(
+      nnCodeInstalledBin,
+      ["flywheel", "daemon", "stop", "--db-path", dbPath],
+      { cwd: REPO_ROOT, encoding: "utf8", env: { ...env, NN_CODE_NO_AUTO_DAEMON: "1" } },
+    );
+    const daemonStartRaw = execFileSync(
+      nnCodeInstalledBin,
+      [
+        "flywheel",
+        "daemon",
+        "start",
+        "--db-path",
+        dbPath,
+        "--base-model",
+        destModelBin,
+        "--interval-sec",
+        String(opts.intervalSec),
+      ],
+      { cwd: REPO_ROOT, encoding: "utf8", env: { ...env, NN_CODE_NO_AUTO_DAEMON: "1" } },
+    ).trim();
+    daemonStatus = JSON.parse(daemonStartRaw);
+  }
+
   const tableStatusRaw = execFileSync(
     nnCodeInstalledBin,
     ["table", "status", "--db-path", dbPath],
@@ -120,8 +203,15 @@ async function main() {
       join(USER_HOME, ".codex", "skills", "nn-code"),
       ...(!IN_GEMINI_SANDBOX ? [join(USER_HOME, ".gemini", "config", "skills", "nn-code")] : []),
     ];
+    const seenRealDirs = new Set();
     for (const dir of skillTargets) {
       await mkdir(dir, { recursive: true });
+      const realDir = await realpath(dir).catch(() => dir);
+      if (seenRealDirs.has(realDir)) {
+        installedSkills.push(join(dir, "SKILL.md"));
+        continue;
+      }
+      seenRealDirs.add(realDir);
       const dest = join(dir, "SKILL.md");
       await copyFile(skillSrc, dest);
       installedSkills.push(dest);
@@ -138,6 +228,8 @@ async function main() {
         installedBins,
         installedModel: destModelBin,
         unifiedSqliteDb: dbPath,
+        launchAgentPlist,
+        flywheelDaemon: daemonStatus,
         tableStatus: JSON.parse(tableStatusRaw),
         installedSkills,
       },

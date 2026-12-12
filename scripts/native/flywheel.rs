@@ -2,6 +2,7 @@
 // 1. Anchor curriculum & baseline NNBIN001 bootstrap trainer
 // 2. Counterfactual Exhaustive Oracle auto-labeler (snapshot hash guard + source-family hash bucketing)
 // 3. Inherited L_group post-trainer with strict zero-regression promotion gate
+// 4. Periodic 2-hour (7200s) self-evolution daemon, non-overlapping flock tick, and SQLite cycle audit log
 
 use crate::ast_verify::verify_site_ast;
 use crate::encoder64::{
@@ -18,8 +19,124 @@ use crate::rg_exec::run_rg_json;
 use crate::sha256::sha256_hex;
 use crate::sqlite::{Db, SQLITE_ROW};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_FLYWHEEL_INTERVAL_SEC: u64 = 7200;
+
+static DAEMON_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+mod unix_sys {
+    use std::fs::{File, OpenOptions};
+    use std::os::raw::c_int;
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+    const LOCK_UN: c_int = 8;
+    pub const SIGINT: c_int = 2;
+    pub const SIGTERM: c_int = 15;
+
+    extern "C" {
+        fn flock(fd: c_int, operation: c_int) -> c_int;
+        pub fn kill(pid: c_int, sig: c_int) -> c_int;
+        fn signal(sig: c_int, handler: usize) -> usize;
+    }
+
+    pub struct FlockGuard {
+        file: File,
+    }
+
+    impl Drop for FlockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = flock(self.file.as_raw_fd(), LOCK_UN);
+            }
+        }
+    }
+
+    pub fn try_acquire_exclusive_lock(lock_path: &Path) -> Result<Option<FlockGuard>, String> {
+        if let Some(p) = lock_path.parent() {
+            fs::create_dir_all(p).map_err(|e| format!("create lock dir {}: {e}", p.display()))?;
+        }
+        use std::fs;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(|e| format!("open lock {}: {e}", lock_path.display()))?;
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc == 0 {
+            Ok(Some(FlockGuard { file }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn is_lock_held(lock_path: &Path) -> bool {
+        if !lock_path.exists() {
+            return false;
+        }
+        match try_acquire_exclusive_lock(lock_path) {
+            Ok(Some(_guard)) => false,
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub fn install_stop_signal_handlers(handler: extern "C" fn(c_int)) {
+        unsafe {
+            let fn_addr = handler as *const () as usize;
+            let _ = signal(SIGTERM, fn_addr);
+            let _ = signal(SIGINT, fn_addr);
+        }
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn on_daemon_stop_signal(_sig: std::os::raw::c_int) {
+    DAEMON_STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn daemon_lock_path_for(db_path: &Path) -> PathBuf {
+    db_path.with_extension("daemon.lock")
+}
+
+pub fn daemon_pid_path_for(db_path: &Path) -> PathBuf {
+    db_path.with_extension("daemon.pid")
+}
+
+pub fn tick_lock_path_for(db_path: &Path) -> PathBuf {
+    db_path.with_extension("tick.lock")
+}
+
+pub fn flywheel_log_path_for(db_path: &Path) -> PathBuf {
+    db_path.with_extension("flywheel.log")
+}
+
+fn candidate_model_path_for(db_path: &Path) -> PathBuf {
+    let base_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    base_dir
+        .join("models-candidate")
+        .join("nn-code-policy.candidate.nnbin")
+}
 
 fn mk_cand(
     qk: QueryKind,
@@ -113,7 +230,7 @@ pub fn build_anchor_curriculum() -> Vec<TrainGroup> {
                     });
                 }
 
-                // Stage 3: Unverified RG hits exist -> VERIFY_*_AT (beats READ_SLICE, RG_CONFIG, and premature STOP_*)
+                // Stage 3: Unverified RG hits exist -> VERIFY_*_AT
                 {
                     let g = TableGlobalStats {
                         steps_executed: 1,
@@ -173,7 +290,7 @@ pub fn build_anchor_curriculum() -> Vec<TrainGroup> {
                     });
                 }
 
-                // Stage 4: Pending cross-file dependency / multi-hop call chain -> RG_EXACT / RG_CALLSITE / RG_IMPORT_EXPORT
+                // Stage 4: Pending cross-file dependency / multi-hop call chain
                 if mode_all {
                     let g = TableGlobalStats {
                         steps_executed: 3,
@@ -213,7 +330,7 @@ pub fn build_anchor_curriculum() -> Vec<TrainGroup> {
                     });
                 }
 
-                // Stage 5: Complete verified positive closure (note: unrelated_gaps > 0 MUST still choose STOP_ACHIEVED!)
+                // Stage 5: Complete verified positive closure (unrelated_gaps > 0 MUST still choose STOP_ACHIEVED)
                 {
                     let g = TableGlobalStats {
                         steps_executed: 4,
@@ -252,7 +369,7 @@ pub fn build_anchor_curriculum() -> Vec<TrainGroup> {
                     });
                 }
 
-                // Stage 6: Complete verified absence (either 0 raw hits OR all hits verified_non_match) -> STOP_NOT_FOUND
+                // Stage 6: Complete verified absence -> STOP_NOT_FOUND
                 for &(raw_hits, non_m) in &[(0usize, 0usize), (2usize, 2usize)] {
                     let g = TableGlobalStats {
                         steps_executed: 2,
@@ -286,7 +403,7 @@ pub fn build_anchor_curriculum() -> Vec<TrainGroup> {
                     });
                 }
 
-                // Stage 7: All hits verified, but target site itself has a true blocking_gap -> STOP_INCOMPLETE
+                // Stage 7: Target site itself has a true blocking_gap -> STOP_INCOMPLETE
                 {
                     let g = TableGlobalStats {
                         steps_executed: 3,
@@ -371,14 +488,26 @@ fn deterministic_partition_bucket(repo_id: &str, symbol: &str, force_train: bool
     }
 }
 
+pub struct LabelOutcome {
+    pub labeled_episodes: usize,
+    pub labeled_groups: usize,
+    pub skipped_mutated: usize,
+}
+
+fn dequeue_mutated_episode(db: &Db, run_id: &str) {
+    if let Ok(st) = db.prepare("UPDATE episodes SET flywheel_queued = 0 WHERE run_id = ?1") {
+        let _ = st.bind_text(1, run_id).and_then(|s| s.exec_done());
+    }
+}
+
 /// Counterfactual Exhaustive Oracle:
 /// Verifies snapshot blake3 digests, solves true ground-truth closure G* / U* without step limits,
 /// and backfills `decision_steps.oracle_allowed` & `partition_bucket`.
-pub fn run_flywheel_label(
+pub fn run_flywheel_label_outcome(
     db: &Db,
     only_run_id: Option<&str>,
     force_train_bucket: bool,
-) -> Result<String, String> {
+) -> Result<LabelOutcome, String> {
     let mut episodes_to_label = Vec::new();
     {
         let sql = if only_run_id.is_some() {
@@ -386,7 +515,7 @@ pub fn run_flywheel_label(
              FROM episodes WHERE run_id = ?1"
         } else {
             "SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, anchor_file, anchor_line
-             FROM episodes WHERE flywheel_queued = 1 OR status = 'incomplete'"
+             FROM episodes WHERE flywheel_queued = 1"
         };
         let st = db.prepare(sql)?;
         if let Some(rid) = only_run_id {
@@ -415,6 +544,7 @@ pub fn run_flywheel_label(
     for (run_id, repo_id, repo_root_s, qk_s, sym, lang_s, scopes_json, mode_s, anchor_f, anchor_l) in &episodes_to_label {
         let repo_root = PathBuf::from(repo_root_s);
         if !repo_root.is_dir() {
+            dequeue_mutated_episode(db, run_id);
             skipped_mutated += 1;
             continue;
         }
@@ -448,11 +578,15 @@ pub fn run_flywheel_label(
             }
         }
         if mutated {
+            dequeue_mutated_episode(db, run_id);
             skipped_mutated += 1;
             continue;
         }
 
-        let Some(qk) = QueryKind::from_str(qk_s) else { continue };
+        let Some(qk) = QueryKind::from_str(qk_s) else {
+            dequeue_mutated_episode(db, run_id);
+            continue;
+        };
         let lang = Lang::from_alias(lang_s).unwrap_or(Lang::Ts);
         let mode_all = mode_s == "all";
         let scopes: Vec<String> = parse_json(scopes_json)
@@ -538,9 +672,6 @@ pub fn run_flywheel_label(
                 if cands.len() < 2 {
                     continue;
                 }
-                // Inspect encoded objective state slots from candidate[0]'s 64-dim vector:
-                // x[25] = has_full_exact_rg, x[26] = truncated, x[28] = log(pending_unverified),
-                // x[29] = log(verified_matches), x[31] = log(pending_dep_hops), x[34] = log(blocking_gaps)
                 let f0 = &cands[0].4;
                 let has_full_rg = f0[25] > 0.5;
                 let rg_trunc = f0[26] > 0.5;
@@ -605,8 +736,22 @@ pub fn run_flywheel_label(
         labeled_episodes += 1;
     }
 
+    Ok(LabelOutcome {
+        labeled_episodes,
+        labeled_groups,
+        skipped_mutated,
+    })
+}
+
+pub fn run_flywheel_label(
+    db: &Db,
+    only_run_id: Option<&str>,
+    force_train_bucket: bool,
+) -> Result<String, String> {
+    let out = run_flywheel_label_outcome(db, only_run_id, force_train_bucket)?;
     Ok(format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-label.v1\",\"status\":\"ok\",\"labeledEpisodes\":{labeled_episodes},\"labeledGroups\":{labeled_groups},\"skippedSourceMutated\":{skipped_mutated}}}"
+        "{{\"schema\":\"nnanything.nn-code.flywheel-label.v1\",\"status\":\"ok\",\"labeledEpisodes\":{},\"labeledGroups\":{},\"skippedSourceMutated\":{}}}",
+        out.labeled_episodes, out.labeled_groups, out.skipped_mutated
     ))
 }
 
@@ -674,23 +819,60 @@ fn count_regressions(base: &Model, cand: &Model, groups: &[TrainGroup]) -> usize
     regressed
 }
 
-pub fn run_flywheel_train(
+pub struct TrainCycleResult {
+    pub status: String,
+    pub db_train_groups: usize,
+    pub db_dev_groups: usize,
+    pub db_ver_groups: usize,
+    pub anchor_groups: usize,
+    pub epochs_run: usize,
+    pub initial_loss: Option<f64>,
+    pub final_loss: Option<f64>,
+    pub new_train_acc: Option<f64>,
+    pub reg_anchor: usize,
+    pub reg_dev: usize,
+    pub reg_ver: usize,
+    pub gate_passed: bool,
+    pub promoted: bool,
+    pub active_digest: String,
+    pub json: String,
+}
+
+pub fn run_flywheel_train_outcome(
     db: &Db,
     base_model_path: &Path,
     candidate_out_nnbin: &Path,
     candidate_out_pkg: Option<&Path>,
     promote_to_path: Option<&Path>,
-) -> Result<String, String> {
+) -> Result<TrainCycleResult, String> {
     let base_model = load_nnbin(base_model_path)?;
     let db_train = load_db_groups_by_bucket(db, "train", 2.5)?;
     let db_dev = load_db_groups_by_bucket(db, "dev", 1.0)?;
     let db_ver = load_db_groups_by_bucket(db, "verification", 1.0)?;
 
     if db_train.is_empty() {
-        return Ok(format!(
+        let j = format!(
             "{{\"schema\":\"nnanything.nn-code.flywheel-train.v1\",\"status\":\"NO_ELIGIBLE_TRAIN_GROUPS\",\"baseModel\":{},\"trainGroups\":0,\"promoted\":false}}",
             escape_json_str(&base_model_path.to_string_lossy())
-        ));
+        );
+        return Ok(TrainCycleResult {
+            status: "NO_ELIGIBLE_TRAIN_GROUPS".to_string(),
+            db_train_groups: 0,
+            db_dev_groups: db_dev.len(),
+            db_ver_groups: db_ver.len(),
+            anchor_groups: 0,
+            epochs_run: 0,
+            initial_loss: None,
+            final_loss: None,
+            new_train_acc: None,
+            reg_anchor: 0,
+            reg_dev: 0,
+            reg_ver: 0,
+            gate_passed: false,
+            promoted: false,
+            active_digest: base_model.digest.clone(),
+            json: j,
+        });
     }
 
     let anchor_groups = build_anchor_curriculum();
@@ -698,7 +880,11 @@ pub fn run_flywheel_train(
     combined.extend(anchor_groups.iter().cloned());
     combined.extend(db_train.iter().cloned());
 
-    let next_ver = format!("{}-flywheel", base_model.version);
+    let next_ver = if base_model.version.ends_with("-flywheel") {
+        base_model.version.clone()
+    } else {
+        format!("{}-flywheel", base_model.version)
+    };
     let outcome = train_group_loss_inherited(
         &base_model,
         &combined,
@@ -722,18 +908,28 @@ pub fn run_flywheel_train(
     }
 
     let mut promoted = false;
+    let mut active_digest = base_model.digest.clone();
     if gate_passed {
         if let Some(prom) = promote_to_path {
             let mut promoted_m = saved_cand.clone();
             promoted_m.adoption = "local_default".to_string();
-            save_nnbin_atomic(prom, &promoted_m)?;
+            let saved_prom = save_nnbin_atomic(prom, &promoted_m)?;
+            let prom_pkg = prom.with_extension("package.json");
+            let _ = save_unified_package_json_atomic(&prom_pkg, &saved_prom);
+            active_digest = saved_prom.digest;
             promoted = true;
         }
     }
 
-    Ok(format!(
+    let status_str = if gate_passed {
+        "READY_FOR_ADOPTION"
+    } else {
+        "HELD_REGRESSION_OR_LOSS"
+    };
+
+    let json = format!(
         "{{\"schema\":\"nnanything.nn-code.flywheel-train.v1\",\"status\":{},\"baseModel\":{},\"candidateModel\":{},\"candidateAdoption\":\"not_applied\",\"dbTrainGroups\":{},\"dbDevGroups\":{},\"dbVerificationGroups\":{},\"anchorGroups\":{},\"epochsRun\":{},\"initialLoss\":{:.6},\"finalLoss\":{:.6},\"newTrainAccuracy\":{:.4},\"regressions\":{{\"anchor\":{anchor_reg},\"dev\":{dev_reg},\"verification\":{ver_reg}}},\"gatePassed\":{gate_passed},\"promoted\":{promoted}}}",
-        escape_json_str(if gate_passed { "READY_FOR_ADOPTION" } else { "HELD_REGRESSION_OR_LOSS" }),
+        escape_json_str(status_str),
         escape_json_str(&base_model_path.to_string_lossy()),
         escape_json_str(&candidate_out_nnbin.to_string_lossy()),
         db_train.len(),
@@ -744,10 +940,483 @@ pub fn run_flywheel_train(
         outcome.initial_loss,
         outcome.final_loss,
         new_train_eval.accuracy,
+    );
+
+    Ok(TrainCycleResult {
+        status: status_str.to_string(),
+        db_train_groups: db_train.len(),
+        db_dev_groups: db_dev.len(),
+        db_ver_groups: db_ver.len(),
+        anchor_groups: anchor_groups.len(),
+        epochs_run: outcome.epochs_run,
+        initial_loss: Some(outcome.initial_loss),
+        final_loss: Some(outcome.final_loss),
+        new_train_acc: Some(new_train_eval.accuracy),
+        reg_anchor: anchor_reg,
+        reg_dev: dev_reg,
+        reg_ver: ver_reg,
+        gate_passed,
+        promoted,
+        active_digest,
+        json,
+    })
+}
+
+pub fn run_flywheel_train(
+    db: &Db,
+    base_model_path: &Path,
+    candidate_out_nnbin: &Path,
+    candidate_out_pkg: Option<&Path>,
+    promote_to_path: Option<&Path>,
+) -> Result<String, String> {
+    Ok(run_flywheel_train_outcome(
+        db,
+        base_model_path,
+        candidate_out_nnbin,
+        candidate_out_pkg,
+        promote_to_path,
+    )?
+    .json)
+}
+
+fn append_flywheel_log_line(db_path: &Path, line_json: &str) {
+    let log_path = flywheel_log_path_for(db_path);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(f, "{line_json}");
+    }
+}
+
+pub fn run_flywheel_tick(
+    db_path: &Path,
+    base_model_path: &Path,
+    trigger_mode: &str,
+    promote_local: bool,
+    force_train: bool,
+    force_train_bucket: bool,
+) -> Result<String, String> {
+    let started = now_ms();
+    #[cfg(unix)]
+    let _tick_guard = match unix_sys::try_acquire_exclusive_lock(&tick_lock_path_for(db_path))? {
+        Some(g) => g,
+        None => {
+            return Ok(format!(
+                "{{\"schema\":\"nnanything.nn-code.flywheel-tick.v1\",\"status\":\"SKIPPED_LOCK_BUSY\",\"checkedAtMs\":{started},\"triggerMode\":{}}}",
+                escape_json_str(trigger_mode)
+            ));
+        }
+    };
+
+    let db = Db::open_unified(db_path)?;
+    let queued_before = {
+        let s = db.prepare("SELECT COUNT(*) FROM episodes WHERE flywheel_queued = 1")?;
+        if s.step()? == SQLITE_ROW { s.col_i64(0).max(0) as usize } else { 0 }
+    };
+    let initial_digest = load_nnbin(base_model_path)
+        .map(|m| m.digest)
+        .unwrap_or_default();
+
+    let (lbl_ep, lbl_grp, skip_mut, train_status, init_l, fin_l, train_acc, reg_tot, promoted, active_digest) =
+        if queued_before == 0 && !force_train {
+            (
+                0usize,
+                0usize,
+                0usize,
+                "NOOP_QUEUE_EMPTY".to_string(),
+                None,
+                None,
+                None,
+                None,
+                false,
+                initial_digest,
+            )
+        } else {
+            let lbl = run_flywheel_label_outcome(&db, None, force_train_bucket)?;
+            if lbl.labeled_groups == 0 && !force_train {
+                (
+                    lbl.labeled_episodes,
+                    lbl.labeled_groups,
+                    lbl.skipped_mutated,
+                    "LABELED_NO_NEW_GROUPS".to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    initial_digest,
+                )
+            } else {
+                let cand_out = candidate_model_path_for(db_path);
+                let cand_pkg = cand_out.with_extension("package.json");
+                let prom_target = if promote_local { Some(base_model_path) } else { None };
+                let tr = run_flywheel_train_outcome(
+                    &db,
+                    base_model_path,
+                    &cand_out,
+                    Some(&cand_pkg),
+                    prom_target,
+                )?;
+                let r_tot = (tr.reg_anchor + tr.reg_dev + tr.reg_ver) as i64;
+                (
+                    lbl.labeled_episodes,
+                    lbl.labeled_groups,
+                    lbl.skipped_mutated,
+                    tr.status,
+                    tr.initial_loss,
+                    tr.final_loss,
+                    tr.new_train_acc,
+                    Some(r_tot),
+                    tr.promoted,
+                    tr.active_digest,
+                )
+            }
+        };
+
+    let dur = (now_ms() - started).max(0);
+    let detail_json = format!(
+        "{{\"schema\":\"nnanything.nn-code.flywheel-tick.v1\",\"checkedAtMs\":{started},\"triggerMode\":{},\"queuedBefore\":{queued_before},\"labeledEpisodes\":{lbl_ep},\"labeledGroups\":{lbl_grp},\"skippedSourceMutated\":{skip_mut},\"status\":{},\"initialLoss\":{},\"finalLoss\":{},\"newTrainAccuracy\":{},\"regressionsTotal\":{},\"promoted\":{promoted},\"activeModelDigest\":{},\"durationMs\":{dur}}}",
+        escape_json_str(trigger_mode),
+        escape_json_str(&train_status),
+        init_l.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".to_string()),
+        fin_l.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".to_string()),
+        train_acc.map(|v| format!("{v:.4}")).unwrap_or_else(|| "null".to_string()),
+        reg_tot.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string()),
+        escape_json_str(&active_digest),
+    );
+
+    if let Ok(ins) = db.prepare(
+        "INSERT INTO flywheel_cycles (
+           checked_at_ms, trigger_mode, queued_before, labeled_episodes, labeled_groups,
+           skipped_mutated, train_status, initial_loss, final_loss, new_train_acc,
+           regressions_total, promoted, active_model_hash, duration_ms, detail_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+    ) {
+        let _ = ins
+            .bind_i64(1, started)
+            .and_then(|s| s.bind_text(2, trigger_mode))
+            .and_then(|s| s.bind_i64(3, queued_before as i64))
+            .and_then(|s| s.bind_i64(4, lbl_ep as i64))
+            .and_then(|s| s.bind_i64(5, lbl_grp as i64))
+            .and_then(|s| s.bind_i64(6, skip_mut as i64))
+            .and_then(|s| s.bind_text(7, &train_status))
+            .and_then(|s| s.bind_opt_f64(8, init_l))
+            .and_then(|s| s.bind_opt_f64(9, fin_l))
+            .and_then(|s| s.bind_opt_f64(10, train_acc))
+            .and_then(|s| s.bind_opt_i64(11, reg_tot))
+            .and_then(|s| s.bind_i64(12, if promoted { 1 } else { 0 }))
+            .and_then(|s| s.bind_text(13, &active_digest))
+            .and_then(|s| s.bind_i64(14, dur))
+            .and_then(|s| s.bind_text(15, &detail_json))
+            .and_then(|s| s.exec_done());
+    }
+
+    append_flywheel_log_line(db_path, &detail_json);
+    Ok(detail_json)
+}
+
+fn read_daemon_pid_meta(db_path: &Path) -> (Option<i64>, u64) {
+    let pid_path = daemon_pid_path_for(db_path);
+    if let Ok(txt) = fs::read_to_string(pid_path) {
+        if let Ok(v) = parse_json(&txt) {
+            let pid = v.field_i64("pid");
+            let iv = v
+                .field_i64("intervalSec")
+                .map(|x| x.max(1) as u64)
+                .unwrap_or(DEFAULT_FLYWHEEL_INTERVAL_SEC);
+            return (pid, iv);
+        }
+    }
+    (None, DEFAULT_FLYWHEEL_INTERVAL_SEC)
+}
+
+pub fn is_daemon_running(db_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        unix_sys::is_lock_held(&daemon_lock_path_for(db_path))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+        false
+    }
+}
+
+pub fn daemon_status_json(db: &Db, db_path: &Path) -> String {
+    let running = is_daemon_running(db_path);
+    let (pid_opt, interval_sec) = read_daemon_pid_meta(db_path);
+    let pid = if running { pid_opt } else { None };
+
+    let mut last_checked: Option<i64> = None;
+    let mut last_status: Option<String> = None;
+    let mut total_cycles: i64 = 0;
+
+    if let Ok(st) = db.prepare("SELECT COUNT(*) FROM flywheel_cycles") {
+        if st.step().ok() == Some(SQLITE_ROW) {
+            total_cycles = st.col_i64(0);
+        }
+    }
+    if let Ok(st) = db.prepare(
+        "SELECT checked_at_ms, train_status FROM flywheel_cycles ORDER BY cycle_id DESC LIMIT 1",
+    ) {
+        if st.step().ok() == Some(SQLITE_ROW) {
+            last_checked = Some(st.col_i64(0));
+            last_status = Some(st.col_text(1));
+        }
+    }
+
+    let next_due = if running {
+        Some(
+            last_checked
+                .map(|lc| lc + (interval_sec as i64) * 1000)
+                .unwrap_or_else(now_ms),
+        )
+    } else {
+        None
+    };
+
+    format!(
+        "{{\"running\":{running},\"pid\":{},\"intervalSec\":{interval_sec},\"totalCycles\":{total_cycles},\"lastCheckedAtMs\":{},\"nextCheckDueAtMs\":{},\"lastCycleStatus\":{},\"logPath\":{}}}",
+        pid.map(|p| p.to_string()).unwrap_or_else(|| "null".to_string()),
+        last_checked.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string()),
+        next_due.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string()),
+        last_status
+            .as_ref()
+            .map(|s| escape_json_str(s))
+            .unwrap_or_else(|| "null".to_string()),
+        escape_json_str(&flywheel_log_path_for(db_path).to_string_lossy()),
+    )
+}
+
+pub fn daemon_stop(db_path: &Path) -> Result<String, String> {
+    let lock_path = daemon_lock_path_for(db_path);
+    let pid_path = daemon_pid_path_for(db_path);
+    if !is_daemon_running(db_path) {
+        let _ = fs::remove_file(&pid_path);
+        return Ok(
+            "{\"schema\":\"nnanything.nn-code.flywheel-daemon.v1\",\"status\":\"not_running\",\"stoppedPid\":null}"
+                .to_string(),
+        );
+    }
+
+    let (pid_opt, _) = read_daemon_pid_meta(db_path);
+    #[cfg(unix)]
+    if let Some(pid) = pid_opt {
+        if pid > 1 {
+            unsafe {
+                let _ = unix_sys::kill(pid as std::os::raw::c_int, unix_sys::SIGTERM);
+            }
+        }
+    }
+
+    for _ in 0..60 {
+        if !is_daemon_running(db_path) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = fs::remove_file(&pid_path);
+    let _ = lock_path;
+
+    Ok(format!(
+        "{{\"schema\":\"nnanything.nn-code.flywheel-daemon.v1\",\"status\":\"stopped\",\"stoppedPid\":{}}}",
+        pid_opt
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "null".to_string())
     ))
 }
 
-pub fn query_flywheel_status(db: &Db) -> Result<String, String> {
+pub fn daemon_start(
+    db_path: &Path,
+    base_model_path: &Path,
+    interval_sec: u64,
+) -> Result<String, String> {
+    let eff_interval = interval_sec.max(1);
+    if is_daemon_running(db_path) {
+        let (cur_pid, cur_iv) = read_daemon_pid_meta(db_path);
+        if cur_iv == eff_interval {
+            return Ok(format!(
+                "{{\"schema\":\"nnanything.nn-code.flywheel-daemon.v1\",\"status\":\"already_running\",\"pid\":{},\"intervalSec\":{cur_iv},\"dbPath\":{},\"logPath\":{}}}",
+                cur_pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "null".to_string()),
+                escape_json_str(&db_path.to_string_lossy()),
+                escape_json_str(&flywheel_log_path_for(db_path).to_string_lossy()),
+            ));
+        }
+        let _ = daemon_stop(db_path);
+    }
+
+    let exe = env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;
+    let cur_path = env::var("PATH").unwrap_or_default();
+    let enriched_path = if cur_path.contains("/opt/homebrew/bin") {
+        cur_path
+    } else {
+        format!("/opt/homebrew/bin:/usr/local/bin:{cur_path}")
+    };
+
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "flywheel",
+        "daemon",
+        "run",
+        "--db-path",
+        &db_path.to_string_lossy(),
+        "--base-model",
+        &base_model_path.to_string_lossy(),
+        "--interval-sec",
+        &eff_interval.to_string(),
+    ])
+    .env("NN_CODE_NO_AUTO_DAEMON", "1")
+    .env("PATH", enriched_path)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn flywheel daemon failed: {e}"))?;
+    let spawned_pid = child.id() as i64;
+
+    for _ in 0..50 {
+        if is_daemon_running(db_path) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    let (recorded_pid, _) = read_daemon_pid_meta(db_path);
+    let final_pid = recorded_pid.unwrap_or(spawned_pid);
+    Ok(format!(
+        "{{\"schema\":\"nnanything.nn-code.flywheel-daemon.v1\",\"status\":\"started\",\"pid\":{final_pid},\"intervalSec\":{eff_interval},\"dbPath\":{},\"logPath\":{}}}",
+        escape_json_str(&db_path.to_string_lossy()),
+        escape_json_str(&flywheel_log_path_for(db_path).to_string_lossy()),
+    ))
+}
+
+pub fn ensure_periodic_daemon_alive(db_path: &Path, base_model_path: &Path) {
+    if env::var_os("NN_CODE_NO_AUTO_DAEMON").is_some() {
+        return;
+    }
+    if !is_daemon_running(db_path) && base_model_path.is_file() {
+        let _ = daemon_start(db_path, base_model_path, DEFAULT_FLYWHEEL_INTERVAL_SEC);
+    }
+}
+
+pub fn daemon_run_loop(
+    db_path: &Path,
+    base_model_path: &Path,
+    interval_sec: u64,
+) -> Result<(), String> {
+    let eff_interval = interval_sec.max(1);
+    let lock_path = daemon_lock_path_for(db_path);
+    let pid_path = daemon_pid_path_for(db_path);
+
+    #[cfg(unix)]
+    let _daemon_guard = match unix_sys::try_acquire_exclusive_lock(&lock_path)? {
+        Some(g) => g,
+        None => return Ok(()),
+    };
+
+    DAEMON_STOP_REQUESTED.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
+    unix_sys::install_stop_signal_handlers(on_daemon_stop_signal);
+
+    let pid = std::process::id();
+    let pid_meta = format!(
+        "{{\"pid\":{pid},\"intervalSec\":{eff_interval},\"startedAtMs\":{},\"dbPath\":{}}}",
+        now_ms(),
+        escape_json_str(&db_path.to_string_lossy())
+    );
+    if let Ok(mut f) = File::create(&pid_path) {
+        let _ = f.write_all(pid_meta.as_bytes());
+    }
+
+    let interval_ms = (eff_interval as i64) * 1000;
+
+    while !DAEMON_STOP_REQUESTED.load(Ordering::SeqCst) {
+        let mut last_checked: Option<i64> = None;
+        if let Ok(db) = Db::open_unified(db_path) {
+            if let Ok(st) = db.prepare(
+                "SELECT checked_at_ms FROM flywheel_cycles ORDER BY cycle_id DESC LIMIT 1",
+            ) {
+                if st.step().ok() == Some(SQLITE_ROW) {
+                    last_checked = Some(st.col_i64(0));
+                }
+            }
+        }
+
+        let due_ms = last_checked.map(|lc| lc + interval_ms).unwrap_or(0);
+        if now_ms() >= due_ms {
+            let _ = run_flywheel_tick(
+                db_path,
+                base_model_path,
+                "periodic_daemon",
+                true,
+                false,
+                false,
+            );
+        }
+
+        // Wake up at least every 5s to re-evaluate wall-clock due_ms (handles macOS sleep/wake cleanly)
+        // while polling DAEMON_STOP_REQUESTED every 250ms for instant deterministic shutdown.
+        let wait_until = (now_ms() + 5000).min(now_ms().max(due_ms).max(now_ms() + 250));
+        while !DAEMON_STOP_REQUESTED.load(Ordering::SeqCst) && now_ms() < wait_until {
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    let _ = fs::remove_file(&pid_path);
+    Ok(())
+}
+
+pub fn query_flywheel_history(db: &Db, limit: i64) -> Result<String, String> {
+    let mut rows = Vec::new();
+    let st = db.prepare(
+        "SELECT cycle_id, checked_at_ms, trigger_mode, queued_before, labeled_episodes,
+                labeled_groups, skipped_mutated, train_status, initial_loss, final_loss,
+                new_train_acc, regressions_total, promoted, COALESCE(active_model_hash, ''), duration_ms
+         FROM flywheel_cycles
+         ORDER BY cycle_id DESC
+         LIMIT ?1",
+    )?;
+    st.bind_i64(1, limit.max(1))?;
+    while st.step()? == SQLITE_ROW {
+        rows.push(format!(
+            "{{\"cycleId\":{},\"checkedAtMs\":{},\"triggerMode\":{},\"queuedBefore\":{},\"labeledEpisodes\":{},\"labeledGroups\":{},\"skippedSourceMutated\":{},\"status\":{},\"initialLoss\":{},\"finalLoss\":{},\"newTrainAccuracy\":{},\"regressionsTotal\":{},\"promoted\":{},\"activeModelDigest\":{},\"durationMs\":{}}}",
+            st.col_i64(0),
+            st.col_i64(1),
+            escape_json_str(&st.col_text(2)),
+            st.col_i64(3),
+            st.col_i64(4),
+            st.col_i64(5),
+            st.col_i64(6),
+            escape_json_str(&st.col_text(7)),
+            st.col_opt_f64(8).map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".to_string()),
+            st.col_opt_f64(9).map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".to_string()),
+            st.col_opt_f64(10).map(|v| format!("{v:.4}")).unwrap_or_else(|| "null".to_string()),
+            st.col_opt_i64(11).map(|v| v.to_string()).unwrap_or_else(|| "null".to_string()),
+            st.col_i64(12) != 0,
+            escape_json_str(&st.col_text(13)),
+            st.col_i64(14),
+        ));
+    }
+    Ok(format!(
+        "{{\"schema\":\"nnanything.nn-code.flywheel-history.v1\",\"count\":{},\"cycles\":[{}]}}",
+        rows.len(),
+        rows.join(",")
+    ))
+}
+
+pub fn query_flywheel_status(
+    db: &Db,
+    db_path: &Path,
+    active_model_path: Option<&Path>,
+) -> Result<String, String> {
     let total_ep = {
         let s = db.prepare("SELECT COUNT(*) FROM episodes")?;
         if s.step()? == SQLITE_ROW { s.col_i64(0) } else { 0 }
@@ -764,7 +1433,41 @@ pub fn query_flywheel_status(db: &Db) -> Result<String, String> {
         let s = db.prepare("SELECT COUNT(*) FROM decision_steps WHERE oracle_allowed IS NOT NULL")?;
         if s.step()? == SQLITE_ROW { s.col_i64(0) } else { 0 }
     };
+
+    let count_bucket = |b: &str| -> i64 {
+        db.prepare(
+            "SELECT COUNT(DISTINCT run_id || ':' || step_idx)
+             FROM decision_steps WHERE partition_bucket = ?1 AND oracle_allowed IS NOT NULL",
+        )
+        .ok()
+        .and_then(|st| {
+            let _ = st.bind_text(1, b);
+            if st.step().ok() == Some(SQLITE_ROW) {
+                Some(st.col_i64(0))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+    };
+
+    let model_json = match active_model_path.and_then(|p| load_nnbin(p).ok().map(|m| (p, m))) {
+        Some((p, m)) => format!(
+            "{{\"path\":{},\"modelId\":{},\"version\":{},\"digest\":{}}}",
+            escape_json_str(&p.to_string_lossy()),
+            escape_json_str(&m.model_id),
+            escape_json_str(&m.version),
+            escape_json_str(&m.digest),
+        ),
+        None => "null".to_string(),
+    };
+
+    let daemon_json = daemon_status_json(db, db_path);
+
     Ok(format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-status.v1\",\"totalEpisodes\":{total_ep},\"queuedEpisodes\":{queued_ep},\"gateRefusals\":{ref_steps},\"labeledCandidateRows\":{labeled_rows}}}"
+        "{{\"schema\":\"nnanything.nn-code.flywheel-status.v1\",\"totalEpisodes\":{total_ep},\"queuedEpisodes\":{queued_ep},\"gateRefusals\":{ref_steps},\"labeledCandidateRows\":{labeled_rows},\"buckets\":{{\"trainGroups\":{},\"devGroups\":{},\"verificationGroups\":{}}},\"activeModel\":{model_json},\"daemon\":{daemon_json}}}",
+        count_bucket("train"),
+        count_bucket("dev"),
+        count_bucket("verification"),
     ))
 }
