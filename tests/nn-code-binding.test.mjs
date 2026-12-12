@@ -56,13 +56,18 @@ test("legacy traces keep an unknown filter when the database is upgraded", t => 
       "--symbol", "seed", "--db-path", db];
     const original = run(args);
     assert.equal(original.status, 0);
-    const legacy = spawnSync("sqlite3", [db, "ALTER TABLE episodes DROP COLUMN declarations_only;"],
+    const legacy = spawnSync("sqlite3", [db, "DROP TABLE policy_states; ALTER TABLE episodes DROP COLUMN declarations_only;"],
       {encoding: "utf8"});
     if (legacy.error?.code === "ENOENT") return t.skip("sqlite3 CLI unavailable");
     assert.equal(legacy.status, 0, legacy.stderr);
     const replay = run(["trace", "--db-path", db, "--run-id", original.json.runId]);
     assert.equal(replay.status, 0);
     assert.equal(replay.json.declarationsOnly, null);
+    assert.deepEqual(replay.json.policyStates, []);
+    for (const choice of replay.json.decisionPath.filter(d => d.selected)) {
+      assert.equal(choice.preStateRef, null);
+      assert.equal(choice.postStateRef, null);
+    }
     assert.deepEqual(replay.json.verifiedMatches, original.json.verifiedMatches);
     assert.equal(run([...args, "--full"]).json.declarationsOnly, false);
   } finally {
@@ -271,7 +276,7 @@ function compilerBindings(repo, source, entry) {
 }
 
 // Engineering fixture only. Native tool observations do not supply a relation
-// judgement, post-state identity or root evaluation for a holdout sample.
+// judgement or root evaluation for a holdout sample.
 function checkRelationEvidence(trace, source, anchor, entry, imported) {
   assert.deepEqual([trace.anchorFile, trace.anchorLine], [source, Number(anchor)]);
   const actions = trace.decisionPath.filter(d => d.selected && d.gateRefused === null);
@@ -279,6 +284,11 @@ function checkRelationEvidence(trace, source, anchor, entry, imported) {
   assert.equal(executed.length, trace.stepsExecuted);
   const identity = ({receiptId, stepIdx, op, targetArg}) => [receiptId, stepIdx, op, targetArg];
   assert.deepEqual(executed.map(identity), trace.receipts.map(identity));
+  const states = new Map(trace.policyStates.map(s => [s.stateRef, s.stats]));
+  for (const [i, d] of executed.entries()) {
+    assert.equal(states.get(d.preStateRef).stepsExecuted, i);
+    assert.equal(states.get(d.postStateRef).stepsExecuted, i + 1);
+  }
   const sampleId = trace.runId;
   const report = evaluateRelationOracle([{
     sampleId, targetRef: source + "#" + anchor + ":bump", goldSource: "tsc",
@@ -289,7 +299,7 @@ function checkRelationEvidence(trace, source, anchor, entry, imported) {
     rootEvaluationState: "not_evaluated", predictedJudgement: null, queryCompletion: "incomplete",
     steps: actions.map(d => ({
       stepId: sampleId + ":" + d.stepIdx, optionSemantics: d.op,
-      executionReceiptRef: d.receiptId, postStateRef: null, evidenceRefs: d.receiptId ? [d.receiptId] : [],
+      executionReceiptRef: d.receiptId, postStateRef: d.postStateRef, evidenceRefs: d.receiptId ? [d.receiptId] : [],
     })),
   }]);
   assert.equal(report.studentPrediction.missing, 1);

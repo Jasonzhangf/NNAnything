@@ -41,6 +41,7 @@ test("literal search trace retains exact match coordinates after the source chan
     assert.deepEqual(trace.json.receipts[0].payload.matches, search.json.matches);
     assert.equal(trace.json.receipts[0].payload.hitCount, 2);
     assert.deepEqual(trace.json.decisionPath, []);
+    assert.deepEqual(trace.json.policyStates, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -89,6 +90,48 @@ test("literal search reports a failed receipt write and leaves no episode behind
     assert.equal(run(["table", "status", "--db-path", db]).json.episodes, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("full trace preserves observed policy states through verification and budget exhaustion", () => {
+  const repo = mkdtempSync(join(tmpdir(), "nn-policy-state-"));
+  try {
+    const db = join(repo, "state.sqlite3");
+    const file = join(repo, "entry.ts");
+    const args = ["symbols", "--repo", repo, "--scope", "entry.ts", "--language", "ts",
+      "--symbol", "seed", "--db-path", db, "--full"];
+    for (const limited of [true, false]) {
+      writeFileSync(file, "export function seed() {}\nseed();\n");
+      const result = run([...args, ...(limited ? ["--max-steps", "1"] : [])]);
+      assert.equal(result.status, limited ? 2 : 0, result.stdout);
+      const t = result.json;
+      assert.ok(Array.isArray(t.policyStates));
+      assert.equal(t.policyStates.length, t.stepsExecuted + 1);
+      const states = new Map(t.policyStates.map(s => [s.stateRef, s.stats]));
+      const choices = t.decisionPath.filter(d => d.selected);
+      const first = states.get(choices[0].preStateRef);
+      const discovered = states.get(choices[0].postStateRef);
+      assert.deepEqual([first.stepsExecuted, first.hasFullExactRg, first.unverifiedHits], [0, false, 0]);
+      assert.deepEqual([discovered.stepsExecuted, discovered.hasFullExactRg, discovered.unverifiedHits], [1, true, 2]);
+      for (const [i, receipt] of t.receipts.entries()) {
+        const choice = choices.find(d => d.receiptId === receipt.receiptId);
+        assert.equal(states.get(choice.preStateRef).stepsExecuted, i);
+        assert.equal(states.get(choice.postStateRef).stepsExecuted, i + 1);
+        if (choices[i + 1]) assert.equal(choices[i + 1].preStateRef, choice.postStateRef);
+      }
+      if (limited) {
+        assert.equal(t.terminalReason, "STEP_BUDGET_EXHAUSTED");
+        assert.equal(choices.length, 1);
+      } else {
+        assert.equal(choices.at(-1).op, "STOP_ACHIEVED");
+        assert.equal(choices.at(-1).postStateRef, null);
+        assert.equal(states.get(choices.at(-1).preStateRef).verifiedMatches, 2);
+      }
+      writeFileSync(file, "// changed after query\n");
+      assert.deepEqual(run(["trace", "--db-path", db, "--run-id", t.runId]).json, t);
+    }
+  } finally {
+    rmSync(repo, {recursive: true, force: true});
   }
 });
 
@@ -458,6 +501,10 @@ test("a candidate that learns to stop on an unresolved call still queues that ev
     const replay = run([...query, "--candidate-model", candidate]);
     assert.equal(replay.status, 2, replay.stdout);
     assert.equal(replay.json.terminalReason, "BLOCKING_SITE_GAP_PRESENT");
+    const stop = replay.json.decisionPath.find(d => d.selected && d.op === "STOP_INCOMPLETE" && d.gateRefused === null);
+    const last = replay.json.policyStates.find(s => s.stateRef === stop.preStateRef);
+    assert.equal(last.stats.blockingGaps, 1);
+    assert.equal(last.stats.verifiedMatches, 1);
     assert.deepEqual(replay.json.verifiedMatches.map(m => m.line), [2]);
     assert.deepEqual(replay.json.gaps.map(g => [g.line, g.code]), [[3, "TSJS_MEMBER_BINDING_UNRESOLVED"]]);
     assert.deepEqual(replay.json.gateRefusals, []);
@@ -494,6 +541,12 @@ test("Flywheel trains and reloads a repaired candidate but holds adoption withou
       const choice = trace.decisionPath.find(d => d.stepIdx === refusal.stepIdx && d.selected);
       assert.equal(choice.gateRefused, refusal.refusalCode);
       assert.equal(choice.receiptId, null);
+      assert.equal(choice.postStateRef, null);
+      const before = trace.policyStates.find(s => s.stateRef === choice.preStateRef);
+      const next = trace.decisionPath.find(d => d.selected && d.stepIdx === refusal.stepIdx + 1);
+      const retry = trace.policyStates.find(s => s.stateRef === next.preStateRef);
+      assert.equal(retry.stats.priorRefusalOnStop, true);
+      assert.equal(retry.stats.stepsExecuted, before.stats.stepsExecuted);
       assert.ok(!trace.receipts.some(r => r.stepIdx === choice.stepIdx));
     }
 

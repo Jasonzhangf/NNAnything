@@ -155,6 +155,13 @@ CREATE TABLE IF NOT EXISTS site_facts (
   PRIMARY KEY (run_id, site_key)
 );
 
+CREATE TABLE IF NOT EXISTS policy_states (
+  run_id       TEXT NOT NULL REFERENCES episodes(run_id) ON DELETE CASCADE,
+  boundary_idx INTEGER NOT NULL,
+  stats_json   TEXT NOT NULL,
+  PRIMARY KEY (run_id, boundary_idx)
+);
+
 CREATE TABLE IF NOT EXISTS decision_steps (
   run_id           TEXT NOT NULL REFERENCES episodes(run_id) ON DELETE CASCADE,
   step_idx         INTEGER NOT NULL,

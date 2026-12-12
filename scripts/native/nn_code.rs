@@ -209,6 +209,25 @@ fn reject_json(code: &str, msg: &str) -> ExitCode {
     ExitCode::from(4)
 }
 
+// A boundary belongs to the run, not to a candidate. The next decision
+// consumes the same observation as the preceding tool's post-state.
+fn save_policy_state(db: &Db, run: &str, boundary: usize, g: &encoder64::TableGlobalStats) -> Result<(), String> {
+    let stats = format!(
+        concat!(
+            r#"{{"stepsExecuted":{},"maxSteps":{},"hasFullExactRg":{},"latestRgTruncated":{},"#,
+            r#""totalRgHits":{},"unverifiedHits":{},"sliceObservedHits":{},"verifiedMatches":{},"#,
+            r#""verifiedNonMatches":{},"pendingDepHops":{},"frontierCallHops":{},"configObserved":{},"#,
+            r#""blockingGaps":{},"unrelatedGaps":{},"anchorVerified":{},"remainingDepthRatio":{},"priorRefusalOnStop":{}}}"#
+        ),
+        g.steps_executed, g.max_steps, g.has_full_exact_rg, g.latest_rg_truncated,
+        g.total_rg_hits, g.unverified_hits, g.slice_observed_hits, g.verified_matches,
+        g.verified_non_matches, g.pending_dep_hops, g.frontier_call_hops, g.config_observed,
+        g.blocking_gaps, g.unrelated_gaps, g.anchor_verified, g.remaining_depth_ratio, g.prior_refusal_on_stop,
+    );
+    db.prepare("INSERT INTO policy_states (run_id, boundary_idx, stats_json) VALUES (?1, ?2, ?3)")?
+        .bind_text(1, run)?.bind_i64(2, boundary as i64)?.bind_text(3, &stats)?.exec_done()
+}
+
 fn run_single_symbol_episode(
     db: &Db,
     db_path: &Path,
@@ -286,13 +305,18 @@ fn run_single_symbol_episode(
     let mut terminal_reason: Option<String> = None;
     let mut had_refusal = false;
     let mut decision_idx: usize = 0;
+    let mut previous_post = None;
 
     while ep.steps_executed < ep.max_steps {
         let mut blocked_this_turn = BTreeSet::new();
         let mut dispatched_or_terminated = false;
 
         for _attempt in 0..4 {
-            let g_stats = query_table_global_stats(db, &ep)?;
+            let needs_snapshot = previous_post.is_none();
+            let g_stats = match previous_post.take() {
+                Some(state) => state,
+                None => query_table_global_stats(db, &ep)?,
+            };
             let candidates = enumerate_table_candidates(db, &ep, &g_stats, &blocked_this_turn)?;
             if candidates.is_empty() {
                 final_status = "incomplete";
@@ -329,6 +353,9 @@ fn run_single_symbol_episode(
             decision_idx += 1;
 
             db.with_tx(|| {
+                if needs_snapshot {
+                    save_policy_state(db, &ep.run_id, cur_step, &g_stats)?;
+                }
                 for (c_idx, cand) in candidates.iter().enumerate() {
                     let blob = features_to_blob(&encoded_vecs[c_idx]);
                     let is_sel = if c_idx == best_idx { 1 } else { 0 };
@@ -389,7 +416,9 @@ fn run_single_symbol_episode(
                 &chosen.target_arg,
                 now_ms(),
             )?;
-            {
+            ep.steps_executed += 1;
+            let post = query_table_global_stats(db, &ep)?;
+            db.with_tx(|| {
                 let up_d = db.prepare(
                     "UPDATE decision_steps SET receipt_id = ?1 WHERE run_id = ?2 AND step_idx = ?3 AND is_selected = 1",
                 )?;
@@ -397,8 +426,9 @@ fn run_single_symbol_episode(
                     .bind_text(2, &ep.run_id)?
                     .bind_i64(3, cur_step as i64)?
                     .exec_done()?;
-            }
-            ep.steps_executed += 1;
+                save_policy_state(db, &ep.run_id, decision_idx, &post)
+            })?;
+            previous_post = Some(post);
             dispatched_or_terminated = true;
             break;
         }
@@ -546,6 +576,18 @@ fn render_episode_response(
         }
     }
 
+    let mut boundaries = BTreeSet::new();
+    let mut states = Vec::new();
+    let state_ref = |idx: i64| escape_json_str(&format!("{run_id}:state-{idx}"));
+    if include_full_trace {
+        let st = db.prepare("SELECT boundary_idx, stats_json FROM policy_states WHERE run_id = ?1 ORDER BY boundary_idx")?;
+        st.bind_text(1, run_id)?;
+        while st.step()? == SQLITE_ROW {
+            let idx = st.col_i64(0);
+            boundaries.insert(idx);
+            states.push(format!(r#"{{"stateRef":{},"stats":{}}}"#, state_ref(idx), st.col_text(1)));
+        }
+    }
     let mut refusals = Vec::new();
     let mut trace_steps = Vec::new();
     {
@@ -569,8 +611,15 @@ fn render_episode_response(
                 refusals.push(format!("{{\"stepIdx\":{s_idx},\"op\":{},\"refusalCode\":{}}}", escape_json_str(&op), escape_json_str(gr)));
             }
             if include_full_trace || sel {
+                let references = if include_full_trace && sel {
+                    let pre = if boundaries.contains(&s_idx) { state_ref(s_idx) } else { "null".into() };
+                    let post = if rec.is_some() && boundaries.contains(&(s_idx + 1)) {
+                        state_ref(s_idx + 1)
+                    } else { "null".into() };
+                    format!(r#","preStateRef":{pre},"postStateRef":{post}"#)
+                } else { String::new() };
                 trace_steps.push(format!(
-                    "{{\"stepIdx\":{s_idx},\"candidateRef\":{},\"op\":{},\"targetArg\":{targ},\"score\":{sc:.6},\"selected\":{sel},\"gateRefused\":{},\"receiptId\":{},\"oracleAllowed\":{},\"partitionBucket\":{}}}",
+                    "{{\"stepIdx\":{s_idx},\"candidateRef\":{},\"op\":{},\"targetArg\":{targ},\"score\":{sc:.6},\"selected\":{sel},\"gateRefused\":{},\"receiptId\":{},\"oracleAllowed\":{},\"partitionBucket\":{}{references}}}",
                     escape_json_str(&cref),
                     escape_json_str(&op),
                     gref.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
@@ -607,12 +656,12 @@ fn render_episode_response(
     let trace_cmd = format!("nn-code trace --run-id {run_id}");
     let receipts_field = if include_full_trace {
         format!(
-            ",\"declarationsOnly\":{},\"anchorFile\":{},\"anchorLine\":{},\"anchorColumn\":{},\"maxDepth\":{},\"maxSteps\":{},\"receipts\":[{}]",
+            ",\"declarationsOnly\":{},\"anchorFile\":{},\"anchorLine\":{},\"anchorColumn\":{},\"maxDepth\":{},\"maxSteps\":{},\"receipts\":[{}],\"policyStates\":[{}]",
             declarations_only.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             ep_st.col_opt_text(14).map(|s| escape_json_str(&s)).unwrap_or_else(|| "null".into()),
             ep_st.col_opt_i64(15).map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             ep_st.col_opt_i64(16).map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            ep_st.col_i64(17), ep_st.col_i64(18), receipts_out.join(","),
+            ep_st.col_i64(17), ep_st.col_i64(18), receipts_out.join(","), states.join(","),
         )
     } else {
         String::new()
