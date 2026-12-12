@@ -9,6 +9,9 @@ import { appendFile, readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
+// Standalone foreground prompts only. Never inspect the challenge image.
+const riskPrompt = /^(?:请(?:先)?(?:拖动滑块完成拼图|完成安全验证|进行身份验证)|访问异常|账号异常|网络环境存在风险|(?:请求|操作|访问)(?:过于频繁|频繁|频次过高|次数过多)|安全验证|验证码|captcha|verify (?:you are )?human|too many requests)(?:[，,。！!：:\s]|$)/i;
+
 const FORBIDDEN_PROFILES = new Set([
   "default",
   "profile 1",
@@ -169,7 +172,8 @@ async function openEgoBrowserBackend(profileId, url, goal) {
   let cursorPos = { x: 64, y: 64 };
 
   const observeInPage = async () => {
-    return page.evaluate((goalSpec) => {
+    return page.evaluate(({goalSpec, riskSource}) => {
+      const prompt = new RegExp(riskSource, "i");
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 800;
       const scrollX = window.scrollX || 0;
@@ -281,6 +285,24 @@ async function openEgoBrowserBackend(profileId, url, goal) {
       let hasAuthBarrier = false;
       let hasCaptchaBarrier = false;
       let hasPaymentBarrier = false;
+
+      // A plain notice may have no role. Witness the text itself, not
+      // an on-screen ancestor with hidden or off-screen descendants.
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      for (let t; (t = walker.nextNode());) {
+        if (!prompt.test(t.data.trim())) continue;
+        const el = t.parentElement;
+        if (!el?.checkVisibility({opacityProperty:true, visibilityProperty:true})) continue;
+        const range = document.createRange();
+        range.selectNodeContents(t);
+        if ([...range.getClientRects()].some(r => {
+          const x = r.left + r.width / 2, y = r.top + r.height / 2;
+          return x >= 0 && x < vw && y >= 0 && y < vh && document.elementFromPoint(x, y) === el;
+        })) {
+          hasCaptchaBarrier = true;
+          break;
+        }
+      }
 
       for (const el of allNodes) {
         const op = effOpacity(el);
@@ -465,7 +487,7 @@ async function openEgoBrowserBackend(profileId, url, goal) {
         visibleTexts,
         elements,
       };
-    }, goal);
+    }, {goalSpec: goal, riskSource: riskPrompt.source});
   };
 
   return {
@@ -474,8 +496,13 @@ async function openEgoBrowserBackend(profileId, url, goal) {
     async actuate(cmd) {
       const t0 = Date.now();
       const op = cmd.op;
+      const frameNow = await observeInPage();
+      if (frameNow.hasCaptchaBarrier) {
+        return {ok:true, actuationStatus:"refused_risk", refusalCode:"RISK_CONTROL_DETECTED",
+          frame:frameNow, extractedItems:[], latencyMs:Date.now() - t0};
+      }
       if (op === "EXTRACT_VIEWPORT_BATCH") {
-        const frame = await observeInPage();
+        const frame = frameNow;
         const extractedItems = frame.elements
           .filter((e) => e.exposureState === "exposed" && e.surfaceKind === "item" && e.itemKey)
           .map((e) => ({ itemKey: e.itemKey, fieldsJson: e.itemFieldsJson }));
@@ -937,7 +964,7 @@ async function openHttpViewportEngine(profileId, url, goal) {
       if (exposureState === "exposed") {
         if (surfaceKind === "payment") hasPaymentBarrier = true;
         if (surfaceKind === "auth") hasAuthBarrier = true;
-        if (/(captcha|验证码)/i.test(n.visibleLabel)) hasCaptchaBarrier = true;
+        if (riskPrompt.test(n.visibleLabel.trim()) || /(captcha|验证码)/i.test(n.visibleLabel)) hasCaptchaBarrier = true;
         if (n.visibleLabel) visibleTexts.push(n.visibleLabel);
       }
 

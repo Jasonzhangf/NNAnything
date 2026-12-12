@@ -789,7 +789,7 @@ fn set_episode_status(
     Ok(())
 }
 
-fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
+fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result<String, String> {
     let ep_rows = db.query(
         "SELECT profile_id, source_family, split_bucket, goal_kind, status, stop_reason,
                 bound_model_digest, max_steps, step_count, refusal_count, observation_complete
@@ -887,6 +887,35 @@ fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
         "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1",
         &[SqlParam::Text(run_id.to_string())],
     )?;
+    let mut item_suffix = String::new();
+    if include_items {
+        let items = db.query(
+            "SELECT i.step_idx, i.item_key, i.fields_json,
+               CASE WHEN COUNT(DISTINCT e.frame_id)=1 THEN MIN(e.frame_id) END
+             FROM extracted_items i LEFT JOIN viewport_frames f
+               ON f.run_id=i.run_id AND f.step_idx=i.step_idx+1
+             LEFT JOIN viewport_elements e ON e.frame_id=f.frame_id AND e.run_id=i.run_id
+               AND e.exposure_state='exposed' AND e.surface_kind='item'
+               AND e.item_key=i.item_key AND e.item_fields_json=i.fields_json
+             WHERE i.run_id=?1 GROUP BY i.item_row_id ORDER BY i.item_row_id",
+            &[SqlParam::Text(run_id.to_string())],
+        )?;
+        let mut rows = Vec::new();
+        for item in items {
+            let idx = item[0].as_i64();
+            let mut matches = step_rows.iter().filter(|s| s[0].as_i64() == idx
+                && s[1].as_str() == BrowserOp::ExtractViewportBatch.as_str()
+                && s[4].as_str() == "executed" && matches!(s[14], SqlParam::Int(_))
+                && matches!(item[3], SqlParam::Int(id) if id == s[15].as_i64()));
+            let evidence = match (matches.next(), matches.next()) {
+                (Some(s), None) => format!(r#""evidenceStatus":"observed","receiptId":{},"frameId":{},"fieldsJson":{}"#,
+                    s[14].as_i64(), s[15].as_i64(), escape_json_str(item[2].as_str())),
+                _ => r#""evidenceStatus":"unknown","receiptId":null,"frameId":null,"fieldsJson":null"#.into(),
+            };
+            rows.push(format!(r#"{{"itemKey":{},"stepIdx":{},{}}}"#, escape_json_str(item[1].as_str()), idx, evidence));
+        }
+        item_suffix = format!(r#","items":[{}]"#, rows.join(","));
+    }
     // Project observations once per run. Never infer a missing receipt from
     // adjacent frames, or expose page text and input values in this summary.
     let frames = db.query(
@@ -903,7 +932,7 @@ fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
     )).collect();
 
     Ok(format!(
-        "{{\"ok\":true,\"runId\":{},\"profileId\":{},\"sourceFamily\":{},\"splitBucket\":{},\"goalKind\":{},\"status\":{},\"stopReason\":{},\"boundModelDigest\":{},\"maxSteps\":{},\"stepCount\":{},\"refusalCount\":{},\"observationComplete\":{},\"framesCount\":{},\"extractedItemsCount\":{},\"goalLedger\":[{}],\"steps\":[{}],\"frames\":[{}]}}",
+        "{{\"ok\":true,\"runId\":{},\"profileId\":{},\"sourceFamily\":{},\"splitBucket\":{},\"goalKind\":{},\"status\":{},\"stopReason\":{},\"boundModelDigest\":{},\"maxSteps\":{},\"stepCount\":{},\"refusalCount\":{},\"observationComplete\":{},\"framesCount\":{},\"extractedItemsCount\":{},\"goalLedger\":[{}],\"steps\":[{}],\"frames\":[{}]{}}}",
         escape_json_str(run_id),
         escape_json_str(ep[0].as_str()),
         escape_json_str(ep[1].as_str()),
@@ -921,6 +950,7 @@ fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
         ledger_json.join(","),
         steps_json.join(","),
         frame_json.join(","),
+        item_suffix,
     ))
 }
 
@@ -1199,7 +1229,7 @@ fn cmd_run(args: &[String]) -> i32 {
         }
     };
     let _ = label_unlabeled_decisions(&db);
-    match build_trace_json(&db, &run_id) {
+    match build_trace_json(&db, &run_id, false) {
         Ok(json_out) => println!("{}", json_out),
         Err(e) => {
             eprintln!(
@@ -1251,7 +1281,8 @@ fn run_steps(
             (fid, parsed)
         };
 
-        let obs_complete = !before_parsed.frame.unassessed_blocking_gap;
+        let obs_complete = !before_parsed.frame.unassessed_blocking_gap
+            && !before_parsed.frame.has_captcha_barrier;
         let ledger = refresh_goal_ledger_from_observation(db, run_id, &before_parsed, None)?;
         let (history_by_elem, global_no_effect_ops) = load_attempt_history(db, run_id)?;
         let collected_item_keys = load_collected_keys(db, run_id)?;
@@ -1331,6 +1362,8 @@ fn run_steps(
         if chosen.op.is_terminal() {
             let (term_state, stop_reason) = match chosen.op {
                 BrowserOp::StopAchieved => ("Achieved", "GOAL_ACHIEVED"),
+                BrowserOp::PauseNeedsHuman if before_parsed.frame.has_captcha_barrier =>
+                    ("PausedHuman", "RISK_CONTROL_DETECTED"),
                 BrowserOp::PauseNeedsHuman => ("PausedHuman", "HUMAN_HANDOFF_REQUIRED"),
                 _ => ("Unachievable", chosen.gate_reason.as_str()),
             };
@@ -1391,7 +1424,9 @@ fn run_steps(
         let latency_ms = act_resp.field_i64("latencyMs").unwrap_or(0);
 
         let mut extracted_delta = 0i64;
-        if let Some(items_arr) = act_resp.field("extractedItems").and_then(|v| v.as_arr()) {
+        if let Some(items_arr) = act_resp.field("extractedItems").and_then(|v| v.as_arr())
+            .filter(|_| chosen.op == BrowserOp::ExtractViewportBatch && act_status == "executed"
+                && !after_parsed.frame.has_captcha_barrier) {
             for item_v in items_arr {
                 let ikey = item_v.field_str("itemKey").unwrap_or("").trim();
                 let fjson = item_v.field_str("fieldsJson").unwrap_or("{}");
@@ -1539,11 +1574,16 @@ fn run_steps(
 }
 
 fn cmd_trace(args: &[String]) -> i32 {
+    let mut include_items = false;
     let mut run_id: Option<String> = None;
     let mut db_flag: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--items" => {
+                include_items = true;
+                i += 1;
+            }
             "--run-id" if i + 1 < args.len() => {
                 run_id = Some(args[i + 1].clone());
                 i += 2;
@@ -1570,7 +1610,7 @@ fn cmd_trace(args: &[String]) -> i32 {
             return EXIT_USAGE_OR_ERROR;
         }
     };
-    match build_trace_json(&db, &rid) {
+    match build_trace_json(&db, &rid, include_items) {
         Ok(s) => {
             println!("{}", s);
             EXIT_OK
@@ -1967,7 +2007,7 @@ fn print_help() {
         "nn-browser (single-table pure-viewport browser engine)
 Usage:
   nn-browser run --goal <json-or-file> [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
-  nn-browser trace --run-id <id> [--db-path <p>]
+  nn-browser trace --run-id <id> [--db-path <p>] [--items]
   nn-browser verify-features [--db-path <p>] [--model-path <p>] [--no-seed]
   nn-browser table status [--db-path <p>] [--model-path <p>]
   nn-browser flywheel <bootstrap|label|tick|status|history|conflicts> [--promote-local] [--db-path <p>] [--model-path <p>]"

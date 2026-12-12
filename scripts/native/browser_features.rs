@@ -995,6 +995,7 @@ pub fn enumerate_candidates(ctx: &DecisionContext) -> Vec<ActionCandidate> {
 
     // 9. Terminal candidate: STOP_ACHIEVED
     let achieved_ok = all_required_satisfied
+        && !has_human_barrier
         && !ctx.frame.unassessed_blocking_gap
         && !ctx.frame.has_blocking_modal;
     {
@@ -1027,7 +1028,7 @@ pub fn enumerate_candidates(ctx: &DecisionContext) -> Vec<ActionCandidate> {
     }
 
     // 10. Terminal candidate: PAUSE_NEEDS_HUMAN
-    let pause_ok = !achieved_ok && has_human_barrier;
+    let pause_ok = has_human_barrier;
     {
         let mut f = [0.0; BROWSER_FEATURE_DIM];
         f[BrowserOp::PauseNeedsHuman.index()] = 1.0;

@@ -58,3 +58,29 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 - 退出码：`0` 为 `Achieved`；`1` 为参数或目标 JSON 错误；`2` 为特征碰撞或门禁未达标；`3` 为 `PausedHuman`（登录/验证码/支付屏障交接人类）或 `Unachievable`；`4` 为 `Rejected`（`profileId` 缺失或禁用 `Default`）。
 - 双小时（7200s）自进化：由 macOS `launchd` `StartInterval = 7200` 定时单次触发 `nn-browser flywheel tick --promote-local`（无常驻 `sleep` 轮询）。执行当下冻结 1-step 64 维候选与客观 delta 回执（观测不全标 `incomplete` 绝不打标），按 5 条件门禁（独立 `verification` 非空、零特征碰撞、锚点零退化、`verification` 严格增益、重载前向一致 + 磁盘摘要 CAS）原子晋升。
+
+## 5. 单次采集与风控中止
+
+只用已确认的独立 Profile 和目标。对已具备稳定 itemKey 的列表，把 `extract_items` 的 `targetCount` 设为 200，`maxSteps` 设为 200。搜索还需独立核验提交的查询、结果页面和逐条归属。仅输入回显、页面文字出现或累计数量都不足以证明搜索成立。普通网页缺少条目标识时报告缺口。
+
+在 shell 中把已核准的 BrowserGoalSpec JSON 赋给 GOAL，按下列方式只运行一次。回放只读本地数据库。回执可能包含页面内容，请在私有目录保存。
+
+```sh
+(
+  set -eu
+  umask 077
+  out=$(mktemp -d)
+  echo "$out"
+  cli=/Users/fanzhang/.local/bin/nn-browser
+  rc=0
+  "$cli" run --goal "${GOAL:?missing BrowserGoalSpec}" >"$out/run.json" || rc=$?
+  case "$rc" in 0|3) ;; *) cat "$out/run.json" >&2; exit "$rc";; esac
+  id=$(node -p 'require(process.argv[1]).runId' "$out/run.json")
+  "$cli" trace --run-id "$id" --items >"$out/trace.json"
+  node -e 'const r=require(process.argv[1]); console.log(r.runId,r.status,r.stopReason,r.items.length,r.items.filter(x=>x.evidenceStatus==="unknown").length)' "$out/trace.json"
+  exit "$rc"
+)
+```
+
+- 看到风控、验证码或账号安全提示立即停止。返回 `PausedHuman` / `RISK_CONTROL_DETECTED` 时保留先前结果并交接人类。禁止自动重启、重试、拖动验证或补数。即使达到目标数也不能报成功。图形、跨域区域和未覆盖提示可能无法判定。
+- 默认回放不含条目正文。显式 `--items` 返回首次提取的条目，按 `itemKey` 去重。只有 `observed` 才可解析 `fieldsJson`，并用 `stepIdx`、`receiptId`、`frameId` 查同次提取。缺证为 `unknown`。同一站须在同一 run 内无错误完成，禁止跨次拼接。

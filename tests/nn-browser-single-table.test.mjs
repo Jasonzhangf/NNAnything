@@ -525,6 +525,89 @@ test("6. 50-item multi-screen collection via EXTRACT_VIEWPORT_BATCH + WHEEL_SCRO
   }
 });
 
+test("one run collects 200 distinct foreground items and exports only witnessed fields on replay", () => {
+  const sb = makeSandbox("batch-200");
+  try {
+    const nodes = Array.from({length: 201}, (_, i) => {
+      const rank = i === 100 ? 100 : i < 100 ? i + 1 : i;
+      return {id: "card-" + i, tag: "article", surfaceKind: "item", itemKey: "post-" + rank,
+        label: "文章 " + rank, itemFields: {rank, title: "文章 " + rank},
+        x: 30, y: 20 + i * 64, w: 630, h: 52};
+    });
+    const url = writeViewportFixture(sb.dir, "batch", {vw: 720, vh: 712, nodes});
+    const paths = ["--db-path", sb.dbPath, "--model-path", sb.modelPath];
+    const goal = {profileId:"iso-batch", url, sourceFamily:"fixture:known-feed",
+      maxSteps:200, conditions:[{id:"results", kind:"extract_items", targetCount:200}]};
+    const run = runNnBrowser(["run", ...paths, "--goal", JSON.stringify(goal)]);
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+    const report = JSON.parse(run.stdout);
+    assert.equal(report.extractedItemsCount, 200);
+    assert.equal(report.refusalCount, 0);
+    assert.equal(report.observationComplete, true);
+    assert.ok(!("items" in report));
+    const trace = ["trace", ...paths, "--run-id", report.runId];
+    assert.deepEqual(JSON.parse(runNnBrowser(trace).stdout), report);
+    const replay = () => {
+      const result = runNnBrowser([...trace, "--items"]);
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout);
+    };
+    const {items, ...plain} = replay();
+    assert.deepEqual(plain, report);
+    assert.equal(items.length, 200);
+    assert.equal(new Set(items.map(i => i.itemKey)).size, 200);
+    for (const [i, item] of items.entries()) {
+      assert.equal(item.itemKey, "post-" + (i + 1));
+      assert.equal(item.evidenceStatus, "observed");
+      assert.deepEqual(JSON.parse(item.fieldsJson), {rank:i + 1, title:"文章 " + (i + 1)});
+      const step = report.steps.find(s => s.stepIdx === item.stepIdx);
+      assert.equal(step.op, "EXTRACT_VIEWPORT_BATCH");
+      assert.equal(step.receiptId, item.receiptId);
+      assert.equal(step.afterFrameId, item.frameId);
+    }
+    const corrupt = spawnSync("sqlite3", [sb.dbPath,
+      "UPDATE extracted_items SET fields_json='{}' WHERE item_key='post-1';" +
+      "DELETE FROM receipts WHERE receipt_id=" + items.at(-1).receiptId]);
+    assert.equal(corrupt.status, 0);
+    const changed = replay();
+    for (const item of [changed.items[0], changed.items.at(-1)]) {
+      assert.equal(item.evidenceStatus, "unknown");
+      assert.equal(item.fieldsJson, null);
+    }
+    assert.equal(changed.items[1].evidenceStatus, "observed");
+  } finally { sb.cleanup(); }
+});
+
+test("risk takes precedence over success and stops a partly collected run", () => {
+  const sb = makeSandbox("risk");
+  try {
+    const paths = ["--db-path", sb.dbPath, "--model-path", sb.modelPath];
+    const run = (label, feed = false) => {
+      const url = writeViewportFixture(sb.dir, "risk", {vw: 720, vh: 400, nodes: [
+        {id:"first", tag:"article", surfaceKind:"item", itemKey:"first", label:"搜索结果", x:10,y:20,w:300,h:70},
+        {id:"notice", tag:"div", label, x:10,y:feed ? 430 : 150,w:340,h:60},
+      ]});
+      const goal = {profileId:"iso-risk", url, conditions:[feed ?
+        {id:"more",kind:"extract_items",targetCount:2} :
+        {id:"ready",kind:"reach_text",expectedValue:"搜索结果"}]};
+      const result = runNnBrowser(["run", ...paths, "--goal", JSON.stringify(goal)]);
+      return JSON.parse(result.stdout);
+    };
+    for (const label of ["请拖动滑块完成拼图", "访问频次过高，请稍后再试", "请完成安全验证", "访问异常", "验证码"]) {
+      const r = run(label);
+      assert.equal(r.status, "PausedHuman", label);
+      assert.equal(r.stopReason, "RISK_CONTROL_DETECTED");
+      assert.deepEqual(r.steps.map(s => s.op), ["PAUSE_NEEDS_HUMAN"]);
+      assert.equal(r.observationComplete, false);
+    }
+    assert.equal(run("新闻报道：如何防范访问异常").status, "Achieved");
+    const r = run("操作过于频繁", true);
+    assert.equal(r.status, "PausedHuman");
+    assert.equal(r.extractedItemsCount, 1);
+    assert.deepEqual(r.steps.map(s => s.op), ["EXTRACT_VIEWPORT_BATCH","WHEEL_SCROLL","PAUSE_NEEDS_HUMAN"]);
+  } finally { sb.cleanup(); }
+});
+
 test("7. payment barrier triggers PAUSE_NEEDS_HUMAN without clicking payment button", () => {
   const sb = makeSandbox("payment-pause");
   try {
