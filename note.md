@@ -5245,3 +5245,11 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 带声明锚点的 `nn-code calls` 对直接调用保留已验证位置，对未解析成员保留缺口。候选在新进程主动选 `STOP_INCOMPLETE`，即使没有门禁拒绝也会入队。[黑盒红测](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/cli-loop-red.log)与[安装态复验](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/cli-loop-installed-tests.log)覆盖该路径。周期历史保留训练回执和未采用原因。停止守护进程须确认锁释放，缺 PID 显式报错。
 
 [隔离自然分桶](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/cli-isolated/tick.json)生成了候选，缺独立证据，保持未采用。[安装后新样本](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/installed-loop/probe.log)进入开发集，未参与拟合。同一核验器的反事实提案不提供独立真值。历史未保留文件版本的回执仍缺证。下一步由研究员定义按来源隔离的调用与值流真值，独立审核后再验证候选相对现用版本的增益与旧能力保持。
+
+## 2026-12-12 · 跨模块调用与值流黑盒验证
+
+在仓库根目录执行 `npm run build`，再执行 `node --test tests/nn-code-binding.test.mjs tests/nn-code-single-table-flywheel.test.mjs`。使用支持直接执行无类型标注 TS 文件的 Node 22.18+，需要 rg 和 sqlite3。将 `NN_CODE_TEST_BIN="$HOME/.local/bin/nn-code"` 放在测试命令前即可核对安装态。测试使用独立临时库。
+
+[JS 与 TS 黑盒](/Volumes/extension/code/NNAnything/tests/nn-code-binding.test.mjs)分别执行导入模块和独立同名模块，观察 42 和 899。带声明锚点的 calls、value-flow origin 和 sink 分别核对文件、位置、关系、回执和 trace。导入本身只提供绑定关系。直接具名导入支持跨行及同一行后续调用。间接转发或别名缺少目标身份证据时保留缺口。二跳成员仍需绑定证据。目录回放仅复用同符号已核对的文件命中，原版本与范围检查保留。
+
+[隔离回放](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/proof/candidate/tick.json)完成拟合，候选未采用。当前策略在部分精确命中后仍会选择 incomplete，回执保留命中并入队。测试中的 Node 运行值是独立的业务对照，位置断言来自固定样例。此处没有独立模型晋升评分。同仓不同符号可分入不同分桶，不能据此认定跨仓泛化。

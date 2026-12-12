@@ -1,8 +1,8 @@
 ---
 module: production-map
 mode: manual
-updated_at: 2026-12-12T09:18:58Z
-verified_commit: 0969870
+updated_at: 2026-12-12T09:51:21Z
+verified_commit: 9c181bd
 source_paths:
   - package.json
   - lib/core/contracts.ts
@@ -48,6 +48,8 @@ source_paths:
   - application/browser-runner/driver.mjs
   - application/browser-runner/install-global.mjs
   - scripts/native/nn_code.rs
+  - scripts/native/ast_verify.rs
+  - scripts/native/rg_exec.rs
   - scripts/native/table_policy.rs
   - scripts/native/flywheel.rs
   - scripts/native/browser_tables.rs
@@ -144,6 +146,7 @@ source_paths:
 | CLI read | lib/cli-read.ts → read-composition-recursive.ts | cli-read-composition.graph.json and cli-read-multi-source.graph.json describe responsibilities; runtime reuses recursive-goal | explicit regular-file ref/range; byte evidence is not content understanding |
 | CLI property/training | lib/cli-goal.ts; CLI foundation/path entrypoints exported by package.json | cli-file-property.workflow.json and cli-filesystem-training.workflow.json bind actual nodes | explicit command policy/profile; actual OS receipt differs from goal satisfaction; candidate not auto-applied |
 | nn-code single-table | scripts/native/nn_code.rs + table_policy.rs + flywheel.rs | `~/.nn-node/nn_code_state.sqlite3` + `~/.nn-node/models/nn-code-policy.nnbin` | Queue incomplete queries and episodes with gate refusals. The two-hour daemon records candidate outcomes and adoption blockers in cycle history. Same-verifier proposals lack independent validation. Stop requires lock release. |
+| Anchored TS/JS calls and value flow | scripts/native/rg_exec.rs and flywheel.rs → ast_verify.rs | TsJsMemberBinding and TsJsModuleBinding | Direct named imports can link a use to the anchor. Separate lexical declarations exclude namesakes. Unresolved bindings retain gaps. Replay requires matching scope, versions and coordinates. |
 | nn-browser single-table | scripts/native/nn_browser.rs + browser_tables.rs + browser_features.rs + browser_flywheel.rs + application/browser-runner/driver.mjs | `~/.nn-node/nn_browser_state.sqlite3` + `~/.nn-node/models/nn-browser-policy.nnbin` | Atomic episode and condition ledger. Persist the decision before dispatch. Missing action receipts retain unknown effects. Evidence storage errors stop the run. Pure viewport `[0, vw] x [0, vh]`, 5-point hit witness, WeakRef freshness, 12 humanized operators and 5-rule promotion gate. |
 | DOM classify / Extension | lib/browser.ts + browser-classify.ts; extension/content.ts → controller.ts | DOM candidate/basic-kind configs; content imports browser-visual-overlay.graph.json 4N3E and browser-capture.graph.json 1N0E | live DOM → candidates → classify → present; capture separate; top document only, iframe/shadow unobserved coverage not claimed |
 | training / model evolution | lib/training.ts; cli-training.ts; cli-goal.ts; scripts/native/browser_flywheel.rs | node-training workflow configs; model-evolution.graph.json and model-conflict-design.graph.json | 5-condition promotion gate (non-empty independent verification, 0 feature collisions, 0 anchor regressions, positive verification gain, reload parity + CAS digest check) |
