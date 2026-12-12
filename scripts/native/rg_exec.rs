@@ -8,9 +8,10 @@ use crate::sha256::sha256_hex;
 use crate::sqlite::{Db, SQLITE_ROW};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const RG_HIT_CAP: usize = 512;
 
@@ -110,6 +111,16 @@ pub fn record_file_blob(
     repo_root: &Path,
     rel_path: &str,
 ) -> Result<(String, String), String> {
+    let (digest, bytes) = record_file_blob_bytes(db, repo_id, repo_root, rel_path)?;
+    Ok((digest, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+fn record_file_blob_bytes(
+    db: &Db,
+    repo_id: &str,
+    repo_root: &Path,
+    rel_path: &str,
+) -> Result<(String, Vec<u8>), String> {
     let abs = verify_confined_rel_path(repo_root, rel_path)?;
     let meta = fs::symlink_metadata(&abs).map_err(|e| format!("stat {rel_path}: {e}"))?;
     if !meta.is_file() {
@@ -119,7 +130,6 @@ pub fn record_file_blob(
     let mtime_ns = meta.mtime_nsec() ^ (meta.mtime().wrapping_mul(1_000_000_000));
 
     let bytes = fs::read(&abs).map_err(|e| format!("read {rel_path}: {e}"))?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
     // Snapshot identity must describe these bytes, including same-size/mtime edits.
     let digest = sha256_hex(&bytes);
     let lang = Lang::detect_from_path(rel_path);
@@ -140,7 +150,7 @@ pub fn record_file_blob(
         .bind_text(6, &digest)?
         .exec_done()?;
 
-    Ok((digest, text))
+    Ok((digest, bytes))
 }
 
 fn lang_globs(lang: Lang) -> &'static [&'static str] {
@@ -190,7 +200,7 @@ fn import_export_regex_for(lang: Lang, stem_or_sym: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RgHit {
     pub rel_path: String,
     pub line: usize,
@@ -205,6 +215,19 @@ pub fn run_rg_json(
     fixed_word: bool,
     pattern: &str,
 ) -> Result<(Vec<RgHit>, bool, i32), String> {
+    let (mut hits, exit_code) = run_rg_json_complete(repo_root, scope, lang, fixed_word, pattern)?;
+    let truncated = hits.len() > RG_HIT_CAP;
+    hits.truncate(RG_HIT_CAP);
+    Ok((hits, truncated, exit_code))
+}
+
+fn run_rg_json_complete(
+    repo_root: &Path,
+    scope: &str,
+    lang: Lang,
+    fixed_word: bool,
+    pattern: &str,
+) -> Result<(Vec<RgHit>, i32), String> {
     let target = verify_confined_rel_path(repo_root, scope)?;
     let target_is_file = fs::symlink_metadata(&target).map(|m| m.is_file()).unwrap_or(false);
 
@@ -233,10 +256,12 @@ pub fn run_rg_json(
 
     let output = cmd.output().map_err(|e| format!("failed to spawn rg: {e}"))?;
     let exit_code = output.status.code().unwrap_or(2);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok((parse_rg_hits(repo_root, &output.stdout, None)?, exit_code))
+}
 
+fn parse_rg_hits(repo_root: &Path, stdout: &[u8], source_file: Option<&str>) -> Result<Vec<RgHit>, String> {
+    let stdout = String::from_utf8_lossy(stdout);
     let mut hits = Vec::new();
-    let mut truncated = false;
 
     for raw_line in stdout.lines() {
         let Ok(val) = parse_json(raw_line) else { continue };
@@ -247,7 +272,7 @@ pub fn run_rg_json(
         let Some(raw_path) = data.field("path").and_then(|p| p.field_str("text")) else {
             continue;
         };
-        let Some(rel_path) = normalize_rel_path(repo_root, raw_path) else {
+        let Some(rel_path) = source_file.map(str::to_string).or_else(|| normalize_rel_path(repo_root, raw_path)) else {
             continue;
         };
         if verify_confined_rel_path(repo_root, &rel_path).is_err() {
@@ -263,10 +288,6 @@ pub fn run_rg_json(
 
         if let Some(subs) = data.field("submatches").and_then(JsonVal::as_arr) {
             if subs.is_empty() {
-                if hits.len() >= RG_HIT_CAP {
-                    truncated = true;
-                    break;
-                }
                 hits.push(RgHit {
                     rel_path: rel_path.clone(),
                     line: line_num,
@@ -275,10 +296,6 @@ pub fn run_rg_json(
                 });
             } else {
                 for sub in subs {
-                    if hits.len() >= RG_HIT_CAP {
-                        truncated = true;
-                        break;
-                    }
                     let byte_start = sub.field_i64("start").unwrap_or(0).max(0) as usize;
                     let char_col = snippet
                         .get(..byte_start.min(snippet.len()))
@@ -293,12 +310,47 @@ pub fn run_rg_json(
                 }
             }
         }
-        if truncated {
-            break;
-        }
     }
 
-    Ok((hits, truncated, exit_code))
+    Ok(hits)
+}
+
+// Search the exact bytes used for the version, not another disk observation.
+// Drain stdout while feeding stdin so large files cannot deadlock the pipes.
+fn verify_rg_snapshot(
+    repo_root: &Path,
+    file: &str,
+    bytes: &[u8],
+    fixed_word: bool,
+    pattern: &str,
+    expected: &[&RgHit],
+) -> Result<(), String> {
+    let mut cmd = Command::new(resolve_rg_bin());
+    cmd.current_dir(repo_root).args(["--no-config", "--json", "--line-number", "--column", "--no-messages"]);
+    if fixed_word {
+        cmd.args(["-F", "-w", "--", pattern]);
+    } else {
+        cmd.args(["-e", pattern, "--"]);
+    }
+    let mut child = cmd.arg("-").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("RG_SNAPSHOT_SEARCH_FAILED: {file}: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("RG_SNAPSHOT_STDIN_MISSING")?;
+    let (output, write_result) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(bytes));
+        let output = child.wait_with_output();
+        (output, writer.join())
+    });
+    let output = output.map_err(|e| format!("RG_SNAPSHOT_SEARCH_FAILED: {file}: {e}"))?;
+    write_result.map_err(|_| "RG_SNAPSHOT_WRITER_PANICKED".to_string())?
+        .map_err(|e| format!("RG_SNAPSHOT_WRITE_FAILED: {file}: {e}"))?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(format!("RG_SNAPSHOT_SEARCH_FAILED: {file}: {}", String::from_utf8_lossy(&output.stderr)));
+    }
+    let actual = parse_rg_hits(repo_root, &output.stdout, Some(file))?;
+    if actual.iter().collect::<Vec<_>>() != expected {
+        return Err(format!("RG_SOURCE_VERSION_MISMATCH: {file}: discovery and recorded bytes have different complete hit sets"));
+    }
+    Ok(())
 }
 
 fn run_rg_config(repo_root: &Path, scope: &str) -> Result<(Vec<String>, i32), String> {
@@ -385,17 +437,21 @@ pub fn execute_atomic_operator(
                 _ => unreachable!(),
             };
 
-            let (hits, truncated, exit_code) =
-                run_rg_json(&ep.repo_root, scope, ep.lang, fixed_word, &pattern)?;
+            let (mut hits, exit_code) =
+                run_rg_json_complete(&ep.repo_root, scope, ep.lang, fixed_word, &pattern)?;
 
             // One version observation per discovered file, retained in the immutable receipt.
             let mut file_versions = BTreeMap::new();
             for h in &hits {
                 if !file_versions.contains_key(&h.rel_path) {
-                    let (digest, _) = record_file_blob(db, &ep.repo_id, &ep.repo_root, &h.rel_path)?;
+                    let (digest, bytes) = record_file_blob_bytes(db, &ep.repo_id, &ep.repo_root, &h.rel_path)?;
+                    let expected: Vec<_> = hits.iter().filter(|hit| hit.rel_path == h.rel_path).collect();
+                    verify_rg_snapshot(&ep.repo_root, &h.rel_path, &bytes, fixed_word, &pattern, &expected)?;
                     file_versions.insert(h.rel_path.clone(), digest);
                 }
             }
+            let truncated = hits.len() > RG_HIT_CAP;
+            hits.truncate(RG_HIT_CAP);
 
             let hits_json: Vec<String> = hits
                 .iter()
@@ -551,15 +607,14 @@ pub fn execute_atomic_operator(
 
                 let up = db.prepare(
                     "UPDATE site_facts
-                     SET fact_state = 'slice_observed', slice_meta_json = ?1, receipt_id = ?2
-                     WHERE run_id = ?3 AND rel_path = ?4 AND line BETWEEN ?5 AND ?6 AND fact_state = 'rg_unverified'",
+                     SET fact_state = 'slice_observed', slice_meta_json = ?1
+                     WHERE run_id = ?2 AND rel_path = ?3 AND line BETWEEN ?4 AND ?5 AND fact_state = 'rg_unverified'",
                 )?;
                 up.bind_text(1, &meta_json)?
-                    .bind_text(2, &receipt_id)?
-                    .bind_text(3, &ep.run_id)?
-                    .bind_text(4, rel_path)?
-                    .bind_i64(5, start_l as i64)?
-                    .bind_i64(6, end_l as i64)?
+                    .bind_text(2, &ep.run_id)?
+                    .bind_text(3, rel_path)?
+                    .bind_i64(4, start_l as i64)?
+                    .bind_i64(5, end_l as i64)?
                     .exec_done()?;
                 Ok(())
             })?;
