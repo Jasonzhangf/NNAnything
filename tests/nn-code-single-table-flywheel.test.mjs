@@ -646,6 +646,48 @@ test("Periodic tick retains the active model without independent evidence, recor
   }
 });
 
+test("shared Git metadata isolates query roots but joins training sources across paths", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-shared-git-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    const primary = join(dir, "primary");
+    const init = spawnSync("git", ["init", "-q", primary], {encoding:"utf8"});
+    assert.equal(init.status, 0, init.stderr);
+    const sql = stmt => {
+      const res = spawnSync("sqlite3", [db, stmt], {encoding:"utf8"});
+      assert.equal(res.status, 0, res.stderr);
+      return res.stdout.trim();
+    };
+    const ids = [];
+    for (const name of ["primary", "linked"]) {
+      const root = join(dir, name);
+      if (name === "linked") {
+        mkdirSync(root);
+        writeFileSync(join(root, ".git"), "gitdir: ../primary/.git\n");
+      }
+      writeFileSync(join(root, "lib.ts"), "export function " + name + "() {}\n");
+      const q = run(["symbols", "--repo", root, "--scope", "lib.ts", "--symbol", name,
+        "--max-steps", "1", "--db-path", db]);
+      assert.equal(q.status, 2, q.stdout);
+      ids.push(q.json.runId);
+    }
+    const label = run(["flywheel", "label", "--db-path", db]);
+    assert.equal(label.status, 0, label.stdout);
+    assert.equal(label.json.labeledEpisodes, 2);
+    assert.equal(sql("SELECT COUNT(DISTINCT repo_id) FROM episodes"), "2");
+    const status = () => run(["flywheel", "status", "--db-path", db]).json;
+    const baseline = status();
+    sql("UPDATE decision_steps SET partition_bucket=CASE WHEN run_id='" + ids[0] +
+      "' THEN 'verification' ELSE 'train' END WHERE oracle_allowed IS NOT NULL");
+    assert.equal(status().sourceIsolation.conflictingRepositories, 1);
+    assert.equal(baseline.sourceIsolation.naturalSources, 1);
+    assert.equal(Object.values(baseline.buckets).filter(n => n > 0).length, 1);
+    assert.deepEqual(Object.values(status().buckets), [0,0,0]);
+    assert.equal(run(["flywheel", "train", "--db-path", db, "--out", join(dir, "held.nnbin")]).json.status,
+      "NO_ELIGIBLE_TRAIN_GROUPS");
+  } finally { rmSync(dir, { recursive:true, force:true }); }
+});
+
 test("one repository stays in one natural bucket across symbols and replay cycles", () => {
   const repo = mkdtempSync(join(tmpdir(), "nn-family-"));
   try {

@@ -477,18 +477,41 @@ pub fn bootstrap_baseline_policy(
     ))
 }
 
-const NATURAL: &str = "same_verifier_repo_v2";
+const NATURAL: &str = "same_verifier_source_v3";
 const DIAGNOSTIC: &str = "same_verifier_forced_v2";
 
 fn label_source(diagnostic: bool) -> &'static str {
     if diagnostic { DIAGNOSTIC } else { NATURAL }
 }
 
-fn deterministic_partition_bucket(repo_id: &str, force_train: bool) -> &'static str {
+// Resolve local Git metadata only during replay. Query caches stay scoped to repo_id.
+fn training_source(root: &Path, repo_id: &str) -> Result<String, String> {
+    for parent in root.ancestors() {
+        match parent.join(".git").symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("LABEL_EVIDENCE_SOURCE_UNAVAILABLE: {e}")),
+            Ok(_) => {}
+        }
+        let git = Command::new("git").current_dir(parent)
+            .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_COMMON_DIR")
+            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .output().map_err(|e| format!("LABEL_EVIDENCE_SOURCE_UNAVAILABLE: {e}"))?;
+        let invalid = "LABEL_EVIDENCE_SOURCE_UNAVAILABLE: invalid Git common directory";
+        if !git.status.success() { return Err(invalid.into()); }
+        let output = std::str::from_utf8(&git.stdout).map_err(|_| invalid)?;
+        let path = Path::new(output.trim_end_matches(['\r', '\n']));
+        if !path.is_absolute() || !path.is_dir() { return Err(invalid.into()); }
+        let common = path.canonicalize().map_err(|_| invalid)?;
+        return Ok(format!("git:{}", sha256_hex(common.as_os_str().as_encoded_bytes())));
+    }
+    Ok(repo_id.to_owned())
+}
+
+fn deterministic_partition_bucket(source_id: &str, force_train: bool) -> &'static str {
     if force_train {
         return "train";
     }
-    let h = sha256_hex(repo_id.as_bytes());
+    let h = sha256_hex(source_id.as_bytes());
     let bucket_num = u16::from_str_radix(&h[0..4], 16).unwrap_or(0) % 100;
     if bucket_num < 70 {
         "train"
@@ -850,7 +873,8 @@ fn label_receipted_episode(
             }
         }
 
-        let bucket = deterministic_partition_bucket(repo_id, force_train_bucket);
+        let family = if force_train_bucket { None } else { Some(training_source(&repo_root, repo_id)?) };
+        let bucket = deterministic_partition_bucket(family.as_deref().unwrap_or(repo_id), force_train_bucket);
         let source = label_source(force_train_bucket);
 
         let accepted = db.with_tx(|| {
@@ -859,6 +883,16 @@ fn label_receipted_episode(
             prior.bind_text(1, run_id)?.bind_text(2, source)?.bind_text(3, bucket)?;
             if prior.step()? == SQLITE_ROW {
                 return Ok(false);
+            }
+            if let Some(id) = &family {
+                let existing = db.prepare("SELECT source_id FROM flywheel_sources WHERE run_id=?1")?;
+                existing.bind_text(1, run_id)?;
+                if existing.step()? == SQLITE_ROW {
+                    if existing.col_text(0) != *id { return Ok(false); }
+                } else {
+                    let save = db.prepare("INSERT INTO flywheel_sources(run_id,source_id) VALUES(?1,?2)")?;
+                    save.bind_text(1, run_id)?.bind_text(2, id)?.exec_done()?;
+                }
             }
             for (_s_idx, cands) in &by_step {
                 if cands.len() < 2 {
@@ -969,20 +1003,19 @@ pub fn run_flywheel_label(
     ))
 }
 
-// v1 did not distinguish forced samples. Keep them in the ledger, never
-// infer their provenance from the bucket. Use this projection for both
-// training and status so excluded rows cannot masquerade as holdout data.
+// Earlier natural labels have no attested common source. Keep original rows
+// without deriving a new partition from potentially changed live repositories.
 fn partition_query(sql: &str) -> String {
     format!("WITH labeled AS (
-        SELECT e.repo_id, d.* FROM decision_steps d JOIN episodes e USING(run_id)
+        SELECT s.source_id, d.* FROM decision_steps d LEFT JOIN flywheel_sources s USING(run_id)
         WHERE d.oracle_allowed IS NOT NULL
     ), conflicts AS (
-        SELECT repo_id FROM labeled WHERE oracle_source = '{NATURAL}'
-        GROUP BY repo_id HAVING COUNT(DISTINCT partition_bucket)>1
+        SELECT source_id FROM labeled WHERE oracle_source = '{NATURAL}' AND source_id IS NOT NULL
+        GROUP BY source_id HAVING COUNT(DISTINCT partition_bucket)>1
     ), eligible AS (
         SELECT * FROM labeled WHERE oracle_source=?1
         AND ((oracle_source='{DIAGNOSTIC}' AND partition_bucket='train')
-             OR (oracle_source='{NATURAL}' AND repo_id NOT IN (SELECT repo_id FROM conflicts)))
+             OR (oracle_source='{NATURAL}' AND source_id IS NOT NULL AND source_id NOT IN (SELECT source_id FROM conflicts)))
     ) {sql}")
 }
 
@@ -1820,14 +1853,15 @@ pub fn query_flywheel_status(
                 COUNT(*) FILTER (WHERE partition_bucket='verification'),
                 (SELECT COUNT(*) FROM conflicts),
                 (SELECT COUNT(*) FROM (SELECT DISTINCT run_id,step_idx FROM labeled WHERE oracle_source='{DIAGNOSTIC}')),
-                (SELECT COUNT(*) FROM (SELECT DISTINCT run_id,step_idx FROM labeled WHERE oracle_source IS NOT '{NATURAL}' AND oracle_source IS NOT '{DIAGNOSTIC}')),
-                (SELECT COUNT(*) FROM flywheel_replay_failures WHERE status='pending_evidence')
+                (SELECT COUNT(*) FROM (SELECT DISTINCT run_id,step_idx FROM labeled WHERE (oracle_source IS NOT '{NATURAL}' OR source_id IS NULL) AND oracle_source IS NOT '{DIAGNOSTIC}')),
+                (SELECT COUNT(*) FROM flywheel_replay_failures WHERE status='pending_evidence'),
+                (SELECT COUNT(DISTINCT source_id) FROM labeled WHERE oracle_source='{NATURAL}')
          FROM (SELECT DISTINCT run_id, step_idx, partition_bucket FROM eligible)"
     )))?;
     counts.bind_text(1, NATURAL)?;
     if counts.step()? != SQLITE_ROW { return Err("PARTITION_COUNTS_UNAVAILABLE".into()); }
-    let isolation = format!("{{\"key\":\"repo_id\",\"independentEvidence\":false,\"conflictingRepositories\":{},\"diagnosticGroups\":{},\"legacyGroups\":{},\"pendingEvidenceEpisodes\":{}}}",
-        counts.col_i64(3), counts.col_i64(4), counts.col_i64(5), counts.col_i64(6));
+    let isolation = format!("{{\"key\":\"source_id\",\"independentEvidence\":false,\"conflictingRepositories\":{},\"diagnosticGroups\":{},\"legacyGroups\":{},\"pendingEvidenceEpisodes\":{},\"naturalSources\":{}}}",
+        counts.col_i64(3), counts.col_i64(4), counts.col_i64(5), counts.col_i64(6), counts.col_i64(7));
     let stops = db.prepare("SELECT COUNT(*),
         COUNT(*) FILTER (WHERE terminal_reason='BLOCKING_SITE_GAP_PRESENT'),
         COUNT(*) FILTER (WHERE terminal_reason='MODEL_ABSTAINED_ACHIEVED_AVAILABLE'),

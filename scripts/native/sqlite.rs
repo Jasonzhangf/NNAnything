@@ -173,6 +173,11 @@ CREATE TABLE IF NOT EXISTS decision_steps (
   PRIMARY KEY (run_id, step_idx, cand_idx)
 );
 
+CREATE TABLE IF NOT EXISTS flywheel_sources (
+  run_id         TEXT PRIMARY KEY REFERENCES episodes(run_id) ON DELETE CASCADE,
+  source_id      TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS flywheel_cycles (
   cycle_id          INTEGER PRIMARY KEY AUTOINCREMENT,
   checked_at_ms     INTEGER NOT NULL,
