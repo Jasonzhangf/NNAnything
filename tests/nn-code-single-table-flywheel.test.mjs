@@ -489,6 +489,13 @@ test("Flywheel trains and reloads a repaired candidate but holds adoption withou
     const failRun = run(["discover-verify", "--repo", repo, "--scope", "src", "--language", "ts", "--symbol", "dispatchJob", "--candidate-model", broken, "--db-path", db]);
     assert.ok(failRun.json.gateRefusals.length >= 1);
     assert.equal(failRun.json.flywheelQueued, true);
+    const trace = run(["trace", "--run-id", failRun.json.runId, "--db-path", db]).json;
+    for (const refusal of trace.gateRefusals) {
+      const choice = trace.decisionPath.find(d => d.stepIdx === refusal.stepIdx && d.selected);
+      assert.equal(choice.gateRefused, refusal.refusalCode);
+      assert.equal(choice.receiptId, null);
+      assert.ok(!trace.receipts.some(r => r.stepIdx === choice.stepIdx));
+    }
 
     const mutRepo = join(dir, "mut");
     mkdirSync(join(mutRepo, "src"), { recursive: true });

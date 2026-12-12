@@ -242,8 +242,8 @@ fn run_single_symbol_episode(
                run_id, repo_id, repo_root, query_kind, target_symbol, language_filter,
                authorized_scopes, result_mode, anchor_file, anchor_line, anchor_col,
                max_depth, max_steps, steps_executed, model_id, model_blake3,
-               status, flywheel_queued, started_at_ms, duration_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, 'running', 0, ?16, 0)",
+               status, flywheel_queued, started_at_ms, duration_ms, declarations_only
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, 'running', 0, ?16, 0, ?17)",
         )?;
         ins.bind_text(1, &run_id)?
             .bind_text(2, repo_id)?
@@ -261,6 +261,7 @@ fn run_single_symbol_episode(
             .bind_text(14, &model.model_id)?
             .bind_text(15, &model.digest)?
             .bind_i64(16, started)?
+            .bind_i64(17, i64::from(declarations_only))?
             .exec_done()?;
     }
 
@@ -437,7 +438,7 @@ fn run_single_symbol_episode(
             .exec_done()?;
     }
 
-    let json_out = render_episode_response(db, db_path, &ep.run_id, declarations_only, full_output)?;
+    let json_out = render_episode_response(db, db_path, &ep.run_id, full_output)?;
     Ok((json_out, exit_u8))
 }
 
@@ -445,12 +446,12 @@ fn render_episode_response(
     db: &Db,
     db_path: &Path,
     run_id: &str,
-    declarations_only: bool,
     include_full_trace: bool,
 ) -> Result<String, String> {
     let ep_st = db.prepare(
         "SELECT repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode,
-                steps_executed, model_id, model_blake3, status, terminal_reason, flywheel_queued, duration_ms
+                steps_executed, model_id, model_blake3, status, terminal_reason, flywheel_queued, duration_ms,
+                declarations_only, anchor_file, anchor_line, anchor_col, max_depth, max_steps
          FROM episodes WHERE run_id = ?1",
     )?;
     ep_st.bind_text(1, run_id)?;
@@ -470,6 +471,7 @@ fn render_episode_response(
     let term_reason = ep_st.col_opt_text(10);
     let fw_queued = ep_st.col_i64(11) != 0;
     let dur = ep_st.col_i64(12);
+    let declarations_only = ep_st.col_opt_i64(13).map(|v| v != 0);
 
     let mut verified_items = Vec::new();
     let mut blocking_gaps = Vec::new();
@@ -503,7 +505,7 @@ fn render_episode_response(
 
             match fstate.as_str() {
                 "verified_match" => {
-                    if declarations_only && ekind != "declaration" && ekind != "reexport_binding" {
+                    if declarations_only == Some(true) && ekind != "declaration" && ekind != "reexport_binding" {
                         continue;
                     }
                     verified_items.push(format!(
@@ -604,7 +606,14 @@ fn render_episode_response(
 
     let trace_cmd = format!("nn-code trace --run-id {run_id}");
     let receipts_field = if include_full_trace {
-        format!(",\"receipts\":[{}]", receipts_out.join(","))
+        format!(
+            ",\"declarationsOnly\":{},\"anchorFile\":{},\"anchorLine\":{},\"anchorColumn\":{},\"maxDepth\":{},\"maxSteps\":{},\"receipts\":[{}]",
+            declarations_only.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            ep_st.col_opt_text(14).map(|s| escape_json_str(&s)).unwrap_or_else(|| "null".into()),
+            ep_st.col_opt_i64(15).map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            ep_st.col_opt_i64(16).map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            ep_st.col_i64(17), ep_st.col_i64(18), receipts_out.join(","),
+        )
     } else {
         String::new()
     };
@@ -1128,7 +1137,7 @@ fn main() -> ExitCode {
             Ok(d) => d,
             Err(e) => return reject_json("DB_OPEN_FAILED", &e),
         };
-        return match render_episode_response(&db, &db_path, &rid, false, true) {
+        return match render_episode_response(&db, &db_path, &rid, true) {
             Ok(j) => {
                 println!("{j}");
                 ExitCode::SUCCESS

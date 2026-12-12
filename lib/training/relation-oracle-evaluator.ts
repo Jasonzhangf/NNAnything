@@ -186,14 +186,6 @@ function rootOutcome(run: StudentRelationRun): RootOutcome {
   return run.rootSatisfied ? "satisfied" : "unsatisfied";
 }
 
-function terminalJudgeOf(run: StudentRelationRun): OracleJudgement | null {
-  for (let index = run.steps.length - 1; index >= 0; index -= 1) {
-    const judge = judgeOf(run.steps[index]!);
-    if (judge !== null) return judge;
-  }
-  return null;
-}
-
 /**
  * Reads the explicit D.4 completion. A missing completion stays incomplete:
  * a terminal judge alone never proves query completion.
@@ -314,13 +306,13 @@ export function evaluateRelationOracle(
       }
     }
 
-    const judgeEntry = judgeSteps[judgeSteps.length - 1];
-    if (judgeEntry === undefined) {
+    const terminalJudge = run ? terminalStepJudgeOf(run) : null;
+    if (terminalJudge === null) {
       predictionMissing += 1;
       violations.push(`sample ${sample.sampleId} has no terminal judge step`);
     } else {
       predictionTotal += 1;
-      const judge = judgeEntry.judge;
+      const judge = terminalJudge;
       if (judge === "true") predictionTrue += 1;
       else if (judge === "false") predictionFalse += 1;
       else predictionUnknown += 1;

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { evaluateRelationOracle } from "../dist/training/relation-oracle-evaluator.js";
 
 const BIN = process.env.NN_CODE_TEST_BIN ?? fileURLToPath(new URL("../dist/bin/nn-code", import.meta.url));
 const MODEL = fileURLToPath(new URL("../dist/models/nn-code-policy.nnbin", import.meta.url));
@@ -20,6 +21,54 @@ function run(args) {
   assert.ok(result.stdout.trim(), result.stderr);
   return { status: result.status, json: JSON.parse(result.stdout) };
 }
+
+test("trace restores declaration filtering, anchor identity and query limits across processes", () => {
+  const repo = mkdtempSync(join(tmpdir(), "nn-query-proof-"));
+  try {
+    const db = join(repo, "state.db");
+    const file = "source.ts";
+    writeFileSync(join(repo, file), "export function seed() {}\nseed();\n");
+    const queries = [true, false].map(only => run(["symbols", "--repo", repo, "--scope", file,
+      "--language", "ts", "--symbol", "seed", "--db-path", db, "--full",
+      "--anchor-file", file, "--anchor-line", "1", "--anchor-column", "17",
+      "--max-depth", "1", "--max-steps", "23", ...(only ? ["--declarations-only"] : [])]));
+    for (const [i, result] of queries.entries()) {
+      assert.equal(result.status, 0, JSON.stringify(result.json));
+      assert.deepEqual(result.json.verifiedMatches.map(m => m.line), i === 0 ? [1] : [1, 2]);
+      const replay = run(["trace", "--db-path", db, "--run-id", result.json.runId]);
+      assert.equal(replay.status, 0);
+      assert.deepEqual(replay.json, result.json);
+      const {declarationsOnly, anchorFile, anchorLine, anchorColumn, maxDepth, maxSteps} = replay.json;
+      assert.deepEqual([declarationsOnly, anchorFile, anchorLine, anchorColumn, maxDepth, maxSteps],
+        [i === 0, file, 1, 17, 1, 23]);
+    }
+  } finally {
+    rmSync(repo, {recursive: true, force: true});
+  }
+});
+
+test("legacy traces keep an unknown filter when the database is upgraded", t => {
+  const repo = mkdtempSync(join(tmpdir(), "nn-legacy-trace-"));
+  try {
+    const db = join(repo, "state.db");
+    writeFileSync(join(repo, "source.ts"), "export function seed() {}\nseed();\n");
+    const args = ["symbols", "--repo", repo, "--scope", "source.ts", "--language", "ts",
+      "--symbol", "seed", "--db-path", db];
+    const original = run(args);
+    assert.equal(original.status, 0);
+    const legacy = spawnSync("sqlite3", [db, "ALTER TABLE episodes DROP COLUMN declarations_only;"],
+      {encoding: "utf8"});
+    if (legacy.error?.code === "ENOENT") return t.skip("sqlite3 CLI unavailable");
+    assert.equal(legacy.status, 0, legacy.stderr);
+    const replay = run(["trace", "--db-path", db, "--run-id", original.json.runId]);
+    assert.equal(replay.status, 0);
+    assert.equal(replay.json.declarationsOnly, null);
+    assert.deepEqual(replay.json.verifiedMatches, original.json.verifiedMatches);
+    assert.equal(run([...args, "--full"]).json.declarationsOnly, false);
+  } finally {
+    rmSync(repo, {recursive: true, force: true});
+  }
+});
 
 test("Swift protocol requirements stop before the next type and executable function", () => {
   const repo = mkdtempSync(join(tmpdir(), "nn-swift-requirement-"));
@@ -221,6 +270,34 @@ function compilerBindings(repo, source, entry) {
   return sites;
 }
 
+// Engineering fixture only. Native tool observations do not supply a relation
+// judgement, post-state identity or root evaluation for a holdout sample.
+function checkRelationEvidence(trace, source, anchor, entry, imported) {
+  assert.deepEqual([trace.anchorFile, trace.anchorLine], [source, Number(anchor)]);
+  const actions = trace.decisionPath.filter(d => d.selected && d.gateRefused === null);
+  const executed = actions.filter(d => d.receiptId !== null);
+  assert.equal(executed.length, trace.stepsExecuted);
+  const identity = ({receiptId, stepIdx, op, targetArg}) => [receiptId, stepIdx, op, targetArg];
+  assert.deepEqual(executed.map(identity), trace.receipts.map(identity));
+  const sampleId = trace.runId;
+  const report = evaluateRelationOracle([{
+    sampleId, targetRef: source + "#" + anchor + ":bump", goldSource: "tsc",
+    gold: "true", labelMissing: false,
+    goldEvidence: imported.map(s => ({typeStep: "binding", evidenceRef: entry + ":" + s.line + ":" + s.col})),
+  }], [{
+    sampleId, rootConditionStates: [], rootGaps: [], rootSatisfied: null,
+    rootEvaluationState: "not_evaluated", predictedJudgement: null, queryCompletion: "incomplete",
+    steps: actions.map(d => ({
+      stepId: sampleId + ":" + d.stepIdx, optionSemantics: d.op,
+      executionReceiptRef: d.receiptId, postStateRef: null, evidenceRefs: d.receiptId ? [d.receiptId] : [],
+    })),
+  }]);
+  assert.equal(report.studentPrediction.missing, 1);
+  assert.equal(report.rootEvaluation.unknown, 1);
+  assert.equal(report.incompleteCompletions, 1);
+  assert.equal(report.overall, "incomplete");
+}
+
 for (const language of ["js", "ts"]) {
   test(language + " compiler checks block shadow boundaries for calls and value flow", () => {
     const repo = mkdtempSync(join(tmpdir(), "nn-block-proof-"));
@@ -273,6 +350,7 @@ for (const language of ["js", "ts"]) {
         const replay = run(["trace","--db-path",db,"--run-id",result.json.runId]);
         assert.equal(replay.status, 0);
         const trace = replay.json;
+        if (kind === "call_edge") checkRelationEvidence(trace, source, anchor, entry, imported);
         assert.deepEqual(trace.verifiedMatches,result.json.verifiedMatches);
         for (const match of trace.verifiedMatches) assert.ok(trace.receipts.some(r=>r.receiptId===match.receiptId));
         const evidence = trace.receipts.flatMap(r=>r.payload.sites ?? []);

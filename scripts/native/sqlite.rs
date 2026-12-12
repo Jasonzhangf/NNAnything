@@ -237,6 +237,19 @@ impl Db {
         unsafe { sqlite3_busy_timeout(raw, 5000) };
         let db = Db { raw };
         db.exec(SINGLE_TABLE_DDL)?;
+        // Pre-existing episodes did not record this filter. Keep them distinguishable
+        // from explicit false, and recheck under the writer lock on concurrent opens.
+        let has_filter = || -> Result<bool, String> {
+            Ok(db.prepare("SELECT 1 FROM pragma_table_info('episodes') WHERE name='declarations_only'")?.step()? == SQLITE_ROW)
+        };
+        if !has_filter()? {
+            db.with_tx(|| {
+                if !has_filter()? {
+                    db.exec("ALTER TABLE episodes ADD COLUMN declarations_only INTEGER CHECK(declarations_only IN (0,1))")?;
+                }
+                Ok(())
+            })?;
+        }
         Ok(db)
     }
 

@@ -49,6 +49,17 @@ function run(overrides = {}) {
   };
 }
 
+test("an observation after a judge keeps step evidence but leaves the terminal prediction missing", () => {
+  const student = run();
+  student.steps.push({stepId: "s2", optionSemantics: "RG_EXACT", executionReceiptRef: "r2",
+    postStateRef: null, evidenceRefs: ["r2"]});
+  const report = evaluateRelationOracle([sample()], [student]);
+  assert.equal(report.perStepEvaluation.correct, 1);
+  assert.equal(report.studentPrediction.missing, 1);
+  assert.equal(report.studentPrediction.total, 0);
+  assert.equal(report.overall, "incomplete");
+});
+
 test("known and unknown relations all correct yield pass", () => {
   const samples = [
     sample({ sampleId: "known-true", gold: "true" }),
