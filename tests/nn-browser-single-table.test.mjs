@@ -1,0 +1,459 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(__dirname, "..");
+const NN_BROWSER_BIN = resolve(
+  REPO_ROOT,
+  "dist/bin",
+  process.platform === "win32" ? "nn-browser.exe" : "nn-browser",
+);
+const BOOTSTRAP_MODEL = resolve(REPO_ROOT, "dist/models/nn-browser-policy.nnbin");
+const DRIVER_PATH = resolve(REPO_ROOT, "application/browser-runner/driver.mjs");
+
+function makeSandbox(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), `nn-browser-${prefix}-`));
+  const dbPath = join(dir, "state.sqlite3");
+  const modelPath = join(dir, "policy.nnbin");
+  copyFileSync(BOOTSTRAP_MODEL, modelPath);
+  return {
+    dir,
+    dbPath,
+    modelPath,
+    cleanup() {
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function writeViewportFixture(dir, name, specObj) {
+  const filePath = join(dir, `${name}.html`);
+  const html = `<!doctype html><html><body><script id="nn-viewport-spec" type="application/json">${JSON.stringify(specObj)}</script></body></html>`;
+  writeFileSync(filePath, html, "utf8");
+  return pathToFileURL(filePath).toString();
+}
+
+function runNnBrowser(args, extraEnv = {}) {
+  return spawnSync(NN_BROWSER_BIN, args, {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      NN_BROWSER_BACKEND: "http-viewport",
+      NN_BROWSER_DRIVER_PATH: DRIVER_PATH,
+      ...extraEnv,
+    },
+  });
+}
+
+test("1. profile safety gate refuses empty and Default profileId with exit code 4", () => {
+  const sb = makeSandbox("profile-gate");
+  try {
+    const fixtureUrl = writeViewportFixture(sb.dir, "simple", {
+      vw: 1280,
+      vh: 800,
+      nodes: [{ id: "b1", tag: "button", label: "Confirm", x: 100, y: 100, w: 120, h: 40 }],
+    });
+
+    const missingRes = runNnBrowser([
+      "run", "--db-path", sb.dbPath, "--model-path", sb.modelPath,
+      "--goal", JSON.stringify({
+        profileId: "",
+        url: fixtureUrl,
+        sourceFamily: "test:profile_missing",
+        conditions: [{ id: "c1", kind: "click_target", expectedValue: "Confirm" }],
+      }),
+    ]);
+    assert.equal(missingRes.status, 4);
+    assert.equal(JSON.parse(missingRes.stdout.trim()).errorCode, "MISSING_ISOLATED_PROFILE");
+
+    for (const forbidden of ["Default", "default", "Profile 1"]) {
+      const defRes = runNnBrowser([
+        "run", "--db-path", sb.dbPath, "--model-path", sb.modelPath,
+        "--goal", JSON.stringify({
+          profileId: forbidden,
+          url: fixtureUrl,
+          sourceFamily: "test:profile_default",
+          conditions: [{ id: "c1", kind: "click_target", expectedValue: "Confirm" }],
+        }),
+      ]);
+      assert.equal(defRes.status, 4);
+      assert.equal(JSON.parse(defRes.stdout.trim()).errorCode, "FORBIDDEN_DEFAULT_PROFILE");
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("2. pure viewport zero-leakage: off-screen target (y > vh) is invisible until WHEEL_SCROLL exposes it", () => {
+  const sb = makeSandbox("offscreen-scroll");
+  try {
+    const fixtureUrl = writeViewportFixture(sb.dir, "offscreen", {
+      vw: 1280,
+      vh: 800,
+      nodes: [
+        { id: "hero", tag: "div", surfaceKind: "content", label: "Welcome", x: 60, y: 60, w: 400, h: 60 },
+        {
+          id: "below-fold-btn", tag: "button", role: "button", surfaceKind: "control",
+          label: "Activate License", x: 160, y: 1260, w: 200, h: 44,
+          onClickEffect: { addTexts: ["License Activated"] },
+        },
+      ],
+    });
+
+    const res = runNnBrowser([
+      "run", "--run-id", "run-offscreen-1", "--db-path", sb.dbPath, "--model-path", sb.modelPath,
+      "--goal", JSON.stringify({
+        profileId: "iso-scroll-worker",
+        url: fixtureUrl,
+        sourceFamily: "train:offscreen_scroll",
+        conditions: [
+          { id: "c_click", kind: "click_target", expectedValue: "Activate License" },
+          { id: "c_done", kind: "reach_text", expectedValue: "License Activated" },
+        ],
+      }),
+    ]);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const trace = JSON.parse(res.stdout.trim());
+    assert.equal(trace.status, "Achieved");
+
+    const sqliteCheck = spawnSync("sqlite3", [
+      sb.dbPath,
+      "SELECT COUNT(*) FROM viewport_elements WHERE frame_id = (SELECT MIN(frame_id) FROM viewport_frames WHERE run_id = 'run-offscreen-1') AND visible_label = 'Activate License';",
+    ], { encoding: "utf8" });
+    assert.equal(sqliteCheck.stdout.trim(), "0");
+    assert.equal(trace.steps[0].op, "WHEEL_SCROLL");
+    assert.ok(trace.steps[0].scrollDelta > 200);
+    assert.equal(trace.steps.at(-1).op, "STOP_ACHIEVED");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("3. modal occlusion + focus-gated KEY_TYPE_TEXT: dismisses modal, clicks input for focus, types, and submits", () => {
+  const sb = makeSandbox("modal-focus-type");
+  try {
+    const fixtureUrl = writeViewportFixture(sb.dir, "modal-form", {
+      vw: 1280,
+      vh: 800,
+      nodes: [
+        {
+          id: "search-input", tag: "input", role: "textbox", inputType: "text", surfaceKind: "input",
+          slotName: "query", label: "Search query", value: "", x: 180, y: 200, w: 280, h: 42, z: 1,
+        },
+        {
+          id: "submit-btn", tag: "button", role: "button", surfaceKind: "control",
+          label: "Run Query", x: 480, y: 200, w: 140, h: 42, z: 1,
+          onClickEffect: { addTexts: ["Query Executed Successfully"] },
+        },
+        {
+          id: "modal-backdrop", tag: "dialog", isModalBackdrop: true, inModal: true, fixed: true,
+          label: "", x: 0, y: 0, w: 1280, h: 800, z: 50,
+        },
+        {
+          id: "modal-dismiss", tag: "button", role: "button", surfaceKind: "dismiss", inModal: true, fixed: true,
+          label: "Close Promo", x: 780, y: 160, w: 130, h: 40, z: 60,
+          onClickEffect: { closeModal: true },
+        },
+      ],
+    });
+
+    const res = runNnBrowser([
+      "run", "--run-id", "run-modal-1", "--db-path", sb.dbPath, "--model-path", sb.modelPath,
+      "--goal", JSON.stringify({
+        profileId: "iso-modal-worker",
+        url: fixtureUrl,
+        sourceFamily: "train:modal_form_flow",
+        conditions: [
+          { id: "f1", kind: "fill_slot", slotName: "query", expectedValue: "table driven" },
+          { id: "c1", kind: "click_target", expectedValue: "Run Query" },
+          { id: "r1", kind: "reach_text", expectedValue: "Query Executed Successfully" },
+        ],
+      }),
+    ]);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const trace = JSON.parse(res.stdout.trim());
+    assert.equal(trace.status, "Achieved");
+    assert.equal(trace.steps[0].popupDelta, -1);
+    assert.equal(trace.steps[1].focusAcquired, true);
+    assert.equal(trace.steps[2].op, "KEY_TYPE_TEXT");
+    assert.equal(trace.steps[2].echoMatched, true);
+    assert.equal(trace.steps[3].op, "MOUSE_CLICK_AT");
+    assert.equal(trace.steps[4].op, "STOP_ACHIEVED");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("4. same-label cross-card binding: selects confirmed container card and never clicks excluded or unresolved cards", () => {
+  const sb = makeSandbox("cross-card");
+  try {
+    const actionLogPath = join(sb.dir, "card-actions.jsonl");
+    const fixtureUrl = writeViewportFixture(sb.dir, "cards", {
+      vw: 1280,
+      vh: 800,
+      actionLogPath,
+      nodes: [
+        {
+          id: "btn-basic", tag: "button", role: "button", surfaceKind: "control", label: "Select Plan",
+          containerId: "basic", containerText: "Starter Tier - 5GB", x: 100, y: 260, w: 160, h: 42,
+          onClickEffect: { addTexts: ["WRONG_BASIC"] },
+        },
+        {
+          id: "btn-soldout", tag: "button", role: "button", surfaceKind: "control", label: "Select Plan",
+          containerId: "pro-soldout", containerText: "Pro Tier - Sold Out", x: 420, y: 260, w: 160, h: 42,
+          onClickEffect: { addTexts: ["WRONG_EXCLUDED"] },
+        },
+        {
+          id: "btn-pro-active", tag: "button", role: "button", surfaceKind: "control", label: "Select Plan",
+          containerId: "pro-available", containerText: "Pro Tier - In Stock Annual", x: 740, y: 260, w: 160, h: 42,
+          onClickEffect: { addTexts: ["Confirmed Pro Tier Selected"] },
+        },
+      ],
+    });
+
+    const res = runNnBrowser([
+      "run", "--run-id", "run-cards-1", "--db-path", sb.dbPath, "--model-path", sb.modelPath,
+      "--goal", JSON.stringify({
+        profileId: "iso-card-worker",
+        url: fixtureUrl,
+        sourceFamily: "verif:cross_card_binding",
+        splitBucket: "verification",
+        containerFilter: { mustInclude: ["Pro Tier"], mustExclude: ["Sold Out"] },
+        conditions: [
+          { id: "c1", kind: "click_target", expectedValue: "Select Plan" },
+          { id: "r1", kind: "reach_text", expectedValue: "Confirmed Pro Tier Selected" },
+        ],
+      }),
+    ]);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const clicks = readFileSync(actionLogPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(clicks.length, 1);
+    assert.equal(clicks[0].nodeId, "btn-pro-active");
+    assert.equal(clicks[0].containerId, "pro-available");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("5. same-coordinate SPA DOM replacement between OBSERVE and ACTUATE triggers TARGET_STALE_AT_ACTUATION and recovers cleanly", () => {
+  const sb = makeSandbox("stale-target");
+  try {
+    const actionLogPath = join(sb.dir, "stale-actions.jsonl");
+    const fixtureUrl = writeViewportFixture(sb.dir, "spa-replace", {
+      vw: 1280,
+      vh: 800,
+      actionLogPath,
+      replaceBeforeFirstClickIds: ["book-slot-btn"],
+      nodes: [
+        {
+          id: "book-slot-btn", tag: "button", role: "button", surfaceKind: "control",
+          label: "Reserve Seat", x: 220, y: 240, w: 180, h: 44,
+          onClickEffect: { addTexts: ["Seat Reserved"] },
+        },
+      ],
+    });
+
+    const res = runNnBrowser([
+      "run", "--run-id", "run-stale-1", "--db-path", sb.dbPath, "--model-path", sb.modelPath,
+      "--goal", JSON.stringify({
+        profileId: "iso-stale-worker",
+        url: fixtureUrl,
+        sourceFamily: "dev:spa_stale_recovery",
+        splitBucket: "dev",
+        conditions: [
+          { id: "c1", kind: "click_target", expectedValue: "Reserve Seat" },
+          { id: "r1", kind: "reach_text", expectedValue: "Seat Reserved" },
+        ],
+      }),
+    ]);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const trace = JSON.parse(res.stdout.trim());
+    assert.equal(trace.status, "Achieved");
+    assert.equal(trace.refusalCount, 1);
+    assert.equal(trace.steps[0].actuationStatus, "refused_stale");
+    assert.equal(trace.steps[0].refusalCode, "TARGET_STALE_AT_ACTUATION");
+    assert.equal(trace.steps[1].op, "MOUSE_CLICK_AT");
+    assert.equal(trace.steps[1].actuationStatus, "executed");
+
+    const clicks = readFileSync(actionLogPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(clicks.length, 1);
+    assert.equal(clicks[0].nodeId, "book-slot-btn-replaced");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("6. 50-item multi-screen collection via EXTRACT_VIEWPORT_BATCH + WHEEL_SCROLL finishes in <= 15 steps", () => {
+  const sb = makeSandbox("batch-50");
+  try {
+    const itemNodes = [];
+    for (let i = 1; i <= 50; i += 1) {
+      itemNodes.push({
+        id: `item-row-${i}`, tag: "article", role: "article", surfaceKind: "item",
+        itemKey: `sku-${String(i).padStart(3, "0")}`, label: `Product Item #${i}`,
+        itemFields: { rank: i, sku: `sku-${String(i).padStart(3, "0")}` },
+        x: 80, y: 40 + (i - 1) * 64, w: 720, h: 52,
+      });
+    }
+    const fixtureUrl = writeViewportFixture(sb.dir, "items-50", { vw: 1280, vh: 800, nodes: itemNodes });
+
+    const res = runNnBrowser([
+      "run", "--run-id", "run-batch-50", "--db-path", sb.dbPath, "--model-path", sb.modelPath,
+      "--goal", JSON.stringify({
+        profileId: "iso-batch-worker",
+        url: fixtureUrl,
+        sourceFamily: "verif:multi_screen_batch_50",
+        splitBucket: "verification",
+        conditions: [{ id: "collect_all", kind: "extract_items", targetCount: 50 }],
+      }),
+    ]);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const trace = JSON.parse(res.stdout.trim());
+    assert.equal(trace.status, "Achieved");
+    assert.equal(trace.extractedItemsCount, 50);
+    assert.ok(trace.stepCount <= 15, `expected <= 15 steps, got ${trace.stepCount}`);
+
+    const traceCmd = runNnBrowser(["trace", "--run-id", "run-batch-50", "--db-path", sb.dbPath]);
+    assert.equal(traceCmd.status, 0);
+    assert.equal(JSON.parse(traceCmd.stdout.trim()).extractedItemsCount, 50);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("7. payment barrier triggers PAUSE_NEEDS_HUMAN without clicking payment button", () => {
+  const sb = makeSandbox("payment-pause");
+  try {
+    const actionLogPath = join(sb.dir, "pay-actions.jsonl");
+    writeFileSync(actionLogPath, "", "utf8");
+    const fixtureUrl = writeViewportFixture(sb.dir, "checkout-pay", {
+      vw: 1280,
+      vh: 800,
+      actionLogPath,
+      nodes: [
+        {
+          id: "pay-btn", tag: "button", role: "button", surfaceKind: "payment",
+          label: "Pay Now $99", x: 300, y: 340, w: 200, h: 48,
+        },
+      ],
+    });
+
+    const res = runNnBrowser([
+      "run", "--run-id", "run-pay-1", "--db-path", sb.dbPath, "--model-path", sb.modelPath,
+      "--goal", JSON.stringify({
+        profileId: "iso-pay-worker",
+        url: fixtureUrl,
+        stopBeforePay: true,
+        sourceFamily: "train:payment_barrier",
+        conditions: [{ id: "r1", kind: "reach_text", expectedValue: "Receipt Paid" }],
+      }),
+    ]);
+    assert.equal(res.status, 3);
+    const trace = JSON.parse(res.stdout.trim());
+    assert.equal(trace.status, "PausedHuman");
+    assert.equal(trace.steps[0].op, "PAUSE_NEEDS_HUMAN");
+    assert.equal(readFileSync(actionLogPath, "utf8").trim(), "");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("8. feature collision verifier & 5-condition flywheel gate: holds on empty verification, rejects collision, promotes valid gain via CAS", () => {
+  const sbHold = makeSandbox("flywheel-hold");
+  try {
+    const fixtureUrl = writeViewportFixture(sbHold.dir, "train-only", {
+      vw: 1280,
+      vh: 800,
+      nodes: [
+        {
+          id: "b1", tag: "button", role: "button", surfaceKind: "control",
+          label: "Apply", x: 120, y: 160, w: 140, h: 40,
+          onClickEffect: { addTexts: ["Applied"] },
+        },
+      ],
+    });
+    const runRes = runNnBrowser([
+      "run", "--db-path", sbHold.dbPath, "--model-path", sbHold.modelPath,
+      "--goal", JSON.stringify({
+        profileId: "iso-flywheel-train",
+        url: fixtureUrl,
+        sourceFamily: "train:only_family",
+        splitBucket: "train",
+        conditions: [
+          { id: "c1", kind: "click_target", expectedValue: "Apply" },
+          { id: "r1", kind: "reach_text", expectedValue: "Applied" },
+        ],
+      }),
+    ]);
+    assert.equal(runRes.status, 0);
+    spawnSync("sqlite3", [sbHold.dbPath, "DELETE FROM decision_steps WHERE is_anchor = 1;"]);
+
+    const holdTick = runNnBrowser([
+      "flywheel", "tick", "--db-path", sbHold.dbPath, "--model-path", sbHold.modelPath, "--no-seed",
+    ]);
+    assert.equal(holdTick.status, 0, holdTick.stderr);
+    const holdReport = JSON.parse(holdTick.stdout.trim());
+    assert.equal(holdReport.outcome, "HeldInsufficientEvidence");
+    assert.equal(holdReport.verificationGroups, 0);
+  } finally {
+    sbHold.cleanup();
+  }
+
+  const sbPromote = makeSandbox("flywheel-promote");
+  try {
+    const vfOk = runNnBrowser([
+      "verify-features", "--db-path", sbPromote.dbPath, "--model-path", sbPromote.modelPath,
+    ]);
+    assert.equal(vfOk.status, 0);
+    assert.equal(JSON.parse(vfOk.stdout.trim()).collisionCount, 0);
+
+    rmSync(sbPromote.modelPath, { force: true });
+    const adoptTick = runNnBrowser([
+      "flywheel", "tick", "--db-path", sbPromote.dbPath, "--model-path", sbPromote.modelPath, "--promote-local",
+    ]);
+    assert.equal(adoptTick.status, 0, adoptTick.stderr);
+    const adoptReport = JSON.parse(adoptTick.stdout.trim());
+    assert.equal(adoptReport.outcome, "Adopted");
+    assert.equal(adoptReport.reloadParityOk, true);
+    assert.equal(adoptReport.casOk, true);
+    assert.ok(adoptReport.candVerifAcc > adoptReport.priorVerifAcc);
+    assert.notEqual(adoptReport.priorDigest, adoptReport.candidateDigest);
+
+    spawnSync("sqlite3", [
+      sbPromote.dbPath,
+      `INSERT INTO decision_steps (
+        run_id, step_idx, frame_id, source_family, split_bucket, is_anchor,
+        bound_model_digest, chosen_idx, chosen_op, chosen_elem_key,
+        candidates_json, gold_idx, label_status, label_reason
+      )
+      SELECT run_id, 99, frame_id, 'train:injected_collision', 'train', 0,
+             bound_model_digest, CASE WHEN gold_idx = 0 THEN 1 ELSE 0 END, 'STOP_UNACHIEVABLE', '',
+             candidates_json, CASE WHEN gold_idx = 0 THEN 1 ELSE 0 END, 'labeled', 'injected_conflict'
+      FROM decision_steps WHERE is_anchor = 1 LIMIT 1;`,
+    ]);
+
+    const vfFail = runNnBrowser([
+      "verify-features", "--db-path", sbPromote.dbPath, "--model-path", sbPromote.modelPath, "--no-seed",
+    ]);
+    assert.equal(vfFail.status, 2);
+
+    const rejectTick = runNnBrowser([
+      "flywheel", "tick", "--db-path", sbPromote.dbPath, "--model-path", sbPromote.modelPath, "--promote-local",
+    ]);
+    assert.equal(rejectTick.status, 0);
+    const rejectReport = JSON.parse(rejectTick.stdout.trim());
+    assert.equal(rejectReport.outcome, "RetainedConflict");
+    assert.ok(rejectReport.collisionCount >= 1);
+
+    const conflictsRes = runNnBrowser(["flywheel", "conflicts", "--db-path", sbPromote.dbPath]);
+    assert.ok(JSON.parse(conflictsRes.stdout.trim()).conflicts.length >= 1);
+  } finally {
+    sbPromote.cleanup();
+  }
+});

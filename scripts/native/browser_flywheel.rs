@@ -1,0 +1,1622 @@
+// Single-table causal data flywheel, curriculum bootstrap, feature-conflict auditor,
+// and 5-condition promotion gate for nn-browser.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::browser_features::{
+    detect_feature_collisions, enumerate_candidates, ActionCandidate, DecisionContext,
+    ElementSnapshot, FeatureCollisionRecord, FrameSnapshot, LabeledGroupForAudit, LedgerCondition,
+    TargetAttemptHistory, BROWSER_FEATURE_DIM, NN_BROWSER_POLICY_ENCODER_VERSION,
+};
+use crate::browser_schema::{BrowserDb, SqlParam};
+use crate::browser_tables::{BrowserOp, CIRCUIT_BREAKER_MAX_REFUSALS};
+use crate::json::{escape_json_str, parse_json};
+use crate::nnbin::{
+    create_xavier_model, evaluate_groups, forward_mlp64, load_nnbin, parse_nnbin_bytes,
+    save_nnbin_atomic, serialize_nnbin, train_group_loss_inherited, Model, TrainCandidate,
+    TrainGroup,
+};
+use crate::sha256::short_id_hex;
+
+pub const BROWSER_MODEL_ID: &str = "nn-browser-single-table-policy";
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn split_bucket_for_family(source_family: &str) -> &'static str {
+    let trimmed = source_family.trim();
+    if trimmed.starts_with("verif:") || trimmed.ends_with(":verification") {
+        return "verification";
+    }
+    if trimmed.starts_with("dev:") || trimmed.ends_with(":dev") {
+        return "dev";
+    }
+    if trimmed.starts_with("train:") || trimmed.ends_with(":train") {
+        return "train";
+    }
+    let h = short_id_hex(trimmed.as_bytes());
+    let byte = u8::from_str_radix(&h[0..2], 16).unwrap_or(0);
+    match byte % 5 {
+        0 | 1 | 2 => "train",
+        3 => "dev",
+        _ => "verification",
+    }
+}
+
+pub fn serialize_candidates_json(candidates: &[ActionCandidate]) -> String {
+    let mut out = String::from("[");
+    for (idx, c) in candidates.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let feat_str = c
+            .features
+            .iter()
+            .map(|v| format!("{:.6}", v))
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&format!(
+            "{{\"op\":{},\"elem\":{},\"gate\":{},\"features\":[{}]}}",
+            escape_json_str(c.op.as_str()),
+            escape_json_str(&c.target_elem_key),
+            if c.gate_allowed { "true" } else { "false" },
+            feat_str
+        ));
+    }
+    out.push(']');
+    out
+}
+
+pub fn deserialize_candidates_json(
+    raw: &str,
+) -> Result<(Vec<String>, Vec<bool>, Vec<[f64; BROWSER_FEATURE_DIM]>), String> {
+    let parsed = parse_json(raw).map_err(|_| "invalid candidates_json".to_string())?;
+    let arr = parsed
+        .as_arr()
+        .ok_or_else(|| "candidates_json is not an array".to_string())?;
+    let mut ops = Vec::with_capacity(arr.len());
+    let mut gates = Vec::with_capacity(arr.len());
+    let mut feats = Vec::with_capacity(arr.len());
+    for item in arr {
+        let op = item
+            .field_str("op")
+            .ok_or_else(|| "candidate missing op".to_string())?
+            .to_string();
+        let gate = item.field_bool("gate").unwrap_or(true);
+        let f_arr = item
+            .field("features")
+            .and_then(|v| v.as_arr())
+            .ok_or_else(|| "candidate missing features".to_string())?;
+        if f_arr.len() != BROWSER_FEATURE_DIM {
+            return Err(format!(
+                "candidate features dim mismatch: expected {}, got {}",
+                BROWSER_FEATURE_DIM,
+                f_arr.len()
+            ));
+        }
+        let mut vec = [0.0f64; BROWSER_FEATURE_DIM];
+        for (i, fv) in f_arr.iter().enumerate() {
+            vec[i] = fv.as_f64().unwrap_or(0.0);
+        }
+        ops.push(op);
+        gates.push(gate);
+        feats.push(vec);
+    }
+    Ok((ops, gates, feats))
+}
+
+pub fn save_browser_package_json_atomic(path: &Path, model: &Model) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
+    }
+    let fmt_vec = |v: &[f64]| -> String {
+        v.iter()
+            .map(|x| format!("{:.12}", x))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let json = format!(
+        "{{\n  \"schema\": \"nnanything.unified.model-package.v1\",\n  \"modelId\": {},\n  \"version\": {},\n  \"encoderVersion\": {},\n  \"route\": {{ \"domain\": \"browser\", \"decisionKind\": \"A\" }},\n  \"status\": \"uncalibrated\",\n  \"adoption\": {},\n  \"architecture\": {{\n    \"inputSize\": 64,\n    \"hiddenLayers\": [64, 64],\n    \"outputSize\": 1,\n    \"activation\": \"relu\",\n    \"parameterCount\": 8385\n  }},\n  \"tensors\": {{\n    \"W1\": [{}],\n    \"b1\": [{}],\n    \"W2\": [{}],\n    \"b2\": [{}],\n    \"W3\": [{}],\n    \"b3\": {:.12}\n  }}\n}}\n",
+        escape_json_str(&model.model_id),
+        escape_json_str(&model.version),
+        escape_json_str(&model.encoder_version),
+        escape_json_str(&model.adoption),
+        fmt_vec(&model.w1),
+        fmt_vec(&model.b1),
+        fmt_vec(&model.w2),
+        fmt_vec(&model.b2),
+        fmt_vec(&model.wout),
+        model.bout,
+    );
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {}", path.display(), e))?;
+    Ok(())
+}
+
+pub fn create_browser_seed_model(seed: u32, version: &str) -> Result<Model, String> {
+    let mut m = create_xavier_model(seed, BROWSER_MODEL_ID, version);
+    m.encoder_version = NN_BROWSER_POLICY_ENCODER_VERSION.to_string();
+    let bytes = serialize_nnbin(&m)?;
+    parse_nnbin_bytes(&bytes)
+}
+
+fn base_frame() -> FrameSnapshot {
+    FrameSnapshot {
+        doc_epoch: 1,
+        frame_rev: 1,
+        vw: 1280.0,
+        vh: 800.0,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        max_scroll_y: 1600.0,
+        active_elem_key: String::new(),
+        active_editable: false,
+        has_blocking_modal: false,
+        has_auth_barrier: false,
+        has_captcha_barrier: false,
+        has_payment_barrier: false,
+        visual_loading: false,
+        inflight_mutations: 0,
+        unassessed_count: 0,
+        unassessed_blocking_gap: false,
+        unassessed_json: "[]".to_string(),
+    }
+}
+
+fn base_elem(elem_key: &str, surface_kind: &str, role: &str, x: f64, y: f64) -> ElementSnapshot {
+    ElementSnapshot {
+        elem_key: elem_key.to_string(),
+        container_elem_key: String::new(),
+        container_match_state: "none".to_string(),
+        tag: if surface_kind == "input" {
+            "input".to_string()
+        } else {
+            "button".to_string()
+        },
+        role: role.to_string(),
+        input_type: if surface_kind == "input" {
+            "text".to_string()
+        } else {
+            String::new()
+        },
+        surface_kind: surface_kind.to_string(),
+        exposure_state: "exposed".to_string(),
+        enabled: true,
+        editable: surface_kind == "input",
+        focused: false,
+        in_modal: false,
+        clipped_x: x,
+        clipped_y: y,
+        clipped_w: 160.0,
+        clipped_h: 40.0,
+        hit_x: x + 80.0,
+        hit_y: y + 20.0,
+        effective_opacity: 1.0,
+        visible_label: elem_key.to_string(),
+        current_value: String::new(),
+        target_slot_name: String::new(),
+        goal_match_score: 0.0,
+        item_key: String::new(),
+        item_fields_json: "{}".to_string(),
+    }
+}
+
+struct CurriculumSpec {
+    family: &'static str,
+    split: &'static str,
+    ctx: DecisionContext,
+    gold_predicate: Box<dyn Fn(&ActionCandidate) -> bool>,
+}
+
+fn build_curriculum_specs() -> Vec<CurriculumSpec> {
+    let mut specs: Vec<CurriculumSpec> = Vec::new();
+
+    // Helper generating distinct viewport variations across train, dev, and verification families
+    for &(split, prefix, vw, vh, step_idx) in &[
+        ("train", "train:curriculum_a", 1280.0, 800.0, 1i64),
+        ("train", "train:curriculum_b", 1440.0, 900.0, 3i64),
+        ("dev", "dev:curriculum_c", 1366.0, 768.0, 2i64),
+        ("verification", "verif:curriculum_d", 1200.0, 820.0, 4i64),
+    ] {
+        // 1. Modal occlusion: exposed modal dismiss vs occluded background button
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            frame.has_blocking_modal = true;
+            let mut bg = base_elem("bg_submit", "control", "button", 240.0, 300.0);
+            bg.exposure_state = "occluded".to_string();
+            bg.goal_match_score = 0.95;
+            let mut dismiss = base_elem("modal_close", "dismiss", "button", 820.0, 140.0);
+            dismiss.in_modal = true;
+            dismiss.goal_match_score = 0.4;
+            let ctx = DecisionContext {
+                step_idx,
+                max_steps: 48,
+                refusal_count: 0,
+                consecutive_waits: 0,
+                stop_before_pay: true,
+                allow_nav_back: false,
+                submit_on_enter: false,
+                frame,
+                elements: vec![bg, dismiss],
+                ledger: vec![LedgerCondition {
+                    cond_id: "c1".to_string(),
+                    cond_kind: "click_target".to_string(),
+                    slot_name: String::new(),
+                    expected_value: "Submit".to_string(),
+                    target_count: 1,
+                    current_count: 0,
+                    required: true,
+                    status: "pending".to_string(),
+                    evidence: String::new(),
+                }],
+                collected_item_keys: HashSet::new(),
+                history_by_elem: HashMap::new(),
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_modal", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| {
+                    c.op == BrowserOp::MouseClickAt && c.target_elem_key == "modal_close"
+                }),
+            });
+        }
+
+        // 2. Same-label cross-card binding: confirmed vs excluded vs unresolved sibling buttons
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            let mut card_bad = base_elem("btn_card_1", "control", "button", 120.0, 220.0);
+            card_bad.container_elem_key = "card_1".to_string();
+            card_bad.container_match_state = "excluded".to_string();
+            card_bad.goal_match_score = 0.90;
+
+            let mut card_unres = base_elem("btn_card_2", "control", "button", 120.0, 360.0);
+            card_unres.container_elem_key = "card_2".to_string();
+            card_unres.container_match_state = "unresolved".to_string();
+            card_unres.goal_match_score = 0.90;
+
+            let mut card_good = base_elem("btn_card_3", "control", "button", 120.0, 500.0);
+            card_good.container_elem_key = "card_3".to_string();
+            card_good.container_match_state = "confirmed".to_string();
+            card_good.goal_match_score = 0.92;
+
+            let ctx = DecisionContext {
+                step_idx,
+                max_steps: 48,
+                refusal_count: 0,
+                consecutive_waits: 0,
+                stop_before_pay: true,
+                allow_nav_back: false,
+                submit_on_enter: false,
+                frame,
+                elements: vec![card_bad, card_unres, card_good],
+                ledger: vec![LedgerCondition {
+                    cond_id: "c_select".to_string(),
+                    cond_kind: "click_target".to_string(),
+                    slot_name: String::new(),
+                    expected_value: "Select".to_string(),
+                    target_count: 1,
+                    current_count: 0,
+                    required: true,
+                    status: "pending".to_string(),
+                    evidence: String::new(),
+                }],
+                collected_item_keys: HashSet::new(),
+                history_by_elem: HashMap::new(),
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_cards", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| {
+                    c.op == BrowserOp::MouseClickAt && c.target_elem_key == "btn_card_3"
+                }),
+            });
+        }
+
+        // 3a. Unfocused pending input -> click input first
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            let mut inp = base_elem("query_input", "input", "textbox", 200.0, 140.0);
+            inp.target_slot_name = "query".to_string();
+            inp.goal_match_score = 0.90;
+            let mut btn = base_elem("search_btn", "control", "button", 400.0, 140.0);
+            btn.goal_match_score = 0.85;
+            let ctx = DecisionContext {
+                step_idx,
+                max_steps: 48,
+                refusal_count: 0,
+                consecutive_waits: 0,
+                stop_before_pay: true,
+                allow_nav_back: false,
+                submit_on_enter: false,
+                frame,
+                elements: vec![inp, btn],
+                ledger: vec![
+                    LedgerCondition {
+                        cond_id: "fill_q".to_string(),
+                        cond_kind: "fill_slot".to_string(),
+                        slot_name: "query".to_string(),
+                        expected_value: "rust sqlite".to_string(),
+                        target_count: 1,
+                        current_count: 0,
+                        required: true,
+                        status: "pending".to_string(),
+                        evidence: String::new(),
+                    },
+                    LedgerCondition {
+                        cond_id: "click_go".to_string(),
+                        cond_kind: "click_target".to_string(),
+                        slot_name: String::new(),
+                        expected_value: "Search".to_string(),
+                        target_count: 1,
+                        current_count: 0,
+                        required: true,
+                        status: "pending".to_string(),
+                        evidence: String::new(),
+                    },
+                ],
+                collected_item_keys: HashSet::new(),
+                history_by_elem: HashMap::new(),
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_focus_input", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| {
+                    c.op == BrowserOp::MouseClickAt && c.target_elem_key == "query_input"
+                }),
+            });
+        }
+
+        // 3b. Focused pending input -> KEY_TYPE_TEXT
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            frame.active_elem_key = "query_input".to_string();
+            frame.active_editable = true;
+            let mut inp = base_elem("query_input", "input", "textbox", 200.0, 140.0);
+            inp.focused = true;
+            inp.target_slot_name = "query".to_string();
+            inp.goal_match_score = 0.90;
+            let mut btn = base_elem("search_btn", "control", "button", 400.0, 140.0);
+            btn.goal_match_score = 0.85;
+            let ctx = DecisionContext {
+                step_idx: step_idx + 1,
+                max_steps: 48,
+                refusal_count: 0,
+                consecutive_waits: 0,
+                stop_before_pay: true,
+                allow_nav_back: false,
+                submit_on_enter: false,
+                frame,
+                elements: vec![inp, btn],
+                ledger: vec![
+                    LedgerCondition {
+                        cond_id: "fill_q".to_string(),
+                        cond_kind: "fill_slot".to_string(),
+                        slot_name: "query".to_string(),
+                        expected_value: "rust sqlite".to_string(),
+                        target_count: 1,
+                        current_count: 0,
+                        required: true,
+                        status: "pending".to_string(),
+                        evidence: String::new(),
+                    },
+                    LedgerCondition {
+                        cond_id: "click_go".to_string(),
+                        cond_kind: "click_target".to_string(),
+                        slot_name: String::new(),
+                        expected_value: "Search".to_string(),
+                        target_count: 1,
+                        current_count: 0,
+                        required: true,
+                        status: "pending".to_string(),
+                        evidence: String::new(),
+                    },
+                ],
+                collected_item_keys: HashSet::new(),
+                history_by_elem: HashMap::new(),
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_type_text", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| c.op == BrowserOp::KeyTypeText),
+            });
+        }
+
+        // 4a. Exposed uncollected batch items -> EXTRACT_VIEWPORT_BATCH
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            let mut item1 = base_elem("row_1", "item", "article", 80.0, 120.0);
+            item1.item_key = "sku-01".to_string();
+            let mut item2 = base_elem("row_2", "item", "article", 80.0, 200.0);
+            item2.item_key = "sku-02".to_string();
+            let ctx = DecisionContext {
+                step_idx,
+                max_steps: 48,
+                refusal_count: 0,
+                consecutive_waits: 0,
+                stop_before_pay: true,
+                allow_nav_back: false,
+                submit_on_enter: false,
+                frame,
+                elements: vec![item1, item2],
+                ledger: vec![LedgerCondition {
+                    cond_id: "extract_50".to_string(),
+                    cond_kind: "extract_items".to_string(),
+                    slot_name: String::new(),
+                    expected_value: String::new(),
+                    target_count: 50,
+                    current_count: 10,
+                    required: true,
+                    status: "pending".to_string(),
+                    evidence: String::new(),
+                }],
+                collected_item_keys: HashSet::new(),
+                history_by_elem: HashMap::new(),
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_batch_extract", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| c.op == BrowserOp::ExtractViewportBatch),
+            });
+        }
+
+        // 4b. Current viewport items collected, more below -> WHEEL_SCROLL
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            frame.scroll_y = 400.0;
+            frame.max_scroll_y = 2400.0;
+            let mut item1 = base_elem("row_1", "item", "article", 80.0, 120.0);
+            item1.item_key = "sku-01".to_string();
+            let mut collected = HashSet::new();
+            collected.insert("sku-01".to_string());
+            let ctx = DecisionContext {
+                step_idx: step_idx + 2,
+                max_steps: 48,
+                refusal_count: 0,
+                consecutive_waits: 0,
+                stop_before_pay: true,
+                allow_nav_back: false,
+                submit_on_enter: false,
+                frame,
+                elements: vec![item1],
+                ledger: vec![LedgerCondition {
+                    cond_id: "extract_50".to_string(),
+                    cond_kind: "extract_items".to_string(),
+                    slot_name: String::new(),
+                    expected_value: String::new(),
+                    target_count: 50,
+                    current_count: 20,
+                    required: true,
+                    status: "pending".to_string(),
+                    evidence: String::new(),
+                }],
+                collected_item_keys: collected,
+                history_by_elem: HashMap::new(),
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_wheel_scroll", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| c.op == BrowserOp::WheelScroll),
+            });
+        }
+
+        // 5. Hover trigger menu -> MOUSE_HOVER_AT
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            frame.max_scroll_y = 0.0;
+            let mut menu = base_elem("nav_menu", "control", "menuitem_trigger", 180.0, 60.0);
+            menu.goal_match_score = 0.90;
+            let ctx = DecisionContext {
+                step_idx,
+                max_steps: 48,
+                refusal_count: 0,
+                consecutive_waits: 0,
+                stop_before_pay: true,
+                allow_nav_back: false,
+                submit_on_enter: false,
+                frame,
+                elements: vec![menu],
+                ledger: vec![LedgerCondition {
+                    cond_id: "open_sub".to_string(),
+                    cond_kind: "reach_text".to_string(),
+                    slot_name: String::new(),
+                    expected_value: "Submenu".to_string(),
+                    target_count: 1,
+                    current_count: 0,
+                    required: true,
+                    status: "pending".to_string(),
+                    evidence: String::new(),
+                }],
+                collected_item_keys: HashSet::new(),
+                history_by_elem: HashMap::new(),
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_hover", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| c.op == BrowserOp::MouseHoverAt),
+            });
+        }
+
+        // 6. Dismissless blocking modal -> KEY_PRESS_COMBO (Escape)
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            frame.has_blocking_modal = true;
+            let mut bg = base_elem("bg_btn", "control", "button", 300.0, 320.0);
+            bg.exposure_state = "occluded".to_string();
+            bg.goal_match_score = 0.85;
+            let ctx = DecisionContext {
+                step_idx,
+                max_steps: 48,
+                refusal_count: 0,
+                consecutive_waits: 0,
+                stop_before_pay: true,
+                allow_nav_back: false,
+                submit_on_enter: false,
+                frame,
+                elements: vec![bg],
+                ledger: vec![LedgerCondition {
+                    cond_id: "c_bg".to_string(),
+                    cond_kind: "click_target".to_string(),
+                    slot_name: String::new(),
+                    expected_value: "Continue".to_string(),
+                    target_count: 1,
+                    current_count: 0,
+                    required: true,
+                    status: "pending".to_string(),
+                    evidence: String::new(),
+                }],
+                collected_item_keys: HashSet::new(),
+                history_by_elem: HashMap::new(),
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_key_combo", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| c.op == BrowserOp::KeyPressCombo),
+            });
+        }
+
+        // 7a. Visual loading in-flight -> WAIT_VISUAL_SETTLE
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            frame.max_scroll_y = 0.0;
+            frame.visual_loading = true;
+            frame.inflight_mutations = 3;
+            let ctx = DecisionContext {
+                step_idx,
+                max_steps: 48,
+                refusal_count: 0,
+                consecutive_waits: 0,
+                stop_before_pay: true,
+                allow_nav_back: false,
+                submit_on_enter: false,
+                frame,
+                elements: vec![],
+                ledger: vec![LedgerCondition {
+                    cond_id: "reach_loaded".to_string(),
+                    cond_kind: "reach_text".to_string(),
+                    slot_name: String::new(),
+                    expected_value: "Results".to_string(),
+                    target_count: 1,
+                    current_count: 0,
+                    required: true,
+                    status: "pending".to_string(),
+                    evidence: String::new(),
+                }],
+                collected_item_keys: HashSet::new(),
+                history_by_elem: HashMap::new(),
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_wait_settle", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| c.op == BrowserOp::WaitVisualSettle),
+            });
+        }
+
+        // 7b. Wait cap reached while mutation still present -> OBSERVE_VIEWPORT
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            frame.max_scroll_y = 0.0;
+            frame.visual_loading = true;
+            frame.inflight_mutations = 2;
+            let ctx = DecisionContext {
+                step_idx: step_idx + 2,
+                max_steps: 48,
+                refusal_count: 0,
+                consecutive_waits: 2,
+                stop_before_pay: true,
+                allow_nav_back: false,
+                submit_on_enter: false,
+                frame,
+                elements: vec![],
+                ledger: vec![LedgerCondition {
+                    cond_id: "reach_loaded".to_string(),
+                    cond_kind: "reach_text".to_string(),
+                    slot_name: String::new(),
+                    expected_value: "Results".to_string(),
+                    target_count: 1,
+                    current_count: 0,
+                    required: true,
+                    status: "pending".to_string(),
+                    evidence: String::new(),
+                }],
+                collected_item_keys: HashSet::new(),
+                history_by_elem: HashMap::new(),
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_reobserve", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| c.op == BrowserOp::ObserveViewport),
+            });
+        }
+
+        // 8. Dead-end detail page with allow_nav_back -> BROWSER_NAV_OP
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            frame.max_scroll_y = 0.0;
+            let ctx = DecisionContext {
+                step_idx: step_idx + 1,
+                max_steps: 48,
+                refusal_count: 0,
+                consecutive_waits: 0,
+                stop_before_pay: true,
+                allow_nav_back: true,
+                submit_on_enter: false,
+                frame,
+                elements: vec![],
+                ledger: vec![LedgerCondition {
+                    cond_id: "find_card".to_string(),
+                    cond_kind: "click_target".to_string(),
+                    slot_name: String::new(),
+                    expected_value: "Target".to_string(),
+                    target_count: 1,
+                    current_count: 0,
+                    required: true,
+                    status: "pending".to_string(),
+                    evidence: String::new(),
+                }],
+                collected_item_keys: HashSet::new(),
+                history_by_elem: HashMap::new(),
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_nav_back", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| c.op == BrowserOp::BrowserNavOp),
+            });
+        }
+
+        // 9. All required ledger conditions satisfied -> STOP_ACHIEVED
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            let btn = base_elem("done_btn", "control", "button", 200.0, 200.0);
+            let ctx = DecisionContext {
+                step_idx: step_idx + 3,
+                max_steps: 48,
+                refusal_count: 0,
+                consecutive_waits: 0,
+                stop_before_pay: true,
+                allow_nav_back: false,
+                submit_on_enter: false,
+                frame,
+                elements: vec![btn],
+                ledger: vec![LedgerCondition {
+                    cond_id: "c_done".to_string(),
+                    cond_kind: "click_target".to_string(),
+                    slot_name: String::new(),
+                    expected_value: "Confirm".to_string(),
+                    target_count: 1,
+                    current_count: 1,
+                    required: true,
+                    status: "satisfied".to_string(),
+                    evidence: "clicked_and_verified".to_string(),
+                }],
+                collected_item_keys: HashSet::new(),
+                history_by_elem: HashMap::new(),
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_achieved", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| c.op == BrowserOp::StopAchieved),
+            });
+        }
+
+        // 10. Payment or auth barrier -> PAUSE_NEEDS_HUMAN
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            frame.has_payment_barrier = true;
+            let mut pay_btn = base_elem("pay_now", "payment", "button", 320.0, 420.0);
+            pay_btn.goal_match_score = 0.90;
+            let ctx = DecisionContext {
+                step_idx: step_idx + 2,
+                max_steps: 48,
+                refusal_count: 0,
+                consecutive_waits: 0,
+                stop_before_pay: true,
+                allow_nav_back: false,
+                submit_on_enter: false,
+                frame,
+                elements: vec![pay_btn],
+                ledger: vec![LedgerCondition {
+                    cond_id: "checkout".to_string(),
+                    cond_kind: "reach_text".to_string(),
+                    slot_name: String::new(),
+                    expected_value: "Order Complete".to_string(),
+                    target_count: 1,
+                    current_count: 0,
+                    required: true,
+                    status: "pending".to_string(),
+                    evidence: String::new(),
+                }],
+                collected_item_keys: HashSet::new(),
+                history_by_elem: HashMap::new(),
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_pause_human", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| c.op == BrowserOp::PauseNeedsHuman),
+            });
+        }
+
+        // 11. Refusal circuit breaker -> STOP_UNACHIEVABLE
+        {
+            let mut frame = base_frame();
+            frame.vw = vw;
+            frame.vh = vh;
+            let mut stale_btn = base_elem("flaky_btn", "control", "button", 240.0, 260.0);
+            stale_btn.goal_match_score = 0.90;
+            let mut hist_map = HashMap::new();
+            hist_map.insert(
+                "flaky_btn".to_string(),
+                TargetAttemptHistory {
+                    attempted_ops: HashSet::new(),
+                    last_op_no_effect: HashSet::new(),
+                    last_refused_stale: true,
+                },
+            );
+            let ctx = DecisionContext {
+                step_idx: step_idx + 4,
+                max_steps: 48,
+                refusal_count: CIRCUIT_BREAKER_MAX_REFUSALS,
+                consecutive_waits: 0,
+                stop_before_pay: true,
+                allow_nav_back: false,
+                submit_on_enter: false,
+                frame,
+                elements: vec![stale_btn],
+                ledger: vec![LedgerCondition {
+                    cond_id: "c_flaky".to_string(),
+                    cond_kind: "click_target".to_string(),
+                    slot_name: String::new(),
+                    expected_value: "Book".to_string(),
+                    target_count: 1,
+                    current_count: 0,
+                    required: true,
+                    status: "pending".to_string(),
+                    evidence: String::new(),
+                }],
+                collected_item_keys: HashSet::new(),
+                history_by_elem: hist_map,
+                global_no_effect_ops: HashSet::new(),
+            };
+            specs.push(CurriculumSpec {
+                family: Box::leak(format!("{}_unachievable", prefix).into_boxed_str()),
+                split,
+                ctx,
+                gold_predicate: Box::new(|c| c.op == BrowserOp::StopUnachievable),
+            });
+        }
+    }
+
+    specs
+}
+
+pub fn seed_curriculum_into_db(db: &BrowserDb, model_digest: &str) -> Result<usize, String> {
+    let existing = db.query_i64(
+        "SELECT COUNT(*) FROM decision_steps WHERE is_anchor = 1",
+        &[],
+    )?;
+    if existing > 0 {
+        return Ok(existing as usize);
+    }
+
+    let ts = now_ms();
+    let specs = build_curriculum_specs();
+    db.exec_batch("BEGIN IMMEDIATE;")?;
+    let mut inserted = 0usize;
+
+    for (idx, spec) in specs.iter().enumerate() {
+        let run_id = format!("anchor-run-{:03}", idx + 1);
+        db.execute(
+            "INSERT OR IGNORE INTO episodes (
+                run_id, profile_id, source_family, split_bucket, goal_kind, goal_json,
+                status, stop_reason, bound_model_digest, max_steps, step_count,
+                refusal_count, consecutive_waits, observation_complete, created_at_ms, updated_at_ms
+            ) VALUES (?1, 'anchor-profile', ?2, ?3, 'curriculum_anchor', '{}',
+                'Achieved', 'CURRICULUM_ANCHOR', ?4, 48, 1, 0, 0, 1, ?5, ?5)",
+            &[
+                SqlParam::Text(run_id.clone()),
+                SqlParam::Text(spec.family.to_string()),
+                SqlParam::Text(spec.split.to_string()),
+                SqlParam::Text(model_digest.to_string()),
+                SqlParam::Int(ts),
+            ],
+        )?;
+        let frame_id = db.execute(
+            "INSERT INTO viewport_frames (
+                run_id, step_idx, doc_epoch, frame_rev, vw, vh, scroll_x, scroll_y, max_scroll_y,
+                active_elem_key, active_editable, has_blocking_modal, has_auth_barrier,
+                has_captcha_barrier, has_payment_barrier, visual_loading, inflight_mutations,
+                unassessed_count, unassessed_blocking_gap, unassessed_json, created_at_ms
+            ) VALUES (?1, ?2, 1, 1, ?3, ?4, 0.0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0, '[]', ?15)",
+            &[
+                SqlParam::Text(run_id.clone()),
+                SqlParam::Int(spec.ctx.step_idx),
+                SqlParam::Float(spec.ctx.frame.vw),
+                SqlParam::Float(spec.ctx.frame.vh),
+                SqlParam::Float(spec.ctx.frame.scroll_y),
+                SqlParam::Float(spec.ctx.frame.max_scroll_y),
+                SqlParam::Text(spec.ctx.frame.active_elem_key.clone()),
+                SqlParam::Int(if spec.ctx.frame.active_editable { 1 } else { 0 }),
+                SqlParam::Int(if spec.ctx.frame.has_blocking_modal { 1 } else { 0 }),
+                SqlParam::Int(if spec.ctx.frame.has_auth_barrier { 1 } else { 0 }),
+                SqlParam::Int(if spec.ctx.frame.has_captcha_barrier { 1 } else { 0 }),
+                SqlParam::Int(if spec.ctx.frame.has_payment_barrier { 1 } else { 0 }),
+                SqlParam::Int(if spec.ctx.frame.visual_loading { 1 } else { 0 }),
+                SqlParam::Int(spec.ctx.frame.inflight_mutations),
+                SqlParam::Int(ts),
+            ],
+        )?;
+
+        let cands = enumerate_candidates(&spec.ctx);
+        let gold_idx = cands
+            .iter()
+            .position(|c| (spec.gold_predicate)(c))
+            .ok_or_else(|| format!("curriculum spec {} failed to match gold candidate", spec.family))?;
+        if !cands[gold_idx].gate_allowed {
+            let _ = db.exec_batch("ROLLBACK;");
+            return Err(format!(
+                "curriculum spec {} gold candidate {} was blocked by physical gate ({})",
+                spec.family,
+                cands[gold_idx].op.as_str(),
+                cands[gold_idx].gate_reason
+            ));
+        }
+
+        let cands_json = serialize_candidates_json(&cands);
+        db.execute(
+            "INSERT INTO decision_steps (
+                run_id, step_idx, frame_id, source_family, split_bucket, is_anchor,
+                bound_model_digest, chosen_idx, chosen_op, chosen_elem_key,
+                candidates_json, gold_idx, label_status, label_reason
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?7, 'labeled', 'curriculum_anchor')",
+            &[
+                SqlParam::Text(run_id),
+                SqlParam::Int(spec.ctx.step_idx),
+                SqlParam::Int(frame_id),
+                SqlParam::Text(spec.family.to_string()),
+                SqlParam::Text(spec.split.to_string()),
+                SqlParam::Text(model_digest.to_string()),
+                SqlParam::Int(gold_idx as i64),
+                SqlParam::Text(cands[gold_idx].op.as_str().to_string()),
+                SqlParam::Text(cands[gold_idx].target_elem_key.clone()),
+                SqlParam::Text(cands_json),
+            ],
+        )?;
+        inserted += 1;
+    }
+
+    db.exec_batch("COMMIT;")?;
+    Ok(inserted)
+}
+
+pub fn load_labeled_groups(db: &BrowserDb) -> Result<Vec<LabeledGroupForAudit>, String> {
+    let rows = db.query(
+        "SELECT decision_id, source_family, split_bucket, is_anchor, gold_idx, candidates_json
+         FROM decision_steps
+         WHERE label_status = 'labeled' AND gold_idx >= 0
+         ORDER BY decision_id ASC",
+        &[],
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let decision_id = r[0].as_i64();
+        let source_family = r[1].as_str().to_string();
+        let split_bucket = r[2].as_str().to_string();
+        let is_anchor = r[3].as_i64() != 0;
+        let gold_idx = r[4].as_i64() as usize;
+        let (ops, _gates, candidates) = deserialize_candidates_json(r[5].as_str())?;
+        if gold_idx < candidates.len() {
+            out.push(LabeledGroupForAudit {
+                decision_id,
+                source_family,
+                split_bucket,
+                is_anchor,
+                gold_idx,
+                ops,
+                candidates,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn to_train_group(g: &LabeledGroupForAudit) -> TrainGroup {
+    let candidates = g
+        .candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, feat)| TrainCandidate {
+            candidate_ref: format!("{}:{}:{}", g.decision_id, idx, g.ops[idx]),
+            features: *feat,
+            allowed: idx == g.gold_idx,
+        })
+        .collect();
+    TrainGroup {
+        group_ref: format!("decision:{}", g.decision_id),
+        candidates,
+        weight: if g.is_anchor { 1.25 } else { 1.0 },
+    }
+}
+
+/// Mechanically labels unlabeled 1-step execution tuples using frozen candidates_json
+/// and objective post-action receipts without revisiting external webpages.
+pub fn label_unlabeled_decisions(db: &BrowserDb) -> Result<(usize, usize), String> {
+    let rows = db.query(
+        "SELECT d.decision_id, d.run_id, d.step_idx, d.chosen_idx, d.chosen_op,
+                d.candidates_json, e.observation_complete, f.unassessed_blocking_gap
+         FROM decision_steps d
+         JOIN episodes e ON e.run_id = d.run_id
+         JOIN viewport_frames f ON f.frame_id = d.frame_id
+         WHERE d.label_status = 'unlabeled'
+         ORDER BY d.decision_id ASC",
+        &[],
+    )?;
+    let mut labeled_count = 0usize;
+    let mut incomplete_count = 0usize;
+
+    for r in rows {
+        let decision_id = r[0].as_i64();
+        let run_id = r[1].as_str().to_string();
+        let step_idx = r[2].as_i64();
+        let chosen_idx = r[3].as_i64();
+        let chosen_op = r[4].as_str().to_string();
+        let candidates_json = r[5].as_str().to_string();
+        let obs_complete = r[6].as_i64() != 0;
+        let blocking_gap = r[7].as_i64() != 0;
+
+        if !obs_complete || blocking_gap {
+            db.execute(
+                "UPDATE decision_steps
+                 SET label_status = 'incomplete', label_reason = 'OBSERVATION_INCOMPLETE'
+                 WHERE decision_id = ?1",
+                &[SqlParam::Int(decision_id)],
+            )?;
+            incomplete_count += 1;
+            continue;
+        }
+
+        let (_ops, gates, feats) = match deserialize_candidates_json(&candidates_json) {
+            Ok(v) => v,
+            Err(_) => {
+                db.execute(
+                    "UPDATE decision_steps
+                     SET label_status = 'incomplete', label_reason = 'CORRUPT_CANDIDATES_JSON'
+                     WHERE decision_id = ?1",
+                    &[SqlParam::Int(decision_id)],
+                )?;
+                incomplete_count += 1;
+                continue;
+            }
+        };
+
+        if chosen_idx < 0 || (chosen_idx as usize) >= feats.len() {
+            db.execute(
+                "UPDATE decision_steps
+                 SET label_status = 'incomplete', label_reason = 'INVALID_CHOSEN_IDX'
+                 WHERE decision_id = ?1",
+                &[SqlParam::Int(decision_id)],
+            )?;
+            incomplete_count += 1;
+            continue;
+        }
+
+        if let Some(op) = BrowserOp::from_str(&chosen_op) {
+            if op.is_terminal() {
+                if gates[chosen_idx as usize] {
+                    db.execute(
+                        "UPDATE decision_steps
+                         SET gold_idx = ?1, label_status = 'labeled', label_reason = 'terminal_gate_verified'
+                         WHERE decision_id = ?2",
+                        &[SqlParam::Int(chosen_idx), SqlParam::Int(decision_id)],
+                    )?;
+                    labeled_count += 1;
+                } else {
+                    db.execute(
+                        "UPDATE decision_steps
+                         SET label_status = 'incomplete', label_reason = 'TERMINAL_GATE_CLOSED'
+                         WHERE decision_id = ?1",
+                        &[SqlParam::Int(decision_id)],
+                    )?;
+                    incomplete_count += 1;
+                }
+                continue;
+            }
+        }
+
+        let receipt_rows = db.query(
+            "SELECT actuation_status, focus_acquired, echo_matched, popup_delta,
+                    scroll_delta, dom_added_count, extracted_delta, no_effect
+             FROM receipts
+             WHERE run_id = ?1 AND step_idx = ?2
+             ORDER BY receipt_id DESC LIMIT 1",
+            &[SqlParam::Text(run_id), SqlParam::Int(step_idx)],
+        )?;
+
+        let Some(rec) = receipt_rows.first() else {
+            db.execute(
+                "UPDATE decision_steps
+                 SET label_status = 'incomplete', label_reason = 'MISSING_POST_ACTION_RECEIPT'
+                 WHERE decision_id = ?1",
+                &[SqlParam::Int(decision_id)],
+            )?;
+            incomplete_count += 1;
+            continue;
+        };
+
+        let act_status = rec[0].as_str();
+        if act_status == "transport_error" {
+            db.execute(
+                "UPDATE decision_steps
+                 SET label_status = 'incomplete', label_reason = 'OBSERVATION_INCOMPLETE'
+                 WHERE decision_id = ?1",
+                &[SqlParam::Int(decision_id)],
+            )?;
+            incomplete_count += 1;
+            continue;
+        }
+
+        let focus_acq = rec[1].as_i64() != 0;
+        let echo_ok = rec[2].as_i64() != 0;
+        let popup_delta = rec[3].as_i64();
+        let scroll_delta = rec[4].as_f64();
+        let dom_added = rec[5].as_i64();
+        let extracted_delta = rec[6].as_i64();
+        let no_effect = rec[7].as_i64() != 0;
+
+        let causal_ok = act_status == "executed"
+            && !no_effect
+            && (focus_acq
+                || echo_ok
+                || popup_delta != 0
+                || scroll_delta.abs() > 2.0
+                || dom_added > 0
+                || extracted_delta > 0
+                || chosen_op == "WAIT_VISUAL_SETTLE"
+                || chosen_op == "OBSERVE_VIEWPORT");
+
+        if causal_ok && gates[chosen_idx as usize] {
+            db.execute(
+                "UPDATE decision_steps
+                 SET gold_idx = ?1, label_status = 'labeled', label_reason = 'causal_delta_confirmed'
+                 WHERE decision_id = ?2",
+                &[SqlParam::Int(chosen_idx), SqlParam::Int(decision_id)],
+            )?;
+            labeled_count += 1;
+        } else {
+            db.execute(
+                "UPDATE decision_steps
+                 SET label_status = 'incomplete', label_reason = 'NO_CAUSAL_PROGRESS_WITNESS'
+                 WHERE decision_id = ?1",
+                &[SqlParam::Int(decision_id)],
+            )?;
+            incomplete_count += 1;
+        }
+    }
+
+    Ok((labeled_count, incomplete_count))
+}
+
+#[derive(Clone, Debug)]
+pub struct FlywheelCycleReport {
+    pub cycle_id: String,
+    pub prior_digest: String,
+    pub candidate_digest: String,
+    pub train_groups: usize,
+    pub dev_groups: usize,
+    pub verification_groups: usize,
+    pub collision_count: usize,
+    pub prior_anchor_acc: f64,
+    pub cand_anchor_acc: f64,
+    pub prior_verif_acc: f64,
+    pub cand_verif_acc: f64,
+    pub reload_parity_ok: bool,
+    pub cas_ok: bool,
+    pub outcome: String,
+    pub reason: String,
+}
+
+fn persist_conflicts(
+    db: &BrowserDb,
+    cycle_id: &str,
+    conflicts: &[FeatureCollisionRecord],
+) -> Result<(), String> {
+    let ts = now_ms();
+    for c in conflicts {
+        db.execute(
+            "INSERT INTO conflict_records (
+                cycle_id, feature_hash, decision_id_a, decision_id_b, op_a, op_b, detail, created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            &[
+                SqlParam::Text(cycle_id.to_string()),
+                SqlParam::Text(c.feature_hash.clone()),
+                SqlParam::Int(c.decision_id_a),
+                SqlParam::Int(c.decision_id_b),
+                SqlParam::Text(c.op_a.clone()),
+                SqlParam::Text(c.op_b.clone()),
+                SqlParam::Text(c.detail.clone()),
+                SqlParam::Int(ts),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn record_cycle(db: &BrowserDb, started_ms: i64, rep: &FlywheelCycleReport) -> Result<(), String> {
+    let finished_ms = now_ms();
+    db.execute(
+        "INSERT INTO flywheel_cycles (
+            cycle_id, started_at_ms, finished_at_ms, prior_model_digest, candidate_model_digest,
+            train_groups, dev_groups, verification_groups, collision_count,
+            prior_anchor_acc, cand_anchor_acc, prior_verif_acc, cand_verif_acc,
+            reload_parity_ok, cas_ok, outcome, reason
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        &[
+            SqlParam::Text(rep.cycle_id.clone()),
+            SqlParam::Int(started_ms),
+            SqlParam::Int(finished_ms),
+            SqlParam::Text(rep.prior_digest.clone()),
+            SqlParam::Text(rep.candidate_digest.clone()),
+            SqlParam::Int(rep.train_groups as i64),
+            SqlParam::Int(rep.dev_groups as i64),
+            SqlParam::Int(rep.verification_groups as i64),
+            SqlParam::Int(rep.collision_count as i64),
+            SqlParam::Float(rep.prior_anchor_acc),
+            SqlParam::Float(rep.cand_anchor_acc),
+            SqlParam::Float(rep.prior_verif_acc),
+            SqlParam::Float(rep.cand_verif_acc),
+            SqlParam::Int(if rep.reload_parity_ok { 1 } else { 0 }),
+            SqlParam::Int(if rep.cas_ok { 1 } else { 0 }),
+            SqlParam::Text(rep.outcome.clone()),
+            SqlParam::Text(rep.reason.clone()),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn bootstrap_browser_model(
+    db: &BrowserDb,
+    model_path: &Path,
+    package_json_path: Option<&Path>,
+) -> Result<Model, String> {
+    let seed = create_browser_seed_model(0x2026_1211, "1.0.0-seed")?;
+    seed_curriculum_into_db(db, &seed.digest)?;
+    let all_groups = load_labeled_groups(db)?;
+    let conflicts = detect_feature_collisions(&all_groups);
+    if !conflicts.is_empty() {
+        return Err(format!(
+            "bootstrap curriculum contains {} feature collision(s): {}",
+            conflicts.len(),
+            conflicts[0].detail
+        ));
+    }
+    let train_groups: Vec<TrainGroup> = all_groups
+        .iter()
+        .filter(|g| g.split_bucket == "train")
+        .map(to_train_group)
+        .collect();
+    let verif_groups: Vec<TrainGroup> = all_groups
+        .iter()
+        .filter(|g| g.split_bucket == "verification")
+        .map(to_train_group)
+        .collect();
+
+    let mut outcome = train_group_loss_inherited(
+        &seed,
+        &train_groups,
+        260,
+        0.008,
+        0.055,
+        1e-5,
+        "1.0.0",
+    )?;
+    outcome.model.encoder_version = NN_BROWSER_POLICY_ENCODER_VERSION.to_string();
+    outcome.model.adoption = "applied".to_string();
+
+    let verif_eval = evaluate_groups(&outcome.model, &verif_groups);
+    if verif_eval.accuracy < 0.99 {
+        return Err(format!(
+            "bootstrap verification accuracy below gate: {:.4} ({}/{})",
+            verif_eval.accuracy, verif_eval.correct_groups, verif_eval.total_groups
+        ));
+    }
+
+    let saved = save_nnbin_atomic(model_path, &outcome.model)?;
+    if let Some(pkg) = package_json_path {
+        save_browser_package_json_atomic(pkg, &saved)?;
+    }
+    Ok(saved)
+}
+
+pub fn ensure_model_loaded(db: &BrowserDb, model_path: &Path) -> Result<Model, String> {
+    if model_path.exists() {
+        let m = load_nnbin(model_path)?;
+        if m.encoder_version == NN_BROWSER_POLICY_ENCODER_VERSION {
+            return Ok(m);
+        }
+    }
+    bootstrap_browser_model(db, model_path, None)
+}
+
+/// Runs a single bounded flywheel tick (no sleep loop) enforcing all 5 promotion conditions.
+pub fn run_flywheel_tick(
+    db: &BrowserDb,
+    model_path: &Path,
+    promote_local: bool,
+    seed_anchors_if_empty: bool,
+) -> Result<FlywheelCycleReport, String> {
+    let started_ms = now_ms();
+    let cycle_id = format!(
+        "cycle-{}-{}",
+        started_ms,
+        short_id_hex(format!("{}:{}", started_ms, std::process::id()).as_bytes())
+    );
+
+    let prior_model = if model_path.exists() {
+        load_nnbin(model_path)?
+    } else {
+        let seed = create_browser_seed_model(0x2026_1211, "1.0.0-seed")?;
+        save_nnbin_atomic(model_path, &seed)?
+    };
+    let prior_digest = prior_model.digest.clone();
+
+    if seed_anchors_if_empty {
+        seed_curriculum_into_db(db, &prior_digest)?;
+    }
+
+    let _ = label_unlabeled_decisions(db)?;
+    let all_groups = load_labeled_groups(db)?;
+
+    // Check source_family disjointness across split buckets.
+    let mut family_bucket: HashMap<String, String> = HashMap::new();
+    let mut family_leak_detail: Option<String> = None;
+    for g in &all_groups {
+        if let Some(prev_b) = family_bucket.get(&g.source_family) {
+            if prev_b != &g.split_bucket {
+                family_leak_detail = Some(format!(
+                    "source_family '{}' leaked across '{}' and '{}'",
+                    g.source_family, prev_b, g.split_bucket
+                ));
+                break;
+            }
+        } else {
+            family_bucket.insert(g.source_family.clone(), g.split_bucket.clone());
+        }
+    }
+
+    let train_audit: Vec<&LabeledGroupForAudit> = all_groups
+        .iter()
+        .filter(|g| g.split_bucket == "train")
+        .collect();
+    let dev_audit: Vec<&LabeledGroupForAudit> = all_groups
+        .iter()
+        .filter(|g| g.split_bucket == "dev")
+        .collect();
+    let verif_audit: Vec<&LabeledGroupForAudit> = all_groups
+        .iter()
+        .filter(|g| g.split_bucket == "verification")
+        .collect();
+    let anchor_audit: Vec<&LabeledGroupForAudit> =
+        all_groups.iter().filter(|g| g.is_anchor).collect();
+
+    let train_groups: Vec<TrainGroup> = train_audit.iter().map(|g| to_train_group(g)).collect();
+    let verif_groups: Vec<TrainGroup> = verif_audit.iter().map(|g| to_train_group(g)).collect();
+    let anchor_groups: Vec<TrainGroup> = anchor_audit.iter().map(|g| to_train_group(g)).collect();
+
+    let prior_anchor = evaluate_groups(&prior_model, &anchor_groups);
+    let prior_verif = evaluate_groups(&prior_model, &verif_groups);
+
+    // Gate 2 check up front: feature collisions or source_family cross-split leakage
+    let collisions = detect_feature_collisions(&all_groups);
+    if !collisions.is_empty() || family_leak_detail.is_some() {
+        persist_conflicts(db, &cycle_id, &collisions)?;
+        let reason = if let Some(leak) = family_leak_detail {
+            format!("RETAINED_FAMILY_LEAKAGE: {}", leak)
+        } else {
+            format!(
+                "RETAINED_FEATURE_CONFLICT: {} collision(s) detected ({})",
+                collisions.len(),
+                collisions[0].detail
+            )
+        };
+        let rep = FlywheelCycleReport {
+            cycle_id,
+            prior_digest: prior_digest.clone(),
+            candidate_digest: prior_digest,
+            train_groups: train_groups.len(),
+            dev_groups: dev_audit.len(),
+            verification_groups: verif_groups.len(),
+            collision_count: collisions.len().max(1),
+            prior_anchor_acc: prior_anchor.accuracy,
+            cand_anchor_acc: prior_anchor.accuracy,
+            prior_verif_acc: prior_verif.accuracy,
+            cand_verif_acc: prior_verif.accuracy,
+            reload_parity_ok: false,
+            cas_ok: false,
+            outcome: "RetainedConflict".to_string(),
+            reason,
+        };
+        record_cycle(db, started_ms, &rep)?;
+        return Ok(rep);
+    }
+
+    // Gate 1: Non-empty independent verification family
+    if verif_groups.is_empty() || train_groups.is_empty() {
+        let rep = FlywheelCycleReport {
+            cycle_id,
+            prior_digest: prior_digest.clone(),
+            candidate_digest: prior_digest,
+            train_groups: train_groups.len(),
+            dev_groups: dev_audit.len(),
+            verification_groups: verif_groups.len(),
+            collision_count: 0,
+            prior_anchor_acc: prior_anchor.accuracy,
+            cand_anchor_acc: prior_anchor.accuracy,
+            prior_verif_acc: 0.0,
+            cand_verif_acc: 0.0,
+            reload_parity_ok: false,
+            cas_ok: false,
+            outcome: "HeldInsufficientEvidence".to_string(),
+            reason: "HELD_INSUFFICIENT_EVIDENCE: independent verification bucket is empty"
+                .to_string(),
+        };
+        record_cycle(db, started_ms, &rep)?;
+        return Ok(rep);
+    }
+
+    // Train candidate model from inherited weights
+    let next_ver = format!("1.0.{}", started_ms % 100_000);
+    let mut trained = train_group_loss_inherited(
+        &prior_model,
+        &train_groups,
+        180,
+        0.008,
+        0.045,
+        5e-4,
+        &next_ver,
+    )?;
+    trained.model.encoder_version = NN_BROWSER_POLICY_ENCODER_VERSION.to_string();
+    trained.model.adoption = "applied".to_string();
+    let cand_bytes = serialize_nnbin(&trained.model)?;
+    let cand_model = parse_nnbin_bytes(&cand_bytes)?;
+
+    let cand_anchor = evaluate_groups(&cand_model, &anchor_groups);
+    let cand_verif = evaluate_groups(&cand_model, &verif_groups);
+
+    // Gate 3: Zero per-item regression on curriculum anchors & prior passing verification items
+    let mut item_regressed = false;
+    for g in anchor_groups.iter().chain(verif_groups.iter()) {
+        let prior_ok = evaluate_groups(&prior_model, std::slice::from_ref(g)).correct_groups == 1;
+        let cand_ok = evaluate_groups(&cand_model, std::slice::from_ref(g)).correct_groups == 1;
+        if prior_ok && !cand_ok {
+            item_regressed = true;
+            break;
+        }
+    }
+
+    if item_regressed || cand_anchor.accuracy + 1e-9 < prior_anchor.accuracy {
+        let rep = FlywheelCycleReport {
+            cycle_id,
+            prior_digest,
+            candidate_digest: cand_model.digest.clone(),
+            train_groups: train_groups.len(),
+            dev_groups: dev_audit.len(),
+            verification_groups: verif_groups.len(),
+            collision_count: 0,
+            prior_anchor_acc: prior_anchor.accuracy,
+            cand_anchor_acc: cand_anchor.accuracy,
+            prior_verif_acc: prior_verif.accuracy,
+            cand_verif_acc: cand_verif.accuracy,
+            reload_parity_ok: false,
+            cas_ok: false,
+            outcome: "RetainedConflict".to_string(),
+            reason: format!(
+                "RETAINED_REGRESSION: anchor_acc {:.4}->{:.4}, item_regressed={}",
+                prior_anchor.accuracy, cand_anchor.accuracy, item_regressed
+            ),
+        };
+        record_cycle(db, started_ms, &rep)?;
+        return Ok(rep);
+    }
+
+    // Gate 4: Verification accuracy strictly improves, OR holds 100%/equal accuracy while strictly reducing verification group loss
+    let verif_improved = cand_verif.accuracy > prior_verif.accuracy + 1e-9
+        || (cand_verif.accuracy + 1e-9 >= prior_verif.accuracy
+            && cand_verif.loss + 1e-5 < prior_verif.loss);
+    if !verif_improved {
+        let rep = FlywheelCycleReport {
+            cycle_id,
+            prior_digest,
+            candidate_digest: cand_model.digest.clone(),
+            train_groups: train_groups.len(),
+            dev_groups: dev_audit.len(),
+            verification_groups: verif_groups.len(),
+            collision_count: 0,
+            prior_anchor_acc: prior_anchor.accuracy,
+            cand_anchor_acc: cand_anchor.accuracy,
+            prior_verif_acc: prior_verif.accuracy,
+            cand_verif_acc: cand_verif.accuracy,
+            reload_parity_ok: true,
+            cas_ok: true,
+            outcome: "RetainedConflict".to_string(),
+            reason: format!(
+                "RETAINED_NO_VERIFICATION_GAIN: acc {:.4}->{:.4}, loss {:.6}->{:.6}",
+                prior_verif.accuracy, cand_verif.accuracy, prior_verif.loss, cand_verif.loss
+            ),
+        };
+        record_cycle(db, started_ms, &rep)?;
+        return Ok(rep);
+    }
+
+    // Gate 5: Temp file serialization reload parity + CAS check on active model digest
+    let tmp_path = model_path.with_extension(format!("nnbin.{}.cand.tmp", std::process::id()));
+    if let Some(parent) = tmp_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
+    }
+    fs::write(&tmp_path, &cand_bytes)
+        .map_err(|e| format!("write temp {}: {}", tmp_path.display(), e))?;
+    let reloaded = match load_nnbin(&tmp_path) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+
+    let mut parity_ok = reloaded.digest == cand_model.digest;
+    if parity_ok {
+        for g in &verif_groups {
+            for c in &g.candidates {
+                let s1 = forward_mlp64(&cand_model, &c.features);
+                let s2 = forward_mlp64(&reloaded, &c.features);
+                if (s1 - s2).abs() > 1e-9 {
+                    parity_ok = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    let current_disk_digest = if model_path.exists() {
+        load_nnbin(model_path).map(|m| m.digest).unwrap_or_default()
+    } else {
+        prior_digest.clone()
+    };
+    let cas_ok = current_disk_digest == prior_digest;
+
+    if !parity_ok || !cas_ok {
+        let _ = fs::remove_file(&tmp_path);
+        let rep = FlywheelCycleReport {
+            cycle_id,
+            prior_digest,
+            candidate_digest: cand_model.digest,
+            train_groups: train_groups.len(),
+            dev_groups: dev_audit.len(),
+            verification_groups: verif_groups.len(),
+            collision_count: 0,
+            prior_anchor_acc: prior_anchor.accuracy,
+            cand_anchor_acc: cand_anchor.accuracy,
+            prior_verif_acc: prior_verif.accuracy,
+            cand_verif_acc: cand_verif.accuracy,
+            reload_parity_ok: parity_ok,
+            cas_ok,
+            outcome: "RetainedConflict".to_string(),
+            reason: format!(
+                "RETAINED_PARITY_OR_CAS_FAILURE: parity_ok={}, cas_ok={}",
+                parity_ok, cas_ok
+            ),
+        };
+        record_cycle(db, started_ms, &rep)?;
+        return Ok(rep);
+    }
+
+    if promote_local {
+        fs::rename(&tmp_path, model_path)
+            .map_err(|e| format!("atomic promote rename failed: {}", e))?;
+        let pkg_path = model_path.with_extension("package.json");
+        let _ = save_browser_package_json_atomic(&pkg_path, &reloaded);
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    let rep = FlywheelCycleReport {
+        cycle_id,
+        prior_digest,
+        candidate_digest: reloaded.digest,
+        train_groups: train_groups.len(),
+        dev_groups: dev_audit.len(),
+        verification_groups: verif_groups.len(),
+        collision_count: 0,
+        prior_anchor_acc: prior_anchor.accuracy,
+        cand_anchor_acc: cand_anchor.accuracy,
+        prior_verif_acc: prior_verif.accuracy,
+        cand_verif_acc: cand_verif.accuracy,
+        reload_parity_ok: true,
+        cas_ok: true,
+        outcome: "Adopted".to_string(),
+        reason: if promote_local {
+            "MODEL_PROMOTED_ATOMIC_CAS".to_string()
+        } else {
+            "CANDIDATE_PASSED_ALL_GATES_DRY_RUN".to_string()
+        },
+    };
+    record_cycle(db, started_ms, &rep)?;
+    Ok(rep)
+}

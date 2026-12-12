@@ -1,0 +1,1495 @@
+#!/usr/bin/env node
+// Thin Layer-1 Pure-Viewport Perception & Layer-2 Humanized Actuation Driver for nn-browser.
+// Strictly observes only [0, vw] x [0, vh], stores live element handles via WeakRef in memory
+// (zero DOM attribute injection), verifies live target connectedness + geometry right before
+// actuation, and executes 100% humanized pointer/keyboard/wheel operations.
+
+import { spawnSync } from "node:child_process";
+import { appendFile, readFile } from "node:fs/promises";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+
+const FORBIDDEN_PROFILES = new Set([
+  "default",
+  "profile 1",
+  "profile_1",
+  "personal",
+  "system",
+  "user",
+]);
+
+function validateIsolatedProfile(raw) {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) {
+    return {
+      ok: false,
+      errorCode: "MISSING_ISOLATED_PROFILE",
+      message: "BrowserGoalSpec requires an explicit isolated profileId.",
+    };
+  }
+  if (FORBIDDEN_PROFILES.has(trimmed.toLowerCase())) {
+    return {
+      ok: false,
+      errorCode: "FORBIDDEN_DEFAULT_PROFILE",
+      message: `profileId '${trimmed}' is forbidden; Default/personal profiles are never touched.`,
+    };
+  }
+  if (!/^[A-Za-z0-9._-]+$/.test(trimmed)) {
+    return {
+      ok: false,
+      errorCode: "INVALID_PROFILE_IDENTIFIER",
+      message: `profileId '${trimmed}' contains invalid characters.`,
+    };
+  }
+  return { ok: true, profileId: trimmed };
+}
+
+function sampleBezierTrajectory(from, to, steps = 8) {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const c1 = {
+    x: from.x + dx * 0.28 + (dy * 0.06),
+    y: from.y + dy * 0.22 - (dx * 0.04),
+  };
+  const c2 = {
+    x: from.x + dx * 0.74 - (dy * 0.04),
+    y: from.y + dy * 0.78 + (dx * 0.03),
+  };
+  const points = [];
+  for (let i = 1; i <= steps; i += 1) {
+    const t = i / steps;
+    const mt = 1 - t;
+    const bx =
+      mt * mt * mt * from.x +
+      3 * mt * mt * t * c1.x +
+      3 * mt * t * t * c2.x +
+      t * t * t * to.x;
+    const by =
+      mt * mt * mt * from.y +
+      3 * mt * mt * t * c1.y +
+      3 * mt * t * t * c2.y +
+      t * t * t * to.y;
+    const jitter = i < steps ? ((i % 2 === 0 ? 1 : -1) * 0.6) : 0;
+    points.push({
+      x: Number((bx + jitter).toFixed(2)),
+      y: Number((by - jitter).toFixed(2)),
+    });
+  }
+  return points;
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function computeClippedRect(rect, vw, vh) {
+  const left = Math.max(0, rect.x);
+  const top = Math.max(0, rect.y);
+  const right = Math.min(vw, rect.x + rect.w);
+  const bottom = Math.min(vh, rect.y + rect.h);
+  const w = right - left;
+  const h = bottom - top;
+  if (w < 4 || h < 4) return null;
+  return { x: left, y: top, w, h };
+}
+
+function fiveSamplePoints(clipped) {
+  const insetX = Math.min(6, Math.max(1.5, clipped.w * 0.2));
+  const insetY = Math.min(6, Math.max(1.5, clipped.h * 0.2));
+  return [
+    { x: clipped.x + clipped.w * 0.5, y: clipped.y + clipped.h * 0.5 },
+    { x: clipped.x + insetX, y: clipped.y + insetY },
+    { x: clipped.x + clipped.w - insetX, y: clipped.y + insetY },
+    { x: clipped.x + insetX, y: clipped.y + clipped.h - insetY },
+    { x: clipped.x + clipped.w - insetX, y: clipped.y + clipped.h - insetY },
+  ];
+}
+
+function scoreGoalMatch(node, goal) {
+  const conditions = Array.isArray(goal?.conditions) ? goal.conditions : [];
+  const label = (node.visibleLabel || "").toLowerCase();
+  let best = 0;
+  for (const cond of conditions) {
+    if (cond.kind === "fill_slot" && node.editable) {
+      if (cond.slotName && node.targetSlotName === cond.slotName) {
+        best = Math.max(best, 0.96);
+      } else if (cond.slotName && label.includes(String(cond.slotName).toLowerCase())) {
+        best = Math.max(best, 0.88);
+      }
+    } else if (cond.kind === "click_target" && !node.editable) {
+      const exp = String(cond.expectedValue || "").toLowerCase().trim();
+      if (exp && label === exp) {
+        best = Math.max(best, 0.96);
+      } else if (exp && label.includes(exp)) {
+        best = Math.max(best, 0.86);
+      }
+    }
+  }
+  return best;
+}
+
+function classifyContainerMatch(containerText, goal) {
+  const filter = goal?.containerFilter;
+  if (!filter) return "none";
+  const mustInclude = Array.isArray(filter.mustInclude) ? filter.mustInclude : [];
+  const mustExclude = Array.isArray(filter.mustExclude) ? filter.mustExclude : [];
+  if (mustInclude.length === 0 && mustExclude.length === 0) return "none";
+  const text = String(containerText || "").toLowerCase();
+  if (!text.trim()) return "unresolved";
+  for (const ex of mustExclude) {
+    if (ex && text.includes(String(ex).toLowerCase())) {
+      return "excluded";
+    }
+  }
+  if (mustInclude.length > 0) {
+    const allInc = mustInclude.every((inc) => text.includes(String(inc).toLowerCase()));
+    return allInc ? "confirmed" : "unresolved";
+  }
+  return "confirmed";
+}
+
+// ============================================================================
+// Mode A: Live Browser Session via ego-browser taskSpace (Playwright Page API)
+// ============================================================================
+async function openEgoBrowserBackend(profileId, url, goal) {
+  const spaceFn = globalThis.taskSpace;
+  if (typeof spaceFn !== "function") {
+    return null;
+  }
+  const space = await spaceFn({
+    profile: profileId,
+    headless: process.env.NN_BROWSER_HEADLESS === "1",
+  });
+  const page = space.page || (typeof space.newPage === "function" ? await space.newPage() : null);
+  if (!page) {
+    await (space.finish?.({ keep: [] }) || space.close?.());
+    throw new Error("ego-browser taskSpace did not expose a page handle");
+  }
+  await page.goto(url, { waitUntil: "domcontentloaded" });
+  let cursorPos = { x: 64, y: 64 };
+
+  const observeInPage = async () => {
+    return page.evaluate((goalSpec) => {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      const scrollX = window.scrollX || 0;
+      const scrollY = window.scrollY || 0;
+      const docEl = document.documentElement;
+      const scrollHeight = Math.max(
+        docEl ? docEl.scrollHeight : vh,
+        document.body ? document.body.scrollHeight : vh,
+        vh,
+      );
+      const maxScrollY = Math.max(0, scrollHeight - vh);
+
+      if (!window.__nnViewportState) {
+        window.__nnViewportState = {
+          docEpoch: 1,
+          frameRev: 0,
+          nextId: 1,
+          nodeToKey: new WeakMap(),
+          keyToWeak: new Map(),
+          inflightMutations: 0,
+        };
+        const mo = new MutationObserver((list) => {
+          window.__nnViewportState.inflightMutations += list.length;
+          clearTimeout(window.__nnViewportState.moTimer);
+          window.__nnViewportState.moTimer = setTimeout(() => {
+            window.__nnViewportState.inflightMutations = 0;
+          }, 80);
+        });
+        mo.observe(document.documentElement || document.body, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+        });
+      }
+      const st = window.__nnViewportState;
+      st.frameRev += 1;
+
+      const keyFor = (el) => {
+        let k = st.nodeToKey.get(el);
+        if (!k) {
+          k = `el-${st.nextId++}`;
+          st.nodeToKey.set(el, k);
+          st.keyToWeak.set(k, new WeakRef(el));
+        }
+        return k;
+      };
+
+      const effOpacity = (el) => {
+        let cur = el;
+        let op = 1;
+        while (cur && cur.nodeType === 1) {
+          const cs = window.getComputedStyle(cur);
+          if (cs.display === "none" || cs.visibility === "hidden") return 0;
+          const v = parseFloat(cs.opacity || "1");
+          if (!Number.isNaN(v)) op *= v;
+          if (op <= 0.05) return op;
+          cur = cur.parentElement;
+        }
+        return op;
+      };
+
+      const unassessedRegions = [];
+      let unassessedBlockingGap = false;
+      for (const frameEl of Array.from(document.querySelectorAll("iframe, canvas"))) {
+        const r = frameEl.getBoundingClientRect();
+        const left = Math.max(0, r.left);
+        const top = Math.max(0, r.top);
+        const right = Math.min(vw, r.right);
+        const bottom = Math.min(vh, r.bottom);
+        if (right - left >= 4 && bottom - top >= 4 && effOpacity(frameEl) > 0.05) {
+          const tag = frameEl.tagName.toLowerCase();
+          let crossOrigin = tag === "canvas";
+          if (tag === "iframe") {
+            try {
+              crossOrigin = !frameEl.contentDocument;
+            } catch {
+              crossOrigin = true;
+            }
+          }
+          if (crossOrigin) {
+            unassessedRegions.push({ kind: tag, reason: "opaque_embedded_surface" });
+            if ((right - left) * (bottom - top) > vw * vh * 0.45) {
+              unassessedBlockingGap = true;
+            }
+          }
+        }
+      }
+
+      const modalRoot = Array.from(
+        document.querySelectorAll("[role='dialog'], [aria-modal='true'], dialog[open], [data-modal='true']"),
+      ).find((m) => {
+        const r = m.getBoundingClientRect();
+        return r.width >= 20 && r.height >= 20 && effOpacity(m) > 0.05;
+      }) || null;
+
+      const hasBlockingModal = Boolean(modalRoot);
+      const activeEl = document.activeElement;
+      let activeElemKey = "";
+      let activeEditable = false;
+
+      const allNodes = Array.from(
+        document.querySelectorAll(
+          "button, a[href], input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='menuitem'], [data-surface-kind], [data-item-key], article, h1, h2, h3, [role='status']",
+        ),
+      );
+
+      const elements = [];
+      const visibleTexts = [];
+      let hasAuthBarrier = false;
+      let hasCaptchaBarrier = false;
+      let hasPaymentBarrier = false;
+
+      for (const el of allNodes) {
+        const op = effOpacity(el);
+        if (op <= 0.05) continue;
+        const r = el.getBoundingClientRect();
+        const left = Math.max(0, r.left);
+        const top = Math.max(0, r.top);
+        const right = Math.min(vw, r.right);
+        const bottom = Math.min(vh, r.bottom);
+        const cw = right - left;
+        const ch = bottom - top;
+        if (cw < 4 || ch < 4) continue;
+
+        const insetX = Math.min(6, Math.max(1.5, cw * 0.2));
+        const insetY = Math.min(6, Math.max(1.5, ch * 0.2));
+        const pts = [
+          { x: left + cw * 0.5, y: top + ch * 0.5 },
+          { x: left + insetX, y: top + insetY },
+          { x: right - insetX, y: top + insetY },
+          { x: left + insetX, y: bottom - insetY },
+          { x: right - insetX, y: bottom - insetY },
+        ];
+        let witnessPt = null;
+        for (const pt of pts) {
+          const stack = document.elementsFromPoint(pt.x, pt.y);
+          const topHit = stack[0];
+          if (topHit && (topHit === el || el.contains(topHit) || topHit.contains(el))) {
+            if (!modalRoot || modalRoot.contains(el) || modalRoot.contains(topHit)) {
+              witnessPt = pt;
+              break;
+            }
+          }
+        }
+
+        const exposureState = witnessPt ? "exposed" : "occluded";
+        const tag = el.tagName.toLowerCase();
+        const inputType = (el.getAttribute("type") || "").toLowerCase();
+        const editable =
+          (tag === "input" && !["button", "submit", "checkbox", "radio", "hidden"].includes(inputType)) ||
+          tag === "textarea" ||
+          el.isContentEditable;
+        const role =
+          el.getAttribute("data-role") ||
+          el.getAttribute("role") ||
+          (editable ? "textbox" : tag === "a" ? "link" : tag === "button" ? "button" : "generic");
+        const label = (
+          el.getAttribute("aria-label") ||
+          el.getAttribute("placeholder") ||
+          el.innerText ||
+          el.textContent ||
+          el.value ||
+          ""
+        )
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 160);
+
+        const elemKey = keyFor(el);
+        const focused = activeEl === el;
+        if (focused) {
+          activeElemKey = elemKey;
+          activeEditable = editable;
+        }
+
+        const explicitKind = el.getAttribute("data-surface-kind") || "";
+        const itemKey = el.getAttribute("data-item-key") || "";
+        let surfaceKind = explicitKind;
+        if (!surfaceKind) {
+          if (itemKey) surfaceKind = "item";
+          else if (editable) surfaceKind = "input";
+          else if (modalRoot && modalRoot.contains(el) && /(close|dismiss|cancel|got it|关闭|跳过|取消|×)/i.test(label)) {
+            surfaceKind = "dismiss";
+          } else if (/(pay now|confirm payment|立即支付|确认付款|place order & pay)/i.test(label)) {
+            surfaceKind = "payment";
+          } else if (inputType === "password" || /(captcha|verify human|扫码登录|安全验证)/i.test(label)) {
+            surfaceKind = "auth";
+          } else if (["button", "a", "select"].includes(tag) || ["button", "link", "menuitem_trigger"].includes(role)) {
+            surfaceKind = "control";
+          } else {
+            surfaceKind = "content";
+          }
+        }
+
+        if (exposureState === "exposed") {
+          if (surfaceKind === "payment") hasPaymentBarrier = true;
+          if (surfaceKind === "auth") hasAuthBarrier = true;
+          if (/(captcha|验证码|verify human)/i.test(label)) hasCaptchaBarrier = true;
+          if (label) visibleTexts.push(label);
+        }
+
+        const containerEl = el.closest("[data-card], article, li, tr, section");
+        const containerElemKey = containerEl && containerEl !== el ? keyFor(containerEl) : "";
+        const containerText = containerEl ? (containerEl.innerText || containerEl.textContent || "") : "";
+        let containerMatchState = "none";
+        const filter = goalSpec?.containerFilter;
+        if (filter && containerEl) {
+          const inc = Array.isArray(filter.mustInclude) ? filter.mustInclude : [];
+          const exc = Array.isArray(filter.mustExclude) ? filter.mustExclude : [];
+          const low = containerText.toLowerCase();
+          if (!low.trim()) containerMatchState = "unresolved";
+          else if (exc.some((x) => x && low.includes(String(x).toLowerCase()))) containerMatchState = "excluded";
+          else if (inc.length > 0) {
+            containerMatchState = inc.every((x) => low.includes(String(x).toLowerCase()))
+              ? "confirmed"
+              : "unresolved";
+          } else {
+            containerMatchState = "confirmed";
+          }
+        }
+
+        const targetSlotName = el.getAttribute("data-slot") || el.getAttribute("name") || "";
+        const currentValue = editable ? String(el.value ?? el.textContent ?? "") : "";
+        const itemFieldsJson = itemKey
+          ? JSON.stringify({ key: itemKey, label })
+          : "{}";
+
+        let goalMatchScore = 0;
+        for (const cond of Array.isArray(goalSpec?.conditions) ? goalSpec.conditions : []) {
+          if (cond.kind === "fill_slot" && editable) {
+            if (cond.slotName && targetSlotName === cond.slotName) goalMatchScore = Math.max(goalMatchScore, 0.96);
+            else if (cond.slotName && label.toLowerCase().includes(String(cond.slotName).toLowerCase())) {
+              goalMatchScore = Math.max(goalMatchScore, 0.88);
+            }
+          } else if (cond.kind === "click_target" && !editable) {
+            const exp = String(cond.expectedValue || "").toLowerCase().trim();
+            if (exp && label.toLowerCase() === exp) goalMatchScore = Math.max(goalMatchScore, 0.96);
+            else if (exp && label.toLowerCase().includes(exp)) goalMatchScore = Math.max(goalMatchScore, 0.86);
+          }
+        }
+
+        elements.push({
+          elemKey,
+          containerElemKey,
+          containerMatchState,
+          tag,
+          role,
+          inputType,
+          surfaceKind,
+          exposureState,
+          enabled: !el.disabled && el.getAttribute("aria-disabled") !== "true",
+          editable,
+          focused,
+          inModal: Boolean(modalRoot && modalRoot.contains(el)),
+          clippedX: Number(left.toFixed(2)),
+          clippedY: Number(top.toFixed(2)),
+          clippedW: Number(cw.toFixed(2)),
+          clippedH: Number(ch.toFixed(2)),
+          hitX: Number((witnessPt ? witnessPt.x : left + cw * 0.5).toFixed(2)),
+          hitY: Number((witnessPt ? witnessPt.y : top + ch * 0.5).toFixed(2)),
+          effectiveOpacity: Number(op.toFixed(3)),
+          visibleLabel: label,
+          currentValue,
+          targetSlotName,
+          goalMatchScore,
+          itemKey,
+          itemFieldsJson,
+        });
+      }
+
+      const visualLoading = Boolean(
+        document.querySelector("[aria-busy='true'], [data-loading='true'], .spinner, .loading"),
+      );
+
+      return {
+        docEpoch: st.docEpoch,
+        frameRev: st.frameRev,
+        vw,
+        vh,
+        scrollX,
+        scrollY,
+        maxScrollY,
+        activeElemKey,
+        activeEditable,
+        hasBlockingModal,
+        hasAuthBarrier,
+        hasCaptchaBarrier,
+        hasPaymentBarrier,
+        visualLoading,
+        inflightMutations: st.inflightMutations || 0,
+        unassessedBlockingGap,
+        unassessedRegions,
+        visibleTexts,
+        elements,
+      };
+    }, goal);
+  };
+
+  return {
+    mode: "ego-browser",
+    observe: observeInPage,
+    async actuate(cmd) {
+      const t0 = Date.now();
+      const op = cmd.op;
+      if (op === "EXTRACT_VIEWPORT_BATCH") {
+        const frame = await observeInPage();
+        const extractedItems = frame.elements
+          .filter((e) => e.exposureState === "exposed" && e.surfaceKind === "item" && e.itemKey)
+          .map((e) => ({ itemKey: e.itemKey, fieldsJson: e.itemFieldsJson }));
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount: 0,
+          latencyMs: Date.now() - t0,
+          extractedItems,
+          frame,
+        };
+      }
+
+      if (op === "MOUSE_CLICK_AT" || op === "MOUSE_HOVER_AT") {
+        const liveCheck = await page.evaluate((req) => {
+          const st = window.__nnViewportState;
+          if (!st || st.docEpoch !== req.docEpoch) return { fresh: false };
+          const wr = st.keyToWeak.get(req.targetElemKey);
+          const el = wr ? wr.deref() : null;
+          if (!el || !el.isConnected) return { fresh: false };
+          const tag = el.tagName.toLowerCase();
+          if (req.expectedTag && tag !== req.expectedTag) return { fresh: false };
+          const label = (
+            el.getAttribute("aria-label") ||
+            el.getAttribute("placeholder") ||
+            el.innerText ||
+            el.textContent ||
+            el.value ||
+            ""
+          )
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 160);
+          if (req.expectedLabel && label !== req.expectedLabel) return { fresh: false };
+          const r = el.getBoundingClientRect();
+          const vw = window.innerWidth || 1280;
+          const vh = window.innerHeight || 800;
+          const left = Math.max(0, r.left);
+          const top = Math.max(0, r.top);
+          const right = Math.min(vw, r.right);
+          const bottom = Math.min(vh, r.bottom);
+          if (right - left < 4 || bottom - top < 4) return { fresh: false };
+          const cx = left + (right - left) * 0.5;
+          const cy = top + (bottom - top) * 0.5;
+          const topHit = document.elementsFromPoint(cx, cy)[0];
+          if (!topHit || !(topHit === el || el.contains(topHit) || topHit.contains(el))) {
+            return { fresh: false };
+          }
+          return { fresh: true, hitX: cx, hitY: cy, domCount: document.getElementsByTagName("*").length };
+        }, cmd);
+
+        if (!liveCheck.fresh) {
+          const frame = await observeInPage();
+          return {
+            ok: true,
+            actuationStatus: "refused_stale",
+            refusalCode: "TARGET_STALE_AT_ACTUATION",
+            domAddedCount: 0,
+            latencyMs: Date.now() - t0,
+            extractedItems: [],
+            frame,
+          };
+        }
+
+        const targetPt = { x: liveCheck.hitX, y: liveCheck.hitY };
+        for (const pt of sampleBezierTrajectory(cursorPos, targetPt, 7)) {
+          await page.mouse.move(pt.x, pt.y);
+          await sleepMs(10);
+        }
+        cursorPos = targetPt;
+        if (op === "MOUSE_CLICK_AT") {
+          await page.mouse.down();
+          await sleepMs(22);
+          await page.mouse.up();
+        }
+        await sleepMs(35);
+        const afterDomCount = await page.evaluate(() => document.getElementsByTagName("*").length);
+        const frame = await observeInPage();
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount: Math.max(0, afterDomCount - liveCheck.domCount),
+          latencyMs: Date.now() - t0,
+          extractedItems: [],
+          frame,
+        };
+      }
+
+      if (op === "KEY_TYPE_TEXT") {
+        const focusOk = await page.evaluate(() => {
+          const a = document.activeElement;
+          if (!a) return false;
+          const t = a.tagName.toLowerCase();
+          return t === "input" || t === "textarea" || a.isContentEditable;
+        });
+        if (!focusOk) {
+          const frame = await observeInPage();
+          return {
+            ok: true,
+            actuationStatus: "refused_gate",
+            refusalCode: "FOCUS_NOT_ACTIVE_AT_ACTUATION",
+            domAddedCount: 0,
+            latencyMs: Date.now() - t0,
+            extractedItems: [],
+            frame,
+          };
+        }
+        for (const ch of String(cmd.textPayload || "")) {
+          await page.keyboard.type(ch);
+          await sleepMs(16);
+        }
+        await sleepMs(25);
+        const frame = await observeInPage();
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount: 0,
+          latencyMs: Date.now() - t0,
+          extractedItems: [],
+          frame,
+        };
+      }
+
+      if (op === "KEY_PRESS_COMBO") {
+        await page.keyboard.press(cmd.comboPayload || "Escape");
+        await sleepMs(30);
+        const frame = await observeInPage();
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount: 0,
+          latencyMs: Date.now() - t0,
+          extractedItems: [],
+          frame,
+        };
+      }
+
+      if (op === "WHEEL_SCROLL") {
+        const totalDy = Number(cmd.scrollDy || 480);
+        const pulses = 5;
+        const pulseDy = totalDy / pulses;
+        for (let p = 0; p < pulses; p += 1) {
+          await page.mouse.wheel(0, pulseDy);
+          await sleepMs(16);
+        }
+        await sleepMs(30);
+        const frame = await observeInPage();
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount: 0,
+          latencyMs: Date.now() - t0,
+          extractedItems: [],
+          frame,
+        };
+      }
+
+      if (op === "WAIT_VISUAL_SETTLE") {
+        const deadline = Date.now() + 360;
+        while (Date.now() < deadline) {
+          const settled = await page.evaluate(() => {
+            const loading = Boolean(
+              document.querySelector("[aria-busy='true'], [data-loading='true'], .spinner, .loading"),
+            );
+            const mut = window.__nnViewportState?.inflightMutations || 0;
+            return !loading && mut === 0;
+          });
+          if (settled) break;
+          await sleepMs(45);
+        }
+        const frame = await observeInPage();
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount: 0,
+          latencyMs: Date.now() - t0,
+          extractedItems: [],
+          frame,
+        };
+      }
+
+      if (op === "BROWSER_NAV_OP") {
+        await page.goBack({ waitUntil: "domcontentloaded" }).catch(() => {});
+        const frame = await observeInPage();
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount: 0,
+          latencyMs: Date.now() - t0,
+          extractedItems: [],
+          frame,
+        };
+      }
+
+      const frame = await observeInPage();
+      return {
+        ok: true,
+        actuationStatus: "executed",
+        refusalCode: "",
+        domAddedCount: 0,
+        latencyMs: Date.now() - t0,
+        extractedItems: [],
+        frame,
+      };
+    },
+    async close() {
+      await (space.finish?.({ keep: [] }) || space.close?.()).catch(() => {});
+    },
+  };
+}
+
+// ============================================================================
+// Mode B: Deterministic HTTP Pure-Viewport Layout Engine (for local HTTP fixtures)
+// Uses identical [0, vw] x [0, vh] clipping, 5-point stacking hit-test witness,
+// WeakRef live node handles, container card binding, and humanized trajectories.
+// ============================================================================
+function parseViewportSpecFromHtml(html) {
+  const scriptMatch = html.match(
+    /<script[^>]*id=["']nn-viewport-spec["'][^>]*>([\s\S]*?)<\/script>/i,
+  );
+  if (scriptMatch) {
+    return JSON.parse(scriptMatch[1]);
+  }
+  // Fallback lightweight HTML tag parser for standard HTML fixtures without JSON spec
+  const vw = 1280;
+  const vh = 800;
+  const nodes = [];
+  let yCursor = 40;
+  const tagRe = /<(button|input|div|article|dialog|iframe|canvas)\b([^>]*)>([\s\S]*?)<\/\1>|<input\b([^>]*)\/?>/gi;
+  let m;
+  let idx = 1;
+  while ((m = tagRe.exec(html)) !== null) {
+    const tag = (m[1] || "input").toLowerCase();
+    const attrsRaw = m[2] || m[4] || "";
+    const inner = (m[3] || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    const attr = (name) => {
+      const am = attrsRaw.match(new RegExp(`${name}=["']([^"']*)["']`, "i"));
+      return am ? am[1] : "";
+    };
+    const x = Number(attr("data-x") || 80);
+    const y = Number(attr("data-y") || yCursor);
+    const w = Number(attr("data-w") || 220);
+    const h = Number(attr("data-h") || 44);
+    const z = Number(attr("data-z") || (tag === "dialog" ? 100 : 1));
+    if (!attr("data-y")) yCursor += h + 16;
+    nodes.push({
+      id: attr("id") || `node-${idx++}`,
+      tag,
+      role: attr("role") || (tag === "input" ? "textbox" : tag === "button" ? "button" : "generic"),
+      inputType: attr("type") || (tag === "input" ? "text" : ""),
+      surfaceKind: attr("data-surface-kind") || "",
+      label: attr("aria-label") || attr("placeholder") || inner,
+      value: attr("value") || "",
+      slotName: attr("data-slot") || attr("name") || "",
+      itemKey: attr("data-item-key") || "",
+      containerId: attr("data-container-id") || "",
+      containerText: attr("data-container-text") || "",
+      inModal: tag === "dialog" || attr("data-in-modal") === "true",
+      isModalBackdrop: tag === "dialog" || attr("data-modal-backdrop") === "true",
+      enabled: !/\bdisabled\b/i.test(attrsRaw),
+      opacity: Number(attr("data-opacity") || 1),
+      x,
+      y,
+      w,
+      h,
+      z,
+      crossOriginOpaque: tag === "canvas" || attr("data-cross-origin") === "true",
+    });
+  }
+  return { vw, vh, nodes, mutations: [] };
+}
+
+async function openHttpViewportEngine(profileId, url, goal) {
+  let html;
+  if (String(url).startsWith("file://")) {
+    html = await readFile(fileURLToPath(url), "utf8");
+  } else {
+    const res = await fetch(url, {
+      headers: { "x-nn-isolated-profile": profileId },
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} loading ${url}`);
+    }
+    html = await res.text();
+  }
+  const spec = parseViewportSpecFromHtml(html);
+
+  const vw = Number(spec.vw || 1280);
+  const vh = Number(spec.vh || 800);
+  let docEpoch = Number(spec.docEpoch || 1);
+  let frameRev = 0;
+  let scrollX = 0;
+  let scrollY = 0;
+  let nextKeySeq = 1;
+  let cursorPos = { x: 48, y: 48 };
+  let activeNodeObj = null;
+  let visualLoadingSteps = Number(spec.visualLoadingSteps || 0);
+  const navHistory = [url];
+  const pendingPreActuationReplace = new Set(
+    Array.isArray(spec.replaceBeforeFirstClickIds) ? spec.replaceBeforeFirstClickIds : [],
+  );
+
+  // Live heap object identity per DOM node so WeakRef tracks real object lifetime & replacement!
+  const nodeToKey = new WeakMap();
+  const keyToWeak = new Map();
+  let liveNodes = [];
+
+  const instantiateNode = (raw) => {
+    const obj = {
+      id: String(raw.id || `n-${nextKeySeq}`),
+      connected: true,
+      tag: String(raw.tag || "button").toLowerCase(),
+      role: String(raw.role || (raw.tag === "input" ? "textbox" : "button")),
+      inputType: String(raw.inputType || ""),
+      surfaceKind: String(raw.surfaceKind || ""),
+      visibleLabel: String(raw.label ?? raw.visibleLabel ?? ""),
+      currentValue: String(raw.value ?? raw.currentValue ?? ""),
+      targetSlotName: String(raw.slotName ?? raw.targetSlotName ?? ""),
+      itemKey: String(raw.itemKey || ""),
+      itemFields: raw.itemFields || null,
+      containerId: String(raw.containerId || ""),
+      containerText: String(raw.containerText || ""),
+      inModal: Boolean(raw.inModal),
+      isModalBackdrop: Boolean(raw.isModalBackdrop),
+      enabled: raw.enabled !== false,
+      opacity: raw.opacity === undefined ? 1.0 : Number(raw.opacity),
+      // Document-space coordinates (scrollY is subtracted to obtain viewport-space rect!)
+      fixed: Boolean(raw.fixed || raw.inModal || raw.isModalBackdrop),
+      x: Number(raw.x ?? 80),
+      y: Number(raw.y ?? 80),
+      w: Number(raw.w ?? 180),
+      h: Number(raw.h ?? 42),
+      z: Number(raw.z ?? (raw.inModal || raw.isModalBackdrop ? 50 : 1)),
+      crossOriginOpaque: Boolean(raw.crossOriginOpaque),
+      onClickEffect: raw.onClickEffect || null,
+      onHoverEffect: raw.onHoverEffect || null,
+    };
+    const key = `el-${nextKeySeq++}`;
+    nodeToKey.set(obj, key);
+    keyToWeak.set(key, new WeakRef(obj));
+    return obj;
+  };
+
+  for (const raw of Array.isArray(spec.nodes) ? spec.nodes : []) {
+    liveNodes.push(instantiateNode(raw));
+  }
+
+  let extraVisibleTexts = Array.isArray(spec.visibleTexts) ? [...spec.visibleTexts] : [];
+
+  const viewportRectOf = (n) => ({
+    x: n.x - (n.fixed ? 0 : scrollX),
+    y: n.y - (n.fixed ? 0 : scrollY),
+    w: n.w,
+    h: n.h,
+  });
+
+  const maxScrollYOf = () => {
+    let maxBottom = vh;
+    for (const n of liveNodes) {
+      if (!n.connected || n.fixed) continue;
+      maxBottom = Math.max(maxBottom, n.y + n.h + 40);
+    }
+    return Math.max(0, maxBottom - vh);
+  };
+
+  const topHitAtPoint = (px, py) => {
+    let winner = null;
+    for (const n of liveNodes) {
+      if (!n.connected || n.opacity <= 0.05) continue;
+      const r = viewportRectOf(n);
+      if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) {
+        if (!winner || n.z >= winner.z) {
+          winner = n;
+        }
+      }
+    }
+    return winner;
+  };
+
+  const observeViewport = () => {
+    frameRev += 1;
+    const maxScrollY = maxScrollYOf();
+    const hasBlockingModal = liveNodes.some(
+      (n) => n.connected && n.isModalBackdrop && n.opacity > 0.05,
+    );
+
+    const unassessedRegions = [];
+    let unassessedBlockingGap = false;
+    const elements = [];
+    const visibleTexts = [...extraVisibleTexts];
+    let hasAuthBarrier = false;
+    let hasCaptchaBarrier = false;
+    let hasPaymentBarrier = false;
+
+    const containerKeyById = new Map();
+    for (const n of liveNodes) {
+      if (n.connected && n.containerId && !containerKeyById.has(n.containerId)) {
+        containerKeyById.set(n.containerId, `card-${n.containerId}`);
+      }
+    }
+
+    for (const n of liveNodes) {
+      if (!n.connected || n.opacity <= 0.05) continue;
+      const vRect = viewportRectOf(n);
+      // Strict Layer-1 viewport clipping: off-viewport nodes never enter current-frame elements!
+      const clipped = computeClippedRect(vRect, vw, vh);
+      if (!clipped) continue;
+
+      if (n.crossOriginOpaque) {
+        unassessedRegions.push({ kind: n.tag, reason: "opaque_embedded_surface" });
+        if (clipped.w * clipped.h > vw * vh * 0.45) {
+          unassessedBlockingGap = true;
+        }
+        continue;
+      }
+
+      if (n.isModalBackdrop && !n.visibleLabel) {
+        continue;
+      }
+
+      const pts = fiveSamplePoints(clipped);
+      let witness = null;
+      for (const pt of pts) {
+        const top = topHitAtPoint(pt.x, pt.y);
+        if (top === n) {
+          witness = pt;
+          break;
+        }
+      }
+      const exposureState = witness ? "exposed" : "occluded";
+
+      const editable =
+        (n.tag === "input" && !["button", "submit", "hidden"].includes(n.inputType)) ||
+        n.tag === "textarea";
+      let surfaceKind = n.surfaceKind;
+      if (!surfaceKind) {
+        if (n.itemKey) surfaceKind = "item";
+        else if (editable) surfaceKind = "input";
+        else if (n.inModal && /(close|dismiss|cancel|关闭|跳过|×)/i.test(n.visibleLabel)) {
+          surfaceKind = "dismiss";
+        } else if (/(pay now|confirm payment|立即支付|确认付款)/i.test(n.visibleLabel)) {
+          surfaceKind = "payment";
+        } else if (n.inputType === "password" || /(captcha|验证码|扫码登录)/i.test(n.visibleLabel)) {
+          surfaceKind = "auth";
+        } else if (["button", "a"].includes(n.tag) || ["button", "link", "menuitem_trigger"].includes(n.role)) {
+          surfaceKind = "control";
+        } else {
+          surfaceKind = "content";
+        }
+      }
+
+      if (exposureState === "exposed") {
+        if (surfaceKind === "payment") hasPaymentBarrier = true;
+        if (surfaceKind === "auth") hasAuthBarrier = true;
+        if (/(captcha|验证码)/i.test(n.visibleLabel)) hasCaptchaBarrier = true;
+        if (n.visibleLabel) visibleTexts.push(n.visibleLabel);
+      }
+
+      const elemKey = nodeToKey.get(n);
+      const focused = activeNodeObj === n && n.connected;
+      const containerElemKey = n.containerId ? containerKeyById.get(n.containerId) || "" : "";
+      const containerMatchState = n.containerId
+        ? classifyContainerMatch(n.containerText, goal)
+        : "none";
+
+      const nodeDescriptor = {
+        visibleLabel: n.visibleLabel,
+        editable,
+        targetSlotName: n.targetSlotName,
+      };
+      const goalMatchScore = scoreGoalMatch(nodeDescriptor, goal);
+      const itemFieldsJson = n.itemKey
+        ? JSON.stringify(n.itemFields || { key: n.itemKey, label: n.visibleLabel })
+        : "{}";
+
+      elements.push({
+        elemKey,
+        containerElemKey,
+        containerMatchState,
+        tag: n.tag,
+        role: n.role,
+        inputType: n.inputType,
+        surfaceKind,
+        exposureState,
+        enabled: n.enabled,
+        editable,
+        focused,
+        inModal: n.inModal,
+        clippedX: Number(clipped.x.toFixed(2)),
+        clippedY: Number(clipped.y.toFixed(2)),
+        clippedW: Number(clipped.w.toFixed(2)),
+        clippedH: Number(clipped.h.toFixed(2)),
+        hitX: Number((witness ? witness.x : clipped.x + clipped.w * 0.5).toFixed(2)),
+        hitY: Number((witness ? witness.y : clipped.y + clipped.h * 0.5).toFixed(2)),
+        effectiveOpacity: Number(n.opacity.toFixed(3)),
+        visibleLabel: n.visibleLabel,
+        currentValue: n.currentValue,
+        targetSlotName: n.targetSlotName,
+        goalMatchScore,
+        itemKey: n.itemKey,
+        itemFieldsJson,
+      });
+    }
+
+    const activeElemKey =
+      activeNodeObj && activeNodeObj.connected ? nodeToKey.get(activeNodeObj) || "" : "";
+    const activeEditable = Boolean(
+      activeNodeObj &&
+        activeNodeObj.connected &&
+        ((activeNodeObj.tag === "input" &&
+          !["button", "submit", "hidden"].includes(activeNodeObj.inputType)) ||
+          activeNodeObj.tag === "textarea"),
+    );
+
+    return {
+      docEpoch,
+      frameRev,
+      vw,
+      vh,
+      scrollX,
+      scrollY,
+      maxScrollY,
+      activeElemKey,
+      activeEditable,
+      hasBlockingModal,
+      hasAuthBarrier,
+      hasCaptchaBarrier,
+      hasPaymentBarrier,
+      visualLoading: visualLoadingSteps > 0,
+      inflightMutations: visualLoadingSteps > 0 ? 1 : 0,
+      unassessedBlockingGap,
+      unassessedRegions,
+      visibleTexts,
+      elements,
+    };
+  };
+
+  const applyEffect = (eff) => {
+    let added = 0;
+    if (!eff) return added;
+    if (eff.closeModal) {
+      for (const n of liveNodes) {
+        if (n.inModal || n.isModalBackdrop) {
+          n.connected = false;
+        }
+      }
+    }
+    if (Array.isArray(eff.removeIds)) {
+      for (const rid of eff.removeIds) {
+        for (const n of liveNodes) {
+          if (n.id === rid) n.connected = false;
+        }
+      }
+    }
+    if (Array.isArray(eff.addTexts)) {
+      for (const t of eff.addTexts) {
+        extraVisibleTexts.push(String(t));
+        added += 1;
+      }
+    }
+    if (Array.isArray(eff.addNodes)) {
+      for (const raw of eff.addNodes) {
+        liveNodes.push(instantiateNode(raw));
+        added += 1;
+      }
+    }
+    if (eff.navigateEpoch) {
+      docEpoch += 1;
+    }
+    return added;
+  };
+
+  return {
+    mode: "http-viewport-engine",
+    observe: async () => observeViewport(),
+    async actuate(cmd) {
+      const t0 = Date.now();
+      const op = cmd.op;
+
+      if (op === "EXTRACT_VIEWPORT_BATCH") {
+        const frame = observeViewport();
+        const extractedItems = frame.elements
+          .filter((e) => e.exposureState === "exposed" && e.surfaceKind === "item" && e.itemKey)
+          .map((e) => ({ itemKey: e.itemKey, fieldsJson: e.itemFieldsJson }));
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount: 0,
+          latencyMs: Date.now() - t0,
+          extractedItems,
+          frame,
+        };
+      }
+
+      if (op === "MOUSE_CLICK_AT" || op === "MOUSE_HOVER_AT") {
+        // Simulate SPA asynchronous same-coordinate DOM replacement occurring between OBSERVE and ACTUATE
+        const preWr = keyToWeak.get(cmd.targetElemKey);
+        const preNode = preWr ? preWr.deref() : null;
+        if (preNode && preNode.connected && pendingPreActuationReplace.has(preNode.id)) {
+          pendingPreActuationReplace.delete(preNode.id);
+          preNode.connected = false;
+          const replacement = instantiateNode({
+            id: `${preNode.id}-replaced`,
+            tag: preNode.tag,
+            role: preNode.role,
+            surfaceKind: preNode.surfaceKind,
+            label: preNode.visibleLabel,
+            containerId: preNode.containerId,
+            containerText: preNode.containerText,
+            x: preNode.x,
+            y: preNode.y,
+            w: preNode.w,
+            h: preNode.h,
+            z: preNode.z,
+            onClickEffect: preNode.onClickEffect,
+          });
+          liveNodes.push(replacement);
+        }
+
+        // Pre-actuation live target freshness verification: docEpoch + WeakRef connectedness + signature + foreground hit
+        if (cmd.docEpoch !== docEpoch) {
+          return {
+            ok: true,
+            actuationStatus: "refused_stale",
+            refusalCode: "TARGET_STALE_AT_ACTUATION",
+            domAddedCount: 0,
+            latencyMs: Date.now() - t0,
+            extractedItems: [],
+            frame: observeViewport(),
+          };
+        }
+        const wr = keyToWeak.get(cmd.targetElemKey);
+        const target = wr ? wr.deref() : null;
+        if (
+          !target ||
+          !target.connected ||
+          (cmd.expectedTag && target.tag !== cmd.expectedTag) ||
+          (cmd.expectedLabel && target.visibleLabel !== cmd.expectedLabel)
+        ) {
+          return {
+            ok: true,
+            actuationStatus: "refused_stale",
+            refusalCode: "TARGET_STALE_AT_ACTUATION",
+            domAddedCount: 0,
+            latencyMs: Date.now() - t0,
+            extractedItems: [],
+            frame: observeViewport(),
+          };
+        }
+
+        const clipped = computeClippedRect(viewportRectOf(target), vw, vh);
+        if (!clipped) {
+          return {
+            ok: true,
+            actuationStatus: "refused_stale",
+            refusalCode: "TARGET_STALE_AT_ACTUATION",
+            domAddedCount: 0,
+            latencyMs: Date.now() - t0,
+            extractedItems: [],
+            frame: observeViewport(),
+          };
+        }
+        const hitPt = {
+          x: clipped.x + clipped.w * 0.5,
+          y: clipped.y + clipped.h * 0.5,
+        };
+        if (topHitAtPoint(hitPt.x, hitPt.y) !== target) {
+          return {
+            ok: true,
+            actuationStatus: "refused_stale",
+            refusalCode: "TARGET_STALE_AT_ACTUATION",
+            domAddedCount: 0,
+            latencyMs: Date.now() - t0,
+            extractedItems: [],
+            frame: observeViewport(),
+          };
+        }
+
+        // Humanized Bezier trajectory move
+        const path = sampleBezierTrajectory(cursorPos, hitPt, 6);
+        for (const pt of path) {
+          cursorPos = pt;
+          await sleepMs(2);
+        }
+
+        let domAddedCount = 0;
+        if (op === "MOUSE_HOVER_AT") {
+          domAddedCount += applyEffect(target.onHoverEffect);
+        } else {
+          if (
+            (target.tag === "input" &&
+              !["button", "submit", "hidden"].includes(target.inputType)) ||
+            target.tag === "textarea"
+          ) {
+            activeNodeObj = target;
+          } else {
+            activeNodeObj = null;
+          }
+          if (target.inModal && /(close|dismiss|cancel|关闭|跳过|×)/i.test(target.visibleLabel)) {
+            for (const n of liveNodes) {
+              if (n.inModal || n.isModalBackdrop) n.connected = false;
+            }
+          }
+          domAddedCount += applyEffect(target.onClickEffect);
+          // Notify HTTP server endpoint if action callback URL exists
+          if (spec.actionLogPath) {
+            await appendFile(
+              spec.actionLogPath,
+              JSON.stringify({
+                op,
+                profileId,
+                nodeId: target.id,
+                label: target.visibleLabel,
+                containerId: target.containerId,
+                trajectoryPoints: path.length,
+              }) + "\n",
+              "utf8",
+            );
+          }
+          if (spec.actionWebhookPath) {
+            const cbUrl = new URL(spec.actionWebhookPath, url).toString();
+            await fetch(cbUrl, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                op,
+                nodeId: target.id,
+                label: target.visibleLabel,
+                containerId: target.containerId,
+                trajectoryPoints: path.length,
+              }),
+            }).catch(() => {});
+          }
+        }
+
+        const frame = observeViewport();
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount,
+          latencyMs: Date.now() - t0,
+          extractedItems: [],
+          frame,
+        };
+      }
+
+      if (op === "KEY_TYPE_TEXT") {
+        const editable = Boolean(
+          activeNodeObj &&
+            activeNodeObj.connected &&
+            ((activeNodeObj.tag === "input" &&
+              !["button", "submit", "hidden"].includes(activeNodeObj.inputType)) ||
+              activeNodeObj.tag === "textarea"),
+        );
+        if (!editable) {
+          return {
+            ok: true,
+            actuationStatus: "refused_gate",
+            refusalCode: "FOCUS_NOT_ACTIVE_AT_ACTUATION",
+            domAddedCount: 0,
+            latencyMs: Date.now() - t0,
+            extractedItems: [],
+            frame: observeViewport(),
+          };
+        }
+        // Character-by-character humanized keystroke insertion (never bulk el.value = ...)
+        activeNodeObj.currentValue = "";
+        for (const ch of String(cmd.textPayload || "")) {
+          activeNodeObj.currentValue += ch;
+          await sleepMs(1);
+        }
+        const frame = observeViewport();
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount: 0,
+          latencyMs: Date.now() - t0,
+          extractedItems: [],
+          frame,
+        };
+      }
+
+      if (op === "KEY_PRESS_COMBO") {
+        if (cmd.comboPayload === "Escape") {
+          for (const n of liveNodes) {
+            if (n.inModal || n.isModalBackdrop) n.connected = false;
+          }
+        }
+        const frame = observeViewport();
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount: 0,
+          latencyMs: Date.now() - t0,
+          extractedItems: [],
+          frame,
+        };
+      }
+
+      if (op === "WHEEL_SCROLL") {
+        const totalDy = Number(cmd.scrollDy || 480);
+        const pulses = 5;
+        const pulseDy = totalDy / pulses;
+        const maxS = maxScrollYOf();
+        for (let i = 0; i < pulses; i += 1) {
+          scrollY = Math.max(0, Math.min(maxS, scrollY + pulseDy));
+          await sleepMs(2);
+        }
+        const frame = observeViewport();
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount: 0,
+          latencyMs: Date.now() - t0,
+          extractedItems: [],
+          frame,
+        };
+      }
+
+      if (op === "WAIT_VISUAL_SETTLE") {
+        if (visualLoadingSteps > 0) {
+          visualLoadingSteps -= 1;
+        }
+        if (visualLoadingSteps === 0 && Array.isArray(spec.nodesAfterSettle)) {
+          for (const raw of spec.nodesAfterSettle.splice(0)) {
+            liveNodes.push(instantiateNode(raw));
+          }
+        }
+        await sleepMs(15);
+        const frame = observeViewport();
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount: 0,
+          latencyMs: Date.now() - t0,
+          extractedItems: [],
+          frame,
+        };
+      }
+
+      if (op === "BROWSER_NAV_OP") {
+        if (navHistory.length > 1) navHistory.pop();
+        docEpoch += 1;
+        const frame = observeViewport();
+        return {
+          ok: true,
+          actuationStatus: "executed",
+          refusalCode: "",
+          domAddedCount: 0,
+          latencyMs: Date.now() - t0,
+          extractedItems: [],
+          frame,
+        };
+      }
+
+      return {
+        ok: true,
+        actuationStatus: "executed",
+        refusalCode: "",
+        domAddedCount: 0,
+        latencyMs: Date.now() - t0,
+        extractedItems: [],
+        frame: observeViewport(),
+      };
+    },
+    async close() {},
+  };
+}
+
+// ============================================================================
+// Main Line-Delimited JSON Stdio Loop with Single Outer try/finally Cleanup
+// ============================================================================
+function hasEgoBrowserCli() {
+  if (typeof globalThis.taskSpace === "function") return true;
+  if (process.env.NN_BROWSER_BACKEND === "http-viewport") return false;
+  const probe = spawnSync("which", ["ego-browser"], { encoding: "utf8" });
+  return probe.status === 0 && Boolean(probe.stdout?.trim());
+}
+
+let activeSession = null;
+let closing = false;
+
+async function closeActiveSession() {
+  if (closing) return;
+  closing = true;
+  const s = activeSession;
+  activeSession = null;
+  if (s) {
+    try {
+      await s.close();
+    } catch {
+      // deterministic cleanup
+    }
+  }
+}
+
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.once(sig, async () => {
+    await closeActiveSession();
+    process.exit(0);
+  });
+}
+
+function writeJsonLine(obj) {
+  process.stdout.write(`${JSON.stringify(obj)}\n`);
+}
+
+async function runDriverLoop() {
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  try {
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        writeJsonLine({ ok: false, errorCode: "BAD_JSON", message: "invalid json line" });
+        continue;
+      }
+
+      if (msg.cmd === "CLOSE") {
+        await closeActiveSession();
+        writeJsonLine({ ok: true });
+        break;
+      }
+
+      if (msg.cmd === "OPEN") {
+        const gate = validateIsolatedProfile(msg.profileId);
+        if (!gate.ok) {
+          writeJsonLine(gate);
+          process.exitCode = 4;
+          break;
+        }
+        try {
+          if (typeof globalThis.taskSpace === "function") {
+            activeSession = await openEgoBrowserBackend(gate.profileId, msg.url, msg.goal);
+          } else if (hasEgoBrowserCli() && process.env.NN_BROWSER_BACKEND === "ego-browser") {
+            throw new Error(
+              "Invoke via ego-browser nodejs runtime or unset NN_BROWSER_BACKEND=ego-browser",
+            );
+          } else {
+            activeSession = await openHttpViewportEngine(gate.profileId, msg.url, msg.goal);
+          }
+          writeJsonLine({ ok: true, mode: activeSession.mode, profileId: gate.profileId });
+        } catch (err) {
+          writeJsonLine({
+            ok: false,
+            errorCode: "SESSION_OPEN_ERROR",
+            message: String(err?.message || err),
+          });
+        }
+        continue;
+      }
+
+      if (!activeSession) {
+        writeJsonLine({
+          ok: false,
+          errorCode: "NO_ACTIVE_SESSION",
+          message: "OPEN must succeed before OBSERVE or ACTUATE",
+        });
+        continue;
+      }
+
+      if (msg.cmd === "OBSERVE") {
+        try {
+          const frame = await activeSession.observe();
+          writeJsonLine({ ok: true, frame });
+        } catch (err) {
+          writeJsonLine({
+            ok: false,
+            errorCode: "OBSERVATION_INCOMPLETE",
+            message: String(err?.message || err),
+          });
+        }
+        continue;
+      }
+
+      if (msg.cmd === "ACTUATE") {
+        try {
+          const out = await activeSession.actuate(msg);
+          writeJsonLine(out);
+        } catch (err) {
+          writeJsonLine({
+            ok: false,
+            errorCode: "OBSERVATION_INCOMPLETE",
+            message: String(err?.message || err),
+          });
+        }
+        continue;
+      }
+
+      writeJsonLine({
+        ok: false,
+        errorCode: "UNKNOWN_CMD",
+        message: `unsupported cmd '${msg.cmd}'`,
+      });
+    }
+  } finally {
+    await closeActiveSession();
+  }
+}
+
+await runDriverLoop();
