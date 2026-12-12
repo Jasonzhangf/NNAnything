@@ -1,5 +1,9 @@
 # 当前任务
 
+## 2026-12-12 浏览器用户行为与原生动作分类
+
+[行为目录与复跑方法](docs/browser-behavior-framework.md) 已连接原生合成课程。离线预训练和新进程加载复验中，验证分区 14 个模板有 10 个只有一个合法候选，4 个需要模型排序。排序由固定种子的 3/4 提升至 4/4，变化为聚焦后从滚动改为输入。与当前本机策略逐项选择完全相同，未替换运行时。未训练用户意图分类器，未证明跨模板泛化。原始回执在本机 `/Volumes/extension/playground/nnanything-runs/browser-behavior-20261212/` 的 fit.json、replay.json、compare.log、full.log。下一步优先按页面族准备搜索与表单共享控件的对照，不把同源模板当独立留出。
+
 ## 2026-12-12 独立视觉服务
 
 [nn-vision](application/vision-client/README.md) 是独立 Node 客户端。外部服务由本机 video/serving 管理，沿用 GET /health、GET /v1/services 与 POST /v1/infer。客户端不安装或启动服务，无模型目录或推理依赖。独立包已在临时安装目录调用隔离网关，验证普通图像检测、掩码、空结果、错误透传和原有 DeepLabV3 分割。服务端原件与 [本轮记录](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/vision-api/plan.md) 分开保存。当前检测采用已有 SAM 3 Q8 单次进程，未加载额外候选或替换已有默认模型。

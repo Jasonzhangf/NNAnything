@@ -118,6 +118,7 @@ source_paths:
 | req_in | package export | nnanything/cli-value-flow | CliSession + source point/direction/scope | runCliValueFlowCli; reusable goal API | lib/cli-value-flow.ts |
 | req_in | repository executable | nn-code | typed CLI args and single-table SQLite WAL | nn_code.rs single-table loop | scripts/native/nn_code.rs |
 | req_in | repository executable | nn-browser | typed BrowserGoalSpec JSON + isolated profileId | nn_browser.rs single-table pure-viewport loop | scripts/native/nn_browser.rs; scripts/native/browser_tables.rs |
+| req_in | repository executable | nn-browser behavior-report | explicit offline policy file | behavior catalog and gated curriculum replay | scripts/native/browser_tables.rs; scripts/native/browser_flywheel.rs; scripts/native/nn_browser.rs |
 | req_in | package export | nnanything/browser-classify | BrowserDocument + explicit file weight options | classifyBrowserBasicKinds | lib/browser-classify.ts; lib/adapters/browser/file-weight-classify.ts |
 | ui | extension activeTab injection | extension action | BrowserDocument + BrowserCapture | DOMInspectorController.mount/toggle | extension/manifest.json; extension/content.ts |
 | req_out | native inference REST | /v1/models/<name>/decide | NativeInferClient | decide structured payload | application/native-infer-client.mjs |

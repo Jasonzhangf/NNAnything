@@ -4,6 +4,37 @@
 
 四元素沿 [design.md 1.1](design.md#11-结构化语义的目标与状态推理)。元素对操作条件的必要性沿 [operation-goal-necessity.md](operation-goal-necessity.md)，InputTextValue 数值训练合同沿 [browser-single-action-training.md](browser-single-action-training.md)，递归、错误、预算及恢复沿 [recursive-goal-module.md](recursive-goal-module.md)。本页是浏览器行为目录和分类后元素交接结构的唯一 owner；不改 L1 词表、数值输入、训练权重或已有采集包。
 
+### 2026-12-12 原生动作课程与用户行为
+
+上面的历史状态针对 TypeScript 合同。当前原生浏览器从 [BROWSER_BEHAVIORS](../scripts/native/browser_tables.rs) 导出可机读的目标目录。本文定义行为语义，第二节保留最初八项的验收细则。目录按目标效果组织，每行的 `related` 表示可能相关的子行为。是否需要、先做哪一项、是否允许执行，取决于本次目标、观测和授权。目录本身不启用新动作。
+
+横向按用户要改变或取得的对象区分交互、导航、信息、编辑、传输、内容和外部效果。纵向保留父目标、当前子条件、合法候选、模型选择、执行回执和后验。访问限制与引擎控制单列，不计入用户意图准确率。键盘和鼠标是实现方式。例如点击可能用于聚焦，也可能用于关浮层。不能从点击本身推断用户意图。
+
+| 父目标 | 当前条件和对象关系 | 可选行为 | 必需后验或停止条件 |
+|---|---|---|---|
+| 站内搜索 | 输入宿主与结果区属于同一范围，缺少焦点或查询回显 | input、click、read | 回显正确后仍需证明当前查询已提交、结果区已更新。未取得关联证据时保留未知 |
+| 跨屏收集 | 当前页属于本次查询，可见卡片具有唯一键 | read、scroll、paginate | 只计本次有效结果，重复不增加计数。无进展受预算限制，风控中止优先 |
+| 填表 | 同名控件要绑定到同一表单，区分编辑、选项与提交 | input、select、read | 逐字段重读及校验。填写完成不授权提交 |
+| 切换上下文 | 链接、当前标签和目标页面之间有可追踪关系 | navigate、switch_context | 以实际活动页和页面内容确认。只见新窗口不算成功 |
+| 媒体调节 | 目标播放器与可见控件归属一致 | click、drag、read | 检查同一播放器的真实状态。普通音量拖动仍仅限本地独立样例 |
+| 访问受限 | 登录、验证码、风控或支付前确认 | control | 暂停交接，不猜测、不尝试验证操作，不让数量达标覆盖中止 |
+
+### 对照命令
+
+使用仓库构建的二进制。脚本只在新目录运行固定预训练配方。不要把 bootstrap 指向现用数据库或权重。
+
+```sh
+set -e
+run_dir=$(mktemp -d)
+dist/bin/nn-browser flywheel bootstrap --db-path "$run_dir/state.sqlite3" --model-path "$run_dir/offline.nnbin"
+dist/bin/nn-browser behavior-report --model-path "$run_dir/offline.nnbin" > "$run_dir/report.json"
+echo "$run_dir/report.json"
+```
+
+`behavior-report` 只读显式文件。它按当前代码的合成课程重新枚举候选，在同一视口状态上用运行时的合法候选排序分别计算种子与加载模型的选择。无数据库写入，不访问网页。它不重放历史数据库，也不使用锚点预填的 chosen 或 Achieved 作为预测。每行按 `family`、`split`、`lesson` 追溯；`behavior` 是课程标注，不输入模型。按 `selected.index == gold.index` 核对具体候选，同时参考 op 与 target。按 `allowed > 1` 单列真正需要排序的分母。无课程行的行为仍未覆盖。
+
+同一模板产生不同窗口与步骤变体。verification 只检验同模板回放。独立测试应先按页面来源和任务模板分区，纳入相同控件不同意图、相同目标不同控件、缺证与干扰项。新监督先按项目分工走研究设计与审计。模型预测、工具执行、实际目标达成分别记录。
+
 ## 1. 四元素与学习边界
 
 | 元素 | 浏览器单步含义 |

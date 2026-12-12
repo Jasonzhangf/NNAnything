@@ -210,10 +210,29 @@ fn base_elem(elem_key: &str, surface_kind: &str, role: &str, x: f64, y: f64) -> 
 }
 
 struct CurriculumSpec {
-    family: &'static str,
+    prefix: &'static str,
+    lesson: &'static str,
+    behavior: &'static str,
     split: &'static str,
     ctx: DecisionContext,
     gold_predicate: Box<dyn Fn(&ActionCandidate) -> bool>,
+}
+
+impl CurriculumSpec {
+    fn family(&self) -> String {
+        format!("{}_{}", self.prefix, self.lesson)
+    }
+
+    fn labeled_candidates(&self) -> Result<(Vec<ActionCandidate>, usize), String> {
+        let candidates = enumerate_candidates(&self.ctx);
+        let gold = candidates.iter().position(|c| (self.gold_predicate)(c))
+            .ok_or_else(|| format!("curriculum spec {} failed to match gold candidate", self.family()))?;
+        if !candidates[gold].gate_allowed {
+            return Err(format!("curriculum spec {} gold candidate {} was blocked by physical gate ({})",
+                self.family(), candidates[gold].op.as_str(), candidates[gold].gate_reason));
+        }
+        Ok((candidates, gold))
+    }
 }
 
 fn build_curriculum_specs() -> Vec<CurriculumSpec> {
@@ -264,7 +283,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_modal", prefix).into_boxed_str()),
+                prefix, lesson: "modal", behavior: "dismiss",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| {
@@ -319,7 +338,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_cards", prefix).into_boxed_str()),
+                prefix, lesson: "cards", behavior: "click",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| {
@@ -377,7 +396,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_focus_input", prefix).into_boxed_str()),
+                prefix, lesson: "focus_input", behavior: "input",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| {
@@ -438,7 +457,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_type_text", prefix).into_boxed_str()),
+                prefix, lesson: "type_text", behavior: "input",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| c.op == BrowserOp::KeyTypeText),
@@ -480,7 +499,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_batch_extract", prefix).into_boxed_str()),
+                prefix, lesson: "batch_extract", behavior: "read",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| c.op == BrowserOp::ExtractViewportBatch),
@@ -524,7 +543,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_wheel_scroll", prefix).into_boxed_str()),
+                prefix, lesson: "wheel_scroll", behavior: "scroll",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| c.op == BrowserOp::WheelScroll),
@@ -565,7 +584,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_hover", prefix).into_boxed_str()),
+                prefix, lesson: "hover", behavior: "hover",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| c.op == BrowserOp::MouseHoverAt),
@@ -607,7 +626,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_key_combo", prefix).into_boxed_str()),
+                prefix, lesson: "key_combo", behavior: "dismiss",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| c.op == BrowserOp::KeyPressCombo),
@@ -648,7 +667,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_wait_settle", prefix).into_boxed_str()),
+                prefix, lesson: "wait_settle", behavior: "control",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| c.op == BrowserOp::WaitVisualSettle),
@@ -689,7 +708,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_reobserve", prefix).into_boxed_str()),
+                prefix, lesson: "reobserve", behavior: "control",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| c.op == BrowserOp::ObserveViewport),
@@ -728,7 +747,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_nav_back", prefix).into_boxed_str()),
+                prefix, lesson: "nav_back", behavior: "navigate",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| c.op == BrowserOp::BrowserNavOp),
@@ -767,7 +786,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_achieved", prefix).into_boxed_str()),
+                prefix, lesson: "achieved", behavior: "control",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| c.op == BrowserOp::StopAchieved),
@@ -808,7 +827,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_pause_human", prefix).into_boxed_str()),
+                prefix, lesson: "pause_human", behavior: "control",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| c.op == BrowserOp::PauseNeedsHuman),
@@ -857,7 +876,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 global_no_effect_ops: HashSet::new(),
             };
             specs.push(CurriculumSpec {
-                family: Box::leak(format!("{}_unachievable", prefix).into_boxed_str()),
+                prefix, lesson: "unachievable", behavior: "control",
                 split,
                 ctx,
                 gold_predicate: Box::new(|c| c.op == BrowserOp::StopUnachievable),
@@ -893,7 +912,7 @@ pub fn seed_curriculum_into_db(db: &BrowserDb, model_digest: &str) -> Result<usi
                 'Achieved', 'CURRICULUM_ANCHOR', ?4, 48, 1, 0, 0, 1, ?5, ?5)",
             &[
                 SqlParam::Text(run_id.clone()),
-                SqlParam::Text(spec.family.to_string()),
+                SqlParam::Text(spec.family()),
                 SqlParam::Text(spec.split.to_string()),
                 SqlParam::Text(model_digest.to_string()),
                 SqlParam::Int(ts),
@@ -925,20 +944,9 @@ pub fn seed_curriculum_into_db(db: &BrowserDb, model_digest: &str) -> Result<usi
             ],
         )?;
 
-        let cands = enumerate_candidates(&spec.ctx);
-        let gold_idx = cands
-            .iter()
-            .position(|c| (spec.gold_predicate)(c))
-            .ok_or_else(|| format!("curriculum spec {} failed to match gold candidate", spec.family))?;
-        if !cands[gold_idx].gate_allowed {
+        let (cands, gold_idx) = spec.labeled_candidates().inspect_err(|_| {
             let _ = db.exec_batch("ROLLBACK;");
-            return Err(format!(
-                "curriculum spec {} gold candidate {} was blocked by physical gate ({})",
-                spec.family,
-                cands[gold_idx].op.as_str(),
-                cands[gold_idx].gate_reason
-            ));
-        }
+        })?;
 
         let cands_json = serialize_candidates_json(&cands);
         db.execute(
@@ -951,7 +959,7 @@ pub fn seed_curriculum_into_db(db: &BrowserDb, model_digest: &str) -> Result<usi
                 SqlParam::Text(run_id),
                 SqlParam::Int(spec.ctx.step_idx),
                 SqlParam::Int(frame_id),
-                SqlParam::Text(spec.family.to_string()),
+                SqlParam::Text(spec.family()),
                 SqlParam::Text(spec.split.to_string()),
                 SqlParam::Text(model_digest.to_string()),
                 SqlParam::Int(gold_idx as i64),
@@ -1251,12 +1259,51 @@ fn record_cycle(db: &BrowserDb, started_ms: i64, rep: &FlywheelCycleReport) -> R
     Ok(())
 }
 
+fn curriculum_seed() -> Result<Model, String> {
+    create_browser_seed_model(0x2026_1211, "1.0.0-seed")
+}
+
+pub fn behavior_report(path: &Path) -> Result<String, String> {
+    let model = load_nnbin(path)?;
+    if model.model_id != BROWSER_MODEL_ID || model.encoder_version != NN_BROWSER_POLICY_ENCODER_VERSION {
+        return Err("expected a compatible nn-browser model".into());
+    }
+    let seed = curriculum_seed()?;
+    let mut rows = Vec::new();
+    for spec in build_curriculum_specs() {
+        let (candidates, gold) = spec.labeled_candidates()?;
+        let describe = |idx: usize| {
+            let c = &candidates[idx];
+            format!(r#"{{"index":{},"op":{},"target":{}}}"#, idx,
+                escape_json_str(c.op.as_str()), escape_json_str(&c.target_elem_key))
+        };
+        let predict = |weights: &Model| {
+            crate::rank_allowed(weights, &candidates).map(describe)
+                .ok_or_else(|| format!("no ranked candidate for {}", spec.family()))
+        };
+        rows.push(format!(
+            concat!(r#"{{"family":{},"split":{},"lesson":{},"behavior":{},"allowed":{},"#,
+                    r#""gold":{},"seed":{},"selected":{}}}"#),
+            escape_json_str(&spec.family()), escape_json_str(spec.split),
+            escape_json_str(spec.lesson), escape_json_str(spec.behavior),
+            candidates.iter().filter(|c| c.gate_allowed).count(),
+            describe(gold), predict(&seed)?, predict(&model)?));
+    }
+    let catalog = crate::browser_tables::BROWSER_BEHAVIORS.iter().map(|(id, kind, effect, links)| {
+        let related = links.iter().map(|key| escape_json_str(key)).collect::<Vec<_>>();
+        format!(r#"{{"behavior":{},"kind":{},"effect":{},"related":[{}]}}"#,
+            escape_json_str(id), escape_json_str(kind), escape_json_str(effect), related.join(","))
+    }).collect::<Vec<_>>();
+    Ok(format!(r#"{{"evidence":"synthetic_template_replay","digest":{},"catalog":[{}],"rows":[{}]}}"#,
+        escape_json_str(&model.digest), catalog.join(","), rows.join(",")))
+}
+
 pub fn bootstrap_browser_model(
     db: &BrowserDb,
     model_path: &Path,
     package_json_path: Option<&Path>,
 ) -> Result<Model, String> {
-    let seed = create_browser_seed_model(0x2026_1211, "1.0.0-seed")?;
+    let seed = curriculum_seed()?;
     seed_curriculum_into_db(db, &seed.digest)?;
     let all_groups = load_labeled_groups(db)?;
     let conflicts = detect_feature_collisions(&all_groups);
@@ -1332,7 +1379,7 @@ pub fn run_flywheel_tick(
     let prior_model = if model_path.exists() {
         load_nnbin(model_path)?
     } else {
-        let seed = create_browser_seed_model(0x2026_1211, "1.0.0-seed")?;
+        let seed = curriculum_seed()?;
         save_nnbin_atomic(model_path, &seed)?
     };
     let prior_digest = prior_model.digest.clone();

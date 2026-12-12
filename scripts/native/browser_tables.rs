@@ -100,6 +100,40 @@ impl BrowserOp {
 
 pub const CIRCUIT_BREAKER_MAX_REFUSALS: i64 = 4;
 pub const DEFAULT_MAX_STEPS: i64 = 48;
+
+// Goal effects and possible semantic links. Links do not authorize or order actions.
+// Training coverage comes only from the matching curriculum rows in behavior-report.
+pub const BROWSER_BEHAVIORS: &[(&str, &str, &str, &[&str])] = &[
+    ("read", "interaction", "目标对象的内容或状态已取得", &[]),
+    ("click", "interaction", "指定对象收到激活事件", &[]),
+    ("hover", "interaction", "指定区域悬停后出现预期内容", &[]),
+    ("input", "interaction", "同一编辑宿主聚焦后内容与目标一致", &["click"]),
+    ("select", "interaction", "单选、多选或开关状态符合要求", &["click", "read"]),
+    ("scroll", "interaction", "指定滚动容器推进或到达边界", &[]),
+    ("drag", "interaction", "滑块读数、拖放位置或排列已改变", &["read"]),
+    ("dismiss", "interaction", "指定浮层消失且目标区域恢复可用", &["click"]),
+    ("expand", "interaction", "菜单、折叠区或详情处于要求状态", &["click", "hover", "read"]),
+    ("navigate", "navigation", "打开链接、返回、前进或刷新后目标页面就绪", &["click", "read"]),
+    ("switch_context", "navigation", "新建、切换或关闭后活动标签、窗口和页面正确", &["navigate"]),
+    ("find", "information", "页内查找定位到当前匹配项或确认范围内无匹配", &["input", "scroll", "read"]),
+    ("search", "information", "结果区与当前查询及范围绑定", &["input", "click", "read"]),
+    ("refine", "information", "筛选和排序条件在更新后的结果中生效", &["select", "input", "read"]),
+    ("paginate", "information", "页码、游标或可见条目发生预期推进", &["click", "scroll", "read"]),
+    ("collect", "information", "同一范围内去重条目达到要求并可追溯来源", &["read", "paginate"]),
+    ("clipboard", "editing", "选择、复制或粘贴的授权内容与目标一致", &["select", "input", "read"]),
+    ("edit", "editing", "插入、替换、删除、撤销或重做后的内容符合要求", &["input", "read"]),
+    ("form", "editing", "各字段及校验状态符合要求，提交需另行授权", &["input", "select", "read"]),
+    ("upload", "transfer", "指定附件归属正确且页面确认接收", &["click", "read"]),
+    ("download", "transfer", "指定资源下载完成并有产物证据", &["click", "read"]),
+    ("media", "content", "播放、暂停、进度、音量或全屏状态符合要求", &["click", "drag", "read"]),
+    ("view", "content", "缩放、阅读模式或页面显示状态符合要求", &["read"]),
+    ("organize", "content", "书签、历史或阅读列表中的指定条目状态符合要求", &["read", "click"]),
+    ("submit", "effect", "已获授权的保存、提交、发送或发布获得对应回执", &["click", "read"]),
+    ("social", "effect", "已获授权的收藏、关注或互动状态经重观测确认", &["click", "read"]),
+    ("transaction", "effect", "购物车或订单草稿符合要求，支付前停止", &["select", "form", "read"]),
+    ("access", "boundary", "遇登录、验证、敏感授权或风控停止并记录原因", &["control"]),
+    ("control", "control", "等待、重观测、达成、人工交接或不可达", &[]),
+];
 pub const MIN_EXPOSED_SIDE_PX: f64 = 4.0;
 pub const MIN_EFFECTIVE_OPACITY: f64 = 0.05;
 

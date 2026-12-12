@@ -51,6 +51,47 @@ function runNnBrowser(args, extraEnv = {}) {
   });
 }
 
+test("behavior report replays the fixed curriculum from an explicit model without bootstrapping", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-browser-report-"));
+  try {
+    const path = join(dir, "offline.nnbin");
+    const report = () => runNnBrowser(["behavior-report", "--model-path", path]);
+    assert.notEqual(report().status, 0);
+    assert.equal(existsSync(path), false);
+    const trained = runNnBrowser(["flywheel", "bootstrap", "--model-path", path,
+      "--db-path", join(dir, "offline.db")]);
+    assert.equal(trained.status, 0, trained.stderr);
+    const replay = report();
+    assert.equal(replay.status, 0, replay.stderr);
+    const {rows, digest, evidence, catalog} = JSON.parse(replay.stdout);
+    const goals = new Map(catalog.map(b => [b.behavior, b]));
+    assert.equal(goals.size, catalog.length);
+    for (const {behavior, related, effect} of catalog) {
+      assert.ok(effect && related.every(key => key !== behavior && goals.has(key)));
+    }
+    assert.ok(rows.every(r => goals.has(r.behavior)));
+    assert.ok(goals.get("search").related.includes("input"));
+    assert.ok(goals.get("search").related.includes("read"));
+    assert.ok(!rows.some(r => r.behavior === "search"));
+    assert.equal(goals.get("control").kind, "control");
+    assert.equal(digest, JSON.parse(trained.stdout).digest);
+    assert.equal(evidence, "synthetic_template_replay");
+    assert.equal(new Set(rows.map(r => r.family)).size, 56);
+    const held = rows.filter(r => r.split === "verification");
+    assert.equal(held.length, 14);
+    assert.ok(held.some(r => r.allowed > 1 && r.seed.index !== r.gold.index));
+    assert.ok(held.every(r => r.selected.index === r.gold.index && r.allowed >= 1));
+    assert.equal(held.find(r => r.lesson === "cards").selected.target, "btn_card_3");
+    assert.deepEqual(held.filter(r => r.behavior === "input").map(r => r.selected.op),
+      ["MOUSE_CLICK_AT", "KEY_TYPE_TEXT"]);
+    assert.equal(held.find(r => r.lesson === "pause_human").behavior, "control");
+    writeFileSync(path, "invalid");
+    assert.notEqual(report().status, 0);
+  } finally {
+    rmSync(dir, {recursive:true, force:true});
+  }
+});
+
 test("browser installer preserves an already installed nn-code table audit", () => {
   const sb = makeSandbox("install-boundary");
   try {

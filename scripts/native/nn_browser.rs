@@ -1316,20 +1316,7 @@ fn run_steps(
         };
         let candidates = enumerate_candidates(&ctx);
 
-        let mut best_idx: Option<usize> = None;
-        let mut best_score = f64::NEG_INFINITY;
-        for (idx, cand) in candidates.iter().enumerate() {
-            if !cand.gate_allowed {
-                continue;
-            }
-            let mlp_score = forward_mlp64(bound_model, &cand.features);
-            if mlp_score > best_score {
-                best_score = mlp_score;
-                best_idx = Some(idx);
-            }
-        }
-
-        let chosen_idx = best_idx.unwrap_or_else(|| {
+        let chosen_idx = rank_allowed(bound_model, &candidates).unwrap_or_else(|| {
             candidates
                 .iter()
                 .position(|c| c.op == BrowserOp::StopUnachievable)
@@ -1624,6 +1611,21 @@ fn cmd_trace(args: &[String]) -> i32 {
             EXIT_USAGE_OR_ERROR
         }
     }
+}
+
+fn rank_allowed(model: &nnbin::Model, candidates: &[ActionCandidate]) -> Option<usize> {
+    let mut best = None;
+    let mut best_score = f64::NEG_INFINITY;
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidate.gate_allowed {
+            let score = forward_mlp64(model, &candidate.features);
+            if score > best_score {
+                best_score = score;
+                best = Some(index);
+            }
+        }
+    }
+    best
 }
 
 fn cmd_verify_features(args: &[String]) -> i32 {
@@ -2010,6 +2012,7 @@ Usage:
   nn-browser run --goal <json-or-file> [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
   nn-browser trace --run-id <id> [--db-path <p>] [--items]
   nn-browser verify-features [--db-path <p>] [--model-path <p>] [--no-seed]
+  nn-browser behavior-report --model-path <p>
   nn-browser table status [--db-path <p>] [--model-path <p>]
   nn-browser flywheel <bootstrap|label|tick|status|history|conflicts> [--promote-local] [--db-path <p>] [--model-path <p>]"
     );
@@ -2025,6 +2028,15 @@ fn main() {
         "run" => cmd_run(&argv[2..]),
         "trace" => cmd_trace(&argv[2..]),
         "verify-features" => cmd_verify_features(&argv[2..]),
+        "behavior-report" => match &argv[2..] {
+            [flag, path] if flag == "--model-path" => {
+                match browser_flywheel::behavior_report(Path::new(path)) {
+                    Ok(report) => { println!("{}", report); EXIT_OK }
+                    Err(err) => { eprintln!("{}", err); EXIT_VERIFICATION_FAILED }
+                }
+            }
+            _ => { eprintln!("expected --model-path <p>"); EXIT_USAGE_OR_ERROR }
+        },
         "table" => cmd_table_status(&argv[2..]),
         "flywheel" => cmd_flywheel(&argv[2..]),
         "--help" | "-h" | "help" => {
