@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Global canonical installer for nn-browser:
-// 1. Copies canonical binaries into ~/.nn-node/bin/ and symlinks ~/.local/bin/
+// 1. Installs nn-browser into ~/.nn-node/bin/ and links it from ~/.local/bin/
 // 2. Installs thin driver into ~/.nn-node/share/nn-browser/driver.mjs
 // 3. Installs bootstrap model into ~/.nn-node/models/nn-browser-policy.nnbin (if absent)
 // 4. Stages 2-hour (7200s) single-shot launchd plist (zero in-process polling loop)
@@ -145,19 +145,13 @@ async function main() {
   await mkdir(opts.localBinDir, { recursive: true });
 
   const ext = process.platform === "win32" ? ".exe" : "";
-  const binNames = [`nn-browser${ext}`, `nn-code${ext}`, `nn-infer${ext}`];
-  const installedBins = {};
-
-  for (const name of binNames) {
-    const distSrc = join(REPO_ROOT, "dist", "bin", name);
-    if (!existsSync(distSrc)) continue;
-    const canonicalDest = join(canonicalBinDir, name);
-    const symlinkDest = join(opts.localBinDir, name);
-    await copyFile(distSrc, canonicalDest);
-    await chmod(canonicalDest, 0o755);
-    await replaceSymlink(canonicalDest, symlinkDest);
-    installedBins[name] = { canonical: canonicalDest, link: symlinkDest };
-  }
+  const browserName = `nn-browser${ext}`;
+  const canonicalNnBrowser = join(canonicalBinDir, browserName);
+  const browserLink = join(opts.localBinDir, browserName);
+  await copyFile(join(REPO_ROOT, "dist", "bin", browserName), canonicalNnBrowser);
+  await chmod(canonicalNnBrowser, 0o755);
+  await replaceSymlink(canonicalNnBrowser, browserLink);
+  const installedBins = { [browserName]: { canonical: canonicalNnBrowser, link: browserLink } };
 
   const driverSrc = join(REPO_ROOT, "application", "browser-runner", "driver.mjs");
   const driverDest = join(shareDriverDir, "driver.mjs");
@@ -168,8 +162,6 @@ async function main() {
   const srcModelPkg = join(REPO_ROOT, "dist", "models", "nn-browser-policy.package.json");
   const destModelBin = join(modelsDir, "nn-browser-policy.nnbin");
   const destModelPkg = join(modelsDir, "nn-browser-policy.package.json");
-  const canonicalNnBrowser = join(canonicalBinDir, `nn-browser${ext}`);
-
   if (!existsSync(srcModelBin)) {
     const tmpDb = join(modelsDir, `.bootstrap-${process.pid}.sqlite3`);
     execFileSync(

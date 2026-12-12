@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -50,6 +50,59 @@ function runNnBrowser(args, extraEnv = {}) {
     },
   });
 }
+
+test("browser installer preserves an already installed nn-code table audit", () => {
+  const sb = makeSandbox("install-boundary");
+  try {
+    const binDir = join(sb.dir, "bin");
+    const stateDir = join(sb.dir, "state");
+    const project = join(sb.dir, "project");
+    const suffix = process.platform === "win32" ? ".exe" : "";
+    mkdirSync(binDir);
+    mkdirSync(project);
+    assert.equal(spawnSync("git", ["init", "-q", project]).status, 0);
+    writeFileSync(join(project, "policy.mjs"),
+      "function effect() {}\nfunction facade() { effect(); }\n");
+    writeFileSync(join(project, "rules.json"), JSON.stringify({
+      schema: "nnanything.nn-code.table-call-boundary.v1",
+      boundaries: [{ id: "policy", file: "policy.mjs", effect: "effect", facades: ["facade"] }],
+    }));
+
+    const codeLink = join(binDir, `nn-code${suffix}`);
+    const inferLink = join(binDir, `nn-infer${suffix}`);
+    const codeTarget = join(REPO_ROOT, "dist", "bin", `nn-code${suffix}`);
+    const inferTarget = join(REPO_ROOT, "dist", "bin", `nn-infer${suffix}`);
+    symlinkSync(codeTarget, codeLink);
+    symlinkSync(inferTarget, inferLink);
+    const audit = () => spawnSync(codeLink, ["table", "audit", "--repo", project, "--rules", "rules.json", "--strict"], {
+      encoding: "utf8",
+      env: { ...process.env, NN_CODE_NO_AUTO_DAEMON: "1", NN_CODE_DB_PATH: join(sb.dir, "code.sqlite3") },
+    });
+    const before = audit();
+    assert.equal(before.status, 0, before.stderr || before.stdout);
+    assert.equal(JSON.parse(before.stdout).results[0].classification, "facade_only");
+
+    const install = spawnSync(process.execPath, [
+      join(REPO_ROOT, "application", "browser-runner", "install-global.mjs"),
+      "--skip-build", "--no-skill", "--bin-dir", binDir, "--nn-node-home", stateDir,
+    ], { encoding: "utf8", env: { ...process.env, NN_BROWSER_USER_HOME: sb.dir } });
+    assert.equal(install.status, 0, install.stderr || install.stdout);
+    const after = audit();
+    assert.equal(after.status, 0, after.stderr || after.stdout);
+    assert.equal(JSON.parse(after.stdout).results[0].classification, "facade_only");
+    assert.equal(readlinkSync(codeLink), codeTarget);
+    assert.equal(readlinkSync(inferLink), inferTarget);
+
+    const browser = spawnSync(join(binDir, `nn-browser${suffix}`), [
+      "verify-features", "--db-path", join(stateDir, "nn_browser_state.sqlite3"),
+      "--model-path", join(stateDir, "models", "nn-browser-policy.nnbin"),
+    ], { encoding: "utf8" });
+    assert.equal(browser.status, 0, browser.stderr || browser.stdout);
+    assert.equal(JSON.parse(browser.stdout).collisionCount, 0);
+  } finally {
+    sb.cleanup();
+  }
+});
 
 test("1. profile safety gate refuses empty and Default profileId with exit code 4", () => {
   const sb = makeSandbox("profile-gate");
