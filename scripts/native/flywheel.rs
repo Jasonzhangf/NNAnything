@@ -6,7 +6,7 @@
 
 use crate::ast_verify::verify_site_ast;
 use crate::encoder64::{
-    blob_to_features, encode_candidate_64, AtomicOp, CandidateTargetFeatures, Lang, QueryKind,
+    blob_to_features, encode_candidate_64, AtomicOp, CandidateTargetFeatures, Feature, Lang, QueryKind,
     TableGlobalStats,
 };
 use crate::json::{escape_json_str, parse_json};
@@ -677,18 +677,18 @@ pub fn run_flywheel_label_outcome(
                     continue;
                 }
                 let f0 = &cands[0].4;
-                let has_full_rg = f0[25] > 0.5;
-                let rg_trunc = f0[26] > 0.5;
-                let has_unverified = f0[28] > 1e-6;
-                let has_verified_match = f0[29] > 1e-6;
-                let has_pending_hops = f0[31] > 1e-6;
-                let has_blocking_gap = f0[34] > 1e-6;
+                let has_full_rg = f0[Feature::HasFullExactRg.slot()] > 0.5;
+                let rg_trunc = f0[Feature::LatestRgTruncated.slot()] > 0.5;
+                let has_unverified = f0[Feature::PendingUnverified.slot()] > 1e-6;
+                let has_verified_match = f0[Feature::VerifiedMatches.slot()] > 1e-6;
+                let has_pending_hops = f0[Feature::PendingDepHops.slot()] > 1e-6;
+                let has_blocking_gap = f0[Feature::BlockingGaps.slot()] > 1e-6;
 
                 let has_rg_exact = cands.iter().any(|c| c.1 == "RG_EXACT");
                 let has_rg_decl = cands.iter().any(|c| c.1 == "RG_DECL_PATTERN");
                 let has_hop_rg = cands.iter().any(|c| {
                     (c.1 == "RG_EXACT" || c.1 == "RG_IMPORT_EXPORT" || c.1 == "RG_CALLSITE")
-                        && c.4[53] > 0.5
+                        && c.4[Feature::MatchesPendingDep.slot()] > 0.5
                 });
                 let has_verify_op = cands.iter().any(|c| c.1.starts_with("VERIFY_"));
 
@@ -705,7 +705,7 @@ pub fn run_flywheel_label_outcome(
                         op_s.starts_with("VERIFY_")
                     } else if has_pending_hops && has_hop_rg {
                         (op_s == "RG_EXACT" || op_s == "RG_IMPORT_EXPORT" || op_s == "RG_CALLSITE")
-                            && feat[53] > 0.5
+                            && feat[Feature::MatchesPendingDep.slot()] > 0.5
                     } else if has_full_rg && !has_unverified && !has_pending_hops {
                         if has_blocking_gap || oracle_blocking_gaps > 0 {
                             op_s == "STOP_INCOMPLETE"
