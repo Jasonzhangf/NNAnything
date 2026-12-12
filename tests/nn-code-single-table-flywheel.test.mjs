@@ -515,6 +515,46 @@ test("TS ESM re-export hop, shadow exclusion, comment not_found, trace DAG & uni
   }
 });
 
+const localValueFlowCases = [
+  { language: "ts", file: "flow.ts", lines: ["function caller(): number {", "  let amount = 1;", "  amount = 2;", "  amount += 3;", "  return amount;", "}"], declarationCol: 7, readCol: 10 },
+  { language: "js", file: "flow.mjs", lines: ["function caller() {", "  let amount = 1;", "  amount = 2;", "  amount += 3;", "  return amount;", "}"], declarationCol: 7, readCol: 10 },
+  { language: "rust", file: "flow.rs", lines: ["fn caller() -> i32 {", "  let mut amount = 1;", "  amount = 2;", "  amount += 3;", "  amount", "}"], declarationCol: 11, readCol: 3 },
+  { language: "python", file: "flow.py", lines: ["def caller():", "  amount = 1", "  amount = 2", "  amount += 3", "  return amount"], declarationCol: 3, readCol: 10 },
+  { language: "cpp", file: "flow.cc", lines: ["int caller() {", "  int amount = 1;", "  amount = 2;", "  amount += 3;", "  return amount;", "}"], declarationCol: 7, readCol: 10 },
+  { language: "swift", file: "Flow.swift", lines: ["func caller() -> Int {", "  var amount = 1", "  amount = 2", "  amount += 3", "  return amount", "}"], declarationCol: 7, readCol: 10 },
+];
+
+for (const { language, file, lines, declarationCol, readCol } of localValueFlowCases) {
+  test(`${language} value-flow sink excludes plain writes and keeps read-modify-write sites`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "nn-value-flow-role-"));
+    try {
+      const db = join(dir, "state.sqlite3");
+      writeFileSync(join(dir, file), lines.join("\n") + "\n");
+      const query = [
+        "value-flow", "--repo", dir, "--scope", file, "--language", language, "--symbol", "amount",
+        "--anchor-file", file, "--anchor-line", "2", "--db-path", db, "--full",
+      ];
+      const origin = run([...query, "--direction", "origin"]);
+      const sink = run([...query, "--direction", "sink"]);
+      assert.equal(origin.status, 0, origin.stdout);
+      assert.equal(sink.status, 0, sink.stdout);
+      assert.deepEqual(origin.json.verifiedMatches.map(m => [m.line, m.col, m.kind]), [
+        [2, declarationCol, "flow_origin_write"], [3, 3, "flow_origin_write"], [4, 3, "flow_origin_write"],
+      ]);
+      assert.deepEqual(sink.json.verifiedMatches.map(m => [m.line, m.col, m.kind]), [
+        [4, 3, "flow_sink_read"], [5, readCol, "flow_sink_read"],
+      ]);
+      assert.ok(sink.json.decisionPath.some(step => step.selected && step.op === "VERIFY_REF_AT"));
+      assert.deepEqual(sink.json.gaps, []);
+      const replay = run(["trace", "--db-path", db, "--run-id", sink.json.runId]);
+      assert.equal(replay.status, 0, replay.stdout);
+      assert.deepEqual(replay.json.verifiedMatches, sink.json.verifiedMatches);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("a candidate that learns to stop on an unresolved call still queues that evidence", () => {
   const dir = mkdtempSync(join(tmpdir(), "nn-unknown-call-"));
   try {

@@ -908,17 +908,22 @@ pub fn verify_prepared_site_ast(
         && (matches!(next1, Some(TokKind::Punct('(')))
             || (matches!(next1, Some(TokKind::DoubleColon)) && matches!(next2, Some(TokKind::Punct('<')))));
 
+    let is_plain_assignment = matches!(next1, Some(TokKind::Punct('=')));
     let is_write_site = prev_is_decl_kw
-        || matches!(next1, Some(TokKind::Punct('=')) | Some(TokKind::AugAssign))
+        || is_plain_assignment
+        || matches!(next1, Some(TokKind::AugAssign))
         || enclosing_fn
             .map(|f| f.start_line == line && f.params_and_locals.contains(target_symbol))
             .unwrap_or(false);
+    // Compound assignment consumes the old value. A plain assignment target does not.
+    let is_pure_decl = (prev_is_decl_kw || is_swift_enum_case) && !is_call_expr;
+    let is_read_site = !is_pure_decl && !is_plain_assignment;
 
     if let Some(anchor) = anchor_file.filter(|a| *a != rel_path && anchor_line.is_some()) {
         let relevant = match query_kind {
             QueryKind::Calls => is_call_expr,
             QueryKind::ValueFlowOrigin => is_write_site,
-            QueryKind::ValueFlowSink => !prev_is_decl_kw,
+            QueryKind::ValueFlowSink => is_read_site,
             QueryKind::Symbols => false,
         };
         if relevant && matches!(lang, Lang::Ts | Lang::Js) {
@@ -1011,25 +1016,24 @@ pub fn verify_prepared_site_ast(
             gap_code: None,
             unrelated_macro_lines: unrelated_macros,
         },
-        QueryKind::ValueFlowSink => {
-            let is_pure_decl = (prev_is_decl_kw || is_swift_enum_case) && !is_call_expr;
-            SiteAnalysis {
-                fact_state: if !is_pure_decl { "verified_match" } else { "verified_non_match" },
-                entity_kind: if is_call_expr {
-                    "flow_sink_call".to_string()
-                } else if !is_pure_decl {
-                    "flow_sink_read".to_string()
-                } else {
-                    "decl_only_not_sink".to_string()
-                },
-                end_line: line,
-                end_col: tokens[t_idx].col + target_symbol.chars().count(),
-                caller_symbol: enclosing_fn.map(|f| f.name.clone()),
-                linked_symbol: None,
-                resolved_dep_files: Vec::new(),
-                gap_code: None,
-                unrelated_macro_lines: unrelated_macros,
-            }
-        }
+        QueryKind::ValueFlowSink => SiteAnalysis {
+            fact_state: if is_read_site { "verified_match" } else { "verified_non_match" },
+            entity_kind: if is_pure_decl {
+                "decl_only_not_sink".to_string()
+            } else if is_plain_assignment {
+                "write_only_not_sink".to_string()
+            } else if is_call_expr {
+                "flow_sink_call".to_string()
+            } else {
+                "flow_sink_read".to_string()
+            },
+            end_line: line,
+            end_col: tokens[t_idx].col + target_symbol.chars().count(),
+            caller_symbol: enclosing_fn.map(|f| f.name.clone()),
+            linked_symbol: None,
+            resolved_dep_files: Vec::new(),
+            gap_code: None,
+            unrelated_macro_lines: unrelated_macros,
+        },
     }
 }
