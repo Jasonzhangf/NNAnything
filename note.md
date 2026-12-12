@@ -5281,3 +5281,5 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 复验命令为 `NN_CODE_TEST_BIN="$HOME/.local/bin/nn-code" node --test tests/nn-code-binding.test.mjs`。同一组断言见[旧安装态](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/relation/installed-red.log)与[候选入口](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/relation/staged-green.log)。
 
 [隔离诊断](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/relation/diagnostic.log)区分位点正确和模型完成。修复前旧版对该夹具的调用与去向报 not_found。修复后位点对齐，活动模型有时仍返回 incomplete，保留命中和采样资格。按既有诊断流程拟合并新进程加载后，原样例达到 achieved。编译器对照仅为工程回归，未参与推理或训练。旧 TS/JS 独立评价器需要逐步 judge、root evidence 和 queryCompletion，不能从查询退出码推造这些字段。本轮没有使用留出集或更改活动权重。
+
+直接具名导入还要核对声明文件内的具体锚点。选中嵌套块内声明时，其他文件对同名模块导出的调用不计为该局部声明的调用。跨文件核验回执携带 anchorVersion，原文件内容变化会阻止使用旧轨迹标注。参见[跨文件反例](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/relation/cross-red.log)、[修复回归](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/relation/cross-green.log)和[最终候选入口](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/relation/latest-green.log)。
