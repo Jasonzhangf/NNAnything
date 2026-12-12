@@ -504,7 +504,7 @@ fn persist_frame_and_elements(
     let res = (|| -> Result<i64, String> {
     let ts = now_ms();
     let f = &parsed.frame;
-    let frame_id = db.execute(
+    let frame_id = db.execute_one(
         "INSERT INTO viewport_frames (
             run_id, step_idx, doc_epoch, frame_rev, vw, vh, scroll_x, scroll_y, max_scroll_y,
             active_elem_key, active_editable, has_blocking_modal, has_auth_barrier,
@@ -537,7 +537,7 @@ fn persist_frame_and_elements(
     )?;
 
     for el in &parsed.elements {
-        db.execute(
+        db.execute_one(
             "INSERT INTO viewport_elements (
                 frame_id, run_id, elem_key, container_elem_key, container_match_state,
                 tag, role, input_type, surface_kind, exposure_state,
@@ -681,7 +681,7 @@ fn refresh_goal_ledger_from_observation(
             _ => {}
         }
 
-        db.execute(
+        db.execute_one(
             "UPDATE goal_ledger SET current_count = ?1, status = ?2, evidence = ?3
              WHERE run_id = ?4 AND cond_id = ?5",
             &[
@@ -770,7 +770,7 @@ fn set_episode_status(
     consecutive_waits: i64,
     obs_complete: bool,
 ) -> Result<(), String> {
-    db.execute(
+    db.execute_one(
         "UPDATE episodes
          SET status = ?1, stop_reason = ?2, step_count = ?3, refusal_count = ?4,
              consecutive_waits = ?5, observation_complete = ?6, updated_at_ms = ?7
@@ -1024,7 +1024,7 @@ fn cmd_run(args: &[String]) -> i32 {
     // A run is executable only after all conditions have been committed together.
     let create_episode = || -> Result<(), String> {
         db.exec_batch("BEGIN IMMEDIATE;")?;
-        db.execute(
+        db.execute_one(
             "INSERT INTO episodes (
                 run_id, profile_id, source_family, split_bucket, goal_kind, goal_json,
                 status, stop_reason, bound_model_digest, max_steps, step_count,
@@ -1043,7 +1043,7 @@ fn cmd_run(args: &[String]) -> i32 {
             ],
         )?;
         for cond in &goal.conditions {
-            db.execute(
+            db.execute_one(
                 "INSERT INTO goal_ledger (
                     run_id, cond_id, cond_kind, slot_name, expected_value,
                     target_count, current_count, required, status, evidence
@@ -1100,9 +1100,7 @@ fn cmd_run(args: &[String]) -> i32 {
         goal.raw_json
     );
     match driver.request(&open_req) {
-        Ok(resp) if resp.field_bool("ok") == Some(true) => {
-            let _ = set_episode_status(&db, &run_id, "Observing", "", 0, 0, 0, true);
-        }
+        Ok(resp) if resp.field_bool("ok") == Some(true) => {}
         Ok(resp) => {
             let err_code = resp.field_str("errorCode").unwrap_or("OPEN_FAILED");
             let msg = resp.field_str("message").unwrap_or("driver failed to open session");
@@ -1158,7 +1156,7 @@ fn cmd_run(args: &[String]) -> i32 {
         Ok(achieved) => achieved,
         Err(error) => {
             // Preserve the original write failure even if the database remains unavailable.
-            let status = db.execute(
+            let status = db.execute_one(
                 "UPDATE episodes SET status='Unachievable', stop_reason='EVIDENCE_WRITE_ERROR',
                  observation_complete=0, updated_at_ms=?1 WHERE run_id=?2",
                 &[SqlParam::Int(now_ms()), SqlParam::Text(run_id.clone())],
@@ -1195,6 +1193,7 @@ fn run_steps(
     bound_model: &nnbin::Model,
     driver: &mut BrowserDriverGuard,
 ) -> Result<bool, String> {
+    set_episode_status(db, run_id, "Observing", "", 0, 0, 0, true)?;
     let mut step_idx = 0i64;
     let mut refusal_count = 0i64;
     let mut consecutive_waits = 0i64;
@@ -1282,7 +1281,7 @@ fn run_steps(
         let chosen: ActionCandidate = candidates[chosen_idx].clone();
         let candidates_json = serialize_candidates_json(&candidates);
 
-        db.execute(
+        db.execute_one(
             "INSERT INTO decision_steps (
                 run_id, step_idx, frame_id, source_family, split_bucket, is_anchor,
                 bound_model_digest, chosen_idx, chosen_op, chosen_elem_key,
@@ -1380,8 +1379,8 @@ fn run_steps(
                             ],
                         )?;
                     if before_cnt == 0 {
-                        db.execute(
-                            "INSERT OR IGNORE INTO extracted_items (run_id, step_idx, item_key, fields_json)
+                        db.execute_one(
+                            "INSERT INTO extracted_items (run_id, step_idx, item_key, fields_json)
                              VALUES (?1, ?2, ?3, ?4)",
                             &[
                                 SqlParam::Text(run_id.to_string()),
@@ -1435,7 +1434,7 @@ fn run_steps(
 
         let no_effect = act_status != "executed" || !physical_effect;
 
-        db.execute(
+        db.execute_one(
             "INSERT INTO receipts (
                 run_id, step_idx, before_frame_id, after_frame_id, chosen_op, target_elem_key,
                 actuation_status, refusal_code, focus_acquired, echo_matched, popup_delta,

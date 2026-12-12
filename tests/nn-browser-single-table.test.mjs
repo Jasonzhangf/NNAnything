@@ -113,11 +113,11 @@ test("a goal cannot dispatch or claim success with a partial condition ledger", 
       nodes: [{ id: "go", tag: "button", role: "button", surfaceKind: "control", label: "Submit",
         x: 50, y: 60, w: 120, h: 40, onClickEffect: { addTexts: ["Submitted"] } }],
     });
-    const run = (firstId, secondId) => runNnBrowser([
+    const run = (firstId, secondId, expectedValue = "Submitted") => runNnBrowser([
       "run", "--db-path", sb.dbPath, "--model-path", sb.modelPath, "--run-id", "ledger",
       "--goal", JSON.stringify({ profileId: "iso-ledger", url, conditions: [
         { id: firstId, kind: "click_target", expectedValue: "Submit" },
-        { id: secondId, kind: "reach_text", expectedValue: "Submitted" },
+        { id: secondId, kind: "reach_text", expectedValue },
       ] }),
     ]);
     for (const ids of [["same", "same"], [undefined, "cond_1"]]) {
@@ -133,14 +133,16 @@ test("a goal cannot dispatch or claim success with a partial condition ledger", 
       assert.equal(result.status, 0, result.stderr);
       return result.stdout.trim();
     };
-    sql("CREATE TRIGGER refuse_second BEFORE INSERT ON goal_ledger WHEN NEW.cond_id='done' BEGIN SELECT RAISE(ABORT,'ledger unavailable'); END;");
-    const failed = run("send", "done");
-    assert.equal(failed.status, 1);
-    assert.match(failed.stderr, /ledger unavailable/);
-    assert.equal(sql("SELECT count(*) FROM episodes WHERE run_id='ledger'"), "0");
-    assert.equal(sql("SELECT count(*) FROM goal_ledger WHERE run_id='ledger'"), "0");
-    assert.equal(existsSync(actionLogPath), false);
-    sql("DROP TRIGGER refuse_second");
+    for (const [failure, reason] of [["ABORT,'ledger unavailable'", /ledger unavailable/], ["IGNORE", /affected 0 rows/]]) {
+      sql(`CREATE TRIGGER refuse_second BEFORE INSERT ON goal_ledger WHEN NEW.cond_id='done' BEGIN SELECT RAISE(${failure}); END;`);
+      const failed = run("send", "done", "Never present");
+      assert.equal(failed.status, 1, failed.stdout);
+      assert.match(failed.stderr, reason);
+      assert.equal(sql("SELECT count(*) FROM episodes WHERE run_id='ledger'"), "0");
+      assert.equal(sql("SELECT count(*) FROM goal_ledger WHERE run_id='ledger'"), "0");
+      assert.equal(existsSync(actionLogPath), false);
+      sql("DROP TRIGGER refuse_second");
+    }
     const completed = run("send", "done");
     assert.equal(completed.status, 0, completed.stderr || completed.stdout);
     assert.equal(sql("SELECT count(*) FROM goal_ledger WHERE run_id='ledger' AND status='satisfied'"), "2");
@@ -150,10 +152,11 @@ test("a goal cannot dispatch or claim success with a partial condition ledger", 
   }
 });
 
-for (const [table, event, clicks] of [
+for (const [table, event, clicks, status] of [
+  ["episodes", "UPDATE", 0, "Observing"],
   ["decision_steps", "INSERT", 0],
   ["receipts", "INSERT", 1],
-  ["goal_ledger", "UPDATE", 1],
+  ["goal_ledger", "UPDATE", 1, "satisfied"],
 ]) test(`failed ${table} persistence cannot cause success or a repeated action`, () => {
   const sb = makeSandbox("missing-receipt");
   try {
@@ -166,7 +169,7 @@ for (const [table, event, clicks] of [
     assert.equal(runNnBrowser(["verify-features", ...paths]).status, 0);
     const trigger = spawnSync("sqlite3", [sb.dbPath,
       `CREATE TRIGGER unavailable BEFORE ${event} ON ${table}
-       WHEN NEW.run_id='submit' ${table === "goal_ledger" ? "AND NEW.status='satisfied'" : ""}
+       WHEN NEW.run_id='submit' ${status ? `AND NEW.status='${status}'` : ""}
        BEGIN SELECT RAISE(ABORT,'unavailable'); END;`], { encoding: "utf8" });
     assert.equal(trigger.status, 0, trigger.stderr);
     const result = runNnBrowser(["run", ...paths, "--run-id", "submit", "--goal",

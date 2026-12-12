@@ -56,6 +56,7 @@ extern "C" {
     fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char;
     fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int;
     fn sqlite3_last_insert_rowid(db: *mut sqlite3) -> i64;
+    fn sqlite3_changes(db: *mut sqlite3) -> c_int;
     fn sqlite3_prepare_v2(
         db: *mut sqlite3,
         z_sql: *const c_char,
@@ -240,6 +241,16 @@ impl BrowserDb {
             ));
         }
         Ok(unsafe { sqlite3_last_insert_rowid(self.raw) })
+    }
+
+    /// Required evidence writes cannot use the previous insert's row id as proof.
+    pub fn execute_one(&self, sql: &str, params: &[SqlParam]) -> Result<i64, String> {
+        let row_id = self.execute(sql, params)?;
+        let changed = unsafe { sqlite3_changes(self.raw) };
+        if changed != 1 {
+            return Err(format!("expected one evidence row, affected {} rows | sql={}", changed, sql));
+        }
+        Ok(row_id)
     }
 
     pub fn query(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<SqlParam>>, String> {
