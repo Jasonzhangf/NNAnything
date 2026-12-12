@@ -150,13 +150,30 @@ pub fn verify_site_ast(
     anchor_file: Option<&str>,
     anchor_line: Option<usize>,
 ) -> SiteAnalysis {
-    let tokens = tokenize(lang.lexer_lang(), src);
-    let lines: Vec<&str> = src.lines().collect();
-    let raw_line = lines.get(line.saturating_sub(1)).copied().unwrap_or("");
+    let prepared = PreparedSiteAst::new(src, lang);
+    verify_prepared_site_ast(repo_root, rel_path, &prepared, lang, query_kind, op,
+        target_symbol, line, col, anchor_file, anchor_line)
+}
 
+// Request-local parse only. Its borrowed source cannot outlive or cross the file snapshot.
+pub struct PreparedSiteAst<'a> {
+    tokens: Vec<Token>,
+    lines: Vec<&'a str>,
+    blocks: Vec<ItemBlock>,
+    macro_ranges: Vec<(usize, usize, String)>,
+}
+
+impl<'a> PreparedSiteAst<'a> {
+    pub fn new(src: &'a str, lang: Lang) -> Self {
+        prepare_site_ast(src, lang)
+    }
+}
+
+fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
+    let tokens = tokenize(lang.lexer_lang(), src);
+    let lines = src.lines().collect();
     let mut blocks: Vec<ItemBlock> = Vec::new();
-    let mut unrelated_macros: Vec<usize> = Vec::new();
-    let mut target_inside_macro: Option<String> = None;
+    let mut macro_ranges = Vec::new();
 
     let mut i = 0usize;
     let mut pending_cfg_non_test = false;
@@ -201,11 +218,7 @@ pub fn verify_site_ast(
                                     | "assert_ne" | "debug_assert" | "matches" | "panic" | "format_args"
                             );
                             if !is_std_expr_macro {
-                                if line >= s_line && line <= e_line && mac_name != target_symbol {
-                                    target_inside_macro = Some(mac_name.clone());
-                                } else {
-                                    unrelated_macros.push(s_line);
-                                }
+                                macro_ranges.push((s_line, e_line, mac_name.clone()));
                             }
                         }
                     }
@@ -329,6 +342,34 @@ pub fn verify_site_ast(
             }
         }
         i += 1;
+    }
+    PreparedSiteAst { tokens, lines, blocks, macro_ranges }
+}
+
+pub fn verify_prepared_site_ast(
+    repo_root: &Path,
+    rel_path: &str,
+    prepared: &PreparedSiteAst<'_>,
+    lang: Lang,
+    query_kind: QueryKind,
+    op: AtomicOp,
+    target_symbol: &str,
+    line: usize,
+    col: usize,
+    anchor_file: Option<&str>,
+    anchor_line: Option<usize>,
+) -> SiteAnalysis {
+    let tokens = &prepared.tokens;
+    let blocks = &prepared.blocks;
+    let raw_line = prepared.lines.get(line.saturating_sub(1)).copied().unwrap_or("");
+    let mut unrelated_macros = Vec::new();
+    let mut target_inside_macro = None;
+    for (start, end, name) in &prepared.macro_ranges {
+        if line >= *start && line <= *end && name != target_symbol {
+            target_inside_macro = Some(name.clone());
+        } else {
+            unrelated_macros.push(*start);
+        }
     }
 
     let mut hit_tok_idx: Option<usize> = None;

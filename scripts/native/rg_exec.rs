@@ -1,12 +1,12 @@
 // Pure atomic operator executors (RG_EXACT, RG_DECL_PATTERN, RG_IMPORT_EXPORT, RG_CALLSITE, RG_CONFIG,
 // READ_SLICE, VERIFY_DECL_AT, VERIFY_REF_AT, VERIFY_CALL_AT) writing immutable receipts into SQLite.
 
-use crate::ast_verify::verify_site_ast;
+use crate::ast_verify::{verify_prepared_site_ast, PreparedSiteAst};
 use crate::encoder64::{AtomicOp, CandidateTargetFeatures, Lang, QueryKind};
 use crate::json::{escape_json_str, parse_json, JsonVal};
 use crate::sha256::sha256_hex;
 use crate::sqlite::{Db, SQLITE_ROW};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -118,26 +118,9 @@ pub fn record_file_blob(
     let size_bytes = meta.len() as i64;
     let mtime_ns = meta.mtime_nsec() ^ (meta.mtime().wrapping_mul(1_000_000_000));
 
-    let cached: Option<(i64, i64, String)> = {
-        let stmt = db.prepare(
-            "SELECT size_bytes, mtime_ns, blake3_hex FROM file_blobs WHERE repo_id = ?1 AND rel_path = ?2",
-        )?;
-        stmt.bind_text(1, repo_id)?.bind_text(2, rel_path)?;
-        if stmt.step()? == SQLITE_ROW {
-            Some((stmt.col_i64(0), stmt.col_i64(1), stmt.col_text(2)))
-        } else {
-            None
-        }
-    };
-
     let bytes = fs::read(&abs).map_err(|e| format!("read {rel_path}: {e}"))?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
-    if let Some((sz, mt, digest)) = cached {
-        if sz == size_bytes && mt == mtime_ns {
-            return Ok((digest, text));
-        }
-    }
-
+    // Snapshot identity must describe these bytes, including same-size/mtime edits.
     let digest = sha256_hex(&bytes);
     let lang = Lang::detect_from_path(rel_path);
     let up = db.prepare(
@@ -405,6 +388,15 @@ pub fn execute_atomic_operator(
             let (hits, truncated, exit_code) =
                 run_rg_json(&ep.repo_root, scope, ep.lang, fixed_word, &pattern)?;
 
+            // One version observation per discovered file, retained in the immutable receipt.
+            let mut file_versions = BTreeMap::new();
+            for h in &hits {
+                if !file_versions.contains_key(&h.rel_path) {
+                    let (digest, _) = record_file_blob(db, &ep.repo_id, &ep.repo_root, &h.rel_path)?;
+                    file_versions.insert(h.rel_path.clone(), digest);
+                }
+            }
+
             let hits_json: Vec<String> = hits
                 .iter()
                 .map(|h| {
@@ -418,12 +410,15 @@ pub fn execute_atomic_operator(
                 })
                 .collect();
             let payload = format!(
-                "{{\"pattern\":{},\"scope\":{},\"hitCount\":{},\"truncated\":{},\"hits\":[{}]}}",
+                "{{\"pattern\":{},\"scope\":{},\"hitCount\":{},\"truncated\":{},\"hits\":[{}],\"fileVersions\":[{}]}}",
                 escape_json_str(&pattern),
                 escape_json_str(scope),
                 hits.len(),
                 truncated,
-                hits_json.join(",")
+                hits_json.join(","),
+                file_versions.iter().map(|(file, version)| format!(
+                    "{{\"file\":{},\"version\":{}}}", escape_json_str(file), escape_json_str(version)
+                )).collect::<Vec<_>>().join(",")
             );
 
             db.with_tx(|| {
@@ -453,7 +448,6 @@ pub fn execute_atomic_operator(
                     .exec_done()?;
 
                 for h in &hits {
-                    let _ = record_file_blob(db, &ep.repo_id, &ep.repo_root, &h.rel_path);
                     let site_key = format!("{}:{}:{}:hit", h.rel_path, h.line, h.col);
                     let stmt = db.prepare(
                         "INSERT INTO site_facts (run_id, site_key, rel_path, line, col, fact_state, linked_symbol, snippet, hop_depth, receipt_id)
@@ -601,19 +595,55 @@ pub fn execute_atomic_operator(
                 }
             };
 
-            let analysis = verify_site_ast(
-                &ep.repo_root,
-                rel_path,
-                &text,
-                file_lang,
-                ep.query_kind,
-                op,
-                &active_sym,
-                line,
-                col,
-                ep.anchor_file.as_deref(),
-                ep.anchor_line,
-            );
+            // site_facts remains the only candidate source. The group key is
+            // (run, file, actual source version, symbol, hop, query semantics).
+            // VERIFY_DECL_AT/REF_AT already share the Symbols verifier; no model
+            // actions or unobserved lexical positions are manufactured here.
+            let mut sites = Vec::new();
+            let mut source_receipts = BTreeMap::new();
+            let source_lines: Vec<_> = text.lines().collect();
+            let st = db.prepare(
+                "SELECT sf.line, sf.col, r.file_blake3, r.raw_payload, sf.snippet, r.receipt_id
+                 FROM site_facts sf JOIN receipts r ON r.receipt_id = sf.receipt_id
+                 WHERE sf.run_id = ?1 AND sf.rel_path = ?2
+                   AND sf.fact_state IN ('rg_unverified', 'slice_observed')
+                   AND COALESCE(NULLIF(sf.linked_symbol, ''), ?3) = ?4 AND sf.hop_depth = ?5
+                 ORDER BY sf.line, sf.col",
+            )?;
+            st.bind_text(1, &ep.run_id)?.bind_text(2, rel_path)?
+                .bind_text(3, &ep.target_symbol)?.bind_text(4, &active_sym)?
+                .bind_i64(5, hop as i64)?;
+            while st.step()? == SQLITE_ROW {
+                let site_line = st.col_i64(0).max(1) as usize;
+                let site_col = st.col_i64(1).max(1) as usize;
+                let payload = parse_json(&st.col_text(3))
+                    .map_err(|_| "VERIFY_RECEIPT_PAYLOAD_INVALID".to_string())?;
+                let version = st.col_opt_text(2).or_else(|| {
+                    payload.field("fileVersions").and_then(JsonVal::as_arr)
+                        .and_then(|rows| rows.iter().find(|row| row.field_str("file") == Some(rel_path)))
+                        .and_then(|row| row.field_str("version")).map(str::to_string)
+                });
+                let snippet = st.col_opt_text(4);
+                let same_line = snippet.as_deref().map(|s| {
+                    source_lines.get(site_line - 1).map(|l| l.trim_end_matches('\r')) == Some(s)
+                }).unwrap_or(false);
+                if version.as_deref() == Some(digest.as_str()) && same_line {
+                    sites.push((site_line, site_col));
+                    source_receipts.insert((site_line, site_col), st.col_text(5));
+                }
+            }
+            // Unknown or changed evidence is never promoted by batch reuse.
+            if !sites.contains(&(line, col)) {
+                return Err(format!("VERIFY_SOURCE_VERSION_UNRESOLVED: {rel_path}:{line}:{col}"));
+            }
+            let prepared = PreparedSiteAst::new(&text, file_lang);
+            let analyses: Vec<_> = sites.iter().map(|&(site_line, site_col)| {
+                (site_line, site_col, verify_prepared_site_ast(
+                    &ep.repo_root, rel_path, &prepared, file_lang, ep.query_kind, op,
+                    &active_sym, site_line, site_col, ep.anchor_file.as_deref(), ep.anchor_line,
+                ))
+            }).collect();
+            let analysis = &analyses.iter().find(|(l, c, _)| *l == line && *c == col).unwrap().2;
 
             let payload = format!(
                 "{{\"file\":{},\"line\":{line},\"col\":{col},\"symbol\":{},\"factState\":{},\"entityKind\":{},\"caller\":{},\"depFiles\":[{}],\"gapCode\":{},\"unrelatedMacroCount\":{}}}",
@@ -626,6 +656,18 @@ pub fn execute_atomic_operator(
                 analysis.gap_code.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
                 analysis.unrelated_macro_lines.len(),
             );
+            let site_payloads: Vec<_> = analyses.iter().map(|(l, c, a)| format!(
+                "{{\"file\":{},\"line\":{l},\"col\":{c},\"endLine\":{},\"endCol\":{},\"symbol\":{},\"factState\":{},\"entityKind\":{},\"caller\":{},\"linkedSymbol\":{},\"depFiles\":[{}],\"gapCode\":{},\"unrelatedMacroLines\":[{}],\"sourceReceiptId\":{}}}",
+                escape_json_str(rel_path), a.end_line, a.end_col, escape_json_str(&active_sym),
+                escape_json_str(a.fact_state), escape_json_str(&a.entity_kind),
+                a.caller_symbol.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
+                a.linked_symbol.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
+                a.resolved_dep_files.iter().map(|d| escape_json_str(d)).collect::<Vec<_>>().join(","),
+                a.gap_code.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
+                a.unrelated_macro_lines.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
+                escape_json_str(&source_receipts[&(*l, *c)]),
+            )).collect();
+            let payload = format!("{},\"parseCount\":1,\"sites\":[{}]}}", payload.trim_end_matches('}'), site_payloads.join(","));
 
             db.with_tx(|| {
                 let ins_r = db.prepare(
@@ -643,6 +685,7 @@ pub fn execute_atomic_operator(
                     .bind_i64(8, now_ms)?
                     .exec_done()?;
 
+                for (line, col, analysis) in &analyses {
                 let site_key = format!("{}:{}:{}:hit", rel_path, line, col);
                 let up = db.prepare(
                     "INSERT INTO site_facts (run_id, site_key, rel_path, line, col, end_line, end_col, fact_state, entity_kind, linked_symbol, caller_symbol, gap_code, hop_depth, receipt_id)
@@ -659,8 +702,8 @@ pub fn execute_atomic_operator(
                 up.bind_text(1, &ep.run_id)?
                     .bind_text(2, &site_key)?
                     .bind_text(3, rel_path)?
-                    .bind_i64(4, line as i64)?
-                    .bind_i64(5, col as i64)?
+                    .bind_i64(4, *line as i64)?
+                    .bind_i64(5, *col as i64)?
                     .bind_i64(6, analysis.end_line as i64)?
                     .bind_i64(7, analysis.end_col as i64)?
                     .bind_text(8, analysis.fact_state)?
@@ -741,6 +784,7 @@ pub fn execute_atomic_operator(
                                 .exec_done()?;
                         }
                     }
+                }
                 }
                 Ok(())
             })?;
