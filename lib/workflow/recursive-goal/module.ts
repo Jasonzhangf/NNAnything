@@ -3300,6 +3300,15 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
         frame.execution = "failed";
         frame.errorId = primary.errorId;
         frame.fact = "unknown";
+        // Isolation invalidates the pre-action evaluation without claiming a new observation.
+        frame.lastEvaluation = {
+          evaluatorId: frame.evaluatorId,
+          result: "unknown",
+          satisfaction: null,
+          necessaryConditionsMet: false,
+          evidenceRefs: [],
+        };
+        frame.lastEvaluationAtTransition = this.transitionsUsed;
         frame.progressBaseline = null;
         if (this.primaryErrorId === null) this.primaryErrorId = primary.errorId;
         this.synchronizeFailedParentCondition(frame, primary, "unknown");
@@ -3900,6 +3909,8 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       }
       return;
     }
+    // A satisfied frame has no pending action whose progress needs a baseline.
+    frame.progressBaseline = null;
     if (frame.frameId === this.rootFrame.frameId) {
       this.rootFrame.execution =
         this.rootFrame.execution === "not_started"
@@ -3933,6 +3944,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
     condition.evidenceRefs = [...evaluation.evidenceRefs];
     condition.childFrameId = frame.frameId;
     condition.execution = "completed";
+    frame.execution = "completed";
     condition.errorId = null;
     parent.errorId = null;
     this.stack.pop();
