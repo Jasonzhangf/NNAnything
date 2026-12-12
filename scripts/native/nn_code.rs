@@ -22,7 +22,7 @@ use flywheel::{
 use json::escape_json_str;
 use nnbin::{forward_mlp64, load_nnbin, Model};
 use rg_exec::{
-    execute_atomic_operator, normalize_rel_path, record_file_blob, run_rg_json,
+    execute_atomic_operator, normalize_rel_path, run_rg_json,
     verify_confined_rel_path, EpisodeMeta,
 };
 use sha256::short_id_hex;
@@ -700,63 +700,117 @@ fn handle_table_subcommand(args: &[String]) -> ExitCode {
             let Some((repo_canon, repo_id)) = repo_id_opt else {
                 return reject_json("INVALID_REPO", "--repo <valid_dir> is required for table query");
             };
-            if let Some(ref rf) = file_raw {
-                if let Some(norm) = normalize_rel_path(&repo_canon, rf) {
-                    let _ = record_file_blob(&db, &repo_id, &repo_canon, &norm);
-                }
+            // A fact is one (run_id, site_key) observation. Its version belongs to
+            // its receipt, never to the replaceable file_blobs cache. This view
+            // reads current bytes without writing snapshots or historical evidence.
+            struct VersionRule {
+                key: u8,
+                state: &'static str,
+                fact: &'static str,
+                op: &'static str,
+                escalation: &'static str,
             }
-            let mut blobs = Vec::new();
-            if let Ok(st) = db.prepare(
-                "SELECT rel_path, language, size_bytes, blake3_hex FROM file_blobs
-                 WHERE repo_id = ?1 AND (?2 IS NULL OR rel_path = ?2) ORDER BY rel_path ASC LIMIT 200",
-            ) {
-                let norm_f = file_raw.as_deref().and_then(|f| normalize_rel_path(&repo_canon, f));
-                let _ = st.bind_text(1, &repo_id);
-                let _ = st.bind_opt_text(2, norm_f.as_deref());
-                while st.step().ok() == Some(SQLITE_ROW) {
+            // key bits: current bytes available, receipt version present, equal.
+            // @table:decisions object=RecordedSiteFact module=nn-code-current-facts
+            const VERSION_RULES: &[VersionRule] = &[
+                VersionRule { key: 0, state: "Recorded", fact: "NoSourceNoVersion", op: "Exclude", escalation: "SOURCE_UNAVAILABLE" },
+                VersionRule { key: 2, state: "Recorded", fact: "NoSource", op: "Exclude", escalation: "SOURCE_UNAVAILABLE" },
+                VersionRule { key: 1, state: "Recorded", fact: "NoReceiptVersion", op: "Exclude", escalation: "RECEIPT_VERSION_MISSING" },
+                VersionRule { key: 3, state: "Recorded", fact: "VersionChanged", op: "Exclude", escalation: "SOURCE_VERSION_CHANGED" },
+                VersionRule { key: 7, state: "Recorded", fact: "VersionMatches", op: "Include", escalation: "" },
+            ];
+            let norm_f = match file_raw.as_deref() {
+                Some(raw) => match normalize_rel_path(&repo_canon, raw) {
+                    Some(norm) if !Path::new(raw).is_absolute() => Some(norm),
+                    _ => return reject_json("ARGUMENTS_INVALID", "--file must be a confined repository-relative path"),
+                },
+                None => None,
+            };
+            let project = || -> Result<String, String> {
+                let mut blobs = Vec::new();
+                let mut facts = Vec::new();
+                let mut gaps = Vec::new();
+                let mut current = std::collections::BTreeMap::new();
+                let read_current = |rel: &str| -> Result<(String, usize), String> {
+                    let path = verify_confined_rel_path(&repo_canon, rel)?;
+                    if !path.is_file() { return Err(format!("NOT_A_FILE: {rel}")); }
+                    let bytes = fs::read(path).map_err(|e| format!("READ_FAILED {rel}: {e}"))?;
+                    // Reuse the digest algorithm that receipts actually record.
+                    Ok((sha256::sha256_hex(&bytes), bytes.len()))
+                };
+                let st = db.prepare(
+                    "SELECT rel_path, language, size_bytes, blake3_hex FROM file_blobs
+                     WHERE repo_id = ?1 AND (?2 IS NULL OR rel_path = ?2) ORDER BY rel_path ASC",
+                )?;
+                st.bind_text(1, &repo_id)?.bind_opt_text(2, norm_f.as_deref())?;
+                while st.step()? == SQLITE_ROW {
+                    let rel = st.col_text(0);
+                    let observed = read_current(&rel);
+                    let digest = observed.as_ref().ok().map(|(d, _)| escape_json_str(d)).unwrap_or_else(|| "null".to_string());
+                    if let Err(ref error) = observed {
+                        gaps.push(format!("{{\"file\":{},\"code\":\"SOURCE_UNAVAILABLE\",\"message\":{}}}", escape_json_str(&rel), escape_json_str(error)));
+                    }
                     blobs.push(format!(
-                        "{{\"file\":{},\"language\":{},\"sizeBytes\":{},\"blake3\":{}}}",
-                        escape_json_str(&st.col_text(0)),
-                        escape_json_str(&st.col_text(1)),
-                        st.col_i64(2),
-                        escape_json_str(&st.col_text(3)),
+                        "{{\"file\":{},\"language\":{},\"sizeBytes\":{},\"blake3\":{digest},\"recordedBlake3\":{},\"recordedSizeBytes\":{}}}",
+                        escape_json_str(&rel), escape_json_str(&st.col_text(1)),
+                        observed.as_ref().ok().map(|(_, size)| size.to_string()).unwrap_or_else(|| "null".to_string()),
+                        escape_json_str(&st.col_text(3)), st.col_i64(2),
                     ));
+                    current.insert(rel, observed);
                 }
-            }
-            let mut facts = Vec::new();
-            if let Ok(st) = db.prepare(
-                "SELECT sf.rel_path, sf.line, sf.col, COALESCE(sf.entity_kind,''), COALESCE(sf.linked_symbol,''), sf.caller_symbol, sf.receipt_id
-                 FROM site_facts sf JOIN episodes e ON e.run_id = sf.run_id
-                 WHERE e.repo_id = ?1 AND sf.fact_state = 'verified_match'
-                   AND (?2 IS NULL OR sf.rel_path = ?2)
-                   AND (?3 IS NULL OR sf.linked_symbol = ?3 OR e.target_symbol = ?3)
-                 ORDER BY e.started_at_ms DESC LIMIT 200",
-            ) {
-                let norm_f = file_raw.as_deref().and_then(|f| normalize_rel_path(&repo_canon, f));
-                let _ = st.bind_text(1, &repo_id);
-                let _ = st.bind_opt_text(2, norm_f.as_deref());
-                let _ = st.bind_opt_text(3, sym_raw.as_deref());
-                while st.step().ok() == Some(SQLITE_ROW) {
+                if norm_f.is_some() && current.is_empty() {
+                    gaps.push(format!("{{\"file\":{},\"code\":\"FILE_NOT_RECORDED\"}}", escape_json_str(norm_f.as_deref().unwrap())));
+                }
+                let st = db.prepare(
+                    "SELECT sf.rel_path, sf.line, sf.col, COALESCE(sf.entity_kind,''), COALESCE(sf.linked_symbol,''), sf.caller_symbol, sf.receipt_id, r.file_blake3, sf.run_id
+                     FROM site_facts sf JOIN episodes e ON e.run_id = sf.run_id
+                     JOIN receipts r ON r.receipt_id = sf.receipt_id AND r.run_id = sf.run_id
+                     WHERE e.repo_id = ?1 AND sf.fact_state = 'verified_match'
+                       AND (?2 IS NULL OR sf.rel_path = ?2)
+                       AND (?3 IS NULL OR sf.linked_symbol = ?3 OR e.target_symbol = ?3)
+                     ORDER BY e.started_at_ms DESC, sf.run_id, sf.site_key",
+                )?;
+                st.bind_text(1, &repo_id)?.bind_opt_text(2, norm_f.as_deref())?.bind_opt_text(3, sym_raw.as_deref())?;
+                let mut examined = 0usize;
+                let mut omitted = 0usize;
+                while st.step()? == SQLITE_ROW {
+                    examined += 1;
+                    let rel = st.col_text(0);
+                    let observed = current.entry(rel.clone()).or_insert_with(|| read_current(&rel));
+                    let live = observed.as_ref().ok().map(|(digest, _)| digest.as_str());
+                    let version = st.col_opt_text(7).filter(|v| !v.is_empty());
+                    let key = u8::from(live.is_some()) | (u8::from(version.is_some()) << 1)
+                        | (u8::from(live.is_some() && live == version.as_deref()) << 2);
+                    let rule = VERSION_RULES.iter().find(|r| r.key == key).ok_or("UNDEFINED_FACT_VERSION_STATE")?;
+                    if rule.op == "Exclude" {
+                        gaps.push(format!(
+                            "{{\"file\":{},\"receiptId\":{},\"runId\":{},\"code\":{},\"fileBlake3\":{},\"currentBlake3\":{}}}",
+                            escape_json_str(&rel), escape_json_str(&st.col_text(6)), escape_json_str(&st.col_text(8)), escape_json_str(rule.escalation),
+                            version.as_ref().map(|v| escape_json_str(v)).unwrap_or_else(|| "null".to_string()),
+                            live.map(escape_json_str).unwrap_or_else(|| "null".to_string()),
+                        ));
+                        continue;
+                    }
+                    if facts.len() == 200 { omitted += 1; continue; }
                     facts.push(format!(
-                        "{{\"file\":{},\"line\":{},\"col\":{},\"kind\":{},\"symbol\":{},\"caller\":{},\"receiptId\":{}}}",
-                        escape_json_str(&st.col_text(0)),
-                        st.col_i64(1),
-                        st.col_i64(2),
-                        escape_json_str(&st.col_text(3)),
-                        escape_json_str(&st.col_text(4)),
+                        "{{\"file\":{},\"line\":{},\"col\":{},\"kind\":{},\"symbol\":{},\"caller\":{},\"receiptId\":{},\"fileBlake3\":{},\"runId\":{}}}",
+                        escape_json_str(&rel), st.col_i64(1), st.col_i64(2), escape_json_str(&st.col_text(3)), escape_json_str(&st.col_text(4)),
                         st.col_opt_text(5).map(|s| escape_json_str(&s)).unwrap_or_else(|| "null".to_string()),
-                        escape_json_str(&st.col_text(6)),
+                        escape_json_str(&st.col_text(6)), escape_json_str(version.as_deref().unwrap()), escape_json_str(&st.col_text(8)),
                     ));
                 }
+                if omitted > 0 {
+                    gaps.push(format!("{{\"code\":\"TABLE_FACT_LIMIT\",\"omittedCurrentFacts\":{omitted}}}"));
+                }
+                Ok(format!(
+                    "{{\"schema\":\"nnanything.nn-code.table-query.v1\",\"repoId\":{},\"dbPath\":{},\"files\":[{}],\"verifiedFacts\":[{}],\"gaps\":[{}],\"coverage\":{{\"basis\":\"recorded_receipts\",\"repositoryComplete\":false,\"dependencyVersionsVerified\":false,\"recordedFilesExamined\":{},\"recordedFactsExamined\":{examined},\"factLimit\":200,\"truncated\":{}}}}}",
+                    escape_json_str(&repo_id), escape_json_str(&db_path.to_string_lossy()), blobs.join(","), facts.join(","), gaps.join(","), current.len(), omitted > 0,
+                ))
+            };
+            match project() {
+                Ok(output) => { println!("{output}"); ExitCode::SUCCESS }
+                Err(error) => reject_json("TABLE_QUERY_FAILED", &error),
             }
-            println!(
-                "{{\"schema\":\"nnanything.nn-code.table-query.v1\",\"repoId\":{},\"dbPath\":{},\"files\":[{}],\"verifiedFacts\":[{}]}}",
-                escape_json_str(&repo_id),
-                escape_json_str(&db_path.to_string_lossy()),
-                blobs.join(","),
-                facts.join(","),
-            );
-            ExitCode::SUCCESS
         }
         "episodes" => {
             let mut rows = Vec::new();
