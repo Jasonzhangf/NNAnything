@@ -5253,3 +5253,11 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 [JS 与 TS 黑盒](/Volumes/extension/code/NNAnything/tests/nn-code-binding.test.mjs)分别执行导入模块和独立同名模块，观察 42 和 899。带声明锚点的 calls、value-flow origin 和 sink 分别核对文件、位置、关系、回执和 trace。导入本身只提供绑定关系。直接具名导入支持跨行及同一行后续调用。间接转发或别名缺少目标身份证据时保留缺口。二跳成员仍需绑定证据。目录回放仅复用同符号已核对的文件命中，原版本与范围检查保留。
 
 [隔离回放](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/proof/candidate/tick.json)完成拟合，候选未采用。当前策略在部分精确命中后仍会选择 incomplete，回执保留命中并入队。测试中的 Node 运行值是独立的业务对照，位置断言来自固定样例。此处没有独立模型晋升评分。同仓不同符号可分入不同分桶，不能据此认定跨仓泛化。
+
+## 2026-12-12 nn-code 来源隔离与完成判断
+
+用 `nn-code flywheel status` 查看常规分桶、`sourceIsolation` 和 `incomplete`。上节同仓跨桶现象在新标签已修复。常规分区只按规范仓库路径对应的 repo_id 计算。不同路径的克隆和工作树仍可能来自同一项目。旧标签来源不明，保留但不参加拟合或冲突判断。自然标签出现跨桶冲突时隔离该仓。历史缺证可使整轮报告 REPLAY_FAILED，有效新查询仍可得到标注。achievedAvailable 表示当时停止规则允许完成，结果正确性仍需外部对照。
+
+在隔离库用 `flywheel tick` 回放 origin、sink 和 calls，同仓样本只进入训练桶，独立验证缺失，候选未晋升。仅诊断时在单独库用 `flywheel tick --force-train-bucket`，或在 label 和 train 两步都显式传同一开关。默认诊断输出 nn-code-policy.diagnostic.nnbin，与常规候选及其 package 分开。诊断候选在新进程重查原样例时，sink 和 calls 从命中后仍 incomplete 改为 achieved，origin 保持 achieved。这只证明原样本回放，不能证明跨仓泛化。
+
+回归命令沿用上节。公开入口用例覆盖同仓重复采样、旧标签与真实冲突的区别、诊断输出保护、候选重载和终态统计。原始记录见[本轮验证目录](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/source)。
