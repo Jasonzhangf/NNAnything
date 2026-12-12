@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -11,14 +11,50 @@ const BIN = process.env.NN_CODE_TEST_BIN ?? join(ROOT, "dist", "bin", "nn-code")
 const MODEL = join(ROOT, "dist", "models", "nn-code-policy.nnbin");
 
 // Use the same public process boundary and isolated database as the single-table suite.
-function run(args) {
+function run(args, env = {}) {
   const res = spawnSync(BIN, args, {
     cwd: ROOT, encoding: "utf8", timeout: 25_000,
-    env: { ...process.env, NN_CODE_NO_AUTO_DAEMON: "1" },
+    env: { ...process.env, NN_CODE_NO_AUTO_DAEMON: "1", ...env },
   });
   assert.ifError(res.error);
   return { status: res.status, json: JSON.parse(res.stdout), stderr: res.stderr };
 }
+
+test("calls rejects discovery whose complete hit set predates the recorded file version", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-code-discovery-edit-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    const source = join(dir, "many.ts");
+    const initial = "export function seed() {}\nseed();\n";
+    writeFileSync(source, initial);
+    // rg searches the bytes read before the edit. The operator then observes
+    // the appended call on disk, while every original hit remains unchanged.
+    const pre = join(dir, "read-then-edit");
+    writeFileSync(pre, `#!${process.execPath}\n` +
+      `const fs = require('node:fs');\n` +
+      `const file = process.argv[2];\n` +
+      `const before = fs.readFileSync(file);\n` +
+      `if (before.toString() === ${JSON.stringify(initial)}) fs.appendFileSync(file, 'seed();\\n');\n` +
+      `process.stdout.write(before);\n`, { mode: 0o755 });
+    const config = join(dir, "rg-config");
+    writeFileSync(config, `--pre=${pre}\n`);
+    const result = run(["calls", "--repo", dir, "--scope", "many.ts", "--language", "ts",
+      "--symbol", "seed", "--model", MODEL, "--db-path", db, "--full"],
+    { RIPGREP_CONFIG_PATH: config });
+    assert.equal(readFileSync(source, "utf8"), initial + "seed();\n");
+    assert.equal(result.status, 4, JSON.stringify(result.json));
+    assert.equal(result.json.reasonCode, "EPISODE_EXECUTION_FAILED");
+    assert.match(result.json.message, /RG_SOURCE_VERSION_MISMATCH/);
+    const state = spawnSync("sqlite3", [db,
+      "SELECT COUNT(*) FROM site_facts WHERE fact_state = 'verified_match'; SELECT COUNT(*) FROM receipts WHERE op LIKE 'VERIFY_%';",
+    ], { encoding: "utf8", timeout: 5_000 });
+    assert.ifError(state.error);
+    assert.equal(state.status, 0, state.stderr);
+    assert.equal(state.stdout.trim(), "0\n0");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("81 call positions finish within the default budget with traceable batch evidence", () => {
   const dir = mkdtempSync(join(tmpdir(), "nn-code-batch-"));
@@ -84,6 +120,62 @@ test("missing discovery version stays unresolved and does not create verificatio
     assert.ifError(state.error);
     assert.equal(state.status, 0, state.stderr);
     assert.equal(state.stdout.trim(), "81\n0");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("READ_SLICE preserves discovery provenance and cannot bless an edited file", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-code-slice-version-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    const source = join(dir, "many.ts");
+    writeFileSync(source, "export function seed() {}\nseed();\n");
+    const discovered = run(["calls", "--repo", dir, "--scope", "many.ts", "--language", "ts",
+      "--symbol", "seed", "--max-steps", "1", "--model", MODEL, "--db-path", db, "--full"]);
+    assert.equal(discovered.status, 2);
+    const receipt = discovered.json.receipts.find(r => r.op === "RG_EXACT");
+    assert.ok(receipt);
+    writeFileSync(source, "export function seed() {}\nseed();\nseed();\n");
+    // Exercise the existing operator boundary without changing model weights
+    // or adding any diagnostic path to the production CLI.
+    const harness = join(dir, "slice.rs");
+    writeFileSync(harness, "#![allow(dead_code)]\n" +
+      ["ast_verify", "encoder64", "json", "lexer", "rg_exec", "sha256", "sqlite"]
+        .map(name => `#[path = ${JSON.stringify(join(ROOT, "scripts/native", name + ".rs"))}] mod ${name};\n`).join("") + `
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let db = sqlite::Db::open_unified(std::path::Path::new(&args[1])).unwrap();
+    let ep = rg_exec::EpisodeMeta {
+        run_id: args[2].clone(), repo_id: args[3].clone(), repo_root: args[3].clone().into(),
+        query_kind: encoder64::QueryKind::Calls, target_symbol: "seed".into(), lang: encoder64::Lang::Ts,
+        authorized_scopes: vec!["many.ts".into()], result_mode_all: true,
+        anchor_file: None, anchor_line: None, anchor_col: None,
+        max_depth: 2, max_steps: 48, steps_executed: 1,
+    };
+    let target = r#"{"file":"many.ts","line":2,"col":1}"#;
+    rg_exec::execute_atomic_operator(&db, &ep, 1, encoder64::AtomicOp::ReadSlice, target, 0).unwrap();
+    let error = rg_exec::execute_atomic_operator(&db, &ep, 2, encoder64::AtomicOp::VerifyCallAt, target, 0).unwrap_err();
+    assert!(error.contains("VERIFY_SOURCE_VERSION_UNRESOLVED"), "{error}");
+}
+`);
+    const bin = join(dir, "slice");
+    const build = spawnSync(join(homedir(), ".cargo/bin/rustc"), ["--edition", "2021", harness, "-o", bin],
+      { encoding: "utf8", timeout: 60_000 });
+    assert.ifError(build.error);
+    assert.equal(build.status, 0, build.stderr);
+    const result = spawnSync(bin, [db, discovered.json.runId, discovered.json.repoRoot],
+      { encoding: "utf8", timeout: 10_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const trace = run(["trace", "--run-id", discovered.json.runId, "--db-path", db]);
+    assert.ok(trace.json.receipts.some(r => r.op === "READ_SLICE"));
+    assert.ok(!trace.json.receipts.some(r => r.op.startsWith("VERIFY_")));
+    const state = spawnSync("sqlite3", [db, "SELECT DISTINCT receipt_id FROM site_facts WHERE fact_state = 'slice_observed';"],
+      { encoding: "utf8", timeout: 5_000 });
+    assert.ifError(state.error);
+    assert.equal(state.status, 0, state.stderr);
+    assert.equal(state.stdout.trim(), receipt.receiptId);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
