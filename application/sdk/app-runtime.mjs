@@ -79,6 +79,7 @@ export function buildCredentialBook(rawPoolOrList) {
       profileId,
       spaceId,
       inviteCode: item.inviteCode || "",
+      signinCapability: item.signinCapability ?? null,
       hasPassword: Boolean(password),
     };
     entries.push(normalized);

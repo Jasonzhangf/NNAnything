@@ -155,9 +155,61 @@ Alice route r1 已接受：保留 64 维输入、两层隐藏层、统一格式�
 | --- | --- | --- | --- |
 | TS/JS 符号表训练 | 固定 TRAIN 入口完成拟合、保存、新进程回载，并由独立留出语义评价和旧能力回归确认可用行为。候选继续 `uncalibrated/not_applied`，直到采用合同通过。 | Iris 的 architect check（Collab 消息 `m1795268160419-29`）确认 fit/save/reload 已完成。她随后更正：旧 TS/JS holdout 已运行，结果为 `INCOMPLETE`。 | 旧 holdout 结果不是 PASS。保留其逐例失败和旧能力回归缺口；新 A1 密封评价尚未放行。不得把已完成拟合或回载写成语义验收。 |
 | TS/JS 继承 A1 执行记录 | 准确记录 Nov 15 保存候选的后修订新进程验收与已知 consumer 裁定，保持原始失败和候选状态。 | Iris 更正称：Nov 15 保存候选的修后新进程 acceptance 为 accepted；KNOWN consumer 可以继续到 judge；整体 root 仍按该切片为 `INCOMPLETE`。更早的 KNOWN-01 `DataCloneError` 与缺失的原始 Node exit 仍保留为历史证据。 | 继续已准入的 known consumer judge；不再拟合、不打开密封验证。历史执行证据登记仍须等待 AppSDK `collab-runtime` source owner 的正式公开入口；`backfill-execute` 不适用于已发生的执行，也不能伪造 lifecycle。该登记缺口与语义 judge 是两个独立事项。 |
-| 浏览器 B-R 与 B-A1 | 先解决 B-R 基础保留表示缺口，再交付 B-A1 普通 text 搜索的自主目标到对象绑定与真实页面行为验收。显式绑定仅作基线。 | 既有 B-R 拟合评价被接受为真实失败，能力保持 `INCOMPLETE`。PostgreSQL 精确组 `postgresql-docs / observation-2 rev2 gen1` 已由 Jenny 准入 exposed TRAIN candidate only；不是DEV/VERIFICATION/held-out。独立GCM proposal完成，Alice接受node-57；Iris已保留canonical sampleId，`sequenceRole=null`。Gold/custody仍pending，`approvedGold=false`、`machineAdmitted=false`。公开 trainer 入口设计已由Alice ACCEPT；Carol未接受的邀请已撤回，任务改由独立GCM工程worker在专属worktree执行。 | B-R 仍是运行验收依赖。PostgreSQL只需完成独立custody/gold审批；TRAIN来源准入不等于可供模型消费，批准前不拟合。未来E2若需q1/q2绑定，须取得真实query-stage证据。公开入口待GCM完成直接export与公开ESM/既有TypeError/无输出副作用验收，再由独立tester和Alice验收；不做真实数据拟合或安装。 |
+| 浏览器 B-R 与 B-A1 | 先解决 B-R 基础保留表示缺口，再交付 B-A1 普通 text 搜索的自主目标到对象绑定与真实页面行为验收。显式绑定仅作基线。 | 既有 B-R 拟合评价被接受为真实失败，能力保持 `INCOMPLETE`。PostgreSQL精确组 `postgresql-docs / observation-2 rev2 gen1` 已由Jenny准入exposed TRAIN candidate only；不是DEV/VERIFICATION/held-out。Alice独立批准监督 `nav.navbar -> node-57`（`m1795273255046-181`），custody序列化已回读确认；`machineAdmitted=false`。该组的映射字段已澄清为 `sourceFamily`，但没有已获Alice接受的 `convertObservations` family映射。合同证据补充：Henry的既有`new-independent`样例来自第三renderer；source-owner裁定仍将此PostgreSQL lineage的implementation-family independence记为unknown。研究员须引用具体family定义并判断该renderer是否有证据满足；若当前证据只支持真实source group及TRAIN用途，则报告精确缺失表示，不猜映射。Emma未接单、原邀请已撤回；Carol（既有B-A1研究owner，当前无其他board task）已获邀接手，原卡rev23=invited，邀请durable但wake返回`notification_subscription_missing`，尚未接受。B-A1固定入口候选`9fd16a4`通过独立tester及Alice正式review；原始复验回执已保留，临时consumer、包链接及输出根清理并核实释放。PR #36已合入，main与origin/main核对到`1d84c135ce3d0cd06ade4896638aa15039e6dc76`；typecheck与受影响公开consumer测试通过。完整build在Java symbol构建步骤因缺Java Runtime未完成。原卡已由Iris完成清理并正常关闭。 | B-R 仍是运行验收依赖。PostgreSQL等待Carol接受研究合同；研究员应以第三renderer来源和source-owner disposition为证据，审查`sourceFamily`的既有映射，或指出表示层的精确缺口，再交Alice独立审查。Alice批准映射前不得转换、machine-admit、拟合、评分或读取held-out。未来E2若需q1/q2绑定，须取得真实query-stage证据。B-A1集成只交付公开训练入口，不等于真实下游拟合与行为评价；后续拟合仍受独立数据准入、行为验收与采用门约束，不做真实数据拟合或安装。 |
 
 当前目标顺序：先推进不依赖未准入数据的独立评价与标签/来源裁定；逐项拿到合法准入和真实入口证据后，再运行其下游拟合与语义验收。按可用 owner 并行推进两域，但不派无关巡检来代替这些交付工作。任何候选保持未采用；整体 MVP 只有在两条主线各自的真实行为完成门通过后才算交付。
+
+2026-11-21 16:29Z 协调状态：PostgreSQL 原卡更新到rev24，仍邀请Carol、等待接单。`next_step` 现在明确要求她逐项对照`BA1SourceFamily`定义与第三 renderer、本站来源证据；若无支持的现有值，则交回精确表示缺口，由Alice独立裁定。映射仍未批准，training entry仍未准入。
+
+2026-11-21 17:09Z 协调状态：A1 deadline 通知 `m1795280782149-144` 已消费；周期推进至146/200，但没有新执行回执，故TS/JS旧holdout与历史执行登记状态不变。当前验收缺口仍是：旧holdout为INCOMPLETE、AppSDK尚无公开历史执行证据登记入口、B-R为INCOMPLETE、B-A1虽已集成公开训练入口但真实下游训练与行为评价未完成。PostgreSQL仍等待Carol在原卡rev24研究`sourceFamily`映射；Alice裁定前不转换或machine-admit。详细协调记录见`note.md`顶部本轮日志及主卡rev373。
+
+2026-11-21 17:32Z 协调状态：A1 deadline 通知 `m1795282288244-154` 已消费，receive ID `receive-51379-1795282296341078000-0`；周期推进至147/200，未提供执行回执。A1子卡更新至rev15，主卡更新至rev374。原停止条件与MVP缺口均未变：不重拟合、不backfill、不解封；TS/JS旧holdout、A1历史执行登记、B-R及B-A1下游行为评价仍未过完成门。详情见`note.md`顶部本轮日志。
+
+2026-11-21 17:57Z 协调状态：A1 deadline 通知 `m1795283780638-173` 已消费，receive ID `receive-89290-1795283787160072000-0`；周期推进至148/200，未提供执行回执。A1子卡更新至rev16，MVP主卡更新至rev375。A1仍等待AppSDK公开历史执行证据登记入口；MVP缺口和停止条件不变。详情见`note.md`顶部本轮日志。
+
+2026-11-21 18:22Z 协调状态：A1 deadline 通知 `m1795285280198-199` 已消费，receive ID `receive-17454-1795285286267883000-0`；周期推进至149/200，未提供执行回执。A1子卡更新至rev17，MVP主卡更新至rev376。A1仍等待AppSDK公开历史执行证据登记入口；MVP缺口和停止条件不变。详情见`note.md`顶部本轮日志。
+
+2026-11-21 18:47Z 协调状态：A1 deadline 通知 `m1795286782012-216` 已消费，receive ID `receive-47847-1795286787979981000-0`；周期推进至150/200，未提供执行回执。A1子卡更新至rev18，MVP主卡更新至rev377。A1仍等待AppSDK公开历史执行证据登记入口；MVP缺口和停止条件不变。详情见`note.md`顶部本轮日志。
+
+2026-11-21 19:12Z 协调状态：A1 deadline 通知 `m1795288285055-236` 已消费，receive ID `receive-16241-1795288291384879000-0`；周期推进至151/200，未提供执行回执。A1子卡更新至rev19，MVP主卡更新至rev378。A1仍等待AppSDK公开历史执行证据登记入口；MVP缺口和停止条件不变。详情见`note.md`顶部本轮日志。
+
+2026-11-21 19:37Z 协调状态：A1 deadline 通知 `m1795289785201-256` 已消费，receive ID `receive-59535-1795289791175199000-0`；周期推进至152/200，未提供执行回执。A1子卡更新至rev20，MVP主卡更新至rev379。A1仍等待AppSDK公开历史执行证据登记入口；MVP缺口和停止条件不变。详情见`note.md`顶部本轮日志。
+
+2026-11-21 20:02Z 协调状态：A1 deadline 通知 `m1795291281430-283` 已消费，receive ID `receive-92255-1795291295120713000-0`；周期推进至153/200，未提供执行回执。A1子卡更新至rev21，MVP主卡更新至rev380。A1仍等待AppSDK公开历史执行证据登记入口；MVP缺口和停止条件不变。详情见`note.md`顶部本轮日志。
+
+2026-11-21 20:27Z 协调状态：A1 deadline 通知 `m1795292788450-304` 已消费，receive ID `receive-36680-1795292796689463000-0`；周期推进至154/200，未提供执行回执。A1子卡与MVP主卡已同步当前依赖和停止条件；A1仍等待AppSDK公开历史执行证据登记入口。详情见`note.md`顶部本轮日志。
+
+2026-11-21 20:52Z 协调状态：A1 deadline 通知 `m1795294284838-329` 已消费，receive ID `receive-93452-1795294292490492000-0`；周期推进至155/200，未提供执行回执。A1子卡与MVP主卡已同步当前依赖和停止条件；A1仍等待AppSDK公开历史执行证据登记入口。详情见`note.md`顶部本轮日志。
+
+2026-11-21 21:17Z 协调状态：A1 deadline 通知 `m1795295781471-352` 已消费，receive ID `receive-33434-1795295788596450000-0`；周期推进至156/200，未提供执行回执。A1子卡与MVP主卡已同步当前依赖和停止条件；A1仍等待AppSDK公开历史执行证据登记入口。详情见`note.md`顶部本轮日志。
+
+2026-11-21 21:42Z 协调状态：A1 deadline 通知 `m1795297281745-369` 已消费，receive ID `receive-69974-1795297287967582000-0`；周期推进至157/200，未提供执行回执。A1子卡与MVP主卡已同步当前依赖和停止条件；A1仍等待AppSDK公开历史执行证据登记入口。详情见`note.md`顶部本轮日志。
+
+2026-11-21 22:07Z 协调状态：A1 deadline 通知 `m1795298783254-379` 已消费，receive ID `receive-35655-1795298790704613000-0`；周期推进至158/200，未提供执行回执。A1子卡与MVP主卡已同步当前依赖和停止条件；A1仍等待AppSDK公开历史执行证据登记入口。详情见`note.md`顶部本轮日志。
+
+2026-11-21 22:32Z 协调状态：A1 deadline 通知 `m1795300281527-393` 已消费，receive ID `receive-45030-1795300288098202000-0`；周期推进至159/200，未提供执行回执。A1子卡与MVP主卡已同步当前依赖和停止条件；A1仍等待AppSDK公开历史执行证据登记入口。详情见`note.md`顶部本轮日志。
+
+2026-11-21 22:57Z 协调状态：A1 deadline 通知 `m1795301782320-408` 已消费，receive ID `receive-74505-1795301789827015000-0`；周期推进至160/200，未提供执行回执。A1子卡与MVP主卡已同步当前依赖和停止条件；A1仍等待AppSDK公开历史执行证据登记入口。详情见`note.md`顶部本轮日志。
+
+2026-11-21 23:22Z 协调状态：A1 deadline 通知 `m1795303280360-416` 已消费，receive ID `receive-88476-1795303287716951000-0`；周期推进至161/200，未提供执行回执。A1子卡与MVP主卡已同步当前依赖和停止条件；A1仍等待AppSDK公开历史执行证据登记入口。详情见`note.md`顶部本轮日志。
+
+2026-11-21 23:47Z 协调状态：A1 deadline 通知 `m1795304783145-426` 已消费，receive ID `receive-34305-1795304789046768000-0`；周期推进至162/200，未提供执行回执。A1子卡与MVP主卡已同步当前依赖和停止条件；A1仍等待AppSDK公开历史执行证据登记入口。详情见`note.md`顶部本轮日志。
+
+2026-11-22 00:12Z 协调状态：A1 deadline 通知 `m1795306281607-6` 已消费，receive ID `receive-80821-1795306288989747000-0`；周期推进至163/200，未提供执行回执。A1子卡及MVP主卡已同步依赖与停止条件；A1仍等待AppSDK公开历史执行证据登记入口。MVP缺口不变，详情见`note.md`顶部本轮日志。
+
+2026-11-22 00:37Z 协调状态：A1 deadline 通知 `m1795307782672-33` 已消费，receive ID `receive-11168-1795307789842662000-0`；周期推进至164/200，未提供执行回执。A1子卡及MVP主卡已同步依赖与停止条件；A1仍等待AppSDK公开历史执行证据登记入口。MVP缺口不变，详情见`note.md`顶部本轮日志。
+
+2026-11-22 01:02Z 协调状态：A1 deadline 通知 `m1795309282543-61` 已消费，receive ID `receive-83255-1795309289297665000-0`；周期推进至165/200，未提供执行回执。A1子卡及MVP主卡已同步依赖与停止条件；A1仍等待AppSDK公开历史执行证据登记入口。MVP缺口不变，详情见`note.md`顶部本轮日志。
+
+2026-11-22 01:27Z 协调状态：A1 deadline 通知 `m1795310787033-93` 已消费，receive ID `receive-58633-1795310793414793000-0`；周期推进至166/200，未提供执行回执。A1子卡及MVP主卡已同步依赖与停止条件；A1仍等待AppSDK公开历史执行证据登记入口。MVP缺口不变，详情见`note.md`顶部本轮日志。
+
+2026-11-22 01:52Z 协调状态：A1 deadline 通知 `m1795312282762-41` 已消费，receive ID `receive-81814-1795312289811463000-0`；周期推进至167/200，未提供执行回执。A1子卡及MVP主卡已同步依赖与停止条件；A1仍等待AppSDK公开历史执行证据登记入口。MVP缺口不变，详情见`note.md`顶部本轮日志。
+
+2026-11-22 02:17Z 协调状态：A1 deadline 通知 `m1795313782381-85` 已消费，receive ID `receive-32648-1795313789221439000-0`；周期推进至168/200，未提供执行回执。A1子卡及MVP主卡已同步依赖与停止条件；A1仍等待AppSDK公开历史执行证据登记入口。MVP缺口不变，详情见`note.md`顶部本轮日志。
+
+2026-11-22 02:42Z 协调状态：A1 deadline 通知 `m1795315283090-147` 已消费，receive ID `receive-86197-1795315291119156000-0`；周期推进至169/200，未提供执行回执。A1子卡及MVP主卡已同步依赖与停止条件；A1仍等待AppSDK公开历史执行证据登记入口。MVP缺口不变，详情见`note.md`顶部本轮日志。
+
+2026-11-22 03:07Z 协调状态：A1 deadline 通知 `m1795316785274-5` 已消费，receive ID `receive-34466-1795316800999156000-0`；周期推进至170/200，未提供执行回执。A1子卡及MVP主卡已同步依赖与停止条件；A1仍等待AppSDK公开历史执行证据登记入口。MVP缺口不变，详情见`note.md`顶部本轮日志。
 
 ### NN-code MVP
 

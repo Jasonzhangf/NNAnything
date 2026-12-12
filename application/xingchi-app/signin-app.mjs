@@ -229,7 +229,16 @@ async function runAccountEventFlow({ email, profileId, password, driver, inferCl
         async run(event) {
           const prevSnap = event.payload.snap;
           await driver.clickControl(event.payload.checkinRef);
-          const post = await driver.observeDashboard();
+          // Wait briefly for the check-in POST to round-trip and re-render the
+          // dashboard before judging. A single observe right after the click can
+          // still read the pre-click DOM ("Not claimed yet today") because the
+          // fetch hasn't resolved, which would produce a false "unverified".
+          await new Promise((r) => setTimeout(r, 4000));
+          let post = await driver.observeDashboard();
+          if (!post.claimedToday) {
+            await new Promise((r) => setTimeout(r, 3000));
+            post = await driver.observeDashboard();
+          }
           const postEvents = await evaluateWatchers(
             [
               createSnapshotDiffWatcher({ id: "post-diff", field: "evidenceText", eventType: "checkin.page_changed" }),
@@ -238,12 +247,17 @@ async function runAccountEventFlow({ email, profileId, password, driver, inferCl
             prevSnap,
             post,
           );
-          const confirmed = Boolean(post.claimedToday) || postEvents.some((e) => e.type === "checkin.claimed_text");
+          const claimedText = postEvents.some((e) => e.type === "checkin.claimed_text");
+          const confirmed = Boolean(post.claimedToday) || claimedText;
           finalResult = {
             email,
             profileId,
             status: confirmed ? "claimed" : "unverified",
-            evidence: post.evidenceText,
+            // Only the claimed/not-claimed string is trustworthy check-in
+            // evidence. SPA nav chrome ("Dashboard API Keys ...") renders on the
+            // login page too, so recording the whole innerText is misleading;
+            // surface just the claimed line when present.
+            evidence: claimedText ? "Claimed today (post-click confirmed)" : post.evidenceText,
             ...(event.payload.inferredAction ? { inferredAction: event.payload.inferredAction } : {}),
             closedSpace: false,
           };
@@ -294,11 +308,26 @@ export function buildCredentialMapFromPool(rawPoolOrList) {
  * Never bypasses challenges/CAPTCHAs and never stores or logs passwords/keys.
  */
 export async function runXingchiSigninBatch(accounts, driverFactory, options = {}) {
-  const dateStr = options.date ?? new Date().toISOString().slice(0, 10);
+  // Sign-in day is the Beijing (Asia/Shanghai, UTC+8) calendar date: the site
+  // resets the daily check-in at Beijing 00:00, so a batch run just after that
+  // boundary must be recorded on the Beijing day, not the runner's local/UTC
+  // date. Compute it from the epoch offset by +8h, then take the calendar date.
+  const beijingNow = new Date(Date.now() + 8 * 3600 * 1000);
+  const dateStr =
+    options.date ?? beijingNow.toISOString().slice(0, 10);
   const results = [];
   const credBook = buildCredentialBook(options.namePool ?? options.credentials);
 
-  for (const acc of accounts) {
+  // Blocklist guard at the single execution point. An attempt against a disabled
+  // account is a recorded upstream login failure, and repeated failures risk account
+  // bans, so accounts the book marks blocked_* are never opened, even when a caller
+  // bypasses the CLI account filter.
+  const entries = accounts.filter((acc) => {
+    const cap = acc.signinCapability;
+    return !cap || !String(cap).startsWith("blocked_");
+  });
+
+  for (const acc of entries) {
     const email = acc.email;
     const bookEntry = credBook.get(email);
     const profileId = acc.profileId || acc.profile?.id || bookEntry?.profileId || email;
@@ -335,6 +364,7 @@ export async function runXingchiSigninBatch(accounts, driverFactory, options = {
     schema: "nnanything.app.xingchi-signin.v1",
     date: dateStr,
     totalAccounts: results.length,
+    skippedBlocked: accounts.length - entries.length,
     claimed: results.filter((r) => r.status === "claimed").length,
     alreadyClaimed: results.filter((r) => r.status === "already_claimed").length,
     needsHuman: results.filter((r) => r.status === "needs_human").length,
@@ -372,7 +402,15 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   }
   const namePoolBook = args.namePoolPath ? await loadCredentialBook(args.namePoolPath) : null;
   const accountsBook = args.accountsPath ? await loadCredentialBook(args.accountsPath) : namePoolBook;
-  const accounts = accountsBook ? accountsBook.entries : [];
+  // Early visibility: blocked accounts are filtered again (authoritatively) inside
+  // runXingchiSigninBatch. Filtering here too keeps a skipped-account log line at
+  // startup and avoids passing dead entries through to the browser driver factory.
+  const bookEntries = accountsBook ? accountsBook.entries : [];
+  const accounts = bookEntries.filter((acc) => {
+    return !acc.signinCapability || !acc.signinCapability.startsWith("blocked_");
+  });
+  const skippedCount = bookEntries.length - accounts.length;
+  if (skippedCount > 0) console.log(`[signin] skipping ${skippedCount} blocked account(s) per account book`);
   let credentials = args.namePoolPath ? JSON.parse(await readFile(args.namePoolPath, "utf8")) : null;
   if (args.credentialsPath) {
     credentials = JSON.parse(await readFile(args.credentialsPath, "utf8"));

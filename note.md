@@ -1,5 +1,430 @@
 # 当前任务
 
+## 2026-11-24 Jenny：任务收敛重新启动
+
+- 长期目标：交付 NN-Code 与浏览器训练的可用行为；当前主线验收仍以 `docs/autonomous-capability-roadmap.md` 的 2026-11-21 MVP 定义为准。
+- 本轮目的：按用户新指示收敛当前任务，分别安排两位 Architect 审计 worktree 与整理 Feature 进度；复杂工作先由 Architect 分析，再由 Architect 派 Peer 执行。
+- 身份与 board：`collab context --approve-grant` 已恢复当前项目 Jenny/master。起始 board 无未关闭任务。Alice、David 已注册为 `architect`；Grace 为 `patrol`，Henry 为 `memory`。已消费本轮 peer 注册及角色变更通知。
+- 已派发：`nnanything-worktree-convergence-audit-20261124`（David，P1，revision 4 working；longhorizon 15 分钟、100 次）；`nnanything-feature-progress-plan-20261124`（Alice，P1，revision 4 working；longhorizon 15 分钟、100 次）。两位 Architect 均已接受并开始。任务日志分别为 `/Volumes/extension/playground/nnanything-runs/nnanything-master-restart-20261124/worktree-convergence-audit.md` 与 `.../feature-progress-plan.md`。两个父任务要求各自分析后经 Architect 派发 Peer 子任务。
+- 初始工作树事实：`git worktree list --porcelain` 返回 13 个注册树，含当前 main 和 12 个位于 `/Volumes/Intel/playground/nnanything/` 的旧位置。main 为 `1d84c135`，且已有 `docs/autonomous-capability-roadmap.md`、`note.md` 修改和未跟踪 `playground/browser/search/b-a1/cua-fixture.html`。10:35Z 再读 `git status` 时新增未跟踪 `memory/`；owner 与内容用途未知，已作为受保护内容交给 David 核对。以上仅是盘点范围；尚未核对逐树 owner、活动写入、内容交接和可重建性，不能据此删除或合流。
+- 实际进展：两项 Architect 父任务已进入 board；尚未完成工作树分类、清理或 Feature 现状核验，没有产品或模型行为变化。
+- 容量与派发决策：定向 snapshot 确认 Alice、David busy；Frank、Emma、Carol、Bob online+idle。Henry 的专长是 memory，不适合普通工程；Grace 是 patrol，不派普通工作。当前剩余可并行工作都在 Architect 正在分析的两个父任务内；还没有可以不经 Architect 拆分、且已满足设计/监督/证据依赖的独立执行切片，所以暂不向这些 Peer 直接派新任务，等待两位 Architect 按分析结果分派。
+- 巡检/回报状态：两个 task longhorizon 均已 armed。项目常驻 `master-idle/project-patrol` 尚未 armed，`collab notify status` 显示 `PROJECT_PATROL_PROGRESS_NOT_RECORDED`；`collab ceo progress` 返回 `CEO_AUTHORITY_REQUIRED`。不宣称常驻巡检已启动；本轮任务订阅仍可唤醒各自 owner。
+- Architect 子任务派发：David 已拆出 3 个只读 custody audit。Frank 的 B-A1 两树、Carol 的 computed/A1 六树、Bob 的 unknown-source 四树均已进入 `working`，David 负责审查；相应 child schedules 均 armed。首轮邀请因子任务误继承 `preferred_roles=[architect]` 被 Frank 拒绝；我撤回未接受邀请、清除该偏好后重发。Frank、Bob 已接受，Carol 已在角色变更前后持续承担原分配。无 worktree 修改或删除。
+- Feature 子任务：Alice 已建立 TS/JS、browser、delivery 三项证据核验。她当前执行 browser 核验；delivery 核验留在 Alice。为利用唯一适合且 idle 的 Emma 并并行完成 P1 TS/JS 证据核验，`tsjs-feature-evidence-20261124` 已指定 Emma executor、Alice reviewer，当前 invitation 待接受，周期订阅 `sub-m1795517610425-415` 已 armed。已通知 Alice 暂停该结果文件写入直至 Emma 接受；消息 durable queued，但 Rex 提醒 `REX_BINDING_PUBLICATION_BUSY`，未重复发送。Henry 保持 memory 专长，Grace 保持 patrol，不派入常规执行。
+- 行动项：David 负责逐树证据、owner handoff 及安全收敛到单树；Alice 负责当前 Feature 行为状态、缺口与有序执行计划，并在其分析后分派 Peer 核验。Jenny 负责接收两个结果、更新 `note.md`/board 并完成项目验收。每树未获得 owner 接收、内容保护和释放证据前保持保留；feature 结论按用户路径和真实行为证据分层。
+- 当前阻塞/下一步：Alice 尚未接受邀请；其余无已识别的外部阻塞。复查有效容量并继续接收 Architect 计划；只有完成 owner 交接后才清理 worktree。当前验收终点是安全保留一个 worktree，并交付有证据的 Feature 完成项、未完成项与后续计划。
+
+### Jenny 路由增量：编译 consumer P1 与 owner 缺口（11:06Z）
+
+- P1 来源：Grace 巡检消息 `m1795517742585-425` 与 Round 2 `m1795518573298-470` 均已消费；详情在 `/Volumes/extension/playground/nnanything-runs/grace-nnanything-patrol-20261124/patrol.md`。Grace 报告默认 `npm run build` 在 Kotlin 步骤因 `/usr/bin/javac` 无运行时而失败；设置 JDK 17 `JAVA_HOME` 后全量构建成功，`import("nnanything/training")` 返回 callable `trainBA1UnifiedRelationDecision`。因此本轮确认的是默认 build 的 JDK 发现缺陷；缺少 dist export 未在成功构建后复现。Jenny 未独立运行构建，Alice 需核实当前源码并组织 Peer 修复。
+- 已按用户的 Architect 路由要求建立 `nnanything-dist-p1-repair-route-20261124`，Alice 已接受并负责分析、派 Peer 实现、审查真实 full-build/consumer 结果。任务 reminder `sub-m1795518273921-452` 已 armed（15 分钟、100 次）；合同 `/Volumes/extension/playground/nnanything-runs/nnanything-master-restart-20261124/p1-compiled-consumer-contract.md`。Jenny 未运行构建、consumer、训练或代码修改。
+- Grace 巡检 schedule 请求 `m1795517823093-427`、空闲职责消息 `m1795518096165-444` 与 Round 2 `m1795518573298-470` 已消费。Grace 保持 `patrol`，不派临时开发工作。`nnanything-grace-patrol-schedule-route-20261124` 先因 Alice active subscription 达到 3 项上限而未能派发；改由 Architect David 接手，当前 invited，route reminder `sub-m1795518370500-459` armed（15 分钟、100 次）。Grace 自己的 30 分钟/100 次 patrol subscription 仍未 armed；Jenny 已将 Round 2 确认发送给 David（`m1795518620208-472`）。合同 `/Volumes/extension/playground/nnanything-runs/nnanything-master-restart-20261124/patrol-schedule-routing-contract.md`。
+- 项目默认策略尝试 `collab board policy --scope project --prefer-role architect` 返回 `project policy requires --work-kind`，没有改动 policy。上面两项 task 均显式指定 Architect。
+- Jenny 自己的 `master-idle/project-patrol` 起初 missing，现已 arm：`sub-m1795518782822-479`，1500000 ms、100 次。状态回读为 `armed`，但 eligibility 仍显示 `PROJECT_PATROL_PROGRESS_NOT_RECORDED`；未写 CEO 进度或宣称该权限已补齐。它与 Grace 的 peer patrol 订阅不同。
+- worktree owner 缺口通知 `m1795518338537-458` 已消费。David 报告三份审计共 12 棵旧树仍为 `PROTECTED_HOLD`；Jenny 将缺 owner 名单和每棵树所需的接手、停止写入、证据保全及释放条件发给 David，消息 `m1795518411691-461`。此外，启动记录曾报告 main 下 `memory/` 未跟踪；当前 `/Volumes/extension/code/NNAnything` 的 `ls -ld memory .` 返回 `No such file or directory`，且当前 `git status --short` 未列该路径。Jenny 将这项差异交 David 核对（`m1795518723855-477`），未重建、删除或推断 owner。未转移或删除任何 worktree，等待 Architect 通过 Peer 取证和交接。
+- 目标进度差异：编译 P1 现在有明确 Architect owner 与可观察验收；实际修复未开始。Grace 的 timer 与 12 棵树的交接缺口仍未闭合。持续保留模型候选 `uncalibrated/not_applied` 与 B-A1 下游行为验收边界。
+
+### Jenny master patrol：空闲派发与 TS/JS 收口（11:20Z）
+
+- 目的：消费 master wake `m1795518874476-486`，核对 P0/P1、任务 owner、空闲容量、issue intake 与巡检重臂；并消费 Emma 的 TS/JS 关闭回执。
+- 通知 `m1795518874476-486` 已在 receive `receive-8324-1795519002560505000-0` 消费。live status 显示 Frank、Bob 空闲且无任务；Emma 空闲但有已 review 的 TS/JS 任务；Grace 空闲且仅 patrol；Henry 仅 memory；Carol 为 architect；Alice 与 David 忙于已接收的 Architect 任务。定向 worker status 未发现 identity/presence 异常。
+- 我让 Alice 通过其 Architect 任务优先把 P1 默认 JDK 构建修复派给 Frank（`m1795519194871-499`），让 David 通过其 Architect 任务把缺失历史 owner 的只读 custody 核实派给 Bob（`m1795519195154-500`）。截至本次 board 读回，尚无这两项 Peer 子任务，因此没有 master 直接派发；不把架构分析前的工作越过 Architect。
+- Emma 任务 `tsjs-feature-evidence-20261124` 经 Alice review accepted 后，由 Emma 完成无资源待清理的 owner cleanup 并正常关闭。回执 `m1795519236325-501`；cleanup `cleanup-tsjs-feature-evidence-20261124-1795519211499`；`delivery_complete=true`、`completion_missing=[]`。证据保留在 `/Volumes/extension/playground/nnanything-runs/nnanything-feature-progress-plan-20261124/tsjs-evidence/result.md`，没有重跑 evaluation 或改项目资产。
+- P0/P1 状态：当前 board 未见 P0；开放 P1 均有明确 owner（Alice 的 Feature、P1 build 路由与 browser 核验；David 的 worktree 收敛与 Grace schedule 路由）。本 wake 报告 `pending_merges=` 为空。P1 编译修复仍需通过默认构建与真实 consumer；Grace 的 30 分钟/100 次 patrol 仍待 David 提交实际订阅回执；12 棵旧树仍为受保护 hold。
+- issue intake：仓库搜索未发现独立 `buglist`/issue tracker 文件；历史 `note.md` 记录使用过 reportbug/buglist。当前编译缺陷已登记为 Collab P1 task，并关联本 note 与任务合同，没有另造重复 issue 清单。
+- Jenny 自己的 project-patrol 订阅 `sub-m1795518782822-479` 仍为 armed（1500000 ms、100 次）；没有消耗的一次性 goal/deadline 需要重臂。`PROJECT_PATROL_PROGRESS_NOT_RECORDED` 仍是 CEO eligibility 缺口，不阻断已 armed 的 master-idle 订阅。
+- 下一步：Alice 派发并跟踪 Frank 的默认构建修复；David 派发并跟踪 Bob 的 custody 取证，同时完成 Grace 订阅；两位 Architect 继续交付各自父任务。Jenny 不接管实现或删除受保护 worktree。
+- 进展更正（11:24Z）：Alice 已创建 `nnanything-kotlin-jvm-build-selection-repair-20261124`，executor Frank、reviewer Alice。Alice 的 blocker 通知 `m1795519443643-519` 已消费；她因 `BOARD_MASTER_REQUIRED` 请求 Jenny 正式 invite。Jenny 的 rev1 dispatch 到达时 board 已更新为 rev2 / `working` / owner Frank，故安全拒绝过期 rev1 并回读确认 Frank 已获任务所有权。当前无需重复邀请。master 回执消息 `m1795519524798-522` 已发 Alice。P1 修复仍未交付；默认构建与真实 consumer 验收待 Frank 执行、Alice 审查。
+
+### Jenny master patrol：Carol idle wake（11:29Z）
+
+- 目的：消费 `m1795519648449-530`，核对新空闲 Architect Carol 与当前已拆解工作、owner、P1 和巡检重臂。
+- 通知已在 receive `receive-52595-1795519778232762000-0` 消费。`collab worker status` 确认 Carol identity valid、endpoint live、idle、无 active task，专长 `architect`。当前 Alice/David 仍持有自己的 Architect 主任务；Frank 正在执行 Alice 的 P1 Kotlin/JVM child；Bob 仍 idle；Grace patrol-only，Henry memory-only。
+- 现有可派工作均已有 Architect owner。P1 Kotlin/JVM child 已在 board `working`、owner Frank；David 的 worktree custody 跟进仍沿其 parent 处理，Jenny 在 `m1795519195154-500` 已要求 David 用 Bob 做只读 custody 子任务，但截至本次 board 回读尚无 Bob 的公开任务。Carol 没有独立已批准的 ready slice；不为占用容量增派重复架构任务，不越过 Alice/David 的 ownership。
+- 当前 open P1 均有 owner：Alice 持有 feature progress、browser evidence 与 P1 build route；David 持有 worktree convergence 与 Grace patrol schedule route；Frank 持有 build implementation。master wake 报告无 pending merges。Jenny 的 `project-patrol` (`sub-m1795518782822-479`) 仍 armed，无需重臂。
+- 下一步：等待 David 对已发出的 custody routing 请求作出可观察回执（不重复催报）；接收 Frank 的 build 结果和 David/Alice 的任务回执。12 棵 worktree 保持 protected hold，Grace timer 未取得 live receipt 前不宣称 armed。
+
+## 2026-11-22 Jenny：A1 周期 183 回执（08:31Z）
+
+- 目标：交付 NN-Code 与浏览器训练可用行为；本轮处理 A1 deadline，继续按原验收和依赖执行。
+- 证据：通知 `m1795336279669-784` 经一次 `collab recv` 消费，receive ID `receive-8269-1795336288533031000-0`，周期 183/200。无新 runner/consumer 回执、Kate architect 接受或 locator/input contract。A1 原卡更新至 rev56。
+- 进度：没有新增行为证据，MVP 缺口不变。A1 历史执行登记仍待 Kate 的正式合同；TS/JS 旧 holdout、浏览器 B-R 仍 `INCOMPLETE`；B-A1 下游真实行为评价未完成；PostgreSQL `sourceFamily` 仍待 Carol 研究和 Alice 裁定。
+- 行动项：Jenny 保留原始 run-scoped receipt 与缺失 Node exit；Kate 接受 architect task 并定义 locator/input contract 后才登记历史执行。未解阻前不重跑/重拟合、不构造 exit、不回填生命周期、不解封；候选保持 `uncalibrated/not_applied`。
+
+## 2026-11-22 Jenny：A1 周期 182 回执（08:06Z）
+
+- 目标：交付 NN-Code 与浏览器训练的可用行为；本轮处理 A1 到期提醒，沿原验收与依赖继续。
+- 证据：通知 `m1795334782003-701` 经一次 `collab recv` 消费，receive ID `receive-64943-1795334792196653000-0`，周期 182/200。无新 runner/consumer receipt、Kate architect 接受或 locator/input contract。A1 原卡更新至 rev55。
+- 进度：无新增行为证据；MVP 缺口不变。A1 历史执行登记仍待 Kate 的正式入口合同；TS/JS 旧 holdout、浏览器 B-R 为 `INCOMPLETE`；B-A1 下游真实行为评价未完成；PostgreSQL `sourceFamily` 仍待 Carol 研究及 Alice 裁定。
+- 行动项：Jenny 保留原始 run-scoped receipt 和缺失 Node exit。Kate 接受 architect task 并定义 locator/input contract 后才登记历史执行。当前不重跑/重拟合、不构造 exit、不 backfill lifecycle、不解封；候选维持 `uncalibrated/not_applied`。
+
+## 2026-11-22 Jenny：A1 周期 181 回执（07:42Z）
+
+- 目标：交付 NN-Code 与浏览器训练的可用行为；本轮处理 A1 deadline 并保持其已批准范围。
+- 证据：通知 `m1795333280695-603` 经一次 `collab recv` 消费，receive ID `receive-6994-1795333300957554000-0`，周期 181/200。没有新的 runner/consumer receipt、Kate architect 接受或 locator/input contract。A1 原卡更新至 rev54。
+- 进度：无新增行为证据；MVP 缺口不变。TS/JS 旧 holdout 与浏览器 B-R 仍 `INCOMPLETE`，B-A1 下游真实行为评价未完成；A1 历史执行登记等 Kate 的正式合同；PostgreSQL `sourceFamily` 研究等 Carol 交回并由 Alice 裁定。
+- 行动项：Jenny 保留原始 run-scoped receipt 和缺失 Node exit。Kate 接受历史登记 architect task 并给出 locator/input contract 后才登记。期间不重跑/重拟合、不构造 exit、不回填生命周期、不解封；候选保持 `uncalibrated/not_applied`。
+
+## 2026-11-22 Jenny：A1 周期 180 回执（07:17Z）
+
+- 目标：交付 NN-Code 与浏览器训练可用行为；本轮处理 A1 到期提醒，保持原 MVP 验收和任务依赖。
+- 证据：通知 `m1795331779810-484` 经一次 `collab recv` 消费，receive ID `receive-30562-1795331798428484000-0`，周期 180/200。正文没有新执行回执、Kate 接单或 locator/input contract。A1 原卡更新至 rev53。
+- 进度：A1 与 MVP 语义验收没有新证据，缺口未缩小。TS/JS 旧 holdout、浏览器 B-R 仍 `INCOMPLETE`；B-A1 下游真实行为评价未完成；A1 历史 receipt 登记等 Kate 的正式入口合同；PostgreSQL `sourceFamily` 研究等 Carol 交回后由 Alice 裁定。
+- 行动项：Jenny 保留原始 run-scoped receipt 和缺失 Node exit；仅在 Kate 接受 architect task 并定义 locator/input contract 后登记历史执行。等待期间不重跑/重拟合、不重建 exit、不 backfill lifecycle、不解封。候选仍 `uncalibrated/not_applied`。
+
+## 2026-11-22 Jenny：A1 周期 179 回执与 MVP 缺口（06:53Z）
+
+- 目标：交付 NN-Code 与浏览器训练可用行为，验收沿 roadmap §2026-11-21；本轮消费 A1 deadline，并把当前依赖和恢复条件写回原卡。
+- 证据：通知 `m1795330284554-358` 经一次 `collab recv` 消费，receive ID `receive-65319-1795330293773931000-0`，周期 179/200。正文只有原任务合同，无 runner/consumer 新回执，也无 Kate architect 接受或 locator/input contract。A1 原卡更新至 rev52，MVP 主卡更新至 rev412。
+- 进度：本轮没有行为验收进展。TS/JS 旧 holdout 仍 `INCOMPLETE`；历史 receipt 登记仍等 Kate 的 AppSDK 合同；B-R 仍 `INCOMPLETE`；B-A1 下游真实行为评价未完成；PostgreSQL `sourceFamily` 研究仍等 Carol，裁定仍归 Alice。候选保持 `uncalibrated/not_applied`。
+- 行动项与恢复信号：Jenny 保留 A1 原始 run-scoped receipt 和缺失 Node exit 事实；Kate 接受 architect task 并明确 locator/input contract 后，Jenny 才沿正式 AppSDK 入口登记历史执行。Carol 交回原卡来源研究后交 Alice 裁定。其间不重跑/重拟合、不构造 exit、不 backfill lifecycle、不解封验证；PostgreSQL 未获准前不转换、machine-admit、拟合、评分或访问 held-out。
+
+## 2026-11-22 Jenny：恢复 master 并更新 MVP 目标（06:31Z）
+
+- 目标：交付 NN-Code 与浏览器训练的可用行为；验收沿 `docs/autonomous-capability-roadmap.md` §2026-11-21。本轮只处理 A1 deadline 的确切状态，并把真实 MVP 缺口与后续行动更新到唯一主卡。
+- 身份与证据：`collab context` 确认当前身份为 NNAnything Jenny/master。主卡 `nnanything-overall-redesign-orchestration-rex-r1-20261110` 已包含周期178消费回执 `receive-4415-1795328789248283000-0`；A1 子卡为 rev51。当前会话再运行一次 `collab recv` 得到 `count=0, timeout=true`，未消费到新的消息。周期178没有新的 runner/consumer 回执、Kate architect 接受或 locator/input contract；原 run-scoped receipt 仍是 `/Volumes/Intel/playground/nnanything-runs/tsjs-computed-a1-training-preparation-20261115/fit/warmstart-out/runs/unified-warmstart-mwhwnvdf-1r7e-1/run-report.json`，原始 Node exit 缺失。
+- MVP 缺口：TS/JS 旧语义 holdout 为 `INCOMPLETE`；A1 历史执行登记缺 AppSDK 正式公开合同；浏览器 B-R 为 `INCOMPLETE`；B-A1 公开训练入口已集成，但下游真实训练/行为评价未完成；PostgreSQL `sourceFamily` 等 Carol 研究并交 Alice 裁定。候选仍 `uncalibrated/not_applied`。
+- 进度：按用户要求明确了“可用行为”目标和真实行为门，主卡从 rev410 更新到 rev411。下一步写入主卡：只继续已准入的 TS/JS known-consumer judge；等待 Kate 的 receipt contract 后才登记历史执行；沿 PostgreSQL 原卡跟进来源研究和 Alice 裁定；按已接受设计/数据门安排 B-R/B-A1 评价工作。没有宣称语义验收或 MVP 完成。
+- 剩余约束：不重跑/重拟合、不重建 Node exit、不 backfill lifecycle、不解封验证；PostgreSQL 未获 Alice 接受映射前不转换、不 machine-admit、不拟合、不评分、不读 held-out。
+
+## 2026-11-22 Jenny：A1 周期 177 回执（06:02Z）
+
+- 目标：交付 nn-code 与浏览器训练可用行为；核对本次 A1 deadline 是否带来执行凭据或 AppSDK architect 合同。
+- 证据：通知 `m1795327279613-143` 由一次 `collab recv` 消费，receive ID `receive-44222-1795327288643322000-0`，周期 177/200。无新 runner/consumer receipt，也无 Kate 的接单或 contract 回复。A1 原卡更新至 rev50，MVP 主卡更新至 rev409。
+- 进度：验收状态不变。原始机器回执路径已保留，原 Node exit code 仍缺失；AppSDK feature 和 Kate 的 architect 任务按最近确认仍在队列中。
+- 行动项：继续等 Kate 接受设计任务并明确输入/locator contract；之后提供原始 run-scoped receipt。不得重跑、重拟合、补造 exit、回填生命周期或解封验证。候选保持 `uncalibrated/not_applied`。
+
+## 2026-11-22 Jenny：A1 周期 176 与 architect 等待状态（05:37Z）
+
+- 目标：交付 nn-code 与浏览器训练可用行为；本轮检查 A1 执行是否有新回执，以及 AppSDK architect 是否接单或确定 receipt contract。
+- 证据：通知 `m1795325779414-58` 由一次 `collab recv` 消费，receive ID `receive-91929-1795325787590091000-0`，周期 176/200。没有新的 A1 execution/consumer receipt，也没有 architect 回复。A1 原卡更新至 rev49，MVP 主卡至 rev408。
+- 进度：验收行为无变化。AppSDK feature `a8713bb` 与 architect task `appsdk-historical-execution-receipt-registration-20261122` 仍排队给 Kate、未接受；原始机器回执路径已定位并保留，Node 退出码缺失继续明确记录。
+- 行动项：Kate 接受并明确 locator/input contract 后，提供原 run-scoped `run-report.json`；然后按 AppSDK 正式入口登记，保留原始时间和缺失 exit 事实。未收到该信号前不重跑、不重拟合、不回填、不解封。候选保持 `uncalibrated/not_applied`。
+
+## 2026-11-22 Jenny：A1 原始拟合回执定位（05:31Z）
+
+- 目标：交付 nn-code 与浏览器训练可用行为；当前动作是为 AppSDK 已登记的历史 execution receipt feature 找到真实原始凭据，不重跑执行。
+- 证据：通知 `m1795325350010-19` 由一次 `collab recv` 消费，receive ID `receive-51759-1795325358898463000-0`。AppSDK feature `a8713bb` 与 architect task `appsdk-historical-execution-receipt-registration-20261122` 已创建；Kate 被指定但因 P0/P1 排队，尚未接受。根据原 A1 `result.md`，run-scoped machine receipt 位于 `/Volumes/Intel/playground/nnanything-runs/tsjs-computed-a1-training-preparation-20261115/fit/warmstart-out/runs/unified-warmstart-mwhwnvdf-1r7e-1/run-report.json`；同一结果说明原始 Node exit code 丢失。没有用日志或其他文件重建它。A1 原卡更新到 rev47，MVP 主卡到 rev406。
+- 进度：找到可供后续设计使用的原始回执，解决了“receipt 路径未知”这一缺口；历史登记功能尚未实现，A1 行为验收仍未通过，其他 MVP 缺口不变。
+- 行动项：保留该原始回执；待 Kate 接受 architect 任务并确认 locator/input contract 后提供。不得重跑、拟合、伪造 lifecycle、补造 Node exit 或解封验证。候选继续 `uncalibrated/not_applied`。
+
+## 2026-11-22 Jenny：A1 周期 175 与历史登记能力核实（05:13Z）
+
+- 目标：交付 nn-code 与浏览器训练可用行为。处理 A1 wake，核对执行回执，并推进“已发生历史执行可登记”的外部依赖。
+- 证据：一次 `collab recv` 消费通知 `m1795324280278-250` 和 AppSDK 回复 `m1795323732566-211`，receive ID `receive-37145-1795324290458800000-0`。周期 175/200，无 A1 runner/consumer receipt。AppSDK owner 核实：`appsdk guide update` 只为当前 plan next step 生成当前时间 `StepExecutionRecord`；`collab task deliver --evidence` 只是任务交付；目前没有外部/历史 execution registration command 或对应 AppSDK task。模块 owner `appsdk::process_control` 尚未被指定；原始 A1 receipt 路径也未知。
+- 解阻动作：已请 AppSDK Jenny 经 canonical bug intake 判重并路由 architect，消息 `m1795324372215-258`，回执 `durable=true`、notification=`queued`，错误 `REX_BINDING_PUBLICATION_BUSY`，尚未确认对方消费。未重复发送。AppSDK board 从 NNAnything 身份仍不可读（`BOARD_IDENTITY_REQUIRED`），不切换身份或绕过。
+- 进度：历史登记能力缺口从假设收敛为“无现有命令/任务”；语义验收仍未推进。A1 原卡更新到 rev45，MVP 主卡到 rev404。其余缺口仍为 TS/JS holdout、B-R、B-A1 下游训练/评价及 PostgreSQL `sourceFamily` 裁定；候选 `uncalibrated/not_applied`。
+- 行动项：AppSDK 项目侧先提供 canonical intake/task ID、architect owner 和原始 receipt 路径；Jenny 收到后协同确认满足只追加真实 receipt、保留原发生时间且不伪造生命周期。入口可用后再登记真实 runner 事实。禁止重拟合、backfill、改 recipe/budget/gold/threshold、解封或重复发送。
+
+## 2026-11-22 Jenny：A1 外部登记依赖定向解阻（04:50Z）
+
+- 目标：交付 nn-code 与浏览器训练可用行为；本轮按 A1 wake 处理历史执行登记缺口，不改变训练或验证范围。
+- 证据：通知 `m1795322781482-163` 已在 `receive-47835-1795322810043143000-0` 消费，cycle 174/200，无 runner/consumer receipt。AppSDK board 查询被 `BOARD_IDENTITY_REQUIRED` 拒绝；当前身份只注册在 NNAnything，未切换或绕过。全局 Collab 目录给出跨项目地址 `appsdk.Jenny`，已发送精确解阻请求 `m1795322996907-169`，初始回执 `durable=true`、`notification=rex-input-submitted`；尚无消费证据。原卡更新至 rev44，MVP 主卡更新至 rev403。
+- 进度：登记入口和实际 owner 尚未核实，MVP 的语义验收状态不变。请求已具体询问公开入口/真实 receipt、责任人及恢复动作，或获授权 board route。
+- 下一步：等待并核对该消息的收件/回复回执；仅有真实入口与执行 receipt 后才登记历史运行。其余 MVP 缺口沿原有 owner 和 next step 继续；不重拟合、backfill、调整 recipe/budget/gold/threshold 或解封。
+
+## 2026-11-22 Jenny：A1 周期 174 与 AppSDK owner route 阻塞（04:48Z）
+
+- 目标：交付 nn-code 与浏览器训练可用行为；验收仍沿 roadmap §2026-11-21。处理 A1 wake 后，核实外部登记依赖能否推进，并同步原卡和 MVP 主卡。
+- 证据：通知 `m1795322781482-163` 由一次 `collab recv` 消费，receive ID `receive-47835-1795322810043143000-0`，周期 174/200；无 runner/consumer 执行回执。针对 AppSDK 的只读 board 查询返回 `BOARD_IDENTITY_REQUIRED`，因为当前 Jenny 注册身份仅绑定 NNAnything 项目。未切换身份或绕过拒绝。A1 原卡更新至 rev43，MVP 主卡更新至 rev402。
+- 进度：没有缩小行为验收缺口。新增确切阻塞是当前身份无法读取 AppSDK board，因此 source owner 和登记入口当前状态未核实。其余缺口仍为 TS/JS holdout `INCOMPLETE`、A1 历史登记入口、B-R `INCOMPLETE`、B-A1 下游真实训练/评价、PostgreSQL `sourceFamily` 待研究及 Alice 裁定；候选继续 `uncalibrated/not_applied`。
+- 行动项：Jenny 继续保留 A1 责任；恢复条件是取得获授权的 AppSDK board route，或 AppSDK 公开证据登记入口与真实 receipt 可用。随后仅登记已发生的 runner 事实并按入口返回状态推进。不得重拟合、backfill、改 recipe/budget/gold/threshold 或解封验证。
+
+## 2026-11-22 Jenny：A1 周期 173 回执与 MVP 缺口（04:22Z）
+
+- 目标：交付 nn-code 与浏览器训练的可用行为；验收沿 roadmap §2026-11-21。核对本次 A1 wake 是否带来新执行凭据，并同步原卡与唯一 MVP 主卡。
+- 证据：通知 `m1795321279442-93` 由一次 `collab recv` 消费，receive ID `receive-80511-1795321289971555000-0`，周期 173/200。通知无 runner 或 consumer 执行回执。A1 原卡更新至 rev42，MVP 主卡更新至 rev401。
+- 进度：相较周期172，没有新的行为证据，验收缺口未缩小。MVP 仍缺 TS/JS 旧 holdout 通过、A1 历史执行公开登记、B-R 完成、B-A1 下游训练和行为评价；PostgreSQL `sourceFamily` 仍待研究与 Alice 裁定。候选保持 `uncalibrated/not_applied`。
+- 行动项：Jenny 在原 A1 卡跟进；恢复条件是 AppsSDK 提供公开历史执行证据登记入口和可登记的真实 receipt。入口就绪后按返回生命周期登记既有 runner 证据。独立工作继续由现有 owner 推进；不得重拟合、backfill、改 recipe/budget/gold/threshold 或解封验证。
+
+## 2026-11-22 Jenny：A1 周期 172 回执与 MVP 缺口（03:57Z）
+
+- 目标：交付 nn-code 与浏览器训练的可用行为；验收沿 roadmap §2026-11-21。计划是消费 A1 wake，核对执行回执和依赖，再同步 A1 原卡与唯一 MVP 主卡。
+- 证据：通知 `m1795319785263-169` 由一次 `collab recv` 消费，receive ID `receive-69702-1795319795763254000-0`，周期 172/200。正文没有 runner 或 consumer 执行回执。板卡更新后，A1 为 rev41，MVP 主卡为 rev400。
+- 进度：周期已消费，但无行为证据，未缩小验收缺口。MVP 缺口仍为 TS/JS 旧 holdout `INCOMPLETE`、A1 历史执行登记缺 AppSDK 公开入口、B-R `INCOMPLETE`、B-A1 下游训练/行为评价未完成；PostgreSQL `sourceFamily` 仍待 Carol 研究与 Alice 裁定。候选保持 `uncalibrated/not_applied`。
+- 行动项：Jenny 在原 A1 卡跟进；AppsSDK 公开历史执行证据登记入口及可登记的真实 receipt 是恢复条件。入口就绪后仅登记既有 runner 事实并按返回生命周期继续。继续由现有 owner 推进独立浏览器和来源工作。不得重拟合、backfill、调整 recipe/budget/gold/threshold 或解封验证。
+
+## 2026-11-22 Jenny：master 身份恢复与 A1 deadline 缺失批次（03:35Z）
+
+- 目标：交付 nn-code 与浏览器训练的可用行为；验收沿 roadmap §2026-11-21。MVP 当前缺口仍是 TS/JS holdout `INCOMPLETE`、A1 历史执行登记缺 AppsSDK 公开入口、B-R `INCOMPLETE`、B-A1 下游训练/行为评价未完成，以及 PostgreSQL `sourceFamily` 待研究与 Alice 裁定。
+- 身份：在项目 cwd 执行 `collab context`，结果为 `registered=true`、Jenny、`role=master`；`collab master status` 确认该项目 grant 仍有效、endpoint live。未重复 promote 或重注册。
+- 本轮目的与结果：处理 wake `m1795318286058-66`。唯一一次 `collab recv` 返回 `count=0, timeout=true`，没有可消费消息正文。board 显示 A1 deadline `fired_count=171/200`；上次核实的消费回执仍为 cycle 170/200。故记录 171 为 fired、未确认 consumed，不声称新执行回执。
+- 进度差异：未缩小任何语义验收缺口。MVP 目标和停止条件未变；主卡更新到 rev399，A1 原卡更新到 rev40，写入通知未入收件批次的事实及同一恢复条件。
+- 行动项：Jenny 继续沿原卡跟进；恢复信号为可消费的 A1 通知，或 AppsSDK 提供正式公开历史执行证据登记入口及真实 receipt。入口出现后按返回生命周期登记原有 runner 证据。不得重拟合、backfill、改 recipe/budget/gold/threshold、解封验证或改变候选 `uncalibrated/not_applied`。
+
+## 2026-11-22 Jenny：MVP目标与A1周期回执对齐（03:07Z）
+
+- 目的：消费新的A1 deadline通知，核对其对nn-code与浏览器训练MVP的实际影响，并更新原任务记录。
+- 证据：通知 `m1795316785274-5` 由 `collab recv` 消费，receive ID `receive-34466-1795316800999156000-0`；A1子卡和MVP主卡同步更新；目标定义仍见roadmap §2026-11-21。
+- 目标：交付nn-code与浏览器训练的可用行为。此次仅报告周期170/200，无执行回执；不会改变验收状态。
+- 缺口：TS/JS旧holdout仍INCOMPLETE；A1历史执行登记仍缺AppSDK公开入口；B-R仍INCOMPLETE；B-A1真实下游训练/行为评价未完成。PostgreSQL sourceFamily映射未获Alice裁定。
+- 进度差异：上次周期169/200，本次至170/200，无行为证据，验收状态不变。
+- 下一步：按原合同等待登记入口与合法研究/执行回执；不重拟合、不backfill、不解封、不做未批准的来源转换或machine admission。候选维持`uncalibrated/not_applied`。
+
+## 2026-11-21 Jenny：MVP目标与A1周期回执对齐（23:47Z）
+
+- 目的：恢复 NNAnything Jenny/master 身份后，只核对当前 MVP 与本次 A1 通知对主线的影响，并更新唯一主目标记录。
+- 证据：本次通知 `m1795304783145-426` 由 `collab recv` 消费，receive ID `receive-34305-1795304789046768000-0`；A1子卡和MVP主卡已同步回写；目标定义见roadmap §2026-11-21。
+- 目标：完成 nn-code 与浏览器训练的可用行为交付。实际进展：B-A1公开训练入口已集成，但其真实下游训练/行为评价未完成；本通知只推进到A1周期162/200，没有新的执行回执。
+- 缺口：TS/JS旧holdout仍INCOMPLETE；A1历史执行登记缺AppSDK公开证据登记入口，KNOWN-01原始DataCloneError及缺失Node exit保留；浏览器B-R仍INCOMPLETE；PostgreSQL sourceFamily映射仍待Carol研究与Alice裁定。
+- 进度差异：此前周期161/200；本次通知推进至162/200，但没有行为证据，不改变任何验收状态。主卡与A1子卡的下一步均已同步。
+- 下一步：等待已存在任务的合法执行/研究回执；不重复拟合、不backfill、不解封、不做未批准的来源转换或machine admission。候选继续`uncalibrated/not_applied`。
+
+## 2026-11-21 Jenny：未送达邀请替换为独立GCM执行（15:21Z）
+
+- 目的：按路由通知核实Frank/Henry是否实际收到或接单；无法到达时撤回邀请并沿原卡启用独立执行者。
+- 直接回读：两条board invite消息均为`state=pending`、`wake_attempts=0`、`target_session=null`、无wake evidence；两张卡均未接受。Board可见在线者只有Alice、Iris、Jenny；Alice为审批者、Iris为原卡owner，均不适合承担独立执行。已撤回Frank、Henry邀请，并清除PostgreSQL卡残留Henry executor policy。
+- B-A1：新建只读独立GCM tester，session `30409`；独占detached worktree `/Volumes/Intel/playground/nnanything/ba1-public-entry-tester-20261121`，只读基于候选`9fd16a4`；合同和证据根 `/Volumes/Intel/playground/nnanything-runs/training-next-iris-20261121/public-entry-gcm-result/independent-tester/`。仅复验公开import、精确invalid-encoder TypeError/child exit、output absence。
+- PostgreSQL：新建独立custodian GCM，session `20669`；独占worktree `/Volumes/Intel/playground/nnanything/ba1-postgresql-custodian-20261121`；合同和证据根 `/Volumes/Intel/playground/nnanything-runs/b-a1-postgresql-docs-independent-supervision-custody-prep-r1-20261112/successor-custodian-gcm/`。仅更新Alice已批准的原pending单组记录；保留来源证据，`machineAdmitted=false`、`sequenceRole=null`。无conversion/fit/score/held-out。
+- 两个独立GCM worker均已回传结果，原始证据已保留；tester和custodian相关临时worktree后续按各自owner收口。主工作树既有dirty `note.md` 与未跟踪fixture保留。
+- 后续回执（15:43–15:46Z）：tester原始回执已保留；清理回执 `public-entry-gcm-result/independent-tester/cleanup.md` 确认临时consumer、包链接与指定输出根已删除并核实释放，候选worktree保留。Custody已写入并回读（见 `b-a1-postgresql-docs-independent-supervision-custody-prep-r1-20261112/successor-custodian-gcm/result.md`）；监督仍只覆盖exposed TRAIN node-57，`machineAdmitted=false`、`sequenceRole=null`。
+- B-A1 原卡已记录Iris delivery与Alice formal ACCEPT，PR #36 合入，integration commit `1d84c135ce3d0cd06ade4896638aa15039e6dc76`；local main与origin/main均核对到该提交。TypeScript typecheck通过，`tests/nn-code-log-learning-converter.test.mjs` 14/14通过。完整build到Java symbol构建时因环境缺Java Runtime未完成。原卡状态merged，仅Iris清理候选worktree并close未完成；已发消息 `m1795276683762-67`。真实下游训练/行为评价仍未完成，公开入口不释放拟合或采用。
+- 本次integration worktree `/Volumes/Intel/playground/nnanything/ba1-public-entry-integration-20261121` 和分支 `ba1-public-entry-integration-20261121` 已清理；PR合入后删除对应远端分支，worktree清理前项目共14棵、清理后仍14棵。Iris名下原候选worktree仍待其owner清理，tester树不属于该卡。
+- PostgreSQL转换映射：未找到该组已获Alice接受的 `convertObservations` family映射；现有计划值为`family-a`、`family-b`、`new-independent`，`postgresql-docs`只是source family。后续合同澄清具体待判字段为`sourceFamily`；Emma仍在原卡受邀裁定支持值或缺失事实，Alice审查新映射。之前不转换、不machine-admit、不拟合、不评分、不读held-out。
+- 目标与缺口已对齐：MVP仍是nn-code与浏览器训练交付；TS/JS旧holdout仍`INCOMPLETE`，历史A1执行登记等待AppSDK公开证据登记入口；浏览器B-R仍`INCOMPLETE`。B-A1工程入口已集成，但其下游行为门未过。P0主卡已更新至rev367，写入合并提交与剩余缺口。
+- 通知 `m1795275808023-46` 已由 `collab recv` 在 `receive-84915-1795275818689829000-0` 消费（count=1）。本轮恢复到Jenny/master映射；PostgreSQL通知 `m1795275247600-40` 的收件批次曾为空，身份恢复后通过直接消息读取确认正文及read状态。
+
+## 2026-11-21 Jenny：PostgreSQL研究员改派与B-A1收口确认（16:05Z）
+
+- 目的：消费研究派单投递失败通知，确认Emma是否接单；若不可达，沿原卡把sourceFamily映射研究转给有既有研究经验的peer，并保留Alice独立审查。
+- 原卡核对：`ba1-postgresql-scoreblind-proposal-20261121` rev20仍`invited`给Emma、`last_response=null`。精确字段交接 `m1795276584590-64` 已入Emma邮箱但wake失败`notification_subscription_missing`。Emma未接受；精确field为`sourceFamily`，合同在 `/Volumes/Intel/playground/nnanything-runs/training-next-iris-20261121/postgresql-proposal.md` Data preparation handoff。
+- 路由：撤回Emma邀请（rev21），task policy executor改为Carol（rev22），派发到原卡（rev23）；邀请 `board-invite-ba1-postgresql-scoreblind-proposal-20261121-23` durable，但wake同样失败`notification_subscription_missing`，Carol尚未接受。选择依据：历史记录证明Carol承担过B-A1 research prep；当前board无Carol其他task。Alice仍是reviewer。转换、machine admission、fit、score、held-out均未授权。
+- B-A1：确认原卡已closed、`completion_missing=[]`、`disposition=integrated`、integration commit `1d84c135ce3d0cd06ade4896638aa15039e6dc76`；Iris已完成候选worktree cleanup。public export不释放下游拟合或采用。
+- MVP目标与缺口：P0主卡已从rev367更新至rev368，记录B-A1正式收口、PostgreSQL映射改派和唤醒失败。roadmap同步为Carol待接受；TS/JS旧holdout、历史A1登记与B-R仍未通过完成门。
+- 通知 `m1795277093341-74` 已在 `receive-9482-1795277103125729000-0` 消费（count=1）。曾尝试向Iris回执；Collab MCP返回`BOARD_IDENTITY_REQUIRED`，未通过其他入口重试。原卡next_step仍由Iris作为owner维护；等待Carol接受或新的owner回执。
+- 新证据（16:16Z）：Iris已把来源链定位到原合同末节。Henry报告显示历史`new-independent`样例来自第三renderer；Jenny的source-owner裁定将PostgreSQL lineage的implementation-family independence记为unknown。研究员须引用具体family定义和renderer证据，判断是否能证明归属；若仅能证明source group与TRAIN用途，精确缺失事实是representation不足，交Alice审查。来源为 `/Volumes/Intel/playground/nnanything-runs/training-next-iris-20261121/postgresql-proposal.md` 与 `source-owner-disposition-jenny-20261121.md`。
+- Carol仍是原卡rev23的唯一受邀研究员；精确交接 `m1795277630020-90` 已入邮箱，wake失败`notification_subscription_missing`。未接受，不重复邀请、不声称研究已完成。P0主卡更新至rev369，记录第三renderer及unknown lineage事实。roadmap同步明确此研究判定。
+- A1通知 `m1795277781717-94` 在 `receive-84388-1795277806444052000-0` 与PostgreSQL通知同批消费；通知 `m1795279281440-122` 再于 `receive-80139-1795279312448183000-0` 消费。当前卡仍working，next_step与AppSDK公开执行证据登记入口缺失一致；本次无新执行回执。保留原停止边界：不重拟合、不backfill、不解封、不宣称delivery/review。
+- Worker-idle通知 `m1795278055154-98` 已在 `receive-31811-1795278223758770000-0` 消费。确认Iris为live idle、原卡owner；Carol仍unknown/no active task但invitation pending，Emma仍unknown。无其他可确认在线的研究员；现有合同继续由Carol受邀执行，Alice保持独立reviewer。
+- 为消除原卡next_step仍指向Emma的陈旧事实，已向Iris发送持久消息 `m1795278329986-104`，请她按sourceFamily、第三renderer与unknown lineage边界更新原卡。发送初始回执为durable、notification=queued、错误`REX_BINDING_PUBLICATION_BUSY`；之后 `collab msg` 显示该消息`state=read`且`consumed_by_recv=true`。但原卡仍rev23，尚未见Iris回写。不重复发同一消息。P0主卡从rev369更新到rev371，roadmap记录已读但未更新的实际状态。
+- Iris已回写原卡至rev24；通知 `m1795278515439-112` 在 `receive-63083-1795278532513469000-0` 消费。卡仍invited给Carol，next_step现要求逐项比对`BA1SourceFamily`定义、Henry第三renderer证据及PostgreSQL来源证据；若不能支持现有family值，交回准确representation缺口，由Alice独立裁定。Carol未接受，未作转换或准入。
+- P0主卡更新至rev372，反映卡rev24和MVP剩余门。A1无新执行回执，B-R仍`INCOMPLETE`；B-A1 public export task已closed，但真实下游行为门仍未过。
+
+## 2026-11-21 Jenny：PostgreSQL单组保管人继任委派（15:06Z）
+
+- 目的：消费Alice批准后的保管人路由请求，在原PostgreSQL卡上指定独立继任者；不新建任务。
+- 依据：原卡 `ba1-postgresql-scoreblind-proposal-20261121` rev8 指向 `browser-result/gold-decision.md`。合同 `docs/b-a1-e2-current-control-source-split-custody.md` §3.3 允许保管人更新既有记录；Alice批准仅覆盖 `postgresql-docs/rel/search-input`、`observation-2/rev2/gen1/nav.navbar -> node-57` 的exposed TRAIN组。
+- Tina是原合同保管人，但当前项目目录无Tina地址。Henry当前无任务，work role为独立验证；已在原卡写明继任custodian边界，卡revision升至11并正式邀请Henry。邀请ID `board-invite-ba1-postgresql-scoreblind-proposal-20261121-11` 已durable，唤醒失败 `notification_subscription_missing`；当前是invited，未接受，不能要求他人写入或声称custody已完成。长程周期沿规则登记为100次、1500000ms，subscription `sub-m1795273579731-3`。
+- 被接受后仅可在原pending记录中将该精确组序列化为 `goldStatus=labeled_selected`、`goldValue=node-57`、`reviewStatus=approved`、`approvedGold=true`、`approvalStatus=approved`，并加入gold-decision路径到非空`approvalEvidence`；保留producer labelSource、历史、canonical sampleId、候选及来源证据。`machineAdmitted=false`、`sequenceRole=null`；不得转换、拟合、评分或使用held-out。
+- 当前缺口：Henry尚未接受；custody文件仍pending。B-A1 Frank邀请也仍未接单。无重新投递动作，等待各自注册接收端消费既有邀请。
+
+## 2026-11-21 Jenny：PostgreSQL监督审批与B-A1独立复验路由（15:01Z）
+
+- 目的：按当前MVP推进已存在的训练入口卡与PostgreSQL来源链，不做泛化巡检或新建任务。
+- PostgreSQL：收到Alice独立监督批准 `postgresql-docs/rel/search-input`、`observation-2/rev2/gen1/nav.navbar -> node-57`（`m1795273255046-181`）。该项关闭gold监督审批缺口；仍仅限exposed TRAIN，`machineAdmitted=false`，不含E2搜索成功，也不属于DEV/VERIFY/held-out。Iris正协调custodian序列化；在转换准入及公开固定训练入口验收前不拟合。
+- B-A1公开入口：候选`9fd16a4`已回交，原卡更新到rev10。按原卡、既审合同 `/Volumes/Intel/playground/nnanything-runs/training-next-iris-20261121/browser-training-entry.md` 最后一节，邀请Frank做只读独立复验；原卡rev11=`invited`。邀请已durable，但唤醒回执为`notification_subscription_missing`，不可写成已接单。合同要求用候选构建只读复跑外部import与不兼容encoder TypeError，并记录child exit及独立输出不存在结果；完成后交Iris、Alice、Jenny，再由Alice审候选。无新writer任务。
+- A1 deadline `m1795273282055-182` 已消费；无新执行回执，继续等待AppSDK历史执行证据登记公开入口，不重拟合、不backfill、不访问sealed验证。
+- MVP主缺口仍是：TS/JS旧holdout `INCOMPLETE` 与历史A1登记；浏览器B-R `INCOMPLETE`；B-A1需通过独立tester、Alice review、集成和真实下游训练/语义评价。监督批准和source admission本身均不代表模型可用。
+- 下一步：接收Frank的原卡邀请/回执；如接受则复验，否则再依据当前peer容量路由；同时由Iris完成PostgreSQL custody序列化及machine admission。保留候选`uncalibrated/not_applied`，不改权重、阈值或既有gold。
+
+## 2026-11-21 Jenny：B-A1源准入与工程执行者更换（14:42Z）
+
+- 目的：消费提案/准入与Carol邀请超期通知，按MVP缺口作明确来源决策，并沿原公开入口卡继续工程。
+- PostgreSQL：Alice已接受精确投影组node-57为search-input-host；Iris已保留canonical sampleId `postgresql-docs/rel/search-input`、两候选与完整projection，`sequenceRole=null`。Jenny批准该精确组进入TRAIN来源分区，仅作exposed TRAIN candidate；不作DEV/VERIFICATION/held-out。金标/监督custody仍`pending`，`approvedGold=false`、`machineAdmitted=false`，因此不拟合。权威决定见 `/Volumes/Intel/playground/nnanything-runs/b-a1-selection-contrast-source-config-driver-observation-r1-20261112/source-owner-disposition-jenny-20261121.md`。已向Iris发送更新该原卡/记录的决定 `m1795272105149-116`（durable queued）。
+- Iris已回执 `m1795272308173-123` 并消费确认：原pending custody记录和原卡均已引用准入裁定；字段为TRAIN candidate only、splitDisposition=admitted、canonical sampleId绑定node-57、sequenceRole=null、reviewStatus=pending，且approvedGold/machineAdmitted/approvalStatus/approvalEvidence仍未批准。路线文档同步提交并推送 `9aac636`。
+- 公开入口：Carol的rev5邀请超首个周期仍未接受，状态unknown。按消息 `m1795271526425-111` 撤回，task rev6回pending；清除原卡Carol executor policy至rev7，未派第二张任务。一个无父历史GCM工程worker已从 `origin/main=b28ffec` 启动，在独占worktree `/Volumes/Intel/playground/nnanything/b-a1-public-training-entry-20261121`，分支 `feat/b-a1-public-training-entry-20261121`，执行合同 `/Volumes/Intel/playground/nnanything-runs/training-next-iris-20261121/public-entry-gcm-worker.md`，运行证据目录 `public-entry-gcm-result/`；Rex exec session `67783`仍运行。Alice仍是milestone reviewer，后续独立tester未派。
+- A1：deadline `m1795271784832-113` 已消费，任务保持working，当前next step仍等AppSDK公开历史执行证据登记入口；无新回执，不重拟合、不backfill、不解封。
+- 主目标P0更新至rev360，记录TRAIN源准入边界、Carol撤邀与GCM工程执行者路径。候选未采用；未改权重/gold/threshold/产品接线/安装/daemon/tmux。主树既有dirty note与fixture保留。
+- 下一步：等待GCM代码与真实入口验收结果；完成后安排独立tester与Alice整体review，再由owner集成。custody/gold批准是拟合前的独立门，不能因source admitted而放行。
+
+## 2026-11-21 Jenny：MVP缺口与B-A1派单推进（14:06Z）
+
+- 目的：按用户要求从MVP目标和当前缺口推进，不做无目标巡检；消费最新两条Collab通知并更新主目标。
+- 事实：MVP唯一进度源 `docs/autonomous-capability-roadmap.md` §2026-11-21：TS/JS已fit/save/reload但旧holdout为INCOMPLETE，旧能力回归与A1历史执行证据登记仍缺；B-R真实评价失败且INCOMPLETE；B-A1需通过score-blind监督提案、来源裁定/准入和公开trainer入口，再运行允许的下游拟合与真实语义评价。
+- B-A1公开入口：Alice设计审计 `alice-browser-training-entry-review.md` 为ACCEPT，批准范围仅公开 `nnanything/training` ESM导出与不兼容encoder的既有TypeError/无输出副作用验收。已按现有任务task rev4派单Carol，board task rev5=`invited`，长程周期1500000ms/100次；邀请消息已持久化，但返回 `notification_subscription_missing`，须由接收者恢复direct-message lease后才有即时唤醒。产品代码和测试尚未运行。
+- PostgreSQL score-blind提案：Iris通知 `m1795270608793-95` 确认原卡rev3保留给全新无父历史GCM producer，明确不再等Henry、不派第二位producer。Jenny来源分区已记录：`postgresql-docs` / `observation-2` rev2 gen1仅放TRAIN候选分区，既往研究暴露；不属于DEV/VERIFICATION，TRAIN admission仍withheld，监督proposal待GCM交付和Alice审查。决定见 `/Volumes/Intel/playground/nnanything-runs/b-a1-selection-contrast-source-config-driver-observation-r1-20261112/source-owner-disposition-jenny-20261121.md`。不读取模型分数、不改样本或gold。
+- 主目标P0 `nnanything-overall-redesign-orchestration-rex-r1-20261110` 已从rev355更新到rev356，记录上述交付状态与下一步；同一master task next_step同步更新。当前没有宣称训练可用或MVP完成。
+- 后续deadline `m1795270284147-90` 已消费（receive `receive-71121-1795270308211974000-0`）。A1 board rev14仍working，next_step与当前恢复条件一致：等待AppSDK提供公开历史执行证据登记入口和真实receipt；没有新的source-owner回执，因此本轮无状态进展。未重拟合、未backfill、未打开sealed验证，候选保持`uncalibrated/not_applied`。
+- 边界：未拟合、未评分、未访问sealed验证、未改权重/gold/threshold/adoption/产品接线；未操作daemon或tmux。保留工作区既有dirty `note.md` 与未跟踪 `playground/browser/search/b-a1/cua-fixture.html`。
+- 下一步：Carol接受邀请并在独占worktree完成既审切片；Iris/GCM交回PostgreSQL score-blind proposal后交Alice审查，source admission仍须由其owner另行记录。另行跟进TS/JS历史执行登记公共入口及B-R缺口，不把这些事项混为一个训练验收。
+
+## 2026-11-21 Jenny：master 身份恢复与 A1 deadline 接管（11:27Z）
+
+- 目的：按用户指令恢复 NNAnything 项目 master 并接管现存 master 任务；继续 A1 既有授权阶段，不重复训练或扩大范围。
+- 身份：普通 `collab context` 首次返回 `REX_EXECUTION_ASSOCIATION_REQUIRED`。`rex whoami --json` 核对当前 session/block 与服务在线；随后以本轮用户授权执行 `collab context --approve-grant {action:restore_master}`，回执 `ctxop-4a171ddb4a2dca988513b560eb342c91`，`outcome=completed`、`registered=true`、身份 Jenny/master、项目 `/Volumes/extension/code/NNAnything`、daemon live。Rex session 名 `nnanything-master`。
+- 消息：正式消费 deadline `m1795052499416-24` 与摘要 `m1794975994037-6344`，同一 receive `receive-3909-1795260324674628000-0`、count=2、replayed=false。均要求只继续 A1 当前授权阶段及依赖。
+- 当前任务事实：P0 `nnanything-overall-redesign-orchestration-rex-r1-20261110` 仍 working、revision 350、completion 缺 review；A1 `tsjs-computed-a1-inherited-fit-execution-20261115` 仍 working、revision 11、completion 缺 review。A1 已有一次 warmstart 与候选保存，但原 Node exit 未记录；KNOWN-01 真实 consumer 为 exit 2/DataCloneError 且缺 admission/next episode。禁止再次拟合，候选保持 `uncalibrated/not_applied`；SEALED 验证仍按现有 custody hold。
+- 推进：已向目录确认的 `appsdk.Jenny` 发送阶段入口状态请求 `m1795260531439-11`。请求其核实“不伪造 start 的合法补登记入口”当前结论/命令，或给出 owner 与恢复条件；该消息只消费/投递协作，不请求运行时变更或重跑拟合。等待 owner 回执期间不改 A1 结论。
+- 调度与订阅：当前无 pending merge；可用 idle peer 为 Alice 与 Iris，其他已映射 peer presence/status 多为 unknown，不计入容量。无新的 unassigned ready task；Noah 持有 accepted protected fixture task。`project-patrol` 订阅 `sub-m1794752817457-161` 仍 armed，目标周期 1500000ms、批次 100，未重订或重置。CEO 未配置。
+- 本次进展：恢复 master 权限并正式消费两条 deadline，跨项目 owner 查询已发；尚无 A1 合法 phase attempt，formal delivery/review 仍未完成。
+- 剩余缺口与下一步：等待 AppSDK owner 对合法 phase registration 入口的回执；收到后只沿公开 lifecycle 入口处理当前执行结果，继续保持不重跑、不解封、不采用。主目标尚未完成。
+- 工作区：`HEAD=148a8d9`；`note.md` 原有修改及 `playground/browser/search/b-a1/cua-fixture.html` 原有未跟踪文件均保留；未改产品源码、权重、gold、threshold、采用、安装或 daemon。
+
+## 2026-11-11 Jenny：控件观察返工澄清，Henry 继续真实只读观察（23:11Z）
+
+- 目的：消费 Alice 的正式 REWORK `m1794438493996-2590`，在同一任务内纠正访问次数和工具范围，不把历史搜索输入证据当成控件清单，也不另起设计、实现或准备 review 循环。
+- Review 事实：`b-a1-control-inventory-observation-r1-20261111` rev7 status=rework。Henry 只复制了此前 search-input-only raw，把本任务允许的 Go/Node 各一次新访问误当成历史终身不可访问；同时只检查自制 bundle，未实际尝试通用浏览器/DOM 接口就推断全局不支持控件枚举。Alice 证据：同 run 目录 `alice-review.md`。
+- 澄清与派发：已向 Henry 发 durable continuation `m1794438597682-2599`，并向 Alice 回执 `m1794438689057-2602`。本任务明确授权 Go `https://go.dev/doc/` 与 Node `https://nodejs.org/docs/latest/api/` 各一次新的有界只读访问；优先使用现有 ego-browser Skill 或实际可用且已批准的通用 DOM/浏览器接口，不扩训练 runtime、不造 probe。每站保存新的 raw final URL/timestamp/viewport/readiness/top-document scope，并尽量读取 button/link/role-button/dialog-trigger 的真实 tag/role/name 或原始命名属性、visibility/rect/ancestry；未支持事实保持 unknown，不得据旧 bundle 推断控件不存在。
+- 边界：只读观察；禁止 click/typing/submit/DOM mutation/scoring/training/gate relaxation，禁止改产品代码、权重、gold、threshold、adoption。若工具不可用，必须返回实际尝试的命令和原错，由 Jenny 核实后转有浏览器能力的观察者。
+- 当前状态与下一步：P0 更新到 rev210；Henry worker status 回读为 working，active_task 仍是该观察任务。Henry 交付新 raw/inventory 后交 Alice 对同一任务复审；只有 ACCEPT 后 Carol 才解释控件事实并提出独立动作审查候选。并行 Iris retention 工程不变。
+
+## 2026-11-11 Jenny：研究任务关闭，Henry 观察执行中（23:03Z）
+
+- 目的：确认 corrected-acquisition 研究按 owner 流程关闭，Henry 的有界控件清单观察真实开工，避免研究任务残留与观察空等。
+- 关闭事实：`b-a1-corrected-acquisition-handoff-r1-20261111` 已 closed，`delivery_complete=true`、`completion_missing=[]`、`disposition=no_merge_required`、cleanup receipt `cleanup-b-a1-corrected-acquisition-handoff-r1-20261111-1794438142230`；report.md/corrected-acquisition-handoff.md/alice-review.md/task-log.md 保留，供后继解释。回执 `m1794438222855-2577`。Carol 空闲，等待 Henry 清单后派解释任务。
+- 观察开工：`b-a1-control-inventory-observation-r1-20261111` 已 rev3 working、owner/executor=Henry；其 tmux pane `%13` 实测在读 run-readonly-observation.mjs、bundle-entry.ts 与 raw-bounded-later 原始 JSON，判断现有接口能否直接给控件清单。未造新框架。
+- 并行：Iris retention 工程（rev8 working）继续；Carol 待解释；Henry 观察。P0 仍 rev208。
+- 边界：未改产品代码/样本/权重/gold/threshold/adoption，未安装或操作 daemon/tmux。
+
+## 2026-11-11 Jenny：采集研究 ACCEPT，直接派有界控件清单观察（23:02Z）
+
+- 目的：消费 Alice `m1794438032360-2564` 对 corrected-acquisition 研究的 ACCEPT，按其“直接派可用观察者、不再串准备循环”的指示立即派实际有界只读观测。
+- 研究收口：`b-a1-corrected-acquisition-handoff-r1-20261111` rev12 accepted（owner/executor Carol，missing=[close]），证据同目录 alice-review.md/report.md/corrected-acquisition-handoff.md。Alice 明确：现有证据只否定已采状态、推出 opacity/readiness 修复无据，不证明来源不可修复；不要求“恰好一个来源”才继续，各目标独立；数据缺口只停对应 fit，不全局 blocked；保留 TRAIN acquisition NOT ACHIEVED。
+- 放行范围：Go `https://go.dev/doc/` 与 Node `https://nodejs.org/docs/latest/api/` 各一次只读控件清单，用现有 browser/DOM 接口；保留 finalURL/timestamp/viewport/readiness/top-document scope/input hosts + actionable controls（button/link/role-button/dialog trigger）真实 role/name 或原始命名属性、visibility/rect/ancestry；未知原样留；禁止点击/输入/提交/改 DOM/评分/放宽准入；接口不足则回具体缺口与原错，不造新机器。
+- 派发：发布 `b-a1-control-inventory-observation-r1-20261111` rev1，executor=Henry（独立观察者，非研究员），reviewer=Alice，typed depends_on 已接受研究；invite Henry，回执 `board-invite-b-a1-control-inventory-observation-r1-20261111-2`，one-shot goal `sub-m1794438146529-2572` armed。原始清单回来后由 Carol 作为研究员提出确切触发目标，动作再审。
+- 回执与边界：P0 更新到 rev208；已回执 Alice `m1794438158679-2573`。并行不变：Iris retention 工程、Carol 研究/解释、Henry 观察。未改产品代码/样本/权重/gold/threshold/adoption，未安装或操作 daemon/tmux。
+
+## 2026-11-11 Jenny：writer 交接完成，双 writer 并行确认（22:56Z）
+
+- 目的：确认 Carol→Iris 的 retention 工程写手交接真实落地，并核实两 writer 是否真并行，不依赖 stale 的 idle 投影。
+- 交接事实：Carol 已写 handoff `/Volumes/Intel/playground/nnanything-runs/tsjs-retention-step-context-capture-entry-prep-r1-20261111/iris-engineering-handoff.md`（含剩余 observer 收敛、public package entry、public file entry、real consumer、controlled test、证据、base 618ec6c 的 135 行在制改动），并停止该 worktree 写入。board task rev8 executor=Iris、owner=Carol（研究定义归 Carol）。Iris 已确认容量（m1794437534117-2546）。
+- 并行确认：Iris 的 tmux pane snapshot `%12` 实测她在读 `package.json`/`tsjs-unified-recursive.ts`/`unified-encoder.ts` 等并搜索 Round-147 P2、missingMode、second encode，确在实现推进；`collab who` 的 agent_state=idle 与原生执行矛盾，不作为容量依据（与 Grace Round-147 一致）。Carol 已 accept browser acquisition 研究（rev8 working）。两 writer 不同 peer、不同 worktree，为真实并行。
+- acquisition capacity hold 解除：已发 Iris 开始指令 `m1794437598458-2551`、Carol 转研究 `m1794437597983-2550`；P0 rev207；已回执 Alice `m1794437636155-2553`。
+- 边界：不双 writer、不打断活动写入、不让普通 worker 临场设计 trainer；未改产品代码/样本/权重/gold/threshold/adoption，未安装或操作 daemon/tmux。
+
+## 2026-11-11 Jenny：Round-147 容量纠偏与 writer 交接（22:52Z）
+
+- 目的：消费 Grace Round-147 `m1794437469447-2541` 与 Alice `m1794437410735-2536`，把“Carol 一人两任务”的模糊并发改为确定性容量处置，不让 idle 投影掩盖真实执行。
+- 事实：Carol 原生 session 在 retention worktree 连续写 `lib/adapters/tsjs-unified-recursive.ts`（22:47:43Z-22:48:34Z 实测），`collab who` 的 idle 投影与真实执行矛盾。`b-a1-corrected-acquisition-handoff-r1-20261111` 若按 idle 误判，会把同一 Carol 同时计入两条主线。
+- 处置一（acquisition 容量 hold）：`b-a1-corrected-acquisition-handoff-r1-20261111` rev6 next_step 写明 capacity hold——Carol 在 retention writer 交接给 Iris 记录前（或 retention 完成前）不得 accept；该邀请期间不计 Carol 容量。
+- 处置二（writer 交接解除占用）：按 Alice 指令，retention 剩余是已定义合同下的工程准备，可交 Iris；Carol 保留研究定义。已发 Carol `m1794437463371-2537`（列清剩余工程/已有改动/安全交接点、写 handoff、确认 writer 转移）与 Iris `m1794437463498-2538`（确认接手 retention worktree 写入；只实现已定义合同，不临场设计 trainer）。
+- 回执与边界：P0 更新到 rev206；已回执 Grace `m1794437511586-2544`。不双 writer、不打断在制写入；未改产品代码/样本/权重/gold/threshold/adoption，未安装或操作 daemon/tmux。
+
+## 2026-11-11 Jenny：Carol 双任务容量核对与顺序执行处置（22:50Z）
+
+- 目的：消费 Alice 容量核对 `m1794437261914-2529`，核实浏览器 acquisition 研究与 CLI/retention 执行是否真在 Carol 一人并行，避免用“不同 task”冒充并行。
+- 核实事实：retention 无独立子 worker（在跑的唯一 gcm 属 humanagent，与 NNAnything 无关）；Carol 为单线程 tmux peer，正在制 retention（worktree `/Volumes/Intel/playground/nnanything/retention-stepctx-20261111`，`lib/adapters/tsjs-unified-recursive.ts` 有 135 行未提交编辑，run dir 空）。`b-a1-corrected-acquisition-handoff-r1-20261111` 为 rev5 invited=Carol。可用 peer 中 Alice=reviewer、Iris=engineering、Henry=独立验证、Frank=tester、Grace/Kate=巡检，均非 browser 研究员；唯一浏览器研究员仍是 Carol。
+- 处置：两条保持 Carol，明确顺序执行、不并行。已发 Carol `m1794437372802-2534`：先把 retention 推进到安全提交点，再完成 acquisition 只读研究交 Alice review，然后回 retention；只读分析与 retention worktree 不冲突。若真正并行，授权其为 retention 机械实现派独立 writer（独占、不重复、不打断在制改动），由 owner 决定并记录真实容量。
+- 回执与边界：P0 更新到 rev205；已回执 Alice `m1794437381756-2535`。未改产品代码/样本/权重/gold/threshold/adoption，未安装或操作 daemon/tmux。
+
+## 2026-11-11 Jenny：观测执行 ACCEPT，acquisition 研究恢复（22:47Z）
+
+- 目的：消费 Alice `m1794437109226-2517` 对两阶段真实只读观测的 ACCEPT，收口 execution task，并按 Alice 指令立即恢复 corrected-acquisition 研究，不重跑、不改产品。
+- 执行事实：`b-a1-readonly-candidate-observation-execution-r1-20261111` rev7 accepted（completion_missing=[close]，owner Iris）。Alice evidence `.../b-a1-readonly-candidate-observation-entry-prep-r1-20261111/alice-execution-review.md`：两阶段均 exit0、有计时；跨 registry identity 仍 unverified，无 exact join。新观测事实：Rust resolved scope 返回 input `cssHidden=false`、`intersectsViewport=false`、`editable=true`；PostgreSQL search scope 返回 input `cssHidden=true`、`intersectsViewport=false`，独立 inventory 记 q `display:none`、`opacity=1`；Go/Node 配置 selectors 在 immediate 与 fixed-later 均不存在，顶层 host inventory 为空，无 final-URL redirect 不符。opacity/readiness 修复仍无依据；这些来源自此视为 observed sources。
+- 路由一（执行收口）：已发 Iris `m1794437212147-2525`，要求按 owner 流程 cleanup+close execution task，保留两组 raw 证据，不重跑命令。
+- 路由二（研究恢复）：`b-a1-corrected-acquisition-handoff-r1-20261111` 解除 HOLD，revision 3→4 写入证据路径与最小修订边界，再 invite（revision 5 invited，executor Carol、one-shot goal `sub-m1794437187400-2522` armed）。范围：研究员给最小有依据的 source/page-state 修订，说明是否需要显式 UI 动作或换来源；不得重复原 selectors、不得弱化 eligibility、不得把 hidden hosts 无监督标为负例、不得把 diagnostic inventories 直接变 TRAIN；新动作须具体设计交审。
+- 相关：retention task `tsjs-retention-step-context-capture-entry-prep-r1-20261111` 已 rev6 working，Carol 把 worktree 修正为 `/Volumes/Intel/playground/nnanything/retention-stepctx-20261111`，并采用 public package entry（不再用 scripts/）。
+- 回执与边界：P0 更新到 rev204；已回执 Alice。未执行真实重跑、未改产品代码/样本/权重/gold/threshold/adoption，未安装或操作 daemon/tmux。CLI 线与浏览器线保持独立。
+
+## 2026-11-11 Jenny：观测入口 ACCEPT 后派实际执行 + Round-146 处置（22:41Z）
+
+- 目的：消费 Alice `m1794436713201-2498` 的 observation entry 正式 ACCEPT 与 Grace Round-146 `m1794436660554-2488`，立即派实际有界观测，并对 worktree 漂移与 deed7f7 准入门槛给出确定处置。
+- ACCEPT 事实：`b-a1-readonly-candidate-observation-entry-prep-r1-20261111` 已到 rev16 accepted；Alice 关闭全部先前 REWORK，确认 cross-registry association 为 unverified/exactJoinClaimed=false，host inventory 未挂 product candidate identity，selector membership 用本观测内真实 host Element，raw per-selector product responses 保持独立。release 两条精确命令各一次：primary Rust/PostgreSQL 与 bounded-later Go/Node（固定一次 1000ms 延后），使用分开的 fresh raw-primary/raw-bounded-later 输出根。
+- 派发：发布后继 `b-a1-readonly-candidate-observation-execution-r1-20261111` rev1（executor Iris、reviewer Alice、typed depends_on prep task）并 invite Iris，回执 `board-invite-b-a1-readonly-candidate-observation-execution-r1-20261111-2`，one-shot goal `sub-m1794436880063-2506` armed。范围：两命令各一次、保留真实 exit/monotonic elapsed/stdout/stderr、保留全部结果、cross-registry 关联保持 unverified、禁止按 node-N 编号关联或把外层 transport 空 coverage 当产品证据、不重试失败、不改 probe、不 build main。已发 Iris `m1794436875347-2505`，要求先 cleanup+close 已 accept 的 prep task 再接受 execution invite。
+- Round-146 finding A（worktree 漂移）：Carol 的 retention next_step 文本写 `/Volumes/Intel/playground/nnanything/tsjs-retention-step-context-capture-entry-prep-r1-20261111`（不存在），实际 `task.worktree` 是 `/Volumes/Intel/playground/nnanything/retention-stepctx-20261111`；已要求 Carol 修正 board next_step，不按错误路径新建 worktree。
+- Round-146 finding B（deed7f7 门槛）：裁定纳入 retention 任务/P0 验收，不消融。受控诊断入口必须经 public package entry 或真实 consumer 暴露并带 typed negative case；不接受 test-only、scripts-local（scripts/ 仅构建工具目录）或 dist-internal 无引用入口；无法提供 public consumer 时必须写明 ablation 决策。已发 Carol `m1794436907810-2510`。
+- 回执与边界：P0 更新到 revision 203；已向 Grace 回复 `m1794436937244-2511`（Carol 当前仍 rev5 working、修正 revision 以 owner 更新为准；deed7f7 决定；P0 rev203）。`b-a1-corrected-acquisition-handoff-r1-20261111` 继续保持 HOLD，待 observation 执行与 Alice review 产生新候选证据。未执行真实观测、未改产品代码/样本/权重/gold/threshold/adoption，未安装或操作 daemon/tmux。
+
+## 2026-11-11 Jenny：观测入口 exact-join 窄返工路由（22:37Z）
+
+- 目的：消费 Alice `m1794436444322-2477`，把 `b-a1-readonly-candidate-observation-entry-prep-r1-20261111` 的最后一处 exact-join REWORK 交给 owner Iris，不扩大到产品修复或新框架。
+- Review 事实：阶段输出/错误分离与本地 diagnostic transport 已通过；唯一剩余问题是 `buildJoinContext` 新建 registry 后的 `node-N` 只是重编号，不能证明与 product projection 是同一 Element。诊断 envelope 只能算 run-local transport。
+- 路由：Iris task 当前 revision 12、status=rework；已发送 continuation `m1794436507371-2481`，要求保留原始 product projections 与独立 host facts，将 cross-registry association 标为 unverified，不挂精确 `productCandidate`、不声称 resolved，更新 handoff/receipt 后交 Alice。未授权真实站点观测、评分、训练或 main 修改。
+- 回执与边界：P0 已更新到 revision 202。未改产品代码、样本、权重/gold/threshold/adoption，未安装或操作 daemon/tmux。
+
+## 2026-11-11 Jenny：retention 后继接续与 Round-143 终态回执（22:34Z）
+
+- 目的：消费 `m1794435519159-2442`，确认 retention runtime-context reconstruction 关闭与后继接续，并对 Grace Round-143 的三项 pending 处置给出确定终态。
+- Retention 事实：`tsjs-retention-runtime-context-reconstruction-r1-20261111` 已关闭，`completion_missing=[]`、无 pending merge。后继 `tsjs-retention-step-context-capture-entry-prep-r1-20261111` 已由 Carol 接受，revision 3、status=working、reviewer Alice；无需重复 invite。数值 differential 仍未运行，candidate 保持 `uncalibrated/not_applied`，retention gate 仍 FAIL。
+- 浏览器状态：`b-a1-readonly-candidate-observation-entry-prep-r1-20261111` 当前 revision 8、status=rework，Iris 需按 `alice-review.md` 返工；`b-a1-corrected-acquisition-handoff-r1-20261111` 继续保持 HOLD。
+- Round-143 回执：旧 4h `sub-m1793976263949-904` 选择自然耗尽但标记 inert，仅保留 1h/100 `sub-m1794205485805-8106` 为有效批次；Alice/Henry/Frank/Kate 当前无 ready business task，分别保留 reviewer、independent verification、frontend test 与 protected patrol/memory 职责。Emma/Olivia 无 open task 或 worktree，已排除派发；`worker close` 因 transport 原错无法物理退休，receipts 为 `ctxop-07e076260a6da4a61530abf3652e8fd5` 与 `ctxop-705561b710c2d4d78835c76dc1d04326`；Jack 当前无绑定且无 open work。
+- 回执与边界：P0 已更新到 revision 201；Round-143 reply `m1794436408099-2475` 已投递 Grace。未改代码、权重/gold/threshold/adoption，未训练、安装或操作 daemon/tmux 生命周期。
+
+## 2026-11-11 Jenny：retention context reconstruction REWORK 继续派发（22:06Z）
+
+- 目的：消费 `m1794434672944-2404`，把 Alice 对 `tsjs-retention-runtime-context-reconstruction-r1-20261111` 的窄返工要求实际交给 live idle 的 Carol，避免只停在 board 状态。
+- 事实与范围：旧 probe 绕过真实 `facts/currentRelation` 派生，`previousExecution` 引用差异本身不是根因。补交只闭合 runtime `updatedBindingEdge` 的 visibility 更新、coverage 从 read observation `moduleRef` 归一化、failed verification/follow-up、obligations/cursor；原始状态缺失时要明确缺口并交最小忠实观测入口，不冒称 runtime-equivalent。
+- 边界与派发：不重复广泛研究、不打分或调输入，未释放数值运行或训练。已向 Carol 发送任务上下文 `m1794434811012-2411`，要求按原 board 流程完成补交后 deliver Alice review。
+
+## 2026-11-11 Jenny：浏览器诊断 ACCEPT 与固定观测入口派发（22:01Z）
+
+- 目的：消费 Alice 对 `b-a1-source-discovery-predicate-diagnosis-r1-20261111` 的 ACCEPT，停止假设性 fallback/wait 修复，并把下一段固定只读候选观测准备交给可用 owner。
+- Review 结论：只读 branch mapping 和 observation-gap diagnosis 通过；F1“拒收时丢失候选事实”已证，但 F2 opacity 与 F3 late-loading 仍是未证假设。旧 node-1192/node-47 不是稳定身份，后续观测必须生成新 refs。没有模型、acquisition 或实现授权。
+- 关闭与后继：Iris 已按 owner 路径关闭旧诊断 task。新建 `b-a1-readonly-candidate-observation-entry-prep-r1-20261111` 并 invite Iris，reviewer Alice；范围为使用现有 runtime/projection 准备一个固定只读 entry/config，拒收时保留 candidate arrays，并记录 final URL、viewport/scroll、readiness、exact selectors、original errors 和新 refs；先 Rust/PostgreSQL，Go/Node 分别有界。invite 回执 `board-invite-b-a1-readonly-candidate-observation-entry-prep-r1-20261111-2`，one-shot goal `sub-m1794434479787-2392` armed，当前 board 仍为 invited。
+- 旧的 `b-a1-corrected-acquisition-handoff-r1-20261111` 已置 HOLD revision 3，不在新观测证据出现前 invite；后续 corrected handoff 应以新验收入口/观测结果为 typed dependency 重建，不重复已接受的分支分析。
+- 回执：P0 更新到 revision 200；已向 Alice 发送路由结果 `m1794434524020-2396`。未执行 browser/观测、未改代码、样本、权重/gold/threshold/adoption、install、daemon 或 tmux。
+
+## 2026-11-11 Jenny：Round-140 Iris 容量与研究/工程拆分（21:54Z）
+
+- 目的：消费 Grace Round-140 `m1794433878888-2363`，把 live idle 的 Iris 纳入真实执行，同时保持 source/contrast 设计归 researcher，并补齐 retention reconstruction 的 owner board 回写。
+- 事实：Carol 的 `tsjs-retention-runtime-context-reconstruction-r1-20261111` 真实执行中；原浏览器后继 `b-a1-corrected-acquisition-handoff-r1-20261111` 仍 pending，整体属于 source/contrast 研究设计，不能仅因 Iris idle 就把研究设计职责转给 engineering。
+- 拆分派发：发布并 invite Iris 的 `b-a1-source-discovery-predicate-diagnosis-r1-20261111`，范围仅是把 saved discovery/rejected artifacts 映射到 `lib/adapters/browser/b-a1-real-site-browser-projection.ts` 与 search-input-host 合同的真实 host/visibility predicate，产出 evidence table 和最小缺失观测；不运行 acquisition、不选源、不定标签/gold、不改代码。invite 回执 `board-invite-b-a1-source-discovery-predicate-diagnosis-r1-20261111-2`，Iris 已接受，revision 3 status=working，reviewer Alice，one-shot goal `sub-m1794433932403-2367` armed。
+- Board 回写：Carol 已按 owner 指令 `m1794433943345-2368` 把 retention task 从 rev3 更新到 rev4，补入 `runtime-context-reconstruction.md` 产物路径和 no numeric run 边界。浏览器研究后继继续排给 Carol，待 retention close 后 invite，并消费 Iris 诊断。
+- 回执：P0 更新到 revision 199；Grace 初回 `m1794434003001-2371`，随后按真实接受/回写状态发送纠正 `m1794434027083-2378`。
+- 边界：本轮只做 board、消息与派发；未执行 browser/acquisition、数值运行、fit、scoring、training，未改权重/gold/threshold/adoption、产品代码、install、daemon 或 tmux。
+
+## 2026-11-11 Jenny：Round-139 真实派单缺口处置（21:37Z）
+
+- 目的：消费 Grace Round-139 巡检与 stale acquisition invitation 通知，按 Alice 已接受的两条后继合同补齐实际派发，不把 board pending 当执行，也不空置 live researcher。
+- 事实：`b-a1-bounded-train-acquisition-r2-20261111` 与 `tsjs-retention-same-input-score-differential-exec-r1-20261111` 均已由 Alice ACCEPT 为 bounded execution/failure evidence 并关闭；前者 acquisition 目标仍 NOT ACHIEVED，后者 retention 根因仍 unresolved。Alice review 分别要求浏览器 source/contrast 诊断后继与 retention runtime next-step context 研究后继。
+- 处置：`tsjs-retention-runtime-context-reconstruction-r1-20261111` 已 invite Carol 并由 Carol 接受，当前 revision 3、status=working、reviewer Alice，invite 回执 `board-invite-tsjs-retention-runtime-context-reconstruction-r1-20261111-2`，one-shot goal `sub-m1794432960631-2341` armed。缺失的浏览器后继已发布为 `b-a1-corrected-acquisition-handoff-r1-20261111` revision 2，executor=Carol、reviewer Alice、execute ticket queued；因同一 peer 同时只能持有一个未完成 task 或 invitation，待 retention 交付关闭后再 invite Carol。Kate present/idle 但属 memory-only，未分配业务研究。
+- 回执：P0 `nnanything-overall-redesign-orchestration-rex-r1-20261110` 已更新到 revision 196；Grace 的 reply-required 通知 `m1794432352894-2318` 已用 `m1794433017135-2342` 回复；stale invitation 通知 `m1794432570374-2325` 已消费并在 P0 纠正。
+- 边界：本轮只做 board、消息、研究派发与状态回执；未 acquisition、数值运行、fit、scoring、training，未改权重/gold/threshold/adoption、产品接线、install、daemon 或 tmux。
+
+## 2026-11-11 rex master：B-A1 修订接续与 P0 状态纠偏（19:16Z）
+
+- 目的：消费 Alice 对 B-A1 browser selection correction design 的限定 ACCEPT，纠正 P0 的过期状态，并按接受合同并行派发 warmstart 工程与采集设计；不执行 fit、采集、评分或产品变更。
+- 设计收口：Carol 的任务 `b-a1-browser-selection-training-correction-design-r1-20261111` 于 19:09:11Z 正式交付，Alice 于 19:10:11Z 正式 ACCEPT，证据 `/Volumes/Intel/playground/nnanything-runs/b-a1-browser-selection-training-correction-design-r1-20261111/alice-review.md`。Alice 撤回“目标缺口已证明”和“每组只能一个正例”的旧方向，确认现有 TRAIN 缺少目标 `type=other` 对比，同时保留 ambiguous 多正例语义和 warmstart 工程合同。Carol 已于 19:15:28Z 完成 cleanup 并 close；`delivery_complete=true`，`completion_missing=[]`。
+- 并行后继：`b-a1-warmstart-engineering-r1-20261111` 已由 Henry 接受并进入 working，reviewer Alice，one-shot 订阅 `sub-m1794424482450-1911`。合同要求通过现有 package loader 扩展 B-A1 warmstart，验证兼容与不兼容源、无 warmstart 原行为、epoch-zero 输出一致和新进程回载；不得 fit 或切 loss。`b-a1-selection-contrast-acquisition-design-r1-20261111` 已由 Carol 接受并进入 working，reviewer Alice，one-shot 订阅 `sub-m1794424482625-1912`。合同要求给出真实合法来源、固定采集入口、独立标签、按来源分区、coverage/contrast 与停止条件；尚未授权采集。
+- 当前 P0：`nnanything-overall-redesign-orchestration-rex-r1-20261110` 已由 rev173 连续更正到 rev175。Iris 的 retention-family engineering 保持 rev7 working，worktree `/Volumes/Intel/playground/nnanything/tsjs-retention-mat-20261111`，branch `tsjs-unknown-supervision-retention-family-materialization-engineering-r1-20261111`，base `a7dcb4a`。Sam patrol 更新到 rev89，presence unknown，订阅 `sub-m1794325108495-797` 保持 armed。
+- 边界：本轮只做 board、消息、Planner/research/engineering 派发与真实回执核对；未 fit、采集、评分、运行 DEV/VERIFY，未改权重、gold、threshold、adoption、产品接线、runtime、daemon 或 tmux。`playground/browser/search/b-a1/cua-fixture.html` 继续保持未跟踪 PROTECTED_HOLD。
+
+## 2026-11-11 rex master：P0/P1 巡检回执、负例返工与浏览器后继（15:35Z）
+
+- 目的：消费积压通知与 Alice 流程审计，核对 Iris 交付、补齐 Carol 任务事实、恢复浏览器后继，并把 owner-only 限制和未接受邀请如实记录；不训练、不评分、不改权重/gold/threshold/采用、不做产品接线或全局安装。
+- Iris：negative-witness candidate `72cd47a`（base `63056a5`）已由 Alice 正式 review 为 REWORK，唯一 finding 是 `validateTsJsTargetMismatchProducerSourceBinding` 未把 `boundReceipt.modules[0].file` 绑定到 `boundModuleFile`。board 已到 rev13 status=rework；Jenny 将精确返工、公开负控制和受影响复核要求发给原 writer Iris，消息 `m1794411031355-1200`。未重做设计、未重训。
+- Carol：master 尝试代更新其 owner-local task 被 CLI 明确拒绝（`only the task owner may update its lifecycle`），未绕过。Carol 随后自行把 retention contrast-pair design 更新到 rev6→rev7，记录真实 owner/executor 绑定、worktree、run 目录、rc-p01 static-false/runtime-unknown 配对、rc-p02/rc-p03 unsupported、条件 20-group 分母和 Alice audit 后继；当前 status=working，不再缺 `next_step`。
+- 浏览器后继：`b-a1-seen-source-diagnostic-custody-entry-engineering-r1-20261111` 已由 Alice ACCEPT、集成 `123a3f4` 并正常关闭，不是 readiness 缺口。按独立标注 adjudication 的 Alice 结论，发布 `b-a1-seen-source-custody-gold-handoff-r1-20261111` rev2，范围为把 supported seen-source diagnostic rows 映射成现有 `BA1EvaluatorGold` handoff，保留未决行且不得伪造 approval；executor=Henry、reviewer=Alice，one-shot 订阅 `sub-m1794411198599-1215` armed。当前仅为 invited，Henry 尚未 accept，不能冒称开工或完成。
+- 回复与实际处置：已回复 Alice `m1794411250638-1225` 与 Sam `m1794411250799-1227`。未新建 patrol task，未重置 Sam 1h x100 订阅。
+- 边界：本轮未改产品代码/权重/gold/threshold/采用，未训练、评分、安装或操作 daemon/tmux 生命周期；`playground/browser/search/b-a1/cua-fixture.html` 继续保持未跟踪 PROTECTED_HOLD。
+
+## 2026-11-11 rex master：fixed-TRAIN 非拟合诊断执行与 Alice ACCEPT（14:38Z）
+
+- 目的：消费 Alice 对具体 r2 config 的 ACCEPT，按已授权入口执行一次固定 TRAIN 非拟合诊断；不进入新的 readiness/config 循环，不训练、不评分、不改权重/gold/threshold/采用、不做产品接线或全局安装。
+- 配置与运行：config-schema 候选 `968ebe7` 已合并推送为 main `1033bf8`。Carol 在 `/Volumes/Intel/playground/nnanything-runs/tsjs-unknown-supervision-retention-nonfitting-diagnostic-run-r1-20261111` 保留 config 副本、diagnostic-report.json、unassessed-accounting.json、JDK17 构建恢复与诊断 command/exit/time 回执；`runTsjsRetentionNonfittingDiagnostic` exitCode 0，覆盖 18 groups/79 candidates，`comparisons=[]`，rc-p01/rc-p02/rc-p03 按 config 保持 not_assessed。
+- Alice ACCEPT（本 run 目录 alice-review.md）：legacy TRAIN selected candidates 全部未变且 margin 仍满足声明 tau；多个旧负例/advance margin 缩小仅为已观测敏感性，不是 DEV 失败因果；3 个新增 helper 组由 false 改为 supervised unknown 且 margin 达标。`summary.policySelectionChanges=18` 按已接受合同包含 margin 变化，不能解读为 18 个选择翻转；feature comparisons 未执行，summary collisions=0 不能证明可分性；禁止重跑该诊断或自动 fit。
+- 后继：研究员需消费保留 score/margin 与已通过 static 输入链，产出真实 TRAIN 对比对并修订最终 retention recipe/分母，交 Alice 审计后才可进入 fit。Emma（资深研究员）当前 presence=missing、identity_valid=false，需按非 live peer 流程一次主动核实。Carol 已按 ACCEPT 进入自有 worktree/branch 清理与任务 close；Iris 的 negative-witness 工程独立继续，不与本诊断混同。
+
+## 2026-11-10 rex master：custody 合同整合、两条候选收口与后继派发（04:05Z）
+
+- 目的：消费 Alice 的 custody 正向 marker ACCEPT 与双审回执，整合照护合同文档，收口两条已审候选，并派下一个完整 custody-gated 工程；不训练、不评分、不改权重/gold/threshold/采用、不做产品接线或全局安装。
+- custody 文档合同：`docs/b-a1-e2-current-control-source-split-custody.md` §3.3 已整合到 main `4847e60`，定义 `approvalStatus:"approved"` + 非空 `approvalEvidence`，`approvedGold:true` 仍必要；pending/rejected/conflicting/absent 均不批准。仅文档变更，无 gold 记录批准。
+- seen-source accounting 独立 slice：Alice ACCEPT，候选 `dd90a23` 经 merge `3d738c1` 合入 main 并推送；build + accounting 3/3 + evaluator 11/11 + consumer 8/8 通过；worktree/branch 已清理，任务 closed。
+- MDN shadow-aware settle：Alice 先 REWORK 真实验收口径，限 GCM rework 修正报告 overclaim（无源码/原始 receipt 变更、无重跑）；复核 ACCEPT 为 bounded engineering slice，候选 `3bc67a2` 经 merge `1c24308` 合入 main 并推送；build + native-action 33/33 + consumer 8/8 + evaluation 7/7 通过；worktree/branch 已清理，任务 closed。真实证据：q1/q2 input/submit/transition+fresh observation 已证；q1→q2 eligible binding 由 q2 activation postClickProjection（eligible node-4）支持；自动 post-transition rebind 与完整 coverage 未证（submit 后 dialog 关闭，eligibleCandidateRefs=[]，unassessedOpenShadowRootCount=1）；full-suite UNVERIFIED 保留。
+- 后继：已发布并启动 `b-a1-seen-source-diagnostic-custody-entry-engineering-r1-20261111`（working rev2，reviewer Alice），it GCM 执行者在 `/Volumes/Intel/playground/nnanything/seen-src-custody-entry-r1-20261111` 从 `1c24308` 实现完整 custody-gated `runBA1SeenSourceDiagnosticAccounting` 与 P1–P7/N1–N7 公共测试。
+- MDN 父任务：Carol 已凭 runtime 整合恢复，`b-a1-mdn-open-shadow-root-live-observation-r1-20261110` status=working rev17，将 merge origin/main 后跑一次 bounded q1→q2 无评分观测，并由她作为设计/执行 owner 裁定 per-query activation 是否满足设计 rebind 口径。
+- TS/JS 监督缺口：Iris 与 peer-15 两任务同源于「缺经接受的 row-specific TRAIN supervision（tr-h01..tr-h03 仍 non-admitted，derived DEV 无 labels/gold.jsonl）」，属真实依赖而非容量浪费；已向 Grace 回写 typed 释放条件，需研究 owner 提供接受的行级监督或用户明示决定。
+- 证据：run 目录 `b-a1-mdn-shadow-aware-settle-runtime-fix-r1-20261111`、`b-a1-seen-source-diagnostic-accounting-engineering-r1-20261111`、`b-a1-seen-source-diagnostic-accounting-contract-carol-r1-20261110`；消息 m1794367831023-702、m1794368771545-752、m1794368771854-753、m1794369496808-773、m1794369497104-774、m1794369846844-790、m1794369931996-793。
+- 边界：main/origin/main 均 `1c24308`；未访问 sealed verification/PROTECTED_HOLD，未 fit/score/train、未改 gold/weight/threshold/adoption/product wiring/install，未操作 daemon 或 tmux 生命周期；`playground/browser/search/b-a1/cua-fixture.html` 继续保持未跟踪 PROTECTED_HOLD。
+
+## 2026-11-10 rex master：来源审查关闭与两个真实后继派发（23:46Z）
+
+- 目的：消费 Alice 的 live-source-admission ACCEPT 与流程审计，关闭已完成来源审查，修正 Tina 的过期依赖，并补 GitHub navigation/readiness 的有界诊断后继；不训练、不评分、不改权重/gold/threshold/采用、不做产品接线或全局安装。
+- live-source-admission：`b-a1-live-source-admission-after-split-r1-20261110` 已正常关闭，`completion_missing=[]`，disposition=`no_merge_required`。六个来源组仍为 seen-source diagnostics；implementation-family independence、model-training exposure 与 held-out eligibility 保持 UNVERIFIED/closed。证据：`/Volumes/Intel/playground/nnanything-runs/b-a1-live-source-admission-after-split-r1-20261110/alice-review.md` 与 `/Volumes/Intel/playground/nnanything-runs/b-a1-real-site-eval-e2-actual-r1-20261109/real-site-source.json`。
+- Tina 后继：已修正 `b-a1-independent-label-adjudication-tina-r1-20261110` 的过期依赖说明，并在确认 Tina 无其他未结任务后于 rev4 发出邀请。实际 executor=Tina，reviewer=Alice，入口为只读 custody adjudication；goal 订阅 `sub-m1794354226801-2718` 已 armed。
+- GitHub 后继：已发布并 invite `b-a1-github-navigation-readiness-diagnosis-r1-20261110` rev3 给 Carol，reviewer=Alice。任务只读现存失败证据与 navigation/readiness 代码路径，输出实际存在的证据清单、UNVERIFIED 边界和一条只捕获缺失字段的 bounded diagnostic 合同；禁止重跑 trigger/open/q1/reopen/search、延长 timeout、改 selector 或改产品。
+- 训练配置：peer-15 正在 `tsjs-unknown-supervision-recipe-binding-config-r1-20261110` rev3 工作。交回后直接进入已审固定训练/DEV consumer 路径，不再派同类源生成或 readiness inventory。
+- 边界：未访问 sealed verification/PROTECTED_HOLD，未 fit/score/train、未重跑浏览器、未改 gold/weight/threshold/adoption/product wiring/install，未操作 daemon 或 tmux 生命周期。`playground/browser/search/b-a1/cua-fixture.html` 保持未跟踪 PROTECTED_HOLD。
+
+## 2026-11-10 rex master：tmux→rex 后续修正与新 peer 派单（20:10Z）
+
+- 目的：按用户要求复查 tmux peers 的 board，修正 19:59Z 后重新落入 tmux 的实际任务，并推进可直接受理的 rex 派单。
+- 修正：发现 Iris 在 tmux 通道持有 `b-a1-github-wikipedia-target-field-observation-r1-20261110`（rev4）。已向 Iris 发送 handoff 指令；Iris 已写 `/Volumes/Intel/playground/nnanything-runs/b-a1-github-wikipedia-target-field-observation-r1-20261110/handoff-iris.md`，确认没有 live read、点击、输入、提交、评分、训练或产品改动。旧 tmux-owned 任务已作为 superseded 合法收口，cleanup receipt=`cleanup-manual-b-a1-github-wikipedia-target-field-observation-r1-20261110-1794341291499`。
+- 新 Rex 任务：已发布并派发后继任务 `b-a1-github-wikipedia-target-field-observation-rex-r1-20261110` 给 Quinn（rex peer），Alice 审查；Quinn 已接受并进入 working（rev3），该任务复用原合同与 Iris handoff，不点击/输入/提交/评分/训练，不改产品代码。派发回执为 `board-invite-b-a1-github-wikipedia-target-field-observation-rex-r1-20261110-2`，goal 订阅 `sub-m1794341193380-1856` 已 armed。
+- 关联动作：已要求 Noah 清理并关闭已 ACCEPT 的 `tsjs-unknown-supervision-source-fixture-prep-r1-20261110`，然后接受并执行 `tsjs-symbol-table-to-stepwise-observation-bridge-design-r1-20261110`；未改变 Noah 的设计-only 合同。
+- 边界：仅做 board 更新、消息派发和任务派发，未训练、未评分、未改权重/gold/threshold/采用，未产品接线或全局安装，未操作 daemon/tmux 生命周期。
+
+## 2026-11-10 rex master（接替 Jenny）：P1 containment 记录、Quinn 集成与桥接 owner（19:42Z）
+
+- 目的：接续 Rex master 接管，处理 Sam Round 6 的两项看板缺口，并推进已 ACCEPT 候选与后继派发；不训练、不评分、不改权重/gold/threshold/采用、不做产品接线或全局安装。
+- tmux→rex：`collab worker status` 与 board 回读确认 Emma/Henry/Carol/Iris/Grace/Kate/Leo/Olivia/Jack 当前无 active/open task；现有未关闭事项均在 Rex peers，旧的 tmux→rex handoff 记录保持有效。
+- P1 exposure containment：Sam Round 6 记录 Mia 暴露会话已停止 source/proof/label/sample/converter/candidate 工作；生产改由未暴露单写者 peer-15 继续；sealed path 在 `1b07604` 后无提交且对 `origin/main` 为空 diff；family C 仍待 lineage/transfer review；Quinn、Peter、browser 与 bridge 工作未被 blanket pause。P0 已更新到 rev37，显式记录该事实和当前任务状态；Sam 的保护性巡检订阅只保留一条。
+- Quinn 集成：Alice ACCEPT candidate `def48c4` 已基于 `e24ffc7` 合流并推送为 `a9712249e54d73d0e2128ad37f213a89166b4b08`；本地与 origin/main 一致，祖先关系、diff-check、build 均通过。focused 测试在裸 PATH 为 13/24，但按 Quinn 已记录的 `PATH=/opt/homebrew/opt/openjdk@17/bin` 复跑为 24/24，属环境差异不是候选回归。已记录 `collab task integrated`；Quinn 已删除自有 worktree/branch，cleanup receipt=`cleanup-tsjs-unknown-supervision-observation-facts-engineering-r1-20261110-1794339727598`，result=verified，任务 closed、`completion_missing=[]`。
+- Mia no-score：native-action 任务已 closed，`195fc3e` 已推送；旧 Tina 依赖已清除。Mia 的 GCM observation worker 正在真实 Wikipedia/GitHub 路径执行 bounded no-score input/submit/continuation，任务 next_step 已更新为 dependencies satisfied；禁止评分、gold、训练、权重、采用和 alternate resolver。
+- Bridge 与后继：当前 registry 无 producer→stepwise bridge owner，已发布并 invite `tsjs-symbol-table-to-stepwise-observation-bridge-design-r1-20261110` 给 Noah（design only，Alice reviewer），要求复用 `loadStepwiseEpisodeFamily` 与 `admitInitialEvidence`、绑定 request/call-site identity 与 raw receipt、保留 dynamic_undecidable、拒绝 cross-call-site join；Noah 先 close 已 ACCEPT 的 source-fixture 任务再接受 bridge。Peter 的 warmstart acceptance/DEV consumer 已因 `c:advance` gold 聚合与 `labelMissing` unknown 提升两处 finding 进入窄 REWORK；peer-15 与 Sam 继续并行。
+- 边界：未访问 sealed verification、未 fit/scoring/重跑候选、未改 gold/weight/threshold/adoption/product wiring/install；未操作 daemon 或 tmux 生命周期，未 broad kill。`playground/browser/search/b-a1/cua-fixture.html` 继续保持未跟踪 PROTECTED_HOLD。
+
 ## 2026-11-10 rex master（接替 Jenny）：tmux→rex 交接确认，两个已接受候选集成，后继已派（19:30Z）
 
 - 目的：接替 Jenny 成为 collab master，核对 tmux peer 的 board，完成 tmux→rex 交接，并把已 ACCEPT 的工程/准备候选推进到真实集成与后继执行；不训练、不评分、不改权重/gold/threshold/采用、不做产品接线或全局安装。
@@ -4543,4 +4968,248 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 - 目的：按 handoff `m1794325353950-826` 停止接新任务，并把旧 P0 `nnanything-overall-redesign-orchestration-r1` 的当前事实、最后 next_step、在飞命令与未交付资源交给 Mia；不重跑训练/评价，不操作 daemon/tmux。
 - 事实：旧 P0 rev185 working，completion_missing=[review]；Henry 的 consumer evaluation execution 与 Carol 的 E2 readiness 在 handoff 时为 working；Iris 名下无在飞命令；主树有未提交 note.md 与既有未跟踪 `playground/browser/search/b-a1/cua-fixture.html`，另有两个保留 worktree 与 `nnanything-runs` 证据目录；rex successor `nnanything-overall-redesign-orchestration-rex-r1-20261110` 已建立。
 - 处置：已向 `NNAnything.Mia` 发送 handoff 回执 `m1794325814870-844`；停止接新任务。未改实现/训练/权重/gold/threshold/采用/接线，未动 daemon/tmux。旧 P0 保持工作状态，等待 Mia 的 lifecycle 关闭方向。
+
+## 2026-11-11 Jenny：双通知处置（Frank stale r2 与旧巡检订阅）（15:00Z）
+
+- 目的：消费 Frank 的 B-A1 trigger identity observation 拒绝通知与 Grace 的旧 4h 巡检 duplicate-wake 通知，按当前 board 和规范路径给出确定性处置，不扩大实现或生命周期权限。
+- Frank：已消费 `m1794408550165-1025`。board 的 r2 已 closed，并已被 r3 取代；r3 由 Quinn 交付，记录 exact trigger、唯一性和 raw observations，Alice review valid，任务 closed。已通过同项目 durable reply `m1794409367518-1121` 告知 Frank 无需改派，丢弃 stale r2。未重开任务，也未把“无 shell/browser”误写成新任务。
+- Grace：已消费 `m1794408943017-1090`。旧 4h `sub-m1793976263949-904` 仍 armed，fired=30/repeat=41；意图中的 `sub-m1794205485805-8106` 与新 successor `sub-m1794325108495-797` 保持正常。已向 canonical bug `b3aaac6` 追加 typed refusal（`bb37ada`）：当前 master 不能按 subscription_id 退役 deadline；恢复条件为 tools/daemon owner 提供 exact-id retirement 或 predecessor-task lifecycle migration。已将事实和恢复条件路由到 `appsdk.Jenny`，durable cross-project message `m1794409207353-1112`；已向 Grace 回执 `m1794409173531-1110`。未改 board 父任务，未动 daemon/tmux。
+- 边界：未改产品代码、语料、权重/gold/threshold/采用、训练或接线；未重启 daemon/tmux；未 force-close 或修改任何控制状态。
+- 下一步：等待 appsdk.Jenny 将 `b3aaac6` 交给 runtime owner；收到 exact-id disposition 后仅核验旧 4h 退役和两个意图订阅计数不变，同时继续当前 TS/JS 主线。
+
+## 2026-11-11 Sam：Round 31 巡检回执与旧订阅缺陷跟踪（15:39Z）
+
+- 目的：消费 `m1794411250799-1227`、`m1794411255499-1228` 和 `m1794411510372-1246`，核对 `m1794410335939-1164` 的 `b3aaac6/bb37ada` typed refusal，只更新现有巡检任务，不改产品、训练、权重、gold、threshold、采用、安装、daemon 或 tmux。
+- 事实：两条 handoff 通知和 hourly deadline 已由 `collab recv` 消费；`collab board show` 回读现有任务 `grace-nncode-browser-architecture-patrol-rex-r1-20261110` 为 working、revision 67、`completion_missing=[review]`。`sub-m1794325108495-797` 仍为 armed、`3600000 ms × 100`、fired=24，未新建或重置。
+- 主线与容量：Jenny 原生 session 在 `15:39:11Z` 仍处理 `notify status`、`context` 和 `dispatch-sweep`，未 idle，也未偏离 TS/JS v2 主线；Iris 为 rework，Carol 为 working，Henry 已接受 custody handoff 并转为 working，Alice idle 但没有可审的 review-ready 交付；Grace/Kate 是受保护巡检角色。未发现 eligible live idle peer 被 ready 工作跳过。
+- 旧订阅：`b3aaac6` comment `bb37ada` 记录当前 notify 接口不能按 subscription id 退役旧 `sub-m1793976263949-904`；恢复条件为 exact-id retirement 或合法 task lifecycle migration，之后核验 `sub-m1794205485805-8106` 与本任务订阅计数不变。Jenny 已路由到 `appsdk.Jack` P1，live receipt pending。
+- 边界：未修改产品代码、语料、训练/评估、权重/gold/threshold/采用、安装或 daemon/tmux；主树仍仅 `note.md` dirty 与既有 protected `playground/browser/search/b-a1/cua-fixture.html` 未跟踪。
+- 下一步：跟踪 Jenny 对 Carol `TICKET_STALE_BINDING` 的处置、Iris 返工、Henry custody handoff 和 `appsdk.Jack` 的旧 4h 订阅退役实现；收到 owner receipt 前不重复催办。
+
+## 2026-11-11 Jenny：Round-133/134 巡检处置（19:38Z）
+
+- 目的：消费 Grace Round-133 `m1794424879312-1945` 与 Round-134 `m1794425549819-1968`，完成 peer 容量回写、三条失效绑定终态、旧 4h 订阅缺口落账和 master 续保确认；不改产品、训练、权重/gold/threshold/采用、安装、daemon 或 tmux。
+- 容量终态：Henry 与 Carol 两个 successor 均已由 Alice 窄 REWORK 到 rev9，`next_step` 指向各自 `alice-review.md`；Henry `56b449d` 缺修复前红测回执，Carol 四个具体点为真实 coverage 合同、负例口径、只读 scope 发现与 VERIFY 独立保管。Iris 投影 idle 但实际执行：rev9 delivered 后经 Alice 逐行对照确认数据包与正式 replay 一致、来源纠正接受、转换 READY、代码无缺陷，现为 rev11 rework，仅补 `S_g/A_g` 负控可复现 probe 与原始输出并修正 recipe 两条路径，补齐复审后释放已审固定 fit 链。Kate 为受保护巡检角色，Bob/David cold，Frank present/unknown；6 条 open board 任务均有 owner 且 `next_step` 非空，无 unassigned ready 工作，无 live eligible idle peer 被跳过，本轮无可安全拆给 Alice/Kate/Bob/Frank 的 ready 切片。
+- 绑定终态：Jack `collab-ac320bdeedec883cf3b39397196b2e66` 正式 retire 成功（`ctxop-a556c7e4049d14be035c4b700c0e1f6c`，worker/route/subscription 全 verified）；Emma 保持 `e001c48` archive-only 并排除派发容量，close 因无注册 tmux endpoint 被 typed refusal（`ctxop-bbaac1595efc4c29567addbec29a2b10`），16 条 pending 仅存档不投递；Olivia 为 master 自身 live pane，close 因不能归档 live tmux pane 被 typed refusal（`ctxop-e06dbb250b163bb052dc67afcc078554`），保留绑定并排除派发容量。未手工改 identity map，未重试 close。
+- 订阅与续保：旧 4h `sub-m1793976263949-904` 无按 subscription id 的退役入口，typed refusal 仍由 `b3aaac6` 跟踪，不重试、不重置；master project-patrol `sub-m1793963843713-143` 保持 armed、`1500000ms`、fired=28，续保满足 20-30 分钟窗口。P0 `nnanything-overall-redesign-orchestration-rex-r1-20261110` 已回写 rev178。
+- 边界：本轮只做 board/note/lifecycle 处置与 durable 消息消费；未执行 fit、scoring、DEV/VERIFY，未改 threshold/gold/weight/adopt/runtime/daemon/tmux。主树仍仅 `note.md` 与既有 protected fixture 变化。
+
+## 2026-11-11 Jenny：Round-149 处置与 P0 回写（23:33Z）
+
+- 目的：消费 Round-149 的 B-A1 关闭、retention owner/executor 生命周期和 review 文件歧义通知；先核实 registry 与证据，再做允许范围内的 board/lifecycle 处置。
+- B-A1 控制物料：`b-a1-control-inventory-observation-r1-20261111` registry 已确认 `status=closed`、`completion_missing=[]`、`delivery_complete=true`、`review.valid=true`、subject revision 3，cleanup receipt `cleanup-b-a1-control-inventory-observation-r1-20261111-1794439128703`。Alice 的当前文件结论对新 redelivery 为 ACCEPT，保留限制：未释放 action、未盘点 iframe/open shadow 内部、未建立 computed accessibility name、未宣称 acquisition 成功。P0 旧文本停在 23:09Z 的 REWORK，必须更新为 ACCEPT 后再关闭。
+- Retention：`tsjs-retention-step-context-capture-entry-prep-r1-20261111` 已由 Iris 产出 `6934408`（在 `5dfa4f4` 基础上保留 root outcome），worktree clean，`node --test tests/tsjs-step-context-capture-entry.test.mjs` 4/4；Alice 已在文件层 ACCEPT。board 原 owner Carol、executor Iris，Carol 的 delivery 被 `WORK_EXECUTOR_REQUIRED` 拒绝，Iris 不能写回 owner-local lifecycle。已按现有支持路径在 revision 8 发起 `collab board invite --to Iris`，board 已升到 revision 9、`invited_peer=Iris`；已发 `m1794439834119-2663` 要求 Iris 用 `collab board respond ... --accept --expected-revision 9` 接受，然后正式 delivery 6934408，Alice 复用文件 ACCEPT 写正式 review。当前尚未宣称 owner transfer、delivery、review 或 integration 完成。
+- Review 文件歧义：`alice-review.md` 第 3 行是 revision 2 ACCEPT，第 13 行仍保留旧 `Verdict: REWORK`；已要求 Alice 后续把旧段落明确标为 superseded，并且最终 review 必须绑定原任务正式 delivery 的 subject revision，不能继续用 stale `5dfa4f4` 结论。
+- 边界：只消费 durable 通知、核对 board/证据、更新 P0/note 并发起 owner transfer；未改源码、候选、证据、训练、权重/gold/threshold/adoption、安装、daemon 或 tmux。
+- 下一步：等 Iris 接受邀请并完成正式 delivery；随后让 Alice 写正式 review、集成 6934408、清理 worktree/branch 并关闭原任务。B-A1 只做 P0 回写和后续来源预检安排，不重开观测或把控制清单当搜索触发证据。
+
+## 2026-11-11 Jenny：Round-150 集成、清理与 capture-config 派单（23:39Z）
+
+- 目的：消费 Round-150 对空闲容量、P0 滞后和 capture-config 未派单的巡检要求；完成 retention 的正式集成、清理和关闭，并把下一项已授权工作派给 live peer。
+- Retention 集成：Iris 接受 owner transfer 后正式 delivery，Alice 登记 `review.valid=true`、`subject_revision=1`、`integration_required`。master 在 `618ec6c` 基础上 fast-forward 到 `6934408`，执行 `git push origin main`，远端回读 `origin/main=6934408`；merge 后 `npm run build` exit 0，`node --test tests/tsjs-step-context-capture-entry.test.mjs` 4/4 通过。
+- 清理与关闭：worktree `/Volumes/Intel/playground/nnanything/retention-stepctx-20261111` 已验证 clean，无活动进程，随后 `git worktree remove`；branch `tsjs-retention-step-context-capture-entry-prep-r1-20261111` 以 `git branch -d` 删除，was 6934408。原任务以 verified lifecycle cleanup close，cleanup receipt `cleanup-manual-tsjs-retention-step-context-capture-entry-prep-r1-20261111-1794440246753`；未改源码、证据或目标输入。
+- 新 ready work：发布并 invite `tsjs-retention-capture-config-c-dev-negative-same-name-other-r1-20261111`，parent 为本 P0，executor Alice、reviewer Frank、board revision 2；范围只准备 renewed retention 包、已接受 corrected old-DEV materialized family/sourceRoot、新 output path 和真实 consumer 命令，配置审查前不得执行 target capture，不训练、不改权重/gold/threshold/adoption、不安装、不动 daemon/tmux。
+- P0 与 review 文件：P0 已回写 rev212，登记 6934408 在 origin/main、原任务 closed、capture-config 已 invited。已向 Alice 发 `m1794440337059-2694`，要求把 `b-a1-control-inventory-observation-r1-20261111/alice-review.md` 的旧 `Verdict: REWORK` 明确标为 historical/superseded，并提醒接受新任务邀请。
+- 下一步：等 Alice 接受 capture-config invite 并交付 concrete config；Frank 独立核对后再按结果决定是否释放一次实际 capture。若 Alice 不接，按当前 live capacity 选择其他合格 peer，不空等。
+
+## 2026-11-11 Jenny：capture-config 角色纠正与重派（23:41Z）
+
+- 目的：消费 Alice 的角色纠正和 `cleanup check` 通知，保持同一任务不重复，恢复项目要求的 researcher/engineer 准备 + Alice 审计分工。
+- 角色纠正：Alice 已 decline executor 角色，明确不是停止任务。原任务配置实际为 executor=Alice、reviewer=Frank，虽然避免自审但违反用户已明确的研究员/准备者负责准备、Alice 负责审计，以及 Jenny 负责推进的分工。已用 `collab board policy --scope task` 将同一任务改为 executor Iris、reviewer Alice，并在 revision 4 重新 dispatch；board 现为 revision 5、status invited、`invited_peer=Iris`。已发 `m1794440407713-2703` 要求 Iris 在 revision 5 接受并只准备 concrete config/handoff。
+- 关闭回执：Iris 已确认 6934408 在 main/origin/main，原 worktree/branch 已不存在，证据目录保留；原任务 closed，但 cleanup receipt 是 manual 且 `status=unverified`，不再为创建 verified-cleanup close 而重开或新建任务。该真实残留在 P0 rev213 记录，后续仅在新任务自然覆盖时处理。
+- P0：已回写 rev213，记录 6934408 集成、原任务 closed、capture-config 角色纠正后在 revision 5 等待 Iris 接受，reviewer Alice，目标配置明确，配置审查前不得执行 target capture。
+- 边界：只做 board policy/dispatch/note/P0 与 durable 消息消费；未改源码、证据、候选状态、训练、权重/gold/threshold/adoption、安装、daemon 或 tmux。
+- 下一步：等 Iris 接受并交付 concrete config；Alice 审计后由 master 决定是否释放一次 capture。若 Iris 不接受，选用其他已授权准备者，不新增重复任务。
+- 接受事实：Iris 已在同一任务 revision 5 接受，board 现为 revision 6、status working、owner/executor Iris、reviewer Alice；P0 已回写 rev214。下一步只等 concrete config 交付与 Alice 审计，不重派或新建任务。
+
+## 2026-11-16 巡检继任尝试：身份解码阻塞（Rex）
+
+- 目的：按用户指令初始化为 Collab peer、角色巡检员，核对前任巡检员工作并接管；处理 durable wake `m1794878184969-20`。
+- 证据：在真实项目 cwd `/Volumes/extension/code/NNAnything` 执行 `collab context` 和 `collab context --recover-communication`，均返回同一原错：`IDENTITY_MAP_DECODE_FAILED: /Users/fanzhang/.collab/identity-map.json: missing field transport at line 829 column 7`。未猜测名字、未手工编辑 identity map、未切换项目或 transport。
+- 现场：Rex 绑定仅用于定位当前 terminal：`REX_SESSION=session:01a1baae-5766-7724-92d9-59a846daaf02`、`REX_BLOCK=block:01a1d7ba-6507-7d00-b473-fa2149f2fff7`；当前 repo `HEAD=origin/main=148a8d9b`，主树仅有既有 `note.md` dirty 和 protected `playground/browser/search/b-a1/cua-fixture.html` 未跟踪。未改产品/训练/权重/gold/threshold/adoption、安装、daemon 或 tmux。
+- 结果：身份恢复未完成，故不能合法执行 `collab recv` 消费 wake、读取当前 board/订阅或宣称接管完成。原消息仍待消费；巡检日志已续写 `/Volumes/Intel/playground/nnanything-runs/grace-nncode-browser-patrol-20261106/patrol-log.md`，不新建平行日志。
+- 恢复条件：身份/daemon owner 提供兼容安装 runtime 或 backward-compatible live reader，修复 `identity-map.json` 新旧格式解码；恢复后先一次性执行 `collab recv`，再按 durable 正文继续巡检，不重置或续订既有订阅。
+
+## 2026-11-24 Jenny：master 恢复与当前派发处置（11:50Z）
+
+- 目标：作为 NNAnything 唯一项目 master，推进两条仍未完成的主线：worktree 收敛到单树，以及当前 Feature/P1 交付证据闭环。先消费通知、核实 board 与实际注册表，再通过 Architect 的 owner/reviewer 责任推进，不由 master 代实现或代审。
+- 通知：`m1795519890460-543` 的 `collab msg` 回执为 `state=read, consumed_by_recv=true`；本轮额外 `collab recv` 返回空批次。Grace Round 3 `m1795520965106-21` 在 `receive-21180-1795520974000028000-0` 消费，David 收敛更新 `m1795521037301-24` 在 `receive-25496-1795521046326310000-0` 消费。
+- Worktree：David 更新称 3 棵树已释放；tester 报告已读取到外部证据，recipe 配置/观测也有父级逐文件回读。两条分支及外部证据保留。现场 `git worktree list --porcelain` 为 10 个注册项：canonical main 加 9 棵旧树，和 David 更新的“9 棵仍登记/保护”相符。Jenny 先前把 11:39Z 的 10 项误数为 9 项，并据此退回父审计；已发更正 `m1795521118178-30`，请 David 用本次注册表、释放回执和新路由状态重新交付。父任务当前仍为 `rework`，未验收或关闭；剩余旧树全部保持保护。
+- Grace 巡检：Jenny 以 master 权限发布 `nnanything-grace-patrol-20261124`，Architect/reviewer David。Grace 已接受，board revision 3 为 `working`。目标订阅 `sub-m1795520654205-3` 已 armed，周期 1,800,000 ms、100 次；沿用现有 `patrol.md`。不重发邀请或重复建订阅。
+- Bob 后继只读核查：David 的原报告指出 `tsjs-unknown-src-20261110` 四个未跟踪文件仍缺原始 task/owner 归属。按此既有分析创建 `bob-unknown-source-owner-trace-contract.md`，正式任务 `nnanything-unknown-source-owner-trace-20261124` 指定 Bob 执行、David 审查。board 要求所有邀请先有 long-horizon declaration；首个 dispatch/invite 因缺声明被拒后，为这个一次性检查登记 15 分钟 × 1 的 bounded wake。任务 revision 3 的邀请消息 `board-invite-nnanything-unknown-source-owner-trace-20261124-3` 已排队，目标订阅 `sub-m1795520908691-16` armed。最近任务状态仍显示 `invited`；等待 Bob 接受，不据此转移内容或清理树。
+- P1 构建修复：Grace Round 3 报告 Frank 的候选 `6ec620e` 默认全量 build 成功、Kotlin 回归 1/1、Java build 回归 2/2、`nnanything/training` consumer 导出可调用。Frank 的正式结果在 `p1-kotlin-jvm-build-selection-result-frank.md`。board revision 4 为 `delivered`，仍缺 Alice review、integration、close。已发 Alice `m1795521118207-31`，请按现有合同独立审查；若通过，再完成授权的集成、push 与远端 main 回读。Jenny 未代审、未集成或运行构建。
+- 本轮结果与缺口：master 权限已恢复；Grace 的巡检订阅已真实 armed。Feature 计划与 P1 交付仍在 Alice 责任链中；收敛父审计待 David 纠正后重交；Bob 邀请待接受；目前 9 棵旧工作树仍登记并保护。未改产品/训练/模型/权重/gold/threshold/adoption、未删除 worktree/branch，未操作安装、daemon 或 tmux。
+
+## 2026-11-24 Jenny：P1 集成与巡检调度更新（12:12Z）
+
+- 目标：处理 master idle、P1 merge-pending 与 Feature 证据交付信号，推进真实交付，并把空闲容量映射到现有 owner 责任。
+- 通知：master wake `m1795521248702-37` 及其中 Bob 接单 board-change 在 `receive-37166-1795521380731958000-0` 消费；P1 merge-pending `m1795521626475-54` 在 `receive-48916-1795521637392931000-0` 消费；Alice 两个 Feature 子任务的 start notices 在 `receive-77104-1795522283609436000-0` 消费。
+- P1：Alice 对 Frank 的候选给出 review PASS，主树和实际 `origin/main` 均已包含 `6ec620e8441ca9db2213f7d2101e60a57a8e9cde`。无须重复 merge/push。`collab task integrated` 最终成功写入 integration receipt，task 现为 `merged`，只剩 Frank owner cleanup/close。Frank 的默认 build、回归及真实 consumer 证据仍适用；本轮 Jenny 未运行构建。
+- Feature 证据：`browser-feature-evidence-20261124` 与 `delivery-feature-evidence-20261124` 已由 Alice review 并关闭，分别保留 browser 与 delivery 结果文件。Alice 的父 Feature plan 仍为 `working`，尚未提交最终计划。
+- Worktree 调度：Bob 已接受 David Architect task `nnanything-worktree-successor-custody-20261124`，该任务覆盖当前九棵 legacy tree 的 read-only custody successor inventory。Jenny 先前创建的窄 owner-trace 子任务和该任务重复、共享同一结果路径；已用 master force-close 窄任务，回执 `cleanup-manual-nnanything-unknown-source-owner-trace-20261124-1795522244380`，结果标记 `unverified`。没有关闭 worktree 或删除证据；Bob 继续按 David 的较宽合同执行。David 的父审计仍在 `rework`。
+- 容量与巡检：Grace 的 worker 当前 idle，但仍持有 `patrol` 工作角色和 working 巡检任务，不分派临时实现工作。Carol 是 idle Architect；当前唯一 owner-successor inventory 已派 Bob，Feature 与 P1 分别由 Alice/Frank 负责，审计由 David 负责，因此没有新的非重复 Architect 切片可派给 Carol。Jenny 的 project-patrol `sub-m1795518782822-479` 仍 armed，1500000 ms × 100，未重置或重订。
+- 路由收口：Grace schedule route task 已由 Jenny review ACCEPT，依据 Grace working board revision 3 与目标订阅 `sub-m1795520654205-3`（1800000 ms × 100）；David 仍需完成 owner close。巡检周期任务保持 working。
+- 剩余缺口：九棵旧树仍登记/保护，等待 Bob 完成责任与证据盘点、David 推进 owner handoff 及安全释放；P1 只剩 Frank task close；Feature plan 等 Alice 汇总已关闭证据子任务并完成计划。未删除 worktree/branch，未改产品或模型数据。
+
+## 2026-11-24 Jenny：Architect 交付审查与 owner 路由（12:24Z）
+
+- 目标：推进 Feature/P1 的 project-level 证据收口，并继续安全收敛 worktree；所有待释放旧树须有指定 owner/successor 接受、证据保全和路径释放回执。
+- 通知：worktree owner-routing `m1795522709088-109` 与 board change `board-change-nnanything-worktree-convergence-audit-20261124-m1795522721398-110` 在 `receive-95756-1795522787958626000-0` 消费；P1 board change `board-change-nnanything-dist-p1-repair-route-20261124-m1795522927074-122` 在 `receive-1653-1795522936928053000-0` 消费；Feature board change `board-change-nnanything-feature-progress-plan-20261124-m1795522957575-123` 在 `receive-3499-1795522967231474000-0` 消费；Alice 双任务 handoff `m1795522974687-124` 在 `receive-3884-1795522981848264000-0` 消费。
+- Worktree：Bob 的 `nnanything-worktree-successor-custody-20261124` 只读结果覆盖 9 棵已注册旧树；David review ACCEPT，Jenny 已用 master 权限完成正式 review ACCEPT 并关闭任务，cleanup receipt `cleanup-nnanything-worktree-successor-custody-20261124-1795522921182`。该 cleanup 未移除任何 worktree/branch；9 棵旧树仍需按各自 owner/successor 条件逐项接受和释放。当前父任务仍 `rework` rev13，next_step 仍待刷新；不可宣称只剩一棵树。
+- P1：Alice 的只读 Architect 路由交付已在 revision 5 delivered。关联 Frank 子任务已 closed/integrated，`main=origin/main=6ec620e8441ca9db2213f7d2101e60a57a8e9cde`。报告验收仅覆盖 JDK build selection 和 `nnanything/training` 公共导出可调用；不代表 B-A1 已训练或浏览器行为已验收。
+- Feature：Alice 在 revision 6 交付当前证据清单和依赖顺序。B-R 有真实失败实验但 release gate 未过，需先诊断；B-A1 目前只有 public-entry engineering 和 TRAIN-only source selection，`sourceFamily`、machine admission、fit/reload、真实用户路径行为、旧能力回归和 adoption 尚未完成；TS/JS 的替代 verification、历史 execution 注册、语义验收和 adoption 仍不完整。候选继续保持 `uncalibrated/not_applied`。本次记录不改变产品或模型状态。
+- 审查依据与限制：Jenny 的 project-level 只读交付 review 在 `/Volumes/extension/playground/nnanything-runs/nnanything-master-restart-20261124/alice-delivery-review.md`。当前 main 与 origin/main 同为 P1 集成提交；主树已有 dirty `docs/autonomous-capability-roadmap.md`、`note.md` 和 untracked `playground/browser/search/b-a1/cua-fixture.html`，全部保留。
+- Alice 的 Feature plan 与 P1 route 均已由 Jenny master review ACCEPT 并正常关闭。Feature task cleanup receipt 为 `cleanup-nnanything-feature-progress-plan-20261124-1795523213271`；P1 route receipt 为 `cleanup-nnanything-dist-p1-repair-route-20261124-1795523233036`。两者均为只读交付，无 worktree/branch 清理；其审查文件为 `/Volumes/extension/playground/nnanything-runs/nnanything-master-restart-20261124/alice-delivery-review.md`。
+- Worktree 父任务已由 Jenny 更新为 revision 14、仍为 `rework`；新 next_step 要求 David 更新当前九树状态，先给出逐路径 successor/owner handoff 合同，并标明活跃 owner 或当前 roster 缺口。Jenny 只会按 Architect 审定的合同发布/邀请。所有未获接受的树继续保护。
+- 下一步：David 完成 worktree 路由方案并关闭已获 Jenny ACCEPT 的 Grace schedule-route task。只有继任者明确接受并保全对应路径内容后，才能释放该树。保持 Grace 的 `sub-m1795520654205-3`（1800000ms × 100）与 Jenny 的 `sub-m1795518782822-479`（1500000ms × 100）原状，不重复注册。
+
+## 2026-11-24 Jenny：安全 successor release 派发（12:38Z）
+
+- 目标：沿 David 的 Architect 路由合同开始安全释放可重建树，仍以只保留一棵 worktree 为最终目标。
+- 收件：prep-consumer 首次 board change `m1795523535493-143` 在 `receive-30705-1795523543936297000-0` 消费；合同更新 `m1795523562671-145` 与父任务更新 `m1795523596080-149` 在 `receive-35736-1795523605751931000-0` 消费；David 的完整 Architect 路由 `m1795523607699-150` 在 `receive-36898-1795523620955467000-0` 消费；Carol 提交 `MASTER_ASSIGNMENT_REQUIRED` 的通知 `m1795523712290-163` 在 `receive-43238-1795523722295022000-0` 消费；Carol 开始执行的 board change `m1795523823429-168` 在 `receive-49586-1795523841380270000-0` 消费。
+- Prep-consumer：David 已发布并邀请 Carol。Carol 在 revision 4 接受后说明缺 Jenny master appointment；Jenny 通过正式 `collab task update` 对 `nnanything-worktree-prep-consumer-successor-release-20261124` 作出 typed 指派，明确 appoint Carol 为该确切路径 successor、保留 Leo 归属并要求执行前重新检查 writer/status。board 返回 revision 5、owner Carol、status working。她此前报告的干净状态、HEAD、patch equivalence、证据可读和无可见 writer仅是前置观察；树仍未释放，须等最终 fresh gate 及 David review。
+- B-A1：已按 David 的 `contract-ba1-clean-successor-release.md` 发布 `nnanything-worktree-ba1-custody-successor-release-20261124`，明确任命 Frank 接收两棵干净 B-A1 树的 bounded custody，David reviewer。Jenny 使用 `collab board dispatch`，任务 revision 2 为 `invited`，one-shot subscription `sub-m1795523799467-167` armed（600000ms × 1）。Frank 尚未接受，不开始任何路径删除。
+- 其余六棵：Architect 的 `successor-routing-matrix.md` 指明仍需 Iris 对 replacement verification 包指定不可变保全位置；Leo 或授权 successor 处置两棵 dirty TS/JS 树；Henry 与 master 决定 lexical 唯一分支；master 指定 successor 接收 unknown-src 四文件并保全；实际 downstream corpus owner 接受 retention-contrast 八文件。Iris、Noah 未在当前 NNAnything roster；虽然 Collab 全局目录出现 appsdk.Leo，该跨项目身份不等于 NNAnything 内容 owner，也未获授权联系/改派。六棵全部保持保护。
+- 父任务：Jenny 把 David 的父审计更新到 revision 16，记录 Carol 的 master 任命、Frank 邀请、六个真实 owner 缺口及“未实现单树收敛”。收到所有正式接受、路径释放与 registration readback 前，不关闭父任务。
+
+## 2026-11-24 Jenny：首棵 successor worktree 安全释放（12:39Z）
+
+- 目标：按 master-appointed successor 合同收敛旧 worktree，同时保全分支和外部证据。
+- Carol：消费 Frank 接受通知 `board-change-nnanything-worktree-ba1-custody-successor-release-20261124-m1795523962656-172`，receive ID `receive-58592-1795523969825836000-0`。Carol 已按 Jenny master 的 typed appointment 接受 custody，并在 `result-prep-consumer-successor-release.md` 记录 prep-consumer 树所有门禁、单次非强制移除、分支及证据保留。Jenny 从主树独立读取注册列表确认该路径和目录均不存在；当前注册项为主树加八棵旧树。Branch ref 仍存在，构建日志和 consumer handoff 均可读。独立 Architect reviewer David 尚未审查/关闭该 child，故将工作树路径事实记为已读回、任务验收待审。
+- Frank：`nnanything-worktree-ba1-custody-successor-release-20261124` 已由 Frank 接受，board revision 3 为 `working`。合同仅覆盖两棵干净 B-A1 worktree；每条路径分别过门禁，保留历史证据和 branch。尚无交付或路径移除回执。
+- 当前状态：canonical main 加八棵旧树，共 9 个 registration；这一轮只释放 preparation-consumer 树。剩余八棵尚未授权释放；B-A1 两棵由 Frank 承接待执行，另六棵仍等各自 owner/successor 决策。David 的 worktree 父任务仍未验收。没有产品、训练或模型状态变化。
+- 下一步：David review Carol 交付并正常关闭任务；Frank 按合同逐树交付后由 David review；对每棵已验收释放的树再读回 Git registration、路径不存在、branch 和证据保留。继续将可接受 successor work 交给 Architect，保持其余未接受内容保护。
+
+## 2026-11-24 Jenny：B-A1 custody worktrees 释放（12:43Z）
+
+- 进度：Frank 已完成 `nnanything-worktree-ba1-custody-successor-release-20261124` 并提交 `result-ba1-clean-successor-release.md`；当前待 David 独立 review/close。报告逐树记录了两项 clean/ancestry/evidence/writer 门禁、Frank 的 custody 接受、两次独立 non-forceful removal，以及 branch/commit 与证据保全。
+- Jenny readback：`git worktree list --porcelain` 现为 canonical main 加六棵旧树。两条 B-A1 路径均不存在；PostgreSQL branch ref 存在；public tester detached commit 对象存在；两棵树的 external result/cleanup/receipt 文件可读。加上 Carol 已释放的 prep-consumer 路径，本轮完成三个旧树路径释放，但不删除任何分支或外部证据。
+- 仍未收敛到单树。六棵遗留树仍是 `tsjs-a1-verification-replacement`、`tsjs-computed-a1-combination-verification`、`tsjs-computed-observe-a1`、`tsjs-lexical-projection-producer-interface-engineering`、`tsjs-unknown-src`、`tsjs-unknown-supervision-retention-contrast-pair-design`；按各自缺失 owner 或 corpus acceptance 保持保护。
+- David 的父任务已更新 revision 18：Carol 与 Frank 两份 release 交付待其审查，当前 7 个 registration、3 个目标路径已释放、仍有六棵旧树。下一步由 David review/close 子任务并继续 Architect 路由六个 owner decision。未改变代码或训练/模型状态。
+- Jenny 随后将父任务更新到 revision 19：David 先审查并关闭两个 custody child，再为 lexical 与 unknown-src 分析 master-appointed successor 的安全性并准备 bounded contract；为 verification-replacement、两棵 dirty Leo 树和 retention-contrast 确认实际 owner/继任者及 durable acceptance 条件。只有 Architect-approved 合同可发布；六棵均保留到接受与证据门禁满足。
+- David 已关闭 Grace schedule-route task，cleanup receipt `cleanup-nnanything-grace-patrol-schedule-route-20261124-1795523157292`。Grace 的 `sub-m1795520654205-3`（1800000ms × 100）保持 armed，未新建或重置订阅。
+
+## 2026-11-24 Jenny：master wake 与平行 owner routing（12:59Z）
+
+- 通知：master wake `m1795524643718-193` 在 `receive-89805-1795524773050405000-0` 消费；Grace patrol 回执 `m1795525005608-211` 在 `receive-8726-1795525018175147000-0` 消费。Grace 沿用 `sub-m1795520654205-3`（1800000ms × 100，fired_count=2），没有新的 P1/主路径偏差；既有 compiled consumer 证据仍匹配。
+- 容量：Alice、Carol 在线且 Architect/idle；Bob 在线 idle；David working 于父审计；Frank 仍在其已交付 custody task 等待 review。为避免与 David 重叠，David 保留两个已交付 child 的 review、lexical 和 unknown-src 路由；Alice 接手另外四棵 owner/corpus 路由分析。
+- Jenny 已为 Alice 发布并邀请 `nnanything-worktree-owner-acceptance-route-20261124`，合同/任务日志 `/Users/fanzhang/.agents/task-notes/nnanything-worktree-owner-acceptance-route-20261124.md`，reviewer David，one-shot subscription `sub-m1795525169379-222`（600000ms × 1）。范围仅为 verification-replacement、combination-verification、observe-A1、retention-contrast；不得改变或释放路径。Parent 更新至 revision 21。
+- 邀请当前 board revision 2 为 invited，但 dispatch 通知处于 queued，错误为 `REX_BINDING_PUBLICATION_BUSY: retry after current binding publication`。没有重复派发。恢复条件是 Alice 明确接受或 binding publication 状态明确恢复后再处理原 task。六棵旧树仍全部保护，注册总数仍为七。
+
+## 2026-11-24 Jenny：旧树交付审查与路由续接（13:06Z）
+
+- 目的：消费 worktree-successor 与 Architect 路由的新回执，关闭已验收只读子任务，并把最新缺口交回父任务 owner。
+- 通知：David 的 child review 回执 `m1795525416750-239` 在 `receive-35271-1795525426887709000-0` 消费；Alice 四树路由交付 `m1795525555477-246` 在 `receive-43251-1795525562515258000-0` 消费；Alice board change `board-change-nnanything-worktree-owner-acceptance-route-20261124-m1795525575922-248` 在 `receive-45244-1795525585392483000-0` 消费。
+- Prep-consumer 与 B-A1 两个只读 successor 交付均有 David 独立 review PASS，`completion_missing=[]`、`disposition=no_merge_required`。Prep-consumer 经 Jenny 正常关闭，回执 `cleanup-nnanything-worktree-prep-consumer-successor-release-20261124-1795525542940`。B-A1 的 close 重试先返回 owner-merge 错误，但随后的权威 `collab task status` 显示 Frank 的任务已 closed，cleanup receipt `cleanup-nnanything-worktree-ba1-custody-successor-release-20261124-1795525515579`；不再重试。
+- Alice 的四树 Architect 路由交付现为 `delivered`，等待 David 审查。结论：verification-replacement 需不可变验收位置及 custody；两棵 Leo dirty 树需对精确文件作出处置；retention-contrast 需真实 downstream corpus owner 接受八文件交接。当前无 Iris/Leo 项目身份或已确认的 corpus owner，四树全部 `PROTECTED_HOLD`，未派发 child、未读 sealed 数据、未修改路径。
+- 父任务仍由 David 持有，revision 21 的 next step 已过时；已通过 Collab 正常消息 `m1795525622813-253` 请 David review Alice 交付、更新父任务，并继续处理 lexical 与 unknown-src 两条路由。当前目标仍未完成：canonical main 加六棵旧树，共七个 registration；未声称收敛到单树。
+- 进度变化：已释放的 prep-consumer 与两棵 B-A1 树均保持路径不存在、branch/外部证据保全；这轮没有新路径释放。未改产品代码、训练或模型状态。
+- 当前复核：`git worktree list --porcelain` 显示 canonical main 加 verification-replacement、combination-verification、observe-A1、lexical、unknown-src、retention-contrast 六棵保护树，共七项。Collab roster 显示 Carol（Architect）、Frank、Bob 已空闲；Alice 的 Architect 路由仍等待 David review，David 仍持有父审计。
+- 下一步：David review 四树路由并刷新父任务计划；随后由 Architect 明确可执行的 owner/successor 合同。只有实际 owner/successor 接受、文件与证据保全条件满足、fresh path gate 通过后，才逐树释放；其余树继续保护并记录具体恢复信号。
+- 容量变化已告知 David（`m1795525725390-259`）：请先完成既定 review 和 parent 更新，再指出哪些 bounded Peer custody 任务在不越过缺失 owner decision 时可合法派发。未获 review 的合同不执行。
+
+## 2026-11-24 Jenny：master successor 派单准备（13:13Z）
+
+- 通知：父任务变更 `board-change-nnanything-worktree-convergence-audit-20261124-m1795525861195-272` 与 David 的 successor appointment request `m1795526012187-283` 在 `receive-58730-1795525877547187000-0`、`receive-68713-1795526020499549000-0` 消费。
+- David 的独立四树 review 原件在 `/Users/fanzhang/.agents/task-notes/nnanything-worktree-convergence-audit-20261124/review-four-tree-owner-route.md`，正文结论 ACCEPT；board 的 review evidence 字段却误指向 `/Users/fanzhang/.agents/codex/task-notes/placeholder`。此处记录正式更正：review 凭证以存在的原件为准，board placeholder 是无效路径，不能作为凭证。Alice 的路由任务已 accepted，尚缺 close；Jenny 按正常 master lifecycle 收口，不重做 review。
+- 当前父任务明列六棵树与逐树条件。verification-replacement 需不打开 sealed 内容的清单/保全；combination 与 observe-A1 的脏文件需由 Jenny 任命的接任者逐文件决定并保全；retention-contrast 明确必须等下游 corpus owner 接受；lexical 和 unknown-src 有 David 已审定的独立 successor 合同。空闲身份只表示容量，不表示 custody。
+- 当前注册仍是 canonical main 加六棵 protected legacy trees，共七项。下一步按已审定合同对可由 master 指定接任者的树发布有界 Peer 任务；retention-contrast 继续保护。任何树只有在任务已明确指定 successor、接任者接受、内容与外部证据保全、fresh Git/path gate 通过后才能释放。
+- Jenny 已正常关闭 Alice 的四树路由只读任务，receipt `cleanup-nnanything-worktree-owner-acceptance-route-20261124-1795526096294`，`completion_missing=[]`。board 上 review evidence 仍是无效 placeholder；此记录明确标注 review 原文 `review-four-tree-owner-route.md` 的实际结论 ACCEPT，但不宣称 board 凭证已修复或发生第二次有效 review。
+- 已按 David 的 master request 发布三个接任任务：Carol verification-replacement（task `nnanything-worktree-verification-replacement-successor-release-20261124`，subscription `sub-m1795526346688-295`）；Frank combination+observe-A1（task `nnanything-worktree-computed-a1-dirty-successor-release-20261124`，subscription `sub-m1795526400644-297`）；Bob lexical+unknown-src（task `nnanything-worktree-lexical-unknown-src-successor-release-20261124`，subscription `sub-m1795526437690-300`）。三个具体合同均写入现有 task-notes 目录。Retention-contrast 未派发，仍等待真正 downstream corpus owner acceptance。
+- 三个邀请均为 board revision 2、状态 `invited`。每次 dispatch 通知均返回 `REX_BINDING_PUBLICATION_BUSY: retry after current binding publication`，邀请已在 board、通知 queued；没有盲目重发。定向 worker status 显示 Carol、Frank、Bob 当前均 `working` 且各有 1 条 pending notification，尚无正式 task acceptance。
+- 已发 David 消息 `m1795526482953-303`，请他刷新父任务 revision 22 的陈旧 next_step，记录 appointments/queued invitations，并保持 parent open 与 retention-contrast hold。尚无路径释放，注册仍为七项。
+- 后续 board change 已消费：Alice route close correction `m1795526522227-304` 在 `receive-39825-1795526531386174000-0`；Bob invitation acceptance `board-change-nnanything-worktree-lexical-unknown-src-successor-release-20261124-m1795526552043-307` 在 `receive-43629-1795526582221459000-0`；父任务 revision 23 update `board-change-nnanything-worktree-convergence-audit-20261124-m1795526599732-308` 在 `receive-45394-1795526610755187000-0`；Carol acceptance `board-change-nnanything-worktree-verification-replacement-successor-release-20261124-m1795526637321-311` 在 `receive-48564-1795526647308835000-0`；Frank acceptance `board-change-nnanything-worktree-computed-a1-dirty-successor-release-20261124-m1795526647410-313` 在 `receive-49365-1795526657103885000-0`。
+- 现在三项已正式接受并在执行：Carol verification-replacement rev3，Frank combination+observe-A1 rev3，Bob lexical+unknown-src rev3。各自任务 log/contract 已关联于 board；David 已收到消息 `m1795526676874-314`，需将父任务 next_step 从“邀请”更新为“接受并执行中”，审查各交付及 fresh per-tree readback。此状态不等于已释放任何树。
+- Grace Cycle 3 回执 `m1795526185006-289` 在 `receive-94034-1795526197457679000-0` 消费。她报告 review 凭证字段 placeholder 和三个空闲 Peer；Jenny 已将真实 review 原文路径与更正边界记录到此 note 与 Alice route log，并已派发三项 successor 任务。她的构建观察没有指出新的交付偏差；不改变 worktree 结论。
+- Frank 的执行开始通知 `board-change-nnanything-worktree-computed-a1-dirty-successor-release-20261124-m1795527186597-330` 随长轮询 receive `receive-63192-1795526892663247000-0` 消费；结果 `m1795527227719-333` 在 `receive-77833-1795527238602517000-0` 消费。Frank 将两棵 dirty A1 树列为 `PROTECTED_HOLD`：五个约定文件已分别复制到 run-owned custody 目录，`cmp -s` 均通过；fresh status/HEAD/branch/evidence/symlink/writer gates 通过；两次非强制 worktree remove 都因 modified files 返回 exit 128，要求 `--force`。合同与项目规则禁止 force 及源树 restore/reset/stash/checkout，故不继续尝试，原路径和分支保留。
+- David 已收到消息 `m1795527317623-337`，负责独立审查 Frank 的 hold 结果并把父任务更新为“两棵 A1 树仍保护，等待明确允许的 disposition”。该结果尚未完成 review，不能标为接受或关闭。
+- Bob 的结果 `result-lexical-unknown-src-successor-release.md` 已读取：lexical 树已通过非强制 `git worktree remove` 释放，branch `d978551…` 和原外部 review/run 证据保留；unknown-src 的四文件已复制到指定 run-owned 目录，`cmp -s` 全部通过，但非强制移除因 untracked 文件被拒，仍 `PROTECTED_HOLD`，branch 和源文件保留。该交付等待 David review。
+- Frank 的上述 hold 结果已由 David 独立 review ACCEPT，并由 Jenny 正常关闭，receipt `cleanup-nnanything-worktree-computed-a1-dirty-successor-release-20261124-1795527612912`。接受的是证据充分的 hold 结果，不是两棵树释放。
+- 为解 retention-contrast 的外部 owner 缺口，已为空闲 Architect Alice 发布 `nnanything-worktree-retention-corpus-owner-route-20261124`，合同为 `contract-retention-corpus-owner-route.md`，reviewer David，one-shot subscription `sub-m1795527566784-348`（600000ms ×1）。任务只识别实际 corpus owner 并取得明确 acceptance；不得接管、改动 handoff 或释放路径。邀请 revision 2 已发，仍待 Alice 接受。
+- David 已收到新状态消息 `m1795527515529-347` 与 `m1795527634925-352`，请其审 Bob 交付并刷新父任务行动项。当前可确认的树释放仅 lexical；unknown-src、两棵 dirty A1、verification-replacement 与 retention-contrast 仍在保护范围，父目标尚未完成。
+- Alice 接受 retention owner route 的通知 `board-change-nnanything-worktree-retention-corpus-owner-route-20261124-m1795527810585-358` 已随 `receive-33491-1795527678536335000-0` 消费；当前 Alice rev3/working。David 已收到消息 `m1795527839208-360`，请更新父任务，包含 Bob review、Carol verification 执行与 Alice downstream owner 路由。
+- 父任务 revision 25 的实时状态：登记为 canonical main 加 combination-verification、observe-A1、unknown-src、retention-contrast 四棵旧树，共五项。Lexical 已正式释放；verification-replacement 物理路径已不存在，但 Carol 尚未交付结果或 post-removal evidence，故仍是未验收状态，不计为已接受释放。
+- Jenny 已请 Carol 交付 verification-replacement 结果或准确的 `PROTECTED_HOLD`（消息 `m1795527988783-368`）；只要求当前合同证据，不授权任何新移除或读取 sealed 内容。David 已收到 Architect 决策请求 `m1795528005906-369`：为 A1 两棵 dirty 树及 unknown-src 四个 untracked 原件明确安全后续处置，或明确保持 protected hold；如允许清理须新合同逐项写清保全证明、精确操作和 fresh gate，不得 force。
+- David 的正式决定 `m1795528148742-374` 已随 `receive-80766-1795528054028047000-0` 消费：combination-verification、observe-A1 与 unknown-src 继续 `PROTECTED_HOLD`。外部副本和 `cmp -s` 只证明内容已保全，不授权删除或还原源文件；不允许 force、restore/reset、stash、checkout、源文件删除或宽泛清理。任何未来转移需精确 owner/master disposition、逐文件保全证明及 fresh writer/status/custody/branch/registration gate。Parent revision 25 已保持 rework、五项 registration、四棵旧树仍保护，目标未完成。
+- Carol 的 verification result 现在已正式 delivered（board rev5），与先前已读文件一致：包在不打开 sealed 内容的情况下复制/比较到指定 custody 目录，标为 `sealed/not_admitted`；clean worktree 经一次非强制移除成功，路径和 registration 消失，branch 及证据保留。此结果待 David review。
+- Alice 的 retention-owner route 已正式 delivered（board rev5），结论为 `PROTECTED_HOLD`：查阅当前 board/inbox、项目任务记录及 handoff metadata 后，未找到实际 downstream corpus owner 或其 NNAnything 官方地址；因此未发送请求，也未改动 handoff 或 worktree。恢复信号是 David/Jenny 以项目任务或 board 证据明确 owner 与地址，随后该 owner 对八文件目录发出 durable acceptance。该结果待 David review。
+- David 已收到两项交付与当前五项 registration 的消息 `m1795528745307-400`，须审查 Carol/Alice 结果并更新父任务。即使两项只读任务获接受，combination、observe-A1、unknown-src、retention-contrast 仍待明确 disposition，单树目标仍未完成。
+- Jenny 独立 readback（13:57Z）与 Carol verification 结果一致：`git worktree list --porcelain` 为 canonical main 加四棵旧树；verification-replacement 源路径不存在；本地 branch `tsjs-a1-verification-replacement-20261115` 仍在 commit `0745cfe40bb7967b4820a3b00caa5faecdd6b4ef`；指定 custody 目录存在且含包目录树。回执证据发给 David 于 `m1795528825929-402`；等待其 review/close，不将 master readback 当作独立 reviewer 接受。
+- Alice 已核实当前项目 board、任务/路由记录和具体 handoff metadata，仍无法识别 downstream corpus owner。为补齐唯一可用的历史来源，Jenny 已向该 handoff 的历史 producer Carol 发出只读身份询问 `m1795528911129-409`：只询问能否给出实际 owner 的证据与 NNAnything scoped 地址，不请求其接受，也不改变文件或路径。等待 Carol 的事实回复；silence 不算接受。
+- Jenny 已签发精确 master disposition（消息 `m1795529330311-432`）：custody copies 已由 David independently reviewed/accepted，允许 successor 在重新核对 `cmp` 和精确状态后，逐个 `git restore --worktree` 5 个已复制的 A1 tracked files 回到当前 index/HEAD；仅删除已复制并比对的 unknown-src 4 个 untracked originals。随后要求无其他非忽略变化、无 writer、branch/HEAD不变、证据与 custody copy 保留，再逐路径 non-forceful `git worktree remove`，并确认路径/registration 消失。授权仅覆盖 9 个明确文件，不覆盖其他路径、force、宽泛 clean/restore/reset/stash/checkout、测试/构建、commit、merge、删 branch 或模型/数据变更。David 作为 Architect/reviewer 需先写 revised contract 并派 Peer；发现任何偏差即停对应树。该授权延续用户的单树收敛目标，同时保持这些修改版本在已验收外部 custody 中可恢复。
+- Carol 对历史 producer 查询的回复 `m1795529367014-435` 在 `receive-60472-1795529376087835000-0` 消费：她没有证据能指出 downstream corpus owner 或项目地址；她指出历史 handoff/设计只写了通用角色，没有具名 owner。无 custody 接受、路径或 branch 变更。Retention-contrast 继续等待用户/项目记录提供真正 owner；不得把 Carol、Alice 或当前任一 roster 成员推断为 owner。
+
+## 2026-11-24 Jenny：受限源文件清理派发
+
+- 目的：按 David 为 master disposition `m1795529330311-432` 写定的两个逐文件合同，推进当前五项 registration 收敛；不触碰仍无已知 downstream corpus owner 的 retention-contrast。
+- 证据与动作：恢复 Jenny/master 身份；消费父任务通知 `board-change-nnanything-worktree-convergence-audit-20261124-m1795529652066-452`（`receive-67884-1795529660759046000-0`）。父审计当前 rev28/rework。Frank、Bob 当时在线空闲，且两个 cleanup 子任务不存在。
+- 已发布并派发 Frank 任务 `nnanything-worktree-computed-a1-source-cleanup-20261124`，合同 `contract-source-cleanup-computed-a1-20261124.md`，reviewer David；一次性订阅 `sub-m1795529772893-459`（600000ms × 1）。首次 Rex 发布回执为 `REX_BINDING_PUBLICATION_BUSY`，未重复派发；后续原邀请被接受。接受通知在 `receive-5188-1795529895481036000-0` 消费，任务 rev3/working。
+- 已发布并派发 Bob 任务 `nnanything-worktree-unknown-src-source-cleanup-20261124`，合同 `contract-source-cleanup-unknown-src-20261124.md`，reviewer David；一次性订阅 `sub-m1795529781966-460`（600000ms × 1）。邀请成功，接受与执行开始通知在 `receive-90186-1795529866714056000-0` 消费，任务 rev3/working。
+- 本轮仅建立 board 派单；Jenny 未改动 worktree、branch、源码、模型或样本。David 已通过 Collab 消息 `m1795529942998-467` 收到两个子任务的接受/执行状态，并被请更新父任务行动项。父目标仍未完成，cleanup 结果及 David review 尚待交付；retention-contrast 继续 PROTECTED_HOLD，恢复条件仍是有证据的 downstream owner 身份/NNAnything 地址与其对精确八文件 handoff 的 durable acceptance。
+
+## 2026-11-24 Jenny：computed A1 清理交付核验
+
+- 目的：消费 Frank 的执行通知，核对是否产生新路径释放，并把已交付结果交给指定 Architect reviewer。
+- 通知 `board-change-nnanything-worktree-computed-a1-source-cleanup-20261124-m1795530039413-472` 与同批 master wake `m1795530001731-469` 已在 `receive-35995-1795530050387733000-0` 消费。Frank 子任务随后已 delivered，revision 5；回执文件为 `/Users/fanzhang/.agents/task-notes/nnanything-worktree-convergence-audit-20261124/result-computed-a1-source-cleanup-20261124.md`。
+- Jenny 在主树独立 readback：`git worktree list --porcelain` 仅剩 canonical main、unknown-src、retention-contrast；两棵 computed-A1 路径均不存在，两条 branch refs 仍保留，两个外部 custody 目录存在。Frank 的结果报告逐树 custody cmp、精确 restore、单次 non-forceful remove 及外部证据保留。Jenny 未重复执行源码变更、测试或移除操作。
+- 与前次相比，两个 computed-A1 路径已实际释放；仍登记两棵旧树。David 的独立 review 尚待完成，Bob 的 unknown-src 清理仍 working，retention-contrast 仍因下游 owner 未知而 PROTECTED_HOLD。Jenny 已通过消息 `m1795530164069-480` 将结果、readback 与审查请求交给 David，并要求更新父任务 next step。父审计尚未收口，也未达到单树目标。
+- 容量核对：Alice、Carol 均为在线 idle Architect；当前除 Bob 正在执行的 unknown-src 清理、David 待审的 Frank 交付及 retention-contrast 外部 owner 依赖外，没有新的非重复 ready 切片可派。Grace 继续执行巡检任务，不另派临时工作。
+
+## 2026-11-24 Jenny：computed A1 独立审查与关闭待办
+
+- 通知 `board-change-nnanything-worktree-convergence-audit-20261124-m1795530245508-487` 与同批 master wake `m1795530234724-484` 在 `receive-42574-1795530257531343000-0` 消费。David 将父任务更新到 rev29/rework，确认 Frank 交付被独立 ACCEPT，live registration 为 main 加 unknown-src 与 retention-contrast 三项，Bob 仍 working，retention-contrast 继续 PROTECTED_HOLD。
+- Frank 子任务 `nnanything-worktree-computed-a1-source-cleanup-20261124` rev7/status accepted，David 的有效 review 在 `/Users/fanzhang/.agents/task-notes/nnanything-worktree-convergence-audit-20261124/review-computed-a1-source-cleanup.md`。交付为只读，不需 merge；仅待 Frank 正常 owner close。worker status 显示 Frank idle、task 仍 active、无 pending/unacked notification。Jenny 通过 `m1795530343541-490` 定向提醒 Frank 完成 owner cleanup/close；没有代替 owner 强制关闭。
+- Bob unknown-src 清理仍 working。父审计下一步为 Bob delivery/review、正常 child close receipts 和最终 registration readback；单树验收尚未满足。没有新独立 Architect 工作切片可派。
+
+## 2026-11-24 Jenny：unknown-src 释放回执缺口
+
+- 消费父任务通知 `board-change-nnanything-worktree-convergence-audit-20261124-m1795530600090-501` 于 `receive-71593-1795530618534804000-0`。父任务 rev30/rework 记录：Bob 已按合同清理 unknown-src 精确文件并非强制移除路径，但子任务仍 working 且没有交付，因此暂不作为已验收释放。
+- 独立读取子任务状态确认 Bob task rev3/working、`delivery_evidence=null`。Frank task 已正常 closed，`completion_missing=[]`，cleanup receipt `cleanup-nnanything-worktree-computed-a1-source-cleanup-20261124-1795530523589`。
+- Jenny 已通过消息 `m1795530664774-504` 将 Bob 缺少结果文件与正式 delivery 的事实交回 David，要求由 Architect 推进 Bob 完成合同回执和交付。按父任务顺序，Jenny 暂不做最终 registration readback；待 Bob 交付并经 David review 后再核验。Retention-contrast 继续 PROTECTED_HOLD，单树目标未完成。
+
+## 2026-11-24 Jenny：CLI 与浏览器训练进度独立审计派发
+
+- 目标：按用户新指示先形成两份独立只读报告：CLI 由 Alice Architect 负责，浏览器由 Carol Architect 负责；各自整理设计与实际训练进度，先判断基础可行性，再只对有证据的局部功能判断是否可扩展。禁止实现/训练/构建/测试/新评估，禁止为这两项任务建订阅。
+- 两份完整合同已写于 `/Users/fanzhang/.agents/task-notes/nnanything-training-progress-audit-20261124/contract-cli-training-audit.md` 和 `contract-browser-training-audit.md`；报告分别预期写至同目录 `result-cli-training-audit.md` 与 `result-browser-training-audit.md`。任务为独立 one-shot reports，不设互审，不派生 child。
+- 当前 board 已发布 `nnanything-cli-training-progress-audit-20261124` 给 Alice 与 `nnanything-browser-training-audit-20261124` 给 Carol；发布回执分别明确 `goal_schedule.armed=false`、`long_horizon=null`。常规 dispatch 和 invite 均返回 `BOARD_LONG_HORIZON_CONTENT_REQUIRED`；未添加 cadence。改用公开 pending task + 定向 Collab 消息交完整合同路径，并请 Architect 自行按当前 revision claim/start；消息为 `m1795531453374-541`（Alice）和 `m1795531453892-542`（Carol）。目前两任务仍 pending，尚无 owner claim；不补订阅。
+- 并行 P1 状态：Bob 已交付 unknown-src cleanup 回执，task rev5/delivered，路径 `/Users/fanzhang/.agents/task-notes/nnanything-worktree-convergence-audit-20261124/result-unknown-src-source-cleanup-20261124.md`。指定 reviewer David 已通过 `m1795531541730-547` 收到审查请求；review 接受后再做最终 registration/child-close readback。Frank cleanup task 已 closed。Retention-contrast 仍 PROTECTED_HOLD。
+
+## 2026-11-24 Jenny：两位 Architect 已认领审计
+
+- Alice 的 CLI 审计通知 `board-change-nnanything-cli-training-progress-audit-20261124-m1795531640503-551` 与 execution start `m1795531648072-552` 在 `receive-34009-1795531663227250000-0` 消费；当前任务 rev2/working，owner Alice。
+- Carol 的浏览器审计通知 `board-change-nnanything-browser-training-audit-20261124-m1795531664116-553` 与 execution start `m1795531688436-554` 分别消费于 `receive-34360-1795531673054316000-0` 与 `receive-35369-1795531701630308000-0`；当前任务 rev2/working，owner Carol。
+- Board 再次确认两任务均 `long_horizon=null`，无订阅。两位 Architect 各自提交一份独立报告后结束；没有代码、训练、评估或其他实现交付授权。
+
+## 2026-11-24 Jenny：CLI 与浏览器审计报告验收
+
+- Alice 的 CLI 报告 `/Users/fanzhang/.agents/task-notes/nnanything-training-progress-audit-20261124/result-cli-training-audit.md` 已由 Jenny 以 live master 完成只读审查并 ACCEPT。其依据与关键数值已同 `note.md`、`docs/cli-filesystem-training.md`、`docs/cli-filesystem-training-results.md` 和 Stage2 现有报告/reload/P3/95-case artifacts 对照；候选 `4e7e39ca-bd72-4785-a719-c621112159b8` 为真实 Stage2 typed fit，train 246/246、dev 124/124、fresh reload 370/370、P3 preference 24/24、独立有限套件95/95且保留5项 UNVERIFIED。结论限于 bounded `cli.command-policy.v1`，`uncalibrated/not_applied`、`fullyVerified=false`，不建议扩域。审查证据已写入 board review。
+- Carol 的浏览器报告 `/Users/fanzhang/.agents/task-notes/nnanything-training-progress-audit-20261124/result-browser-training-audit.md` 已由 Jenny 以 live master 完成只读审查并 ACCEPT。其现有 source/docs/evidence 对照支持：基础训练可行性为 partial/bounded；fixed `SetExpanded` 有 50 参数真实 fit、save/new-process reload 与受控原生点击证据，但数据以受控/合成来源为主；B-R 留有真实失败，F1/F2有独立评价缺口，B-A1 当前无真实 downstream fit 与语义行为评价。浏览器候选仍 `uncalibrated/not_applied`，不宣称通用自动化。审查证据已写入 board review。
+- 两份报告分别由 Alice（CLI）与 Carol（Browser）独立撰写；任务均无 subscription、无代码/文档/样本/权重变更、无测试/训练/构建。下一步只做各 owner 的正常 task close；本轮基础可行性结论与受限的局部扩展建议如上，用户可按两份报告决定是否另开后续授权任务。
+
+## 2026-11-24 Jenny：unknown-src 审查后保留 retention hold
+
+- 消费父任务通知 `board-change-nnanything-worktree-convergence-audit-20261124-m1795530600090-501` 于 `receive-43985-1795531970109445000-0`。David 更新到父任务 rev31/rework：Bob unknown-src cleanup 已独立 ACCEPT 并关闭，worktree registration 只剩 canonical main 与 retention-contrast 两项。
+- Retention-contrast 仍是唯一阻止单树收敛的 `PROTECTED_HOLD`。恢复条件：确认真实 downstream corpus owner 与项目身份；取得其对精确八文件 handoff 的 durable acceptance；随后再运行 fresh writer/status/path/registration gates。David 明确本轮不再授权其他清理。
+- 同一时段两项新审计任务仍 working 且无订阅，不因处理该 hold 改变其 read-only 范围。
+- 父任务通知 `board-change-nnanything-worktree-convergence-audit-20261124-m1795532513953-16` 在 `receive-62785-1795532532429233000-0` 消费；David 于 rev32 确认 Bob cleanup 正常关闭，当前仅 retention-contrast 因无 downstream owner durable acceptance 保持保护，且不授权进一步清理。两份 Architect 报告继续 working，等待独立报告交回。
+
+## 2026-11-24 Jenny：训练审计完成后的派发缺口回执
+
+- 目的：消费 Grace 的 Cycle 8/100 巡检回执，并判断其派发建议是否落在当前有效授权内。
+- 通知 `m1795533870296-75` 与同批 idle 汇总 `m1795533877624-68` 已由 `collab recv` 在 `receive-11884-1795533879315695000-0` 消费。巡检指出当前只有 Grace 常驻巡检在 board 上，并列出 CLI 独立验证、浏览器页面族验证及 B-A1 sourceFamily/custody 后续项。
+- Jenny 刷新 board：Alice、Carol 两项只读训练审计均已由 owner 关闭，当前唯一 open task 是 Grace 巡检；多名 peer 在线 idle。两份审计报告及验收仍是当前用户明确限定的交付阶段；此前要求先收独立审计报告，并未授权开始后续验证、训练或产品交付。因此本轮未发布新任务、未创建订阅，也未执行实现或验证。
+- 进度差异：两份独立报告已完成并关闭；MVP 后续工作仍待用户决定是否进入下一阶段。行动项：若用户授权继续，分别由 Architect 根据 CLI 与浏览器报告先完善合同，再派给不同 peer 执行；B-A1 sourceFamily/custody 仍需研究 owner 明确准入依据。恢复信号是新的明确范围授权。
+- 随后消费 Grace 更正 `m1795534047645-81` 于 `receive-19984-1795534056963595000-0`：Cycle 8 的派发检查应为 PASS；当前用户明确限定只收两份独立审计，因此空闲 peer 不构成未派缺口。更正确认不需 Jenny 追加动作；编译 consumer 检查维持巡检回执中的 PASS 事实。本轮继续不派后续验证任务，等用户明确授权进入下一阶段。
+
+## 2026-11-24 Jenny：board-change 唤醒延迟调查
+
+- 目的：处理 Grace Cycle 19 报告的 Collab board-change 唤醒/投递延迟；仅查当前证据，不改 Collab daemon、identity、route、订阅或宿主进程。
+- 收件 `m1795553155992-804` 在 `receive-79055-1795553162856869000-0` 同批消费到此前待处理 board-change `m1795551877539-769`。Grace 原报告记录该 board-change 创建时 `wake_attempts=0`、`target_session=null`、无 notification delivery failure；Jenny 当时在线 idle。后续 `collab msg` 对原通知返回 `MESSAGE_CONSUMED`，确认正文已随 recv 消费并因 retention 不再可查。
+- `collab context` 当前 self-check 通过，Jenny master binding 指向既有 Rex session/block；`collab notify status` 显示 master-idle 项目巡检已 armed，1500000ms，目标同一 Rex session/block；同时 `board_patrol.realtime_connected=false`、`periodic_fallback=true`。Board 已读到 Grace patrol revision 15，next 为 Cycle 19 follow-up。上述事实证明消息现已消费、board 可见，但未证明原始自动 wake 的根因，也未满足未来 no-manual-intervention recovery check。
+- 已将证据与只读边界通过 Collab 消息 `m1795553357172-811` 交给 Architect David，请其判断这是实际 delivery/binding defect 还是 durable/fallback 行为，并给出 runtime owner 与下一步观测/恢复条件。回执仅为 `rex-input-submitted`、`consumed=false`，尚无接收方已读证据。
+- 当前进展：排除身份映射缺失和错误 Rex target；realtime board connection 缺失是可见差异，但其与该消息的 `wake_attempts=0` 因果关系仍未知。恢复条件：David 给出有证据的根因/owner，且后续自然 board-change 在无需手工 `recv` 前成功进入 Jenny 的已绑定 session；任何 daemon 或绑定变更须由相应 runtime owner 按授权处理。
+- David 的裁决 `m1795553836203-826` 已于 `receive-95426-1795553842483074000-0` 消费：现有证据支持 durable mailbox + periodic fallback，不足以判 binding defect。缺失的决定性事实是 Jenny 在故障期间的可信 `idle_since_ms`。当前 `collab context` 显示 Jenny busy、`idle_since_ms=null`，因此无法证明曾连续 idle 超过 30 分钟。仅当可信连续 idle 严格超过 1800000ms 且 armed master-idle/project-patrol 路径仍未唤醒时，才升级给 AppSDK Collab core daemon/scheduler owner 检查 `timers.rs`、mailbox wake binding 与 auto-board-change producer。
+- 已通过 `m1795553892657-829` 将 Architect 裁决与 Cycle 20 观测门槛交给 Grace；发送回执为 `rex-input-submitted`、`consumed=false`，尚无对方已读证据。继续只读观察自然发生的 board-change，不改 daemon、identity、route、subscription 或进程。
+- Cycle 20 回执 `board-change-nnanything-grace-patrol-20261124-m1795554901012-879` 已于 `receive-44924-1795554907855819000-0` 消费。Grace 报告 board-change `m1795553932861-830` 自然抵达并消费，Jenny 当时 idle 未超过 1800000ms；因此按 Architect 门槛不判 runtime bug、不升级。新进展降低了“自动唤醒未工作”的疑点，但尚未覆盖可信连续 idle 超过 30 分钟的路径；仅继续观察既有周期，不新增订阅或人为制造 board 事件。
+- Cycle 22 bug 报告 `m1795559166131-1031` 随后由 Grace 撤回；更正 `m1795559184765-1033` 已于 `receive-60479-1795559191246782000-0` 消费。错误报告把 board-change `m1795556699839-934` 的 `state=read` 误判为未消费；真实 receive `receive-35395-1795556706734725000-0` 已在通知创建后约 6 秒消费该消息，Grace Cycle 21 随后也确认消费，故没有达到 30 分钟失败门槛。Jenny 刷新 board 得 patrol revision 18/working。撤销 runtime defect 结论，不转派 runtime owner、不修复；Grace 将以正式 receive_id/consumed 回执为准修正巡检日志。
 
