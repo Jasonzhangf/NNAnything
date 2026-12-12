@@ -31,7 +31,7 @@ description: 唯一 SQLite 表驱动、64 维两层 MLP 模型多步调用 rg �
 | 查反向调用链（谁调用了 `$CALLEE`，含多跳） | `nn-code calls --repo "$REPO" --scope "$SCOPE" --language <lang> --symbol "$CALLEE" --max-depth 2` |
 | 查变量/字段写入赋值源头（`origin`）或读取消费汇点（`sink`） | `nn-code value-flow --repo "$REPO" --scope "$SCOPE" --language <lang> --symbol "$VAR" --direction <origin\|sink>` |
 | 固定字面量全词快速发现并同步落唯一表回执（不限语言） | `nn-code search --repo "$REPO" --scope "$SCOPE" --pattern "$LITERAL"` |
-| 直查唯一表已记录的文件快照哈希与历史已证实事实 | `nn-code table query --repo "$REPO" [--file "$REL_FILE"] [--symbol "$SYM"]` |
+| 查询已记录位点中来源文件版本仍匹配的事实，检查返回的覆盖范围与缺口 | `nn-code table query --repo "$REPO" [--file "$REL_FILE"] [--symbol "$SYM"]` |
 | 按 `runId` 完整回放每步模型打分与原始工具回执 | `nn-code trace --run-id "$RUN_ID"` |
 
 直接改用 `rg` 或直接读文件（不要调 `nn-code` 模型子命令试错）的 3 类场景：
@@ -76,17 +76,19 @@ description: 唯一 SQLite 表驱动、64 维两层 MLP 模型多步调用 rg �
 单符号查询返回 `schema: "nnanything.nn-code.single-table.v1"`（多符号逗号查询返回 `nnanything.nn-code.single-table-batch.v1`，内含 `results[]`）：
 - `runId`：唯一会话 ID，可直接用于 `nn-code trace --run-id <runId>`。
 - `status` 与进程退出码严格一一对应：
-  - 退出码 `0`（`status: "achieved"`）：目标范围内证据 100% 闭合。读取 `verifiedMatches[]`，每项包含 `{file, line, col, endLine, endCol, kind, caller, receiptId, fileBlake3}`。同文件无关位置的 Rust 宏记入 `unrelatedGaps[]`，不影响当前已闭合结论。
+  - 退出码 `0`（`status: "achieved"`）表示当前查询模式满足执行门槛。检查 `verifiedMatches[]` 的位置、角色与 `receiptId`。单项模式只保证一处命中。值流读写位置不足以证明跨变量传播。TS/JS 查询顶层函数时请指定声明文件与行号。接收者无法绑定的同名成员应保留在缺口中。
   - 退出码 `1`（`status: "not_found"`）：全授权范围已完成无截断 `rg` 扫描，且所有词法命中均已核验排除（如仅存在于注释、字符串或局部同名参数遮蔽）。无需再用 `rg` 重复搜同一符号。
   - 退出码 `2`（`status: "incomplete"`）：目标位点自身落在未展开宏或条件编译块内（见 `gaps[]`），或超出 `--max-steps`。必须保留 `verifiedMatches[]` 中已核实结果，再按 `gaps[]` 或 `unverifiedCandidates[]` 给出的文件行号直接读源码补齐，严禁把 `incomplete` 当作全量无遗漏。
   - 退出码 `4`（`status: "rejected"`）：看 `reasonCode` 与 `message` 修正参数（如缺 `--language`、缺 `--symbol`、路径越界）后重调。
 
 ## 6. 2 小时周期自进化飞轮与训练进度观测
 
-`nn-code` 内置每 2 小时（`7200s`）周期自进化守护进程：线上任何一次推理若触发完备性门禁拒止（`gateRefusals` 非空）或异常未闭合，自动入列 `flywheelQueued: true`；守护进程每 2 小时唤醒执行 `flywheel tick`（无新失败单时 `<1ms` 记 `NOOP_QUEUE_EMPTY`；有新失败单时自动执行 SHA-256 快照防漂移校验 -> 反事实穷举 Oracle 打标 -> `L_group` 继承式增量训练 -> 360 组基准课程 + `dev` + `verification` 零回归门禁核验，全部 0 回归且 `newTrainAccuracy >= 0.999`、`finalLoss <= 0.01` 时原子晋升默认模型）。
+守护进程默认每 7200 秒检查一次队列。以实际回执 `flywheelQueued` 判断是否入队。空队列返回 `NOOP_QUEUE_EMPTY`。回放遇到截断、搜索或读取错误时需先恢复证据。与线上共用核验器生成的标签只作为训练提案，分进 verification 桶仍不能证明独立性。
+
+训练将候选与使用模型分开保存。查阅 `adoptionBlockers` 了解未通过的条件。当前尚未接入独立评估，候选保持 `not_applied`，即使指定 `--promote-local` 也不能凭训练分数覆盖使用模型。查询历史请用 `trace`。位点查表只核对已记录文件，不保证跨文件依赖仍有效或覆盖全仓。
 
 常用观测与运维命令：
 - 查看样本池分桶、当前生效模型及 2 小时守护进程状态：`nn-code flywheel status`
 - 查看历次 2 小时自动巡检与重训指标明细：`nn-code flywheel history --limit 20`
-- 立即手动触发一次非阻塞巡检与自进化：`nn-code flywheel tick --promote-local`
+- 手动执行一次巡检并等待回执可用 `nn-code flywheel tick`。
 - 管理 2 小时周期守护进程生命周期：`nn-code flywheel daemon <status|start|stop> [--interval-sec 7200]`
