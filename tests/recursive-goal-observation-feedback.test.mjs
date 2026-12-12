@@ -115,7 +115,7 @@ for(const variant of ['no-candidate','write','composite','none','denied','unsupp
   });
 }
 
-for(const maxTransitions of [4,5,6]){
+for(const maxTransitions of [2,3,4,5,6]){
   test(`read evidence continuation keeps budget and never replays completed observation: ${maxTransitions}`,async()=>{
     const extra=[skill('read','atomic',{effectClass:'read_only'})];
     const first=evidenceHarness({extra});
