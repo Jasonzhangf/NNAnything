@@ -374,6 +374,37 @@ test("a ready subset remains visible when a pending sibling fails, without false
   assertResponseReferencesClosed(resumed);
 });
 
+test("an exhausted read leaves the independent sibling free to collect evidence", async () => {
+  const actions = [];
+  const slots = ["missing", "independent"];
+  const fixture = createFixtureAdapter({
+    derive: input => derivation(slots.map(id => condition({
+      id, goal: { ...input.goal, slot: id }, bindings: input.bindings, selectorId: id,
+    }))),
+    evaluate(input) {
+      if (input.goal.slot === "missing") return { ...unsatisfied(), result: "unknown", satisfaction: null };
+      return input.goal.slot === "independent" && input.state.count === 1 ? satisfied(input) : unsatisfied();
+    },
+    executeAtomic(input) {
+      actions.push(input.skill.id);
+      return input.skill.id === "missing"
+        ? { ...successfulAtomicReceipt({ count: 0 }), newState: null, evidence: [] }
+        : successfulAtomicReceipt({ count: 1 });
+    },
+  });
+  const report = responseReport(await runRecursiveGoal(makeRequest(), dependencies(fixture.adapter, {
+    enabledSkills: [skill("compose", "composite"), ...slots.map(id => skill(id, "atomic", { effectClass: "read_only" }))],
+    selectors: [selector("root-selector", ["compose"]), ...slots.map(id => selector(id, [id]))],
+  })));
+  assert.deepEqual(actions, slots);
+  assert.equal(conditionFact(report, "missing").fact, "unknown");
+  const independent = conditionFact(report, "independent");
+  assert.equal(independent.fact, "satisfied");
+  assert.ok(independent.evidenceRefs.some(id => report.evidence.some(item => item.id === id)));
+  assert.equal(report.rootEvaluation.result, "unsatisfied");
+  assert.notEqual(report.control.outcome, "completed");
+});
+
 function createPrerequisiteHarness({ supplyPrerequisite }) {
   const executions = [];
   const fixture = createFixtureAdapter({

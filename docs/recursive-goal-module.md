@@ -309,7 +309,7 @@ SelectorBinding { id, skillIds }
 SupportsInput { goal, bindings, skill }
 ```
 
-`supports` 是纯合同兼容检查。它不得选技能、评价、观测或执行。模块先做确定性覆盖检查。没有兼容技能返回 `capability_missing`；有覆盖时 selector 仍接收其声明的完整启用词表，不按当前 Goal 裁剪候选或 logits。
+`supports` 是纯合同兼容检查。它不得选技能、评价、观测或执行。普通选择中，没有兼容技能返回 `capability_missing`，有覆盖时 selector 接收其声明的完整启用词表。进入 §9 只读补证后，selector 仅接收符合补证条件的候选子集。
 
 `SelectionInput` 包含 selector id、当前 Goal/阈值/绑定、State、Evidence、ConditionFact、上一次 EvaluationReceipt 和完整 candidates。规划模式另带 `planning?: PlanningSelectionView`，只提供当前 plan/path/cursor、预期技能和合法入口引用；它不能裁剪候选词表或替换错误 head。输出是判别联合：
 
@@ -762,9 +762,9 @@ v2 额外检查 `planControl`、`planningContract` 与 `actionBoundary`：
 
 恢复时保留累计预算。新增额度只能来自新的显式请求总限额，不能隐式归零。恢复可重评当前事实以确认旧证据是否仍有效，但该评价不是历史 derive 的重演，也不改变已保存条件定义。需要外部补证时只可选 `effectClass:"none"` 或 `"read_only"` 的已启用技能。`mutating` 技能不能作为 unknown/mixed effect 的自动补证。没有只读补证能力则返回 `evidence_unavailable`。未知 effect 未澄清前不得继续依赖它的后继，也不得重发原 mutating 动作。
 
-非 planning、非 retry policy 管理的帧中，已成功完成的 `read_only` 原子动作在无执行或验证错误、真实 effect 为 `none` 且没有 confirmed effects 时，若 Goal 评价仍为 `unknown`，可沿原选择阶段补证。该路径要求无 pendingVerification、无 unknown/mixed ledger effect。未解决写入仍沿原恢复协议处理。补证只向原 `adapter.select` 提供同一 selector 中受 adapter 支持、现有授权允许、评价器及模式兼容的另一未尝试 `read_only` 原子技能。选择器必须显式从该子集选择。即使读取技能声明 `completed_no_effect`，在此未知状态下也不能重新开放写入、组合、`effectClass:"none"` 或已派发的技能。无可用候选时返回 `evidence_unavailable`。已满足、已证伪及受重试策略管理的帧沿原规则处理。
+非 planning、非 retry policy 管理的帧中，已成功完成的 `read_only` 原子动作在无执行或验证错误、真实 effect 为 `none` 且没有 confirmed effects 时，若 Goal 评价仍为 `unknown`，可沿原选择阶段补证。该路径要求无 pendingVerification、无 unknown/mixed ledger effect。未解决写入仍沿原恢复协议处理。补证只向原 `adapter.select` 提供同一 selector 中受 adapter 支持、现有授权允许、评价器及模式兼容的另一未尝试 `read_only` 原子技能。选择器必须显式从该子集选择。即使读取技能声明 `completed_no_effect`，在此未知状态下也不能重新开放写入、组合、`effectClass:"none"` 或已派发的技能。已满足、已证伪及受重试策略管理的帧沿原规则处理。
 
-补证复用原 dispatch、实际后验及评价流程。已尝试集合由帧的 `atomicResultRefs` 对应真实回执得到，续接不清空、不重放。每次选择和派发继续消耗全树累计 transition 预算；预算耗尽后从保存 phase 续接。有限候选耗尽仍为 unknown 时返回 `evidence_unavailable`，不得扩大动作范围或无限重复。
+补证复用原 dispatch、实际后验及评价流程。已尝试集合由帧的 `atomicResultRefs` 对应真实回执得到，续接不清空、不重放。每次选择和派发继续消耗全树累计 transition 预算。预算耗尽后从保存 phase 续接。有限候选耗尽仍为 unknown 时，根帧返回 `evidence_unavailable`，原子子帧则向父帧交回未知事实与已有证据，允许独立任务继续。
 
 `measureProgress`、新 timestamp、run id、重复同值观测、日志条数和模型分数升高都不是自动进展。安全重试必须同时满足：技能声明 `completed_no_effect`、执行明确结束、effect knowledge 为 none、规则允许、预算/绑定/证据仍有效。连续两次安全完成但无进展才可 stalled。
 

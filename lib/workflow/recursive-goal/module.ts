@@ -1667,15 +1667,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       frame.safeRetrySkill === false &&
       !this.needsReadOnlyEvidence(frame)
     ) {
-      const receipt =
-        frame.lastEvaluation === null
-          ? null
-          : {
-              fact: frame.fact,
-              satisfaction: frame.lastEvaluation.satisfaction,
-              evaluatorId: frame.lastEvaluation.evaluatorId,
-            };
-      if (!this.finishUnsatisfiedAtomicFrame(frame, receipt)) {
+      if (!this.finishUnsatisfiedAtomicFrame(frame)) {
         this.stopWithNewDiagnostic(
           frame,
           {
@@ -2145,6 +2137,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       return;
     }
     if (!coverage) {
+      if (supplement && this.finishUnsatisfiedAtomicFrame(frame)) return;
       this.stopWithNewDiagnostic(
         frame,
         {
@@ -3953,15 +3946,9 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
     parent.phase = "await_children";
   }
 
-  private finishUnsatisfiedAtomicFrame(
-    frame: InternalFrame<G, B, C>,
-    evaluation: {
-      readonly fact: RecursiveGoalFact;
-      readonly satisfaction: number | null;
-      readonly evaluatorId: string;
-    } | null,
-  ): boolean {
+  private finishUnsatisfiedAtomicFrame(frame: InternalFrame<G, B, C>): boolean {
     if (frame.frameId === this.rootFrame.frameId) return false;
+    const evaluation = frame.lastEvaluation;
     const parent = this.parentFrame(frame);
     if (
       parent === null ||
@@ -3978,7 +3965,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
         "completed unsatisfied child condition is missing",
       );
     }
-    condition.fact = evaluation.fact;
+    condition.fact = frame.fact;
     condition.satisfaction = evaluation.satisfaction;
     condition.observedEvaluatorId = evaluation.evaluatorId;
     condition.evidenceRefs = [...frame.evidenceRefs];
