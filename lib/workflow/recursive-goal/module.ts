@@ -1662,6 +1662,10 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       );
       return;
     }
+    if (this.readOnlyEvidenceCandidates(frame) !== null) {
+      frame.phase = "select";
+      return;
+    }
     if (!this.planningMode &&
       frame.lastAtomicOutcome === "succeeded" &&
       frame.safeRetrySkill === false
@@ -2067,6 +2071,8 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       }
       return skill;
     });
+    const evidenceCandidates = this.readOnlyEvidenceCandidates(frame);
+    if (evidenceCandidates !== null) candidates = evidenceCandidates;
     const frameRetry = this.ensureRetryFrame(frame);
     let retryView: RetrySelectionView | undefined;
     if (frameRetry !== null) {
@@ -2102,7 +2108,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
               this.retryControl!.atomicAttemptsUsed,
       });
     }
-    if (candidates.length === 0) {
+    if (candidates.length === 0 && evidenceCandidates === null) {
       throw new ModuleInvariantError(
         `selector ${selector.id} has no candidate after retry filtering`,
       );
@@ -2110,6 +2116,13 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
 
     let coverage = false;
     try {
+      if (evidenceCandidates !== null) {
+        candidates = candidates.filter(skill => this.deps.adapter.supports({
+          goal: this.callbackGoal(frame.goal),
+          bindings: this.callbackBindings(frame.bindings),
+          skill: freezeSnapshot(skill),
+        }));
+      }
       for (const skill of candidates) {
         if (
           this.deps.adapter.supports({
@@ -2141,9 +2154,11 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       this.stopWithNewDiagnostic(
         frame,
         {
-          code: "capability_missing",
+          code: evidenceCandidates === null ? "capability_missing" : "evidence_unavailable",
           stage: "selection",
-          message: "no enabled skill supports the current goal",
+          message: evidenceCandidates === null
+            ? "no enabled skill supports the current goal"
+            : "no untried authorized read-only atomic skill can supply evidence",
           category: "capability_coverage",
         },
         "error",
@@ -5302,6 +5317,26 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
     return aggregateEffectKnowledge(
       this.ledger.filter(effect => effect.frameId === frame.frameId),
     );
+  }
+
+  /** null keeps the existing retry/recovery protocol; an empty set ends finite supplementation. */
+  private readOnlyEvidenceCandidates(frame: InternalFrame<G, B, C>): EnabledSkill[] | null {
+    if (this.planningMode || this.retryPolicyAppliesToFrame(frame) || frame.fact !== "unknown" ||
+        frame.pendingVerification !== null || frame.conditions.size > 0) return null;
+    const last = this.atomicResults.find(result => result.dispatchId === frame.atomicResultRefs.at(-1));
+    const previous = last === undefined ? undefined : this.deps.skillsById.get(last.skillId);
+    if (last === undefined || previous?.mode !== "atomic" || previous.effectClass !== "read_only" ||
+        last.outcome !== "succeeded" || last.executionErrorIds.length > 0 || last.verificationErrorIds.length > 0 ||
+        last.effect.knowledge !== "none" || last.effect.confirmedEffects.length > 0 ||
+        this.ledger.some(effect => effect.frameId === frame.frameId &&
+          (effect.knowledge === "unknown" || effect.knowledge === "mixed"))) return null;
+    const attempted = new Set(this.atomicResults
+      .filter(result => frame.atomicResultRefs.includes(result.dispatchId)).map(result => result.skillId));
+    const selector = this.deps.selectorsById.get(frame.selectorId);
+    return (selector?.skillIds ?? []).map(id => this.deps.skillsById.get(id)!)
+      .filter(skill => skill.mode === "atomic" && skill.effectClass === "read_only" &&
+        !attempted.has(skill.id) && skill.evaluatorId === frame.evaluatorId &&
+        (frame.expectedMode === null || frame.expectedMode === skill.mode) && this.effectsAllowed(frame, skill));
   }
 
   private evaluationEvidenceFailure(

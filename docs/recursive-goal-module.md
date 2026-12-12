@@ -762,6 +762,10 @@ v2 额外检查 `planControl`、`planningContract` 与 `actionBoundary`：
 
 恢复时保留累计预算。新增额度只能来自新的显式请求总限额，不能隐式归零。恢复可重评当前事实以确认旧证据是否仍有效，但该评价不是历史 derive 的重演，也不改变已保存条件定义。需要外部补证时只可选 `effectClass:"none"` 或 `"read_only"` 的已启用技能。`mutating` 技能不能作为 unknown/mixed effect 的自动补证。没有只读补证能力则返回 `evidence_unavailable`。未知 effect 未澄清前不得继续依赖它的后继，也不得重发原 mutating 动作。
 
+非 planning、非 retry policy 管理的帧中，已成功完成的 `read_only` 原子动作在无执行或验证错误、真实 effect 为 `none` 且没有 confirmed effects 时，若 Goal 评价仍为 `unknown`，可沿原选择阶段补证。该路径要求无 pendingVerification、无 unknown/mixed ledger effect；未解决写入仍沿原恢复协议处理。补证只向原 `adapter.select` 提供同一 selector 中受 adapter 支持、现有授权允许、评价器及模式兼容的另一未尝试 `read_only` 原子技能。不提供写入、组合、`effectClass:"none"` 或该帧已经派发的技能；选择器必须显式从该子集选择，不能由引擎猜测动作。未达此准入或没有可用候选时保留原 `evidence_unavailable` 终结语义；已满足、已证伪与显式安全 retry 的规则不变。
+
+补证复用原 dispatch、实际后验及评价流程。已尝试集合由帧的 `atomicResultRefs` 对应真实回执得到，续接不清空、不重放。每次选择和派发继续消耗全树累计 transition 预算；预算耗尽后从保存 phase 续接。有限候选耗尽仍为 unknown 时返回 `evidence_unavailable`，不得扩大动作范围或无限重复。
+
 `measureProgress`、新 timestamp、run id、重复同值观测、日志条数和模型分数升高都不是自动进展。安全重试必须同时满足：技能声明 `completed_no_effect`、执行明确结束、effect knowledge 为 none、规则允许、预算/绑定/证据仍有效。连续两次安全完成但无进展才可 stalled。
 
 ## 10. Workflow failure 与 facade
