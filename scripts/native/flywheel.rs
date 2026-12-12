@@ -878,6 +878,81 @@ fn assess_adoption(facts: &[bool; 6]) -> (&'static str, Vec<&'static str>) {
     )
 }
 
+// Resolve existing ancestors as we walk, so symlink/.. has filesystem semantics.
+// Missing leaves are allowed: candidate and companion package paths may be new.
+fn output_target_path(path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let absolute = if path.is_absolute() { path.to_path_buf() } else {
+        env::current_dir().map_err(|e| format!("resolve output cwd: {e}"))?.join(path)
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir => { resolved.pop(); }
+            other => {
+                resolved.push(other.as_os_str());
+                match fs::symlink_metadata(&resolved) {
+                    Ok(_) => resolved = fs::canonicalize(&resolved)
+                        .map_err(|e| format!("resolve output {}: {e}", resolved.display()))?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                    Err(e) => return Err(format!("inspect output {}: {e}", resolved.display())),
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn same_output_target(a: &Path, b: &Path) -> Result<bool, String> {
+    if output_target_path(a)? == output_target_path(b)? { return Ok(true); }
+    // Canonical names do not identify hard links. Treat an existing inode alias
+    // as the same protected asset even though rename would unlink just one name.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::metadata(a), fs::metadata(b)) {
+            return Ok(a.dev() == b.dev() && a.ino() == b.ino());
+        }
+    }
+    Ok(false)
+}
+
+fn validate_candidate_outputs(
+    base: &Path,
+    candidate: &Path,
+    package: Option<&Path>,
+    promotion: Option<&Path>,
+) -> Result<(), String> {
+    // One protected role -> its authoritative model path. Packages are derived
+    // here, so train and periodic tick use the same protection boundary.
+    let active = crate::resolve_model_path(None)?;
+    let global = crate::default_global_model_path();
+    let mut protected = Vec::new();
+    for model in [Some(base), Some(global.as_path()), Some(active.as_path()), promotion]
+        .into_iter().flatten()
+    {
+        protected.push(model.to_path_buf());
+        protected.push(model.with_extension("package.json"));
+        protected.push(output_target_path(model)?.with_extension("package.json"));
+    }
+    let outputs: Vec<_> = [Some(candidate), package].into_iter().flatten().collect();
+    for output in &outputs {
+        for target in &protected {
+            if same_output_target(output, target)? {
+                return Err(format!("CANDIDATE_OUTPUT_CONFLICT: {} aliases protected asset {}",
+                    output.display(), target.display()));
+            }
+        }
+    }
+    if let Some(package) = package {
+        if same_output_target(candidate, package)? {
+            return Err("CANDIDATE_OUTPUT_CONFLICT: model and package outputs alias".to_string());
+        }
+    }
+    Ok(())
+}
+
 pub fn run_flywheel_train_outcome(
     db: &Db,
     base_model_path: &Path,
@@ -885,6 +960,7 @@ pub fn run_flywheel_train_outcome(
     candidate_out_pkg: Option<&Path>,
     promote_to_path: Option<&Path>,
 ) -> Result<TrainCycleResult, String> {
+    validate_candidate_outputs(base_model_path, candidate_out_nnbin, candidate_out_pkg, promote_to_path)?;
     let base_model = load_nnbin(base_model_path)?;
     let db_train = load_db_groups_by_bucket(db, "train", 2.5)?;
     let db_dev = load_db_groups_by_bucket(db, "dev", 1.0)?;
