@@ -326,16 +326,13 @@ async function openEgoBrowserBackend(profileId, url, goal) {
         if (!blocks.has(block)) blocks.set(block, []);
         blocks.get(block).push(t);
       }
-      for (const parts of blocks.values()) {
-        if (!parts.some(t => prompt.test(t.data.trim())) &&
-            !prompt.test(parts.map(t => t.data.trim()).join(""))) continue;
+      // Resolve all foreground witnesses before combining text. Hidden siblings
+      // must neither complete a prompt nor mask a visible one.
+      hasCaptchaBarrier = (await Promise.all([...blocks.values()].map(async parts => {
         const visible = await Promise.all(parts.map(visibleFragment));
         const text = parts.filter((_, i) => visible[i]).map(t => t.data.trim());
-        if (text.some(s => prompt.test(s)) || prompt.test(text.join(""))) {
-          hasCaptchaBarrier = true;
-          break;
-        }
-      }
+        return text.some(s => prompt.test(s)) || prompt.test(text.join(""));
+      }))).some(Boolean);
 
       for (const el of allNodes) {
         const op = effOpacity(el);

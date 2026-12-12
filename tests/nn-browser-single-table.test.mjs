@@ -619,7 +619,11 @@ test("offline Chrome distinguishes painted notices from covered noninteractive t
       };
     `);
     const page = join(sb.dir, "notice.html");
-    for (const [covered, prompt] of [[false,"访问异常"],[true,"访问异常"],[false,"<span>访问</span><b>异常</b>"]]) {
+    const split = "<span>访问</span><b>异常</b>";
+    for (const [covered, prompt] of [
+      [false,"访问异常"], [true,"访问异常"], [false,split],
+      [false,'<span style="visibility:hidden">说明</span>' + split],
+    ]) {
       writeFileSync(page, '<meta charset="utf-8"><h1>搜索结果</h1>' +
         '<div style="position:absolute;top:150px;pointer-events:none">' + prompt + '</div>' +
         (covered ? '<div style="position:fixed;inset:100px 0 0;background:white"></div>' : ''));
