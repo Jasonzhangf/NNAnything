@@ -15,7 +15,7 @@ use crate::nnbin::{
     save_unified_package_json_atomic, train_group_loss_inherited, Model, TrainCandidate,
     TrainGroup,
 };
-use crate::rg_exec::{run_rg_json, verify_confined_rel_path};
+use crate::rg_exec::{observe_rg_scope, rg_scope_key, run_rg_json, verify_confined_rel_path};
 use crate::sha256::sha256_hex;
 use crate::sqlite::{Db, SQLITE_ROW};
 use std::collections::{BTreeMap, BTreeSet};
@@ -547,15 +547,39 @@ pub fn run_flywheel_label_outcome(
                 out.labeled_groups += labeled.labeled_groups;
             }
             Err(error) => {
-                let save = db.prepare("INSERT INTO flywheel_replay_failures (run_id, checked_at_ms, error, recovery_condition, status)
-                    VALUES (?1, ?2, ?3, ?4, 'pending_evidence') ON CONFLICT(run_id) DO UPDATE SET
-                    checked_at_ms = excluded.checked_at_ms, error = excluded.error, recovery_condition = excluded.recovery_condition, status = excluded.status")?;
-                save.bind_text(1, &run_id)?.bind_i64(2, now_ms())?.bind_text(3, &error)?.bind_text(4, REPLAY_RECOVERY)?.exec_done()?;
+                db.with_tx(|| {
+                    let save = db.prepare("INSERT INTO flywheel_replay_failures (run_id, checked_at_ms, error, recovery_condition, status)
+                        VALUES (?1, ?2, ?3, ?4, 'pending_evidence') ON CONFLICT(run_id) DO UPDATE SET
+                        checked_at_ms = excluded.checked_at_ms, error = excluded.error, recovery_condition = excluded.recovery_condition, status = excluded.status")?;
+                    save.bind_text(1, &run_id)?.bind_i64(2, now_ms())?.bind_text(3, &error)?.bind_text(4, REPLAY_RECOVERY)?.exec_done()?;
+                    let queue = db.prepare("UPDATE episodes SET flywheel_queued = 1 WHERE run_id = ?1")?;
+                    queue.bind_text(1, &run_id)?.exec_done()?;
+                    Ok(())
+                })?;
                 out.failures.push(error);
             }
         }
     }
     Ok(out)
+}
+
+fn verify_replay_coverage(
+    repo_root: &Path,
+    lang: Lang,
+    run_id: &str,
+    coverage: &BTreeMap<String, (String, BTreeMap<String, String>)>,
+) -> Result<(), String> {
+    for (scope, expected) in coverage.values() {
+        let actual = observe_rg_scope(repo_root, scope, lang)
+            .map_err(|e| format!("LABEL_EVIDENCE_READ_FAILED run={run_id} scope={scope}: {e}"))?;
+        if actual.keys().ne(expected.keys()) {
+            return Err(format!("LABEL_EVIDENCE_SCOPE_CHANGED run={run_id} scope={scope}"));
+        }
+        if &actual != expected {
+            return Err(format!("LABEL_EVIDENCE_VERSION_CHANGED run={run_id} scope={scope}"));
+        }
+    }
+    Ok(())
 }
 
 fn label_receipted_episode(
@@ -593,10 +617,12 @@ fn label_receipted_episode(
             return Err(format!("LABEL_EVIDENCE_SEARCH_FAILED run={run_id}: repository missing"));
         }
 
+        let lang = Lang::from_alias(lang_s).ok_or_else(|| format!("LABEL_EVIDENCE_LANGUAGE_INVALID run={run_id}"))?;
         // Original discovery coverage and versions are authoritative for this run.
         // Keep the exact checked bytes in memory; the verifier never re-reads source.
         let mut versions = BTreeMap::<String, String>::new();
         let mut discoveries = BTreeMap::new();
+        let mut coverage = BTreeMap::new();
         {
             let st = db.prepare(
                 "SELECT op, target_arg, file_blake3, truncated, exit_code, raw_payload FROM receipts WHERE run_id = ?1 ORDER BY step_idx",
@@ -620,11 +646,26 @@ fn label_receipted_episode(
                     }
                     let file_versions = payload.field("fileVersions").and_then(|v| v.as_arr())
                         .ok_or_else(|| format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id}"))?;
+                    let scope = arg.field_str("scope").ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id}"))?;
+                    let scope_key = rg_scope_key(&repo_root, scope, lang)
+                        .map_err(|e| format!("LABEL_EVIDENCE_READ_FAILED run={run_id} scope={scope}: {e}"))?;
+                    if payload.field_i64("coverageVersion") != Some(1)
+                        || payload.field_str("scopeKey") != Some(scope_key.as_str())
+                    {
+                        return Err(format!("LABEL_EVIDENCE_COVERAGE_MISSING run={run_id} scope={scope}"));
+                    }
+                    let mut scope_versions = BTreeMap::new();
                     for v in file_versions {
                         let file = v.field_str("file").ok_or_else(|| format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id}"))?;
                         let version = v.field_str("version").filter(|s| !s.is_empty())
                             .ok_or_else(|| format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id} file={file}"))?;
                         observed.push((file.to_string(), version.to_string()));
+                        if scope_versions.insert(file.to_string(), version.to_string()).is_some() {
+                            return Err(format!("LABEL_EVIDENCE_VERSION_CONFLICT run={run_id} file={file}"));
+                        }
+                    }
+                    if let Some((_, prior)) = coverage.insert(scope_key.clone(), (scope.to_string(), scope_versions.clone())) {
+                        if prior != scope_versions { return Err(format!("LABEL_EVIDENCE_SCOPE_CHANGED run={run_id} scope={scope}")); }
                     }
                     let hits = payload.field("hits").and_then(|v| v.as_arr())
                         .ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id}"))?;
@@ -639,9 +680,8 @@ fn label_receipted_episode(
                         coordinates.insert((file.to_string(), line as usize, col as usize));
                     }
                     if op == "RG_EXACT" {
-                        let scope = arg.field_str("scope").ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id}"))?;
                         let symbol = arg.field_str("symbol").ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id}"))?;
-                        let key = (scope.to_string(), symbol.to_string());
+                        let key = (scope_key, symbol.to_string());
                         if let Some(prior) = discoveries.insert(key, coordinates.clone()) {
                             if prior != coordinates { return Err(format!("LABEL_EVIDENCE_SCOPE_CHANGED run={run_id}")); }
                         }
@@ -667,7 +707,6 @@ fn label_receipted_episode(
         }
 
         let qk = QueryKind::from_str(qk_s).ok_or_else(|| format!("LABEL_EVIDENCE_QUERY_INVALID run={run_id}"))?;
-        let lang = Lang::from_alias(lang_s).ok_or_else(|| format!("LABEL_EVIDENCE_LANGUAGE_INVALID run={run_id}"))?;
         let mode_all = mode_s == "all";
         let scopes: Vec<String> = parse_json(scopes_json)
             .ok()
@@ -682,6 +721,7 @@ fn label_receipted_episode(
             .filter(|s: &Vec<String>| !s.is_empty())
             .ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id}"))?;
 
+        verify_replay_coverage(&repo_root, lang, run_id, &coverage)?;
         // 2. Bounded same-verifier replay; never turn partial observations into labels.
         let mut queue_scopes: Vec<(String, String)> = scopes.iter().map(|s| (s.clone(), sym.clone())).collect();
         let mut visited_scope_sym = BTreeSet::new();
@@ -689,7 +729,9 @@ fn label_receipted_episode(
         let mut oracle_blocking_gaps = 0usize;
 
         while let Some((sc, cur_sym)) = queue_scopes.pop() {
-            if !visited_scope_sym.insert((sc.clone(), cur_sym.clone())) {
+            let scope_key = rg_scope_key(&repo_root, &sc, lang)
+                .map_err(|e| format!("LABEL_EVIDENCE_READ_FAILED run={run_id} scope={sc}: {e}"))?;
+            if !visited_scope_sym.insert((scope_key.clone(), cur_sym.clone())) {
                 continue;
             }
             let (hits, truncated, exit_code) = run_rg_json(&repo_root, &sc, lang, true, &cur_sym)
@@ -700,7 +742,7 @@ fn label_receipted_episode(
             if truncated {
                 return Err(format!("LABEL_EVIDENCE_TRUNCATED run={run_id} scope={sc}"));
             }
-            let expected = discoveries.get(&(sc.clone(), cur_sym.clone()))
+            let expected = discoveries.get(&(scope_key, cur_sym.clone()))
                 .ok_or_else(|| format!("LABEL_EVIDENCE_SCOPE_MISSING run={run_id} scope={sc}"))?;
             let actual: BTreeSet<_> = hits.iter().map(|h| (h.rel_path.clone(), h.line, h.col)).collect();
             if &actual != expected {
@@ -740,6 +782,10 @@ fn label_receipted_episode(
             }
         }
 
+        if discoveries.keys().any(|key| !visited_scope_sym.contains(key)) {
+            return Err(format!("LABEL_EVIDENCE_SCOPE_CHANGED run={run_id}: original discovery scope not replayed"));
+        }
+        verify_replay_coverage(&repo_root, lang, run_id, &coverage)?;
         // Catch edits during discovery, including edits after the initial version check.
         for (file, version) in &versions {
             let bytes = fs::read(verify_confined_rel_path(&repo_root, file)?)

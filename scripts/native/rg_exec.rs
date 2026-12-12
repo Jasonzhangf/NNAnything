@@ -165,6 +165,48 @@ fn lang_globs(lang: Lang) -> &'static [&'static str] {
     }
 }
 
+// Enumeration and search must use one scope identity and the same glob order.
+pub fn rg_scope_key(repo_root: &Path, scope: &str, lang: Lang) -> Result<String, String> {
+    let target = verify_confined_rel_path(repo_root, scope)?;
+    let rel = normalize_rel_path(repo_root, target.to_str().ok_or("RG_SCOPE_PATH_INVALID")?)
+        .ok_or("RG_SCOPE_PATH_INVALID")?;
+    Ok(format!("{}:{rel}", lang.as_str()))
+}
+
+fn apply_rg_scope(cmd: &mut Command, lang: Lang, target_is_file: bool) {
+    if !target_is_file {
+        for g in lang_globs(lang) {
+            cmd.arg("-g").arg(g);
+        }
+        for g in ["!node_modules/**", "!.git/**", "!dist/**", "!target/**", "!__pycache__/**"] {
+            cmd.arg("-g").arg(g);
+        }
+    }
+}
+
+pub fn observe_rg_scope(
+    repo_root: &Path, scope: &str, lang: Lang,
+) -> Result<BTreeMap<String, String>, String> {
+    let target = verify_confined_rel_path(repo_root, scope)?;
+    let mut cmd = Command::new(resolve_rg_bin());
+    cmd.current_dir(repo_root).args(["--files", "-0", "--no-messages"]);
+    apply_rg_scope(&mut cmd, lang, target.is_file());
+    let output = cmd.arg("--").arg(if scope.is_empty() { "." } else { scope }).output()
+        .map_err(|e| format!("RG_SCOPE_READ_FAILED: {scope}: {e}"))?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(format!("RG_SCOPE_READ_FAILED: {scope}: {}", String::from_utf8_lossy(&output.stderr)));
+    }
+    let mut versions = BTreeMap::new();
+    for raw in output.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+        let raw = std::str::from_utf8(raw).map_err(|e| format!("RG_SCOPE_PATH_INVALID: {e}"))?;
+        let file = normalize_rel_path(repo_root, raw).ok_or("RG_SCOPE_PATH_INVALID")?;
+        let path = verify_confined_rel_path(repo_root, &file)?;
+        let bytes = fs::read(path).map_err(|e| format!("RG_SCOPE_READ_FAILED: {file}: {e}"))?;
+        versions.insert(file, sha256_hex(&bytes));
+    }
+    Ok(versions)
+}
+
 fn regex_escape(lit: &str) -> String {
     let mut out = String::with_capacity(lit.len() + 8);
     for c in lit.chars() {
@@ -238,14 +280,7 @@ fn run_rg_json_complete(
         .arg("--column")
         .arg("--no-messages");
 
-    if !target_is_file {
-        for g in ["!node_modules/**", "!.git/**", "!dist/**", "!target/**", "!__pycache__/**"] {
-            cmd.arg("-g").arg(g);
-        }
-        for g in lang_globs(lang) {
-            cmd.arg("-g").arg(g);
-        }
-    }
+    apply_rg_scope(&mut cmd, lang, target_is_file);
 
     if fixed_word {
         cmd.arg("-F").arg("-w").arg("--").arg(pattern);
@@ -437,17 +472,26 @@ pub fn execute_atomic_operator(
                 _ => unreachable!(),
             };
 
+            let scope_key = rg_scope_key(&ep.repo_root, scope, ep.lang)?;
+            let file_versions = observe_rg_scope(&ep.repo_root, scope, ep.lang)?;
             let (mut hits, exit_code) =
                 run_rg_json_complete(&ep.repo_root, scope, ep.lang, fixed_word, &pattern)?;
 
-            // One version observation per discovered file, retained in the immutable receipt.
-            let mut file_versions = BTreeMap::new();
+            // Zero-hit files and additions/deletions are part of discovery evidence.
+            let after = observe_rg_scope(&ep.repo_root, scope, ep.lang)
+                .map_err(|e| format!("RG_SOURCE_VERSION_MISMATCH: {scope}: {e}"))?;
+            if after != file_versions {
+                return Err(format!("RG_SOURCE_VERSION_MISMATCH: {scope}: scope inventory or bytes changed during search"));
+            }
+            let mut checked = BTreeSet::new();
             for h in &hits {
-                if !file_versions.contains_key(&h.rel_path) {
+                if checked.insert(h.rel_path.clone()) {
                     let (digest, bytes) = record_file_blob_bytes(db, &ep.repo_id, &ep.repo_root, &h.rel_path)?;
+                    if file_versions.get(&h.rel_path) != Some(&digest) {
+                        return Err(format!("RG_SOURCE_VERSION_MISMATCH: {}", h.rel_path));
+                    }
                     let expected: Vec<_> = hits.iter().filter(|hit| hit.rel_path == h.rel_path).collect();
                     verify_rg_snapshot(&ep.repo_root, &h.rel_path, &bytes, fixed_word, &pattern, &expected)?;
-                    file_versions.insert(h.rel_path.clone(), digest);
                 }
             }
             let truncated = hits.len() > RG_HIT_CAP;
@@ -466,9 +510,10 @@ pub fn execute_atomic_operator(
                 })
                 .collect();
             let payload = format!(
-                "{{\"pattern\":{},\"scope\":{},\"hitCount\":{},\"truncated\":{},\"hits\":[{}],\"fileVersions\":[{}]}}",
+                "{{\"pattern\":{},\"scope\":{},\"coverageVersion\":1,\"scopeKey\":{},\"hitCount\":{},\"truncated\":{},\"hits\":[{}],\"fileVersions\":[{}]}}",
                 escape_json_str(&pattern),
                 escape_json_str(scope),
+                escape_json_str(&scope_key),
                 hits.len(),
                 truncated,
                 hits_json.join(","),
