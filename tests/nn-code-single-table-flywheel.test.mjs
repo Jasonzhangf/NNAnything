@@ -624,7 +624,12 @@ test("one repository stays in one natural bucket across symbols and replay cycle
     assert.equal(status().queuedEpisodes,0);
     assert.deepEqual(status().replayFailures,[]);
     assert.deepEqual(run(["trace","--run-id",ids[0],"--db-path",db]).json.decisionPath,before.decisionPath);
-    const mix = spawnSync("sqlite3",[db,`UPDATE decision_steps SET partition_bucket=CASE WHEN run_id='${ids[0]}' THEN 'verification' ELSE 'train' END, oracle_source='same_verifier_counterfactual_v1' WHERE oracle_allowed IS NOT NULL`],{encoding:"utf8"});
+    const old = spawnSync("sqlite3",[db,`UPDATE decision_steps SET partition_bucket=CASE WHEN partition_bucket='train' THEN 'verification' ELSE 'train' END, oracle_source='same_verifier_counterfactual_v1' WHERE run_id='${ids[0]}' AND oracle_allowed IS NOT NULL`],{encoding:"utf8"});
+    assert.equal(old.status,0,old.stderr);
+    assert.equal(status().sourceIsolation.conflictingRepositories,0);
+    assert.equal(status().sourceIsolation.legacyGroups,1);
+    assert.equal(Object.values(status().buckets).reduce((a,b)=>a+b,0),ids.length-1);
+    const mix = spawnSync("sqlite3",[db,`UPDATE decision_steps SET partition_bucket=CASE WHEN run_id='${ids[1]}' THEN 'verification' ELSE 'train' END WHERE run_id!='${ids[0]}' AND oracle_allowed IS NOT NULL`],{encoding:"utf8"});
     assert.equal(mix.status,0,mix.stderr);
     const held = status();
     assert.equal(held.sourceIsolation.conflictingRepositories,1);
@@ -665,5 +670,36 @@ test("status separates proven gaps, admissible completion and pending replay", (
     assert.equal(status.replayFailures[0].runId,gap.json.runId);
     assert.ok(status.labeledCandidateRows>0);
     assert.equal(run(["flywheel","history","--db-path",db]).json.cycles[0].status,"PARTIAL_REPLAY_FAILURE");
+    const diagnostic=join(dir,"diagnostic.sqlite3");
+    const query=["value-flow","--direction","sink","--repo",repo,"--scope",".","--language","js",
+      "--symbol","amount","--anchor-file","source.js","--anchor-line","1","--db-path",diagnostic];
+    const baseline=run([...query,"--model",MODEL]);
+    assert.equal(baseline.json.terminalReason,"MODEL_ABSTAINED_ACHIEVED_AVAILABLE");
+    const fit=run(["flywheel","tick","--db-path",diagnostic,"--base-model",MODEL,"--force-train-bucket"]);
+    assert.equal(fit.status,0,fit.stdout);
+    assert.equal(fit.json.training.diagnostic,true);
+    assert.equal(fit.json.promoted,false);
+    const replay=run([...query,"--candidate-model",fit.json.training.candidateModel]);
+    assert.equal(replay.status,0,replay.stdout);
+    assert.deepEqual(replay.json.verifiedMatches.map(m=>[m.file,m.line,m.kind]),[["entry.js",2,"flow_sink_read"]]);
+    assert.deepEqual(replay.json.gaps,[]);
+    assert.deepEqual(replay.json.gateRefusals,[]);
+  } finally {rmSync(dir,{recursive:true,force:true});}
+});
+
+test("diagnostic output cannot replace the natural model or its package",()=>{
+  const dir=mkdtempSync(join(tmpdir(),"nn-mode-output-"));
+  try {
+    const db=join(dir,"state.sqlite3");
+    const model=join(dir,"models-candidate","nn-code-policy.candidate.nnbin");
+    const pkg=model.replace(/\.nnbin$/, ".package.json");
+    mkdirSync(join(dir,"models-candidate"));
+    for(const path of [model,pkg]) writeFileSync(path,"natural");
+    for(const args of [["--out",model],["--out",join(dir,"test.nnbin"),"--package-out",pkg]]){
+      const blocked=run(["flywheel","train","--db-path",db,"--base-model",MODEL,"--force-train-bucket",...args]);
+      assert.equal(blocked.status,4,blocked.stdout);
+      assert.match(blocked.json.message,/CANDIDATE_OUTPUT_CONFLICT/);
+      for(const path of [model,pkg]) assert.equal(readFileSync(path,"utf8"),"natural");
+    }
   } finally {rmSync(dir,{recursive:true,force:true});}
 });

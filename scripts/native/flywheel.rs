@@ -131,11 +131,11 @@ pub fn flywheel_log_path_for(db_path: &Path) -> PathBuf {
     db_path.with_extension("flywheel.log")
 }
 
-pub fn candidate_filename(diagnostic: bool) -> &'static str {
+fn candidate_filename(diagnostic: bool) -> &'static str {
     if diagnostic { "nn-code-policy.diagnostic.nnbin" } else { "nn-code-policy.candidate.nnbin" }
 }
 
-fn candidate_model_path_for(db_path: &Path, diagnostic: bool) -> PathBuf {
+pub fn candidate_model_path_for(db_path: &Path, diagnostic: bool) -> PathBuf {
     let base_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
     base_dir
         .join("models-candidate")
@@ -957,7 +957,7 @@ fn partition_query(sql: &str) -> String {
         SELECT e.repo_id, d.* FROM decision_steps d JOIN episodes e USING(run_id)
         WHERE d.oracle_allowed IS NOT NULL
     ), conflicts AS (
-        SELECT repo_id FROM labeled WHERE oracle_source IS NOT '{DIAGNOSTIC}'
+        SELECT repo_id FROM labeled WHERE oracle_source = '{NATURAL}'
         GROUP BY repo_id HAVING COUNT(DISTINCT partition_bucket)>1
     ), eligible AS (
         SELECT * FROM labeled WHERE oracle_source=?1
@@ -1125,6 +1125,8 @@ fn same_output_target(a: &Path, b: &Path) -> Result<bool, String> {
 }
 
 fn validate_candidate_outputs(
+    db_path: &Path,
+    diagnostic: bool,
     base: &Path,
     candidate: &Path,
     package: Option<&Path>,
@@ -1135,7 +1137,10 @@ fn validate_candidate_outputs(
     let active = crate::resolve_model_path(None)?;
     let global = crate::default_global_model_path();
     let mut protected = Vec::new();
-    for model in [Some(base), Some(global.as_path()), Some(active.as_path()), promotion]
+    let other_local = candidate_model_path_for(db_path, !diagnostic);
+    let other_global = candidate_model_path_for(&crate::default_global_db_path(), !diagnostic);
+    for model in [Some(base), Some(global.as_path()), Some(active.as_path()), promotion,
+                  Some(other_local.as_path()), Some(other_global.as_path())]
         .into_iter().flatten()
     {
         protected.push(model.to_path_buf());
@@ -1161,13 +1166,14 @@ fn validate_candidate_outputs(
 
 pub fn run_flywheel_train_outcome(
     db: &Db,
+    db_path: &Path,
     base_model_path: &Path,
     candidate_out_nnbin: &Path,
     candidate_out_pkg: Option<&Path>,
     promote_to_path: Option<&Path>,
     diagnostic: bool,
 ) -> Result<TrainCycleResult, String> {
-    validate_candidate_outputs(base_model_path, candidate_out_nnbin, candidate_out_pkg, promote_to_path)?;
+    validate_candidate_outputs(db_path, diagnostic, base_model_path, candidate_out_nnbin, candidate_out_pkg, promote_to_path)?;
     let base_model = load_nnbin(base_model_path)?;
     let (db_train, db_dev, db_ver) = db.with_tx(|| Ok((
         load_db_groups_by_bucket(db, "train", 2.5, diagnostic)?,
@@ -1293,25 +1299,6 @@ pub fn run_flywheel_train_outcome(
     })
 }
 
-pub fn run_flywheel_train(
-    db: &Db,
-    base_model_path: &Path,
-    candidate_out_nnbin: &Path,
-    candidate_out_pkg: Option<&Path>,
-    promote_to_path: Option<&Path>,
-    diagnostic: bool,
-) -> Result<String, String> {
-    Ok(run_flywheel_train_outcome(
-        db,
-        base_model_path,
-        candidate_out_nnbin,
-        candidate_out_pkg,
-        promote_to_path,
-        diagnostic,
-    )?
-    .json)
-}
-
 fn append_flywheel_log_line(db_path: &Path, line_json: &str) {
     let log_path = flywheel_log_path_for(db_path);
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
@@ -1389,6 +1376,7 @@ pub fn run_flywheel_tick(
                 let prom_target = if promote_local { Some(base_model_path) } else { None };
                 let tr = run_flywheel_train_outcome(
                     &db,
+                    db_path,
                     base_model_path,
                     &cand_out,
                     Some(&cand_pkg),

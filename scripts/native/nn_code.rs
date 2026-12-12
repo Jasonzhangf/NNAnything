@@ -17,7 +17,7 @@ use encoder64::{encode_candidate_64, features_to_blob, AtomicOp, Lang, QueryKind
 use flywheel::{
     bootstrap_baseline_policy, daemon_run_loop, daemon_start, daemon_status_json, daemon_stop,
     ensure_periodic_daemon_alive, query_flywheel_history, query_flywheel_status,
-    run_flywheel_label, run_flywheel_tick, run_flywheel_train, DEFAULT_FLYWHEEL_INTERVAL_SEC,
+    run_flywheel_label, run_flywheel_tick, run_flywheel_train_outcome, DEFAULT_FLYWHEEL_INTERVAL_SEC,
 };
 use json::escape_json_str;
 use nnbin::{forward_mlp64, load_nnbin, Model};
@@ -1035,9 +1035,7 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
                 Err(e) => return reject_json("BASE_MODEL_NOT_FOUND", &e),
             };
             let cand_out = out_raw.map(PathBuf::from).unwrap_or_else(|| {
-                resolve_nn_node_home()
-                    .join("models-candidate")
-                    .join(flywheel::candidate_filename(force_train_bucket))
+                flywheel::candidate_model_path_for(&default_global_db_path(), force_train_bucket)
             });
             let cand_pkg = pkg_raw.map(PathBuf::from).or_else(|| {
                 Some(cand_out.with_extension("package.json"))
@@ -1047,16 +1045,17 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
             } else {
                 None
             };
-            match run_flywheel_train(
+            match run_flywheel_train_outcome(
                 &db,
+                &db_path,
                 &base_path,
                 &cand_out,
                 cand_pkg.as_deref(),
                 promote_target.as_deref(),
                 force_train_bucket,
             ) {
-                Ok(j) => {
-                    println!("{j}");
+                Ok(result) => {
+                    println!("{}", result.json);
                     ExitCode::SUCCESS
                 }
                 Err(e) => reject_json("FLYWHEEL_TRAIN_FAILED", &e),
