@@ -156,7 +156,7 @@ ignore的监督目标是“是否需要作为agent独立交互／读取目标”
 
 使用Handwired必须显式配置源码根，缺失报错、不复制上游或假训练。新拟合使旧校准失效。离线训练/回放不触发浏览器operation。首个结构任务不冒称已解决普通帖/广告/推广来源分类。
 
-代码开发、测试、独立Review和Git集成沿全局AGENTS与适用Skills；新任务沿下方 LayerFS 工作线，不新建 Git worktree。本项目不新增机器manifest、全局插件注册服务或另一套执行引擎。
+代码开发、测试、独立Review和Git集成沿全局AGENTS与适用Skills；新任务直接在标准 Git 分支工作线推进并支持一键本机全局部署，不再使用已退役的旧容器工作线。本项目不新增机器manifest、全局插件注册服务或另一套执行引擎。
 
 ## 推进与授权
 
@@ -170,17 +170,13 @@ ignore的监督目标是“是否需要作为agent独立交互／读取目标”
 
 本项目禁止不必要SHA/checksum、哈希清单、候选身份包装、冻结快照和重复校验。保留当前失败模式所需的真实入口、安全及数据正确性检查；有效未变证据直接复用。具体规则只维护于docs/project-governance.md，不新增另一套门禁。
 
-## LayerFS 工作线与交付（长期有效）
+## Git 工作线与本机全局部署（长期有效）
 
-用户已授权本项目迁移到 LayerFS。项目和运行入口按当前实例配置解析，不套用其他项目的路径、Store、命令或验收结果：
+本项目已全面移除外部虚拟文件系统与专用容器工作线，统一回归标准 Git 分支工作流与本机全局部署：
 
-- 项目名 `nnanything`；总目录 `/Volumes/extension/layerfs`；Git 基线 `/Volumes/extension/layerfs/nnanything/main`；项目 Store 为 Docker volume `layerfs-nnanything-store`，运行在专用 `colima-layerfs` VM。统一命令入口为 `layerfs --project nnanything`，项目和宿主差异由项目配置承载。
-- LayerFS main 是只读发布基线：只读取、比较和从它创建分支，不直接编辑，也不在其中运行会修改项目文件的验证或构建；源码、配置、文档（含 AGENTS.md）与构建产物一律在独占 task branch 或 Git 同步分支的 Workspace 中写入，main 仅经初始化或通过本地 CI 的 publish 更新。
-- 新任务从 LayerFS main 建独占 task branch 和 Workspace，单 writer；不新建 Git worktree。task branch 只与 LayerFS main 同步；Git main 由 master 管理。
-- 每次 publish 前在实际待发布候选上运行项目本地 CI。项目当前以 `npm run build` 和 `npm run typecheck` 为基础门槛；`npm run test:full` 须带显式资产，已有 main 基线失败保留原错并单独记录，不得写成通过。失败不 publish、不绕过。
-- Git 元数据由 master 管理的独立 Git owner 保存，Workspace 与同步工作线不修改其中 `.git`。任务 publish 后由 Git owner 按发布边界生成独立 Git 提交；多个提交可汇合成一次 PR。PR 合并并核对远端后，Git 同步工作线才更新 LayerFS main，保留未交付任务。
-- 已有 Git worktree 继续由原 owner 按原流程交付，不强制迁移、不中断、不强删。dirty、活动或未交付内容按 PROTECTED_HOLD 保留；旧树的 PR 合并后，由 Git 同步工作线更新 LayerFS main，旧树随后自然关闭。
-- LayerFS 设计、样本或安装回执不代表项目端到端交付。真实入口、本地 CI、Git 提交、PR、远端 main 与安装或运行入口须分别验收；Store 当前为 Disposable 模式，有价值的 Git 提交与必要证据及时保存到可靠载体。
+- 主仓库目录 `/Volumes/extension/code/NNAnything`，远端 `https://github.com/Jasonzhangf/NNAnything.git`。新任务直接在标准 Git 分支推进，dirty 或未交付保护资产按 `PROTECTED_HOLD` 保留。
+- 每次集成与全局部署前在实际候选上运行项目本地 CI：以 `npm run build` 和 `npm run typecheck` 为基础门槛；公开入口黑盒按 `.appsdk/project.json` 验证；`npm run test:full` 须带显式资产，已有基线失败保留原错并单独记录，不得伪造通过。
+- `nn-code` 全局部署通过 `node application/cli-runner/install-global.mjs`（或 `npm run deploy:global`）执行：将 `dist/bin/nn-code`、`dist/bin/nn-infer` 原子链接至 `~/.local/bin`，将默认策略模型同步至 `~/.nn-node/models/nn-code-policy.nnbin`，并将最新 `docs/skills/nn-code/SKILL.md` 同步至本机全局 Skill 目录。
 
 ## 派发与并发分工（长期有效）
 

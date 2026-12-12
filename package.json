@@ -134,7 +134,8 @@
     "validate:tsjs-retention-contrast": "npm run build && node scripts/validate-tsjs-retention-contrast.mjs",
     "build:extension": "npm run build && node scripts/build-extension.mjs",
     "typecheck:ui": "tsc -p playground/overlay/tsconfig.json --noEmit",
-    "bump-version": "node scripts/bump-version.mjs"
+    "bump-version": "node scripts/bump-version.mjs",
+    "deploy:global": "node application/cli-runner/install-global.mjs"
   },
   "dependencies": {
     "flowed": "1.15.0",

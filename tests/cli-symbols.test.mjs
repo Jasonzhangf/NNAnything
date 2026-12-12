@@ -549,7 +549,7 @@ test("swift scope routes to the swift adapter or reports the real missing toolch
         assert.ok(names.has(expected), `missing symbol ${expected}`);
       }
     } else {
-      // The LayerFS Linux workspace ships without swiftc; the public entry must
+      // Environments without swiftc must
       // surface the real toolchain gap instead of a false success or empty table.
       assert.equal(result.status, 4, result.stderr);
       const payload = jsonOf(result);

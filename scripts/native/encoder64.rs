@@ -1,0 +1,413 @@
+// 64-slot ([0..63]) objective feature encoder for the Single Unified SQLite Table.
+// Zero precomputed heuristic answer leakage; slot 62 explicitly separates slice_unobserved from observed false.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QueryKind {
+    Symbols,
+    Calls,
+    ValueFlowOrigin,
+    ValueFlowSink,
+}
+
+impl QueryKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            QueryKind::Symbols => "symbols",
+            QueryKind::Calls => "calls",
+            QueryKind::ValueFlowOrigin => "value_flow_origin",
+            QueryKind::ValueFlowSink => "value_flow_sink",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "symbols" => Some(QueryKind::Symbols),
+            "calls" | "call-depth" => Some(QueryKind::Calls),
+            "value_flow_origin" => Some(QueryKind::ValueFlowOrigin),
+            "value_flow_sink" => Some(QueryKind::ValueFlowSink),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AtomicOp {
+    RgExact,        // slot 5
+    RgDeclPattern,  // slot 6
+    RgImportExport, // slot 7
+    RgCallsite,     // slot 8
+    RgConfig,       // slot 9
+    ReadSlice,      // slot 10
+    VerifyDeclAt,   // slot 11
+    VerifyRefAt,    // slot 12
+    VerifyCallAt,   // slot 13
+    StopAchieved,   // slot 14
+    StopNotFound,   // slot 15
+    StopIncomplete, // slot 16
+}
+
+impl AtomicOp {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AtomicOp::RgExact => "RG_EXACT",
+            AtomicOp::RgDeclPattern => "RG_DECL_PATTERN",
+            AtomicOp::RgImportExport => "RG_IMPORT_EXPORT",
+            AtomicOp::RgCallsite => "RG_CALLSITE",
+            AtomicOp::RgConfig => "RG_CONFIG",
+            AtomicOp::ReadSlice => "READ_SLICE",
+            AtomicOp::VerifyDeclAt => "VERIFY_DECL_AT",
+            AtomicOp::VerifyRefAt => "VERIFY_REF_AT",
+            AtomicOp::VerifyCallAt => "VERIFY_CALL_AT",
+            AtomicOp::StopAchieved => "STOP_ACHIEVED",
+            AtomicOp::StopNotFound => "STOP_NOT_FOUND",
+            AtomicOp::StopIncomplete => "STOP_INCOMPLETE",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "RG_EXACT" => Some(AtomicOp::RgExact),
+            "RG_DECL_PATTERN" => Some(AtomicOp::RgDeclPattern),
+            "RG_IMPORT_EXPORT" => Some(AtomicOp::RgImportExport),
+            "RG_CALLSITE" => Some(AtomicOp::RgCallsite),
+            "RG_CONFIG" => Some(AtomicOp::RgConfig),
+            "READ_SLICE" => Some(AtomicOp::ReadSlice),
+            "VERIFY_DECL_AT" => Some(AtomicOp::VerifyDeclAt),
+            "VERIFY_REF_AT" => Some(AtomicOp::VerifyRefAt),
+            "VERIFY_CALL_AT" => Some(AtomicOp::VerifyCallAt),
+            "STOP_ACHIEVED" => Some(AtomicOp::StopAchieved),
+            "STOP_NOT_FOUND" => Some(AtomicOp::StopNotFound),
+            "STOP_INCOMPLETE" => Some(AtomicOp::StopIncomplete),
+            _ => None,
+        }
+    }
+
+    pub fn slot(&self) -> usize {
+        match self {
+            AtomicOp::RgExact => 5,
+            AtomicOp::RgDeclPattern => 6,
+            AtomicOp::RgImportExport => 7,
+            AtomicOp::RgCallsite => 8,
+            AtomicOp::RgConfig => 9,
+            AtomicOp::ReadSlice => 10,
+            AtomicOp::VerifyDeclAt => 11,
+            AtomicOp::VerifyRefAt => 12,
+            AtomicOp::VerifyCallAt => 13,
+            AtomicOp::StopAchieved => 14,
+            AtomicOp::StopNotFound => 15,
+            AtomicOp::StopIncomplete => 16,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, AtomicOp::StopAchieved | AtomicOp::StopNotFound | AtomicOp::StopIncomplete)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lang {
+    Ts,
+    Js,
+    Rust,
+    Python,
+    Cpp,
+    Swift,
+    ConfigOrOther,
+}
+
+impl Lang {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Lang::Ts => "ts",
+            Lang::Js => "js",
+            Lang::Rust => "rust",
+            Lang::Python => "python",
+            Lang::Cpp => "cpp",
+            Lang::Swift => "swift",
+            Lang::ConfigOrOther => "config",
+        }
+    }
+
+    pub fn lexer_lang(&self) -> &'static str {
+        match self {
+            Lang::Ts => "typescript",
+            Lang::Js => "javascript",
+            Lang::Rust => "rust",
+            Lang::Python => "python",
+            Lang::Cpp => "cpp",
+            Lang::Swift => "swift",
+            Lang::ConfigOrOther => "javascript",
+        }
+    }
+
+    pub fn from_alias(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ts" | "typescript" | "tsjs" => Some(Lang::Ts),
+            "js" | "javascript" => Some(Lang::Js),
+            "rust" | "rs" => Some(Lang::Rust),
+            "python" | "py" => Some(Lang::Python),
+            "cpp" | "c++" | "cc" | "cxx" | "hpp" | "h" => Some(Lang::Cpp),
+            "swift" => Some(Lang::Swift),
+            "config" | "other" => Some(Lang::ConfigOrOther),
+            _ => None,
+        }
+    }
+
+    pub fn detect_from_path(rel_path: &str) -> Self {
+        let low = rel_path.to_ascii_lowercase();
+        let base = low.rsplit('/').next().unwrap_or(&low);
+        if matches!(
+            base,
+            "cargo.toml"
+                | "tsconfig.json"
+                | "jsconfig.json"
+                | "package.json"
+                | "pyproject.toml"
+                | "cmakelists.txt"
+                | "package.swift"
+        ) {
+            return Lang::ConfigOrOther;
+        }
+        if low.ends_with(".ts") || low.ends_with(".tsx") || low.ends_with(".mts") || low.ends_with(".cts") {
+            return Lang::Ts;
+        }
+        if low.ends_with(".js") || low.ends_with(".jsx") || low.ends_with(".mjs") || low.ends_with(".cjs") {
+            return Lang::Js;
+        }
+        if low.ends_with(".rs") {
+            return Lang::Rust;
+        }
+        if low.ends_with(".py") {
+            return Lang::Python;
+        }
+        if low.ends_with(".cpp")
+            || low.ends_with(".cc")
+            || low.ends_with(".cxx")
+            || low.ends_with(".hpp")
+            || low.ends_with(".hh")
+            || low.ends_with(".h")
+        {
+            return Lang::Cpp;
+        }
+        if low.ends_with(".swift") {
+            return Lang::Swift;
+        }
+        Lang::ConfigOrOther
+    }
+
+    pub fn slot(&self) -> usize {
+        match self {
+            Lang::Ts => 17,
+            Lang::Js => 18,
+            Lang::Rust => 19,
+            Lang::Python => 20,
+            Lang::Cpp => 21,
+            Lang::Swift => 22,
+            Lang::ConfigOrOther => 23,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TableGlobalStats {
+    pub steps_executed: usize,
+    pub max_steps: usize,
+    pub has_full_exact_rg: bool,
+    pub latest_rg_truncated: bool,
+    pub total_rg_hits: usize,
+    pub unverified_hits: usize,
+    pub slice_observed_hits: usize,
+    pub verified_matches: usize,
+    pub verified_non_matches: usize,
+    pub pending_dep_hops: usize,
+    pub frontier_call_hops: usize,
+    pub config_observed: bool,
+    pub blocking_gaps: usize,
+    pub unrelated_gaps: usize,
+    pub anchor_verified: bool,
+    pub remaining_depth_ratio: f64,
+    pub prior_refusal_on_stop: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CandidateTargetFeatures {
+    pub is_scope_dir: bool,
+    pub is_anchor_file: bool,
+    pub dir_distance_inv: f64,
+    pub file_hit_density: f64,
+    pub line_exact_ident: bool,
+    pub line_has_decl_kw: bool,
+    pub line_has_export_pub: bool,
+    pub line_has_import_use: bool,
+    pub line_has_call_paren: bool,
+    pub line_has_assign_op: bool,
+    pub line_in_comment_or_str_hint: bool,
+    pub file_is_test: bool,
+    pub file_is_module_entry: bool,
+    pub matches_pending_dep: bool,
+    pub slice_already_read: bool,
+    pub site_already_verified: bool,
+    pub repeat_count_norm: f64,
+    // Slice-only local features (valid only when slice_unobserved == false; 0.0 when unobserved)
+    pub slice_enclosing_macro_or_cfg: bool,
+    pub slice_local_shadow_hint: bool,
+    pub slice_reexport_star_hint: bool,
+    pub slice_call_arity_compat: bool,
+    pub hop_distance_inv: f64,
+    pub slice_unobserved: bool, // Slot 62 explicit missingness mask
+}
+
+impl Default for CandidateTargetFeatures {
+    fn default() -> Self {
+        Self {
+            is_scope_dir: false,
+            is_anchor_file: false,
+            dir_distance_inv: 0.0,
+            file_hit_density: 0.0,
+            line_exact_ident: false,
+            line_has_decl_kw: false,
+            line_has_export_pub: false,
+            line_has_import_use: false,
+            line_has_call_paren: false,
+            line_has_assign_op: false,
+            line_in_comment_or_str_hint: false,
+            file_is_test: false,
+            file_is_module_entry: false,
+            matches_pending_dep: false,
+            slice_already_read: false,
+            site_already_verified: false,
+            repeat_count_norm: 0.0,
+            slice_enclosing_macro_or_cfg: false,
+            slice_local_shadow_hint: false,
+            slice_reexport_star_hint: false,
+            slice_call_arity_compat: false,
+            hop_distance_inv: 1.0,
+            slice_unobserved: true,
+        }
+    }
+}
+
+fn b01(b: bool) -> f64 {
+    if b { 1.0 } else { 0.0 }
+}
+
+fn clamp01(v: f64) -> f64 {
+    if !v.is_finite() {
+        0.0
+    } else {
+        v.clamp(0.0, 1.0)
+    }
+}
+
+fn log_norm(n: usize) -> f64 {
+    clamp01(((1.0 + n as f64).ln()) / 8.0)
+}
+
+pub fn encode_candidate_64(
+    query_kind: QueryKind,
+    result_mode_all: bool,
+    op: AtomicOp,
+    lang: Lang,
+    g: &TableGlobalStats,
+    t: &CandidateTargetFeatures,
+) -> [f64; 64] {
+    let mut x = [0.0f64; 64];
+
+    // Slots 0..4: Query Contract
+    match query_kind {
+        QueryKind::Symbols => x[0] = 1.0,
+        QueryKind::Calls => x[1] = 1.0,
+        QueryKind::ValueFlowOrigin => x[2] = 1.0,
+        QueryKind::ValueFlowSink => x[3] = 1.0,
+    }
+    x[4] = b01(result_mode_all);
+
+    // Slots 5..16: Candidate Atomic Operator one-hot
+    x[op.slot()] = 1.0;
+
+    // Slots 17..23: Target Language one-hot
+    x[lang.slot()] = 1.0;
+
+    // Slots 24..39: Objective SQLite Table Aggregate Statistics
+    let max_s = g.max_steps.max(1) as f64;
+    let pending_unverified = g.unverified_hits + g.slice_observed_hits;
+    x[24] = clamp01(g.steps_executed as f64 / max_s);
+    x[25] = b01(g.has_full_exact_rg);
+    x[26] = b01(g.latest_rg_truncated);
+    x[27] = clamp01(pending_unverified as f64 / (g.total_rg_hits.max(1) as f64));
+    x[28] = log_norm(pending_unverified);
+    x[29] = log_norm(g.verified_matches);
+    x[30] = log_norm(g.verified_non_matches);
+    x[31] = log_norm(g.pending_dep_hops);
+    x[32] = log_norm(g.frontier_call_hops);
+    x[33] = b01(g.config_observed);
+    x[34] = log_norm(g.blocking_gaps);
+    x[35] = log_norm(g.unrelated_gaps);
+    x[36] = b01(g.anchor_verified);
+    x[37] = clamp01(g.remaining_depth_ratio);
+    x[38] = b01(g.prior_refusal_on_stop);
+    x[39] = b01(g.has_full_exact_rg && g.total_rg_hits == 0 && g.pending_dep_hops == 0);
+
+    // Slots 40..63: Candidate Target Local Evidence Features
+    if !op.is_terminal() {
+        x[40] = b01(t.is_scope_dir);
+        x[41] = b01(t.is_anchor_file);
+        x[42] = clamp01(t.dir_distance_inv);
+        x[43] = clamp01(t.file_hit_density);
+        x[44] = b01(t.line_exact_ident);
+        x[45] = b01(t.line_has_decl_kw);
+        x[46] = b01(t.line_has_export_pub);
+        x[47] = b01(t.line_has_import_use);
+        x[48] = b01(t.line_has_call_paren);
+        x[49] = b01(t.line_has_assign_op);
+        x[50] = b01(t.line_in_comment_or_str_hint);
+        x[51] = b01(t.file_is_test);
+        x[52] = b01(t.file_is_module_entry);
+        x[53] = b01(t.matches_pending_dep);
+        x[54] = b01(t.slice_already_read);
+        x[55] = b01(t.site_already_verified);
+        x[56] = clamp01(t.repeat_count_norm);
+        if !t.slice_unobserved {
+            x[57] = b01(t.slice_enclosing_macro_or_cfg);
+            x[58] = b01(t.slice_local_shadow_hint);
+            x[59] = b01(t.slice_reexport_star_hint);
+            x[60] = b01(t.slice_call_arity_compat);
+        }
+        x[61] = clamp01(t.hop_distance_inv);
+        x[62] = b01(t.slice_unobserved);
+    } else {
+        x[62] = 0.0;
+    }
+
+    // Slot 63: Constant bias anchor
+    x[63] = 1.0;
+    x
+}
+
+pub fn features_to_blob(vec: &[f64; 64]) -> [u8; 512] {
+    let mut out = [0u8; 512];
+    for (i, &v) in vec.iter().enumerate() {
+        let bytes = v.to_le_bytes();
+        out[i * 8..i * 8 + 8].copy_from_slice(&bytes);
+    }
+    out
+}
+
+pub fn blob_to_features(blob: &[u8]) -> Result<[f64; 64], String> {
+    if blob.len() != 512 {
+        return Err(format!("invalid features_blob byte size: {}", blob.len()));
+    }
+    let mut out = [0.0f64; 64];
+    for i in 0..64 {
+        let j = i * 8;
+        let v = f64::from_le_bytes([
+            blob[j], blob[j + 1], blob[j + 2], blob[j + 3],
+            blob[j + 4], blob[j + 5], blob[j + 6], blob[j + 7],
+        ]);
+        if !v.is_finite() {
+            return Err(format!("non-finite float in features_blob slot {i}"));
+        }
+        out[i] = v;
+    }
+    Ok(out)
+}

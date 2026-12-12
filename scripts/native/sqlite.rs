@@ -1,0 +1,435 @@
+// Safe zero-dependency FFI wrapper over system libsqlite3 + Unified Single-Table WAL Schema.
+
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::os::raw::{c_char, c_double, c_int, c_uchar, c_void};
+use std::path::Path;
+use std::ptr;
+
+#[repr(C)]
+pub struct sqlite3 {
+    _priv: [u8; 0],
+}
+
+#[repr(C)]
+pub struct sqlite3_stmt {
+    _priv: [u8; 0],
+}
+
+type SqliteDestructor = Option<unsafe extern "C" fn(*mut c_void)>;
+
+const SQLITE_OK: c_int = 0;
+pub const SQLITE_ROW: c_int = 100;
+pub const SQLITE_DONE: c_int = 101;
+const SQLITE_NULL: c_int = 5;
+
+#[link(name = "sqlite3")]
+extern "C" {
+    fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut sqlite3) -> c_int;
+    fn sqlite3_close(db: *mut sqlite3) -> c_int;
+    fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char;
+    fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int;
+    fn sqlite3_exec(
+        db: *mut sqlite3,
+        sql: *const c_char,
+        callback: Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>,
+        arg: *mut c_void,
+        errmsg: *mut *mut c_char,
+    ) -> c_int;
+    fn sqlite3_free(ptr: *mut c_void);
+    fn sqlite3_prepare_v2(
+        db: *mut sqlite3,
+        z_sql: *const c_char,
+        n_byte: c_int,
+        pp_stmt: *mut *mut sqlite3_stmt,
+        pz_tail: *mut *const c_char,
+    ) -> c_int;
+    fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int;
+    fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int;
+    fn sqlite3_bind_null(stmt: *mut sqlite3_stmt, idx: c_int) -> c_int;
+    fn sqlite3_bind_int64(stmt: *mut sqlite3_stmt, idx: c_int, val: i64) -> c_int;
+    fn sqlite3_bind_double(stmt: *mut sqlite3_stmt, idx: c_int, val: c_double) -> c_int;
+    fn sqlite3_bind_text(
+        stmt: *mut sqlite3_stmt,
+        idx: c_int,
+        val: *const c_char,
+        n: c_int,
+        destructor: SqliteDestructor,
+    ) -> c_int;
+    fn sqlite3_bind_blob(
+        stmt: *mut sqlite3_stmt,
+        idx: c_int,
+        val: *const c_void,
+        n: c_int,
+        destructor: SqliteDestructor,
+    ) -> c_int;
+    fn sqlite3_column_type(stmt: *mut sqlite3_stmt, i_col: c_int) -> c_int;
+    fn sqlite3_column_int64(stmt: *mut sqlite3_stmt, i_col: c_int) -> i64;
+    fn sqlite3_column_double(stmt: *mut sqlite3_stmt, i_col: c_int) -> c_double;
+    fn sqlite3_column_text(stmt: *mut sqlite3_stmt, i_col: c_int) -> *const c_uchar;
+    fn sqlite3_column_blob(stmt: *mut sqlite3_stmt, i_col: c_int) -> *const c_void;
+    fn sqlite3_column_bytes(stmt: *mut sqlite3_stmt, i_col: c_int) -> c_int;
+}
+
+fn sqlite_transient() -> SqliteDestructor {
+    unsafe { std::mem::transmute::<isize, SqliteDestructor>(-1isize) }
+}
+
+pub const SINGLE_TABLE_DDL: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS file_blobs (
+  repo_id      TEXT NOT NULL,
+  rel_path     TEXT NOT NULL,
+  language     TEXT NOT NULL,
+  size_bytes   INTEGER NOT NULL,
+  mtime_ns     INTEGER NOT NULL,
+  blake3_hex   TEXT NOT NULL,
+  PRIMARY KEY (repo_id, rel_path)
+);
+
+CREATE TABLE IF NOT EXISTS episodes (
+  run_id             TEXT PRIMARY KEY,
+  repo_id            TEXT NOT NULL,
+  repo_root          TEXT NOT NULL,
+  query_kind         TEXT NOT NULL CHECK (query_kind IN ('symbols','calls','value_flow_origin','value_flow_sink')),
+  target_symbol      TEXT NOT NULL,
+  language_filter    TEXT NOT NULL,
+  authorized_scopes  TEXT NOT NULL,
+  result_mode        TEXT NOT NULL CHECK (result_mode IN ('one','all')),
+  anchor_file        TEXT,
+  anchor_line        INTEGER,
+  anchor_col         INTEGER,
+  max_depth          INTEGER NOT NULL DEFAULT 2,
+  max_steps          INTEGER NOT NULL DEFAULT 64,
+  steps_executed     INTEGER NOT NULL DEFAULT 0,
+  model_id           TEXT NOT NULL,
+  model_blake3       TEXT NOT NULL,
+  status             TEXT NOT NULL CHECK (status IN ('running','achieved','not_found','incomplete','rejected')),
+  terminal_reason    TEXT,
+  flywheel_queued    INTEGER NOT NULL DEFAULT 0,
+  started_at_ms      INTEGER NOT NULL,
+  duration_ms        INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS receipts (
+  receipt_id     TEXT PRIMARY KEY,
+  run_id         TEXT NOT NULL REFERENCES episodes(run_id) ON DELETE CASCADE,
+  step_idx       INTEGER NOT NULL,
+  op             TEXT NOT NULL,
+  target_arg     TEXT NOT NULL,
+  file_blake3    TEXT,
+  truncated      INTEGER NOT NULL DEFAULT 0,
+  exit_code      INTEGER NOT NULL,
+  raw_payload    TEXT NOT NULL,
+  created_at_ms  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS site_facts (
+  run_id           TEXT NOT NULL REFERENCES episodes(run_id) ON DELETE CASCADE,
+  site_key         TEXT NOT NULL,
+  rel_path         TEXT NOT NULL,
+  line             INTEGER NOT NULL,
+  col              INTEGER NOT NULL,
+  end_line         INTEGER,
+  end_col          INTEGER,
+  fact_state       TEXT NOT NULL CHECK (fact_state IN (
+                     'rg_unverified',
+                     'slice_observed',
+                     'verified_match',
+                     'verified_non_match',
+                     'pending_dep_hop',
+                     'blocking_gap',
+                     'unrelated_gap'
+                   )),
+  entity_kind      TEXT,
+  linked_symbol    TEXT,
+  caller_symbol    TEXT,
+  snippet          TEXT,
+  slice_meta_json  TEXT,
+  gap_code         TEXT,
+  hop_depth        INTEGER NOT NULL DEFAULT 0,
+  receipt_id       TEXT NOT NULL REFERENCES receipts(receipt_id),
+  PRIMARY KEY (run_id, site_key)
+);
+
+CREATE TABLE IF NOT EXISTS decision_steps (
+  run_id           TEXT NOT NULL REFERENCES episodes(run_id) ON DELETE CASCADE,
+  step_idx         INTEGER NOT NULL,
+  cand_idx         INTEGER NOT NULL,
+  candidate_ref    TEXT NOT NULL,
+  op               TEXT NOT NULL,
+  target_arg       TEXT NOT NULL,
+  features_blob    BLOB NOT NULL,
+  model_score      REAL NOT NULL,
+  is_selected      INTEGER NOT NULL CHECK (is_selected IN (0,1)),
+  gate_refused     TEXT,
+  receipt_id       TEXT,
+  oracle_allowed   INTEGER,
+  oracle_source    TEXT,
+  partition_bucket TEXT CHECK (partition_bucket IN ('train','dev','verification')),
+  PRIMARY KEY (run_id, step_idx, cand_idx)
+);
+
+CREATE INDEX IF NOT EXISTS idx_receipts_run ON receipts(run_id, step_idx);
+CREATE INDEX IF NOT EXISTS idx_site_facts_run_state ON site_facts(run_id, fact_state);
+CREATE INDEX IF NOT EXISTS idx_decision_steps_flywheel ON decision_steps(partition_bucket, oracle_allowed);
+";
+
+pub struct Db {
+    raw: *mut sqlite3,
+}
+
+impl Db {
+    pub fn open_unified(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create db dir {}: {e}", parent.display()))?;
+        }
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| "invalid nul byte in db path".to_string())?;
+        let mut raw: *mut sqlite3 = ptr::null_mut();
+        let rc = unsafe { sqlite3_open(c_path.as_ptr(), &mut raw) };
+        if rc != SQLITE_OK || raw.is_null() {
+            let msg = if raw.is_null() {
+                format!("sqlite3_open failed with code {rc}")
+            } else {
+                let s = unsafe { CStr::from_ptr(sqlite3_errmsg(raw)) }.to_string_lossy().into_owned();
+                unsafe { sqlite3_close(raw) };
+                s
+            };
+            return Err(msg);
+        }
+        unsafe { sqlite3_busy_timeout(raw, 5000) };
+        let db = Db { raw };
+        db.exec(SINGLE_TABLE_DDL)?;
+        Ok(db)
+    }
+
+    pub fn last_error(&self) -> String {
+        unsafe { CStr::from_ptr(sqlite3_errmsg(self.raw)) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub fn exec(&self, sql: &str) -> Result<(), String> {
+        let c_sql = CString::new(sql).map_err(|_| "nul byte in sql".to_string())?;
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let rc = unsafe { sqlite3_exec(self.raw, c_sql.as_ptr(), None, ptr::null_mut(), &mut err_ptr) };
+        if rc != SQLITE_OK {
+            let msg = if !err_ptr.is_null() {
+                let s = unsafe { CStr::from_ptr(err_ptr) }.to_string_lossy().into_owned();
+                unsafe { sqlite3_free(err_ptr as *mut c_void) };
+                s
+            } else {
+                self.last_error()
+            };
+            return Err(format!("sqlite exec error ({rc}): {msg}"));
+        }
+        Ok(())
+    }
+
+    pub fn prepare(&self, sql: &str) -> Result<Stmt<'_>, String> {
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        let rc = unsafe {
+            sqlite3_prepare_v2(
+                self.raw,
+                sql.as_ptr() as *const c_char,
+                sql.len() as c_int,
+                &mut stmt,
+                ptr::null_mut(),
+            )
+        };
+        if rc != SQLITE_OK || stmt.is_null() {
+            return Err(format!("sqlite prepare error ({rc}): {} [sql: {sql}]", self.last_error()));
+        }
+        Ok(Stmt { db: self, raw: stmt })
+    }
+
+    pub fn with_tx<T, F: FnOnce() -> Result<T, String>>(&self, f: F) -> Result<T, String> {
+        self.exec("BEGIN IMMEDIATE;")?;
+        match f() {
+            Ok(val) => {
+                self.exec("COMMIT;")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = self.exec("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { sqlite3_close(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
+pub struct Stmt<'a> {
+    db: &'a Db,
+    raw: *mut sqlite3_stmt,
+}
+
+impl<'a> Stmt<'a> {
+    pub fn bind_null(&self, idx: i32) -> Result<&Self, String> {
+        let rc = unsafe { sqlite3_bind_null(self.raw, idx) };
+        if rc != SQLITE_OK {
+            return Err(format!("bind_null({idx}) failed: {}", self.db.last_error()));
+        }
+        Ok(self)
+    }
+
+    pub fn bind_i64(&self, idx: i32, val: i64) -> Result<&Self, String> {
+        let rc = unsafe { sqlite3_bind_int64(self.raw, idx, val) };
+        if rc != SQLITE_OK {
+            return Err(format!("bind_i64({idx}) failed: {}", self.db.last_error()));
+        }
+        Ok(self)
+    }
+
+    pub fn bind_opt_i64(&self, idx: i32, val: Option<i64>) -> Result<&Self, String> {
+        match val {
+            Some(v) => self.bind_i64(idx, v),
+            None => self.bind_null(idx),
+        }
+    }
+
+    pub fn bind_f64(&self, idx: i32, val: f64) -> Result<&Self, String> {
+        let rc = unsafe { sqlite3_bind_double(self.raw, idx, val) };
+        if rc != SQLITE_OK {
+            return Err(format!("bind_f64({idx}) failed: {}", self.db.last_error()));
+        }
+        Ok(self)
+    }
+
+    pub fn bind_text(&self, idx: i32, val: &str) -> Result<&Self, String> {
+        let rc = unsafe {
+            sqlite3_bind_text(
+                self.raw,
+                idx,
+                val.as_ptr() as *const c_char,
+                val.len() as c_int,
+                sqlite_transient(),
+            )
+        };
+        if rc != SQLITE_OK {
+            return Err(format!("bind_text({idx}) failed: {}", self.db.last_error()));
+        }
+        Ok(self)
+    }
+
+    pub fn bind_opt_text(&self, idx: i32, val: Option<&str>) -> Result<&Self, String> {
+        match val {
+            Some(v) => self.bind_text(idx, v),
+            None => self.bind_null(idx),
+        }
+    }
+
+    pub fn bind_blob(&self, idx: i32, val: &[u8]) -> Result<&Self, String> {
+        let rc = unsafe {
+            sqlite3_bind_blob(
+                self.raw,
+                idx,
+                val.as_ptr() as *const c_void,
+                val.len() as c_int,
+                sqlite_transient(),
+            )
+        };
+        if rc != SQLITE_OK {
+            return Err(format!("bind_blob({idx}) failed: {}", self.db.last_error()));
+        }
+        Ok(self)
+    }
+
+    pub fn step(&self) -> Result<c_int, String> {
+        let rc = unsafe { sqlite3_step(self.raw) };
+        if rc == SQLITE_ROW || rc == SQLITE_DONE {
+            Ok(rc)
+        } else {
+            Err(format!("sqlite3_step failed ({rc}): {}", self.db.last_error()))
+        }
+    }
+
+    pub fn exec_done(&self) -> Result<(), String> {
+        let rc = self.step()?;
+        if rc == SQLITE_DONE || rc == SQLITE_ROW {
+            Ok(())
+        } else {
+            Err(format!("unexpected step result {rc}"))
+        }
+    }
+
+    pub fn col_is_null(&self, idx: i32) -> bool {
+        unsafe { sqlite3_column_type(self.raw, idx) == SQLITE_NULL }
+    }
+
+    pub fn col_i64(&self, idx: i32) -> i64 {
+        unsafe { sqlite3_column_int64(self.raw, idx) }
+    }
+
+    pub fn col_opt_i64(&self, idx: i32) -> Option<i64> {
+        if self.col_is_null(idx) {
+            None
+        } else {
+            Some(self.col_i64(idx))
+        }
+    }
+
+    pub fn col_f64(&self, idx: i32) -> f64 {
+        unsafe { sqlite3_column_double(self.raw, idx) }
+    }
+
+    pub fn col_text(&self, idx: i32) -> String {
+        if self.col_is_null(idx) {
+            return String::new();
+        }
+        unsafe {
+            let ptr = sqlite3_column_text(self.raw, idx);
+            let len = sqlite3_column_bytes(self.raw, idx);
+            if ptr.is_null() || len <= 0 {
+                String::new()
+            } else {
+                let slice = std::slice::from_raw_parts(ptr, len as usize);
+                String::from_utf8_lossy(slice).into_owned()
+            }
+        }
+    }
+
+    pub fn col_opt_text(&self, idx: i32) -> Option<String> {
+        if self.col_is_null(idx) {
+            None
+        } else {
+            Some(self.col_text(idx))
+        }
+    }
+
+    pub fn col_blob(&self, idx: i32) -> Vec<u8> {
+        if self.col_is_null(idx) {
+            return Vec::new();
+        }
+        unsafe {
+            let ptr = sqlite3_column_blob(self.raw, idx) as *const u8;
+            let len = sqlite3_column_bytes(self.raw, idx);
+            if ptr.is_null() || len <= 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(ptr, len as usize).to_vec()
+            }
+        }
+    }
+}
+
+impl<'a> Drop for Stmt<'a> {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { sqlite3_finalize(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}

@@ -39,7 +39,7 @@ AppSDK 项目治理入口为 [极简配置](../.appsdk/project.json)，复用 `l
 
 项目实现沿“受影响图→观察→独立计划→必要红测→唯一owner修改→真实公开入口回归”推进。先独立验证基础，再组合workflow。纯文档只做针对性检查；重大完整实现milestone在作者调试、测试和适用黑盒验收后整体Review一次，内部函数、节点和普通提交不逐次审。
 
-工程工作线按 [项目 AGENTS](../AGENTS.md#layerfs-工作线与交付长期有效) 执行。任务改动在独占分支验收。note.md 汇总项目事实，过程日志放仓库外的运行目录。
+工程工作线按 [项目 AGENTS](../AGENTS.md#git-工作线与本机全局部署长期有效) 执行。任务改动在标准 Git 分支验收并支持一键全局部署。note.md 汇总项目事实，过程日志放仓库外的运行目录。
 
 标准交付为：提交已验收候选→合入main→推送origin/main并接收正常Git回执→移交必要证据→清理自有worktree/资源。远端为https://github.com/Jasonzhangf/NNAnything.git。冲突、push拒绝、CI或必需hook失败时停止受影响集成，保留原错并修对应owner，不强推、不绕hook、不伪造成功。
 

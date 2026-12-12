@@ -1,0 +1,754 @@
+// Pure atomic operator executors (RG_EXACT, RG_DECL_PATTERN, RG_IMPORT_EXPORT, RG_CALLSITE, RG_CONFIG,
+// READ_SLICE, VERIFY_DECL_AT, VERIFY_REF_AT, VERIFY_CALL_AT) writing immutable receipts into SQLite.
+
+use crate::ast_verify::verify_site_ast;
+use crate::encoder64::{AtomicOp, CandidateTargetFeatures, Lang, QueryKind};
+use crate::json::{escape_json_str, parse_json, JsonVal};
+use crate::sha256::sha256_hex;
+use crate::sqlite::{Db, SQLITE_ROW};
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const RG_HIT_CAP: usize = 512;
+
+#[derive(Clone, Debug)]
+pub struct CandidateAction {
+    pub op: AtomicOp,
+    pub target_arg: String,
+    pub candidate_ref: String,
+    pub target_features: CandidateTargetFeatures,
+}
+
+#[derive(Clone, Debug)]
+pub struct EpisodeMeta {
+    pub run_id: String,
+    pub repo_id: String,
+    pub repo_root: PathBuf,
+    pub query_kind: QueryKind,
+    pub target_symbol: String,
+    pub lang: Lang,
+    pub authorized_scopes: Vec<String>,
+    pub result_mode_all: bool,
+    pub anchor_file: Option<String>,
+    pub anchor_line: Option<usize>,
+    pub anchor_col: Option<usize>,
+    pub max_depth: usize,
+    pub max_steps: usize,
+    pub steps_executed: usize,
+}
+
+pub fn resolve_rg_bin() -> &'static str {
+    for cand in ["/opt/homebrew/bin/rg", "/usr/local/bin/rg"] {
+        if Path::new(cand).is_file() {
+            return cand;
+        }
+    }
+    "rg"
+}
+
+pub fn verify_confined_rel_path(repo_root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel == "." {
+        return Ok(repo_root.to_path_buf());
+    }
+    let clean = rel.trim_start_matches("./");
+    if clean.is_empty() {
+        return Ok(repo_root.to_path_buf());
+    }
+    let mut cur = repo_root.to_path_buf();
+    for seg in clean.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!("SANDBOX_ESCAPE: parent traversal in {rel}"));
+        }
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|e| format!("PATH_NOT_FOUND {}: {e}", cur.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("SYMLINK_REJECTED: {rel}"));
+        }
+    }
+    let canon = fs::canonicalize(&cur).map_err(|e| format!("CANONICALIZE_FAILED {rel}: {e}"))?;
+    if !canon.starts_with(repo_root) {
+        return Err(format!("SANDBOX_ESCAPE: {rel} escapes repo root"));
+    }
+    Ok(canon)
+}
+
+pub fn normalize_rel_path(repo_root: &Path, raw_path: &str) -> Option<String> {
+    let p = Path::new(raw_path);
+    let rel = if p.is_absolute() {
+        p.strip_prefix(repo_root).ok()?
+    } else {
+        p
+    };
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if s == "." || s.is_empty() {
+            continue;
+        }
+        if s == ".." {
+            return None;
+        }
+        parts.push(s.into_owned());
+    }
+    if parts.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+pub fn record_file_blob(
+    db: &Db,
+    repo_id: &str,
+    repo_root: &Path,
+    rel_path: &str,
+) -> Result<(String, String), String> {
+    let abs = verify_confined_rel_path(repo_root, rel_path)?;
+    let meta = fs::symlink_metadata(&abs).map_err(|e| format!("stat {rel_path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("NOT_A_FILE: {rel_path}"));
+    }
+    let size_bytes = meta.len() as i64;
+    let mtime_ns = meta.mtime_nsec() ^ (meta.mtime().wrapping_mul(1_000_000_000));
+
+    let cached: Option<(i64, i64, String)> = {
+        let stmt = db.prepare(
+            "SELECT size_bytes, mtime_ns, blake3_hex FROM file_blobs WHERE repo_id = ?1 AND rel_path = ?2",
+        )?;
+        stmt.bind_text(1, repo_id)?.bind_text(2, rel_path)?;
+        if stmt.step()? == SQLITE_ROW {
+            Some((stmt.col_i64(0), stmt.col_i64(1), stmt.col_text(2)))
+        } else {
+            None
+        }
+    };
+
+    let bytes = fs::read(&abs).map_err(|e| format!("read {rel_path}: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if let Some((sz, mt, digest)) = cached {
+        if sz == size_bytes && mt == mtime_ns {
+            return Ok((digest, text));
+        }
+    }
+
+    let digest = sha256_hex(&bytes);
+    let lang = Lang::detect_from_path(rel_path);
+    let up = db.prepare(
+        "INSERT INTO file_blobs (repo_id, rel_path, language, size_bytes, mtime_ns, blake3_hex)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(repo_id, rel_path) DO UPDATE SET
+           language = excluded.language,
+           size_bytes = excluded.size_bytes,
+           mtime_ns = excluded.mtime_ns,
+           blake3_hex = excluded.blake3_hex",
+    )?;
+    up.bind_text(1, repo_id)?
+        .bind_text(2, rel_path)?
+        .bind_text(3, lang.as_str())?
+        .bind_i64(4, size_bytes)?
+        .bind_i64(5, mtime_ns)?
+        .bind_text(6, &digest)?
+        .exec_done()?;
+
+    Ok((digest, text))
+}
+
+fn lang_globs(lang: Lang) -> &'static [&'static str] {
+    match lang {
+        Lang::Ts => &["*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.mjs", "*.jsx"],
+        Lang::Js => &["*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx"],
+        Lang::Rust => &["*.rs"],
+        Lang::Python => &["*.py"],
+        Lang::Cpp => &["*.cpp", "*.cc", "*.cxx", "*.hpp", "*.hh", "*.h"],
+        Lang::Swift => &["*.swift"],
+        Lang::ConfigOrOther => &["*"],
+    }
+}
+
+fn regex_escape(lit: &str) -> String {
+    let mut out = String::with_capacity(lit.len() + 8);
+    for c in lit.chars() {
+        if matches!(c, '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn decl_regex_for(lang: Lang, sym: &str) -> String {
+    let s = regex_escape(sym);
+    match lang {
+        Lang::Rust => format!(r"\b(fn|struct|enum|trait|type|const|static|mod|macro_rules!)\s+{s}\b"),
+        Lang::Python => format!(r"\b(def|class)\s+{s}\b|\b{s}\s*="),
+        Lang::Ts | Lang::Js => format!(r"\b(function|class|interface|type|enum|const|let|var)\s+{s}\b|\b{s}\s*\("),
+        Lang::Cpp => format!(r"\b(class|struct|enum|namespace|using|typedef)\s+{s}\b|\b{s}\s*\("),
+        Lang::Swift => format!(r"\b(func|struct|class|enum|protocol|typealias|let|var)\s+{s}\b"),
+        Lang::ConfigOrOther => format!(r"\b{s}\b"),
+    }
+}
+
+fn import_export_regex_for(lang: Lang, stem_or_sym: &str) -> String {
+    let s = regex_escape(stem_or_sym);
+    match lang {
+        Lang::Rust => format!(r"\b(pub\s+)?(use|mod)\b.*{s}"),
+        Lang::Python => format!(r"\b(from|import)\b.*{s}"),
+        Lang::Ts | Lang::Js => format!(r"\b(import|export|require)\b.*{s}"),
+        Lang::Cpp => format!(r"#\s*include\b.*{s}"),
+        Lang::Swift => format!(r"\bimport\b.*{s}"),
+        Lang::ConfigOrOther => format!(r"{s}"),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RgHit {
+    pub rel_path: String,
+    pub line: usize,
+    pub col: usize,
+    pub snippet: String,
+}
+
+pub fn run_rg_json(
+    repo_root: &Path,
+    scope: &str,
+    lang: Lang,
+    fixed_word: bool,
+    pattern: &str,
+) -> Result<(Vec<RgHit>, bool, i32), String> {
+    let target = verify_confined_rel_path(repo_root, scope)?;
+    let target_is_file = fs::symlink_metadata(&target).map(|m| m.is_file()).unwrap_or(false);
+
+    let mut cmd = Command::new(resolve_rg_bin());
+    cmd.current_dir(repo_root)
+        .arg("--json")
+        .arg("--line-number")
+        .arg("--column")
+        .arg("--no-messages");
+
+    if !target_is_file {
+        for g in ["!node_modules/**", "!.git/**", "!dist/**", "!target/**", "!__pycache__/**"] {
+            cmd.arg("-g").arg(g);
+        }
+        for g in lang_globs(lang) {
+            cmd.arg("-g").arg(g);
+        }
+    }
+
+    if fixed_word {
+        cmd.arg("-F").arg("-w").arg("--").arg(pattern);
+    } else {
+        cmd.arg("-e").arg(pattern).arg("--");
+    }
+    cmd.arg(if scope.is_empty() { "." } else { scope });
+
+    let output = cmd.output().map_err(|e| format!("failed to spawn rg: {e}"))?;
+    let exit_code = output.status.code().unwrap_or(2);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    let mut hits = Vec::new();
+    let mut truncated = false;
+
+    for raw_line in stdout.lines() {
+        let Ok(val) = parse_json(raw_line) else { continue };
+        if val.field_str("type") != Some("match") {
+            continue;
+        }
+        let Some(data) = val.field("data") else { continue };
+        let Some(raw_path) = data.field("path").and_then(|p| p.field_str("text")) else {
+            continue;
+        };
+        let Some(rel_path) = normalize_rel_path(repo_root, raw_path) else {
+            continue;
+        };
+        if verify_confined_rel_path(repo_root, &rel_path).is_err() {
+            continue;
+        }
+        let line_num = data.field_i64("line_number").unwrap_or(1).max(1) as usize;
+        let snippet = data
+            .field("lines")
+            .and_then(|l| l.field_str("text"))
+            .unwrap_or("")
+            .trim_end_matches(&['\r', '\n'][..])
+            .to_string();
+
+        if let Some(subs) = data.field("submatches").and_then(JsonVal::as_arr) {
+            if subs.is_empty() {
+                if hits.len() >= RG_HIT_CAP {
+                    truncated = true;
+                    break;
+                }
+                hits.push(RgHit {
+                    rel_path: rel_path.clone(),
+                    line: line_num,
+                    col: 1,
+                    snippet: snippet.clone(),
+                });
+            } else {
+                for sub in subs {
+                    if hits.len() >= RG_HIT_CAP {
+                        truncated = true;
+                        break;
+                    }
+                    let byte_start = sub.field_i64("start").unwrap_or(0).max(0) as usize;
+                    let char_col = snippet
+                        .get(..byte_start.min(snippet.len()))
+                        .map(|s| s.chars().count() + 1)
+                        .unwrap_or(byte_start + 1);
+                    hits.push(RgHit {
+                        rel_path: rel_path.clone(),
+                        line: line_num,
+                        col: char_col,
+                        snippet: snippet.clone(),
+                    });
+                }
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    Ok((hits, truncated, exit_code))
+}
+
+fn run_rg_config(repo_root: &Path, scope: &str) -> Result<(Vec<String>, i32), String> {
+    let _ = verify_confined_rel_path(repo_root, scope)?;
+    let mut cmd = Command::new(resolve_rg_bin());
+    cmd.current_dir(repo_root).arg("--files").arg("--no-messages");
+    for g in [
+        "!node_modules/**",
+        "!.git/**",
+        "!dist/**",
+        "!target/**",
+        "Cargo.toml",
+        "**/Cargo.toml",
+        "tsconfig.json",
+        "**/tsconfig.json",
+        "jsconfig.json",
+        "**/jsconfig.json",
+        "package.json",
+        "**/package.json",
+        "pyproject.toml",
+        "**/pyproject.toml",
+        "CMakeLists.txt",
+        "**/CMakeLists.txt",
+        "Package.swift",
+        "**/Package.swift",
+    ] {
+        cmd.arg("-g").arg(g);
+    }
+    let scope_dir = if scope.is_empty() || scope == "." {
+        "."
+    } else {
+        let p = repo_root.join(scope);
+        if p.is_file() {
+            Path::new(scope)
+                .parent()
+                .and_then(|d| d.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".")
+        } else {
+            scope
+        }
+    };
+    cmd.arg(scope_dir);
+    let output = cmd.output().map_err(|e| format!("failed to spawn rg --files: {e}"))?;
+    let code = output.status.code().unwrap_or(2);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut files = BTreeSet::new();
+    for line in stdout.lines() {
+        if let Some(rel) = normalize_rel_path(repo_root, line.trim()) {
+            if verify_confined_rel_path(repo_root, &rel).is_ok() {
+                files.insert(rel);
+            }
+        }
+    }
+    for root_cfg in ["Cargo.toml", "tsconfig.json", "jsconfig.json", "package.json", "pyproject.toml"] {
+        if verify_confined_rel_path(repo_root, root_cfg).is_ok() {
+            files.insert(root_cfg.to_string());
+        }
+    }
+    Ok((files.into_iter().collect(), code))
+}
+
+pub fn execute_atomic_operator(
+    db: &Db,
+    ep: &EpisodeMeta,
+    step_idx: usize,
+    op: AtomicOp,
+    target_arg: &str,
+    now_ms: i64,
+) -> Result<String, String> {
+    let receipt_id = format!("{}:step-{}:{}", ep.run_id, step_idx, op.as_str());
+    let parsed_arg = parse_json(target_arg).unwrap_or(JsonVal::Null);
+
+    match op {
+        AtomicOp::RgExact | AtomicOp::RgDeclPattern | AtomicOp::RgImportExport | AtomicOp::RgCallsite => {
+            let scope = parsed_arg.field_str("scope").unwrap_or(".");
+            let sym = parsed_arg.field_str("symbol").unwrap_or(ep.target_symbol.as_str());
+            let hop = parsed_arg.field_i64("hop").unwrap_or(0).max(0);
+            let (fixed_word, pattern) = match op {
+                AtomicOp::RgExact => (true, sym.to_string()),
+                AtomicOp::RgDeclPattern => (false, decl_regex_for(ep.lang, sym)),
+                AtomicOp::RgImportExport => (false, import_export_regex_for(ep.lang, sym)),
+                AtomicOp::RgCallsite => (false, format!(r"\b{}\s*(\(|::<|!\()", regex_escape(sym))),
+                _ => unreachable!(),
+            };
+
+            let (hits, truncated, exit_code) =
+                run_rg_json(&ep.repo_root, scope, ep.lang, fixed_word, &pattern)?;
+
+            let hits_json: Vec<String> = hits
+                .iter()
+                .map(|h| {
+                    format!(
+                        "{{\"file\":{},\"line\":{},\"col\":{},\"snippet\":{}}}",
+                        escape_json_str(&h.rel_path),
+                        h.line,
+                        h.col,
+                        escape_json_str(&h.snippet)
+                    )
+                })
+                .collect();
+            let payload = format!(
+                "{{\"pattern\":{},\"scope\":{},\"hitCount\":{},\"truncated\":{},\"hits\":[{}]}}",
+                escape_json_str(&pattern),
+                escape_json_str(scope),
+                hits.len(),
+                truncated,
+                hits_json.join(",")
+            );
+
+            db.with_tx(|| {
+                let ins_r = db.prepare(
+                    "INSERT INTO receipts (receipt_id, run_id, step_idx, op, target_arg, file_blake3, truncated, exit_code, raw_payload, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9)",
+                )?;
+                ins_r
+                    .bind_text(1, &receipt_id)?
+                    .bind_text(2, &ep.run_id)?
+                    .bind_i64(3, step_idx as i64)?
+                    .bind_text(4, op.as_str())?
+                    .bind_text(5, target_arg)?
+                    .bind_i64(6, if truncated { 1 } else { 0 })?
+                    .bind_i64(7, exit_code as i64)?
+                    .bind_text(8, &payload)?
+                    .bind_i64(9, now_ms)?
+                    .exec_done()?;
+
+                let clr = db.prepare(
+                    "DELETE FROM site_facts WHERE run_id = ?1 AND fact_state = 'pending_dep_hop'
+                     AND (rel_path = ?2 OR (rel_path = '*' AND linked_symbol = ?3))",
+                )?;
+                clr.bind_text(1, &ep.run_id)?
+                    .bind_text(2, scope)?
+                    .bind_text(3, sym)?
+                    .exec_done()?;
+
+                for h in &hits {
+                    let _ = record_file_blob(db, &ep.repo_id, &ep.repo_root, &h.rel_path);
+                    let site_key = format!("{}:{}:{}:hit", h.rel_path, h.line, h.col);
+                    let stmt = db.prepare(
+                        "INSERT INTO site_facts (run_id, site_key, rel_path, line, col, fact_state, linked_symbol, snippet, hop_depth, receipt_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'rg_unverified', ?6, ?7, ?8, ?9)
+                         ON CONFLICT(run_id, site_key) DO NOTHING",
+                    )?;
+                    stmt.bind_text(1, &ep.run_id)?
+                        .bind_text(2, &site_key)?
+                        .bind_text(3, &h.rel_path)?
+                        .bind_i64(4, h.line as i64)?
+                        .bind_i64(5, h.col as i64)?
+                        .bind_text(6, sym)?
+                        .bind_text(7, &h.snippet)?
+                        .bind_i64(8, hop)?
+                        .bind_text(9, &receipt_id)?
+                        .exec_done()?;
+                }
+                Ok(())
+            })?;
+            Ok(receipt_id)
+        }
+
+        AtomicOp::RgConfig => {
+            let scope = parsed_arg.field_str("scope").unwrap_or(".");
+            let (cfg_files, exit_code) = run_rg_config(&ep.repo_root, scope)?;
+            let mut hashed = Vec::new();
+            for cf in &cfg_files {
+                if let Ok((dig, _)) = record_file_blob(db, &ep.repo_id, &ep.repo_root, cf) {
+                    hashed.push(format!(
+                        "{{\"file\":{},\"blake3\":{}}}",
+                        escape_json_str(cf),
+                        escape_json_str(&dig)
+                    ));
+                }
+            }
+            let payload = format!(
+                "{{\"scope\":{},\"configs\":[{}]}}",
+                escape_json_str(scope),
+                hashed.join(",")
+            );
+            let ins_r = db.prepare(
+                "INSERT INTO receipts (receipt_id, run_id, step_idx, op, target_arg, file_blake3, truncated, exit_code, raw_payload, created_at_ms)
+                 VALUES (?1, ?2, ?3, 'RG_CONFIG', ?4, NULL, 0, ?5, ?6, ?7)",
+            )?;
+            ins_r
+                .bind_text(1, &receipt_id)?
+                .bind_text(2, &ep.run_id)?
+                .bind_i64(3, step_idx as i64)?
+                .bind_text(4, target_arg)?
+                .bind_i64(5, exit_code as i64)?
+                .bind_text(6, &payload)?
+                .bind_i64(7, now_ms)?
+                .exec_done()?;
+            Ok(receipt_id)
+        }
+
+        AtomicOp::ReadSlice => {
+            let rel_path = parsed_arg.field_str("file").ok_or("READ_SLICE missing file")?;
+            let center_line = parsed_arg.field_i64("line").unwrap_or(1).max(1) as usize;
+            let (digest, text) = record_file_blob(db, &ep.repo_id, &ep.repo_root, rel_path)?;
+            let all_lines: Vec<&str> = text.lines().collect();
+            let start_l = center_line.saturating_sub(25).max(1);
+            let end_l = (center_line + 25).min(all_lines.len().max(1));
+            let window_text = if all_lines.is_empty() {
+                String::new()
+            } else {
+                all_lines[start_l - 1..end_l].join("\n")
+            };
+
+            let has_macro_cfg = window_text.contains("#[cfg") || window_text.contains("macro_rules!");
+            let has_shadow = window_text.contains(&format!("let {}", ep.target_symbol))
+                || window_text.contains(&format!("const {}", ep.target_symbol))
+                || window_text.contains(&format!("({}:", ep.target_symbol));
+            let has_star = window_text.contains("export *")
+                || window_text.contains("use *")
+                || window_text.contains("::*");
+            let meta_json = format!(
+                "{{\"macroCfg\":{},\"shadow\":{},\"star\":{},\"arityOk\":true}}",
+                has_macro_cfg, has_shadow, has_star
+            );
+            let payload = format!(
+                "{{\"file\":{},\"startLine\":{start_l},\"endLine\":{end_l},\"meta\":{meta_json},\"excerpt\":{}}}",
+                escape_json_str(rel_path),
+                escape_json_str(&window_text)
+            );
+
+            db.with_tx(|| {
+                let ins_r = db.prepare(
+                    "INSERT INTO receipts (receipt_id, run_id, step_idx, op, target_arg, file_blake3, truncated, exit_code, raw_payload, created_at_ms)
+                     VALUES (?1, ?2, ?3, 'READ_SLICE', ?4, ?5, 0, 0, ?6, ?7)",
+                )?;
+                ins_r
+                    .bind_text(1, &receipt_id)?
+                    .bind_text(2, &ep.run_id)?
+                    .bind_i64(3, step_idx as i64)?
+                    .bind_text(4, target_arg)?
+                    .bind_text(5, &digest)?
+                    .bind_text(6, &payload)?
+                    .bind_i64(7, now_ms)?
+                    .exec_done()?;
+
+                let up = db.prepare(
+                    "UPDATE site_facts
+                     SET fact_state = 'slice_observed', slice_meta_json = ?1, receipt_id = ?2
+                     WHERE run_id = ?3 AND rel_path = ?4 AND line BETWEEN ?5 AND ?6 AND fact_state = 'rg_unverified'",
+                )?;
+                up.bind_text(1, &meta_json)?
+                    .bind_text(2, &receipt_id)?
+                    .bind_text(3, &ep.run_id)?
+                    .bind_text(4, rel_path)?
+                    .bind_i64(5, start_l as i64)?
+                    .bind_i64(6, end_l as i64)?
+                    .exec_done()?;
+                Ok(())
+            })?;
+            Ok(receipt_id)
+        }
+
+        AtomicOp::VerifyDeclAt | AtomicOp::VerifyRefAt | AtomicOp::VerifyCallAt => {
+            let rel_path = parsed_arg.field_str("file").ok_or("VERIFY_* missing file")?;
+            let line = parsed_arg.field_i64("line").unwrap_or(1).max(1) as usize;
+            let col = parsed_arg.field_i64("col").unwrap_or(1).max(1) as usize;
+            let hop = parsed_arg.field_i64("hop").unwrap_or(0).max(0) as usize;
+
+            let (digest, text) = record_file_blob(db, &ep.repo_id, &ep.repo_root, rel_path)?;
+            let file_lang = {
+                let dl = Lang::detect_from_path(rel_path);
+                if dl == Lang::ConfigOrOther { ep.lang } else { dl }
+            };
+
+            let active_sym = {
+                let st = db.prepare(
+                    "SELECT COALESCE(linked_symbol, ?1) FROM site_facts WHERE run_id = ?2 AND rel_path = ?3 AND line = ?4 AND col = ?5 LIMIT 1",
+                )?;
+                st.bind_text(1, &ep.target_symbol)?
+                    .bind_text(2, &ep.run_id)?
+                    .bind_text(3, rel_path)?
+                    .bind_i64(4, line as i64)?
+                    .bind_i64(5, col as i64)?;
+                if st.step()? == SQLITE_ROW {
+                    let s = st.col_text(0);
+                    if s.is_empty() { ep.target_symbol.clone() } else { s }
+                } else {
+                    ep.target_symbol.clone()
+                }
+            };
+
+            let analysis = verify_site_ast(
+                &ep.repo_root,
+                rel_path,
+                &text,
+                file_lang,
+                ep.query_kind,
+                op,
+                &active_sym,
+                line,
+                col,
+                ep.anchor_file.as_deref(),
+                ep.anchor_line,
+            );
+
+            let payload = format!(
+                "{{\"file\":{},\"line\":{line},\"col\":{col},\"symbol\":{},\"factState\":{},\"entityKind\":{},\"caller\":{},\"depFiles\":[{}],\"gapCode\":{},\"unrelatedMacroCount\":{}}}",
+                escape_json_str(rel_path),
+                escape_json_str(&active_sym),
+                escape_json_str(analysis.fact_state),
+                escape_json_str(&analysis.entity_kind),
+                analysis.caller_symbol.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
+                analysis.resolved_dep_files.iter().map(|d| escape_json_str(d)).collect::<Vec<_>>().join(","),
+                analysis.gap_code.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
+                analysis.unrelated_macro_lines.len(),
+            );
+
+            db.with_tx(|| {
+                let ins_r = db.prepare(
+                    "INSERT INTO receipts (receipt_id, run_id, step_idx, op, target_arg, file_blake3, truncated, exit_code, raw_payload, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, ?8)",
+                )?;
+                ins_r
+                    .bind_text(1, &receipt_id)?
+                    .bind_text(2, &ep.run_id)?
+                    .bind_i64(3, step_idx as i64)?
+                    .bind_text(4, op.as_str())?
+                    .bind_text(5, target_arg)?
+                    .bind_text(6, &digest)?
+                    .bind_text(7, &payload)?
+                    .bind_i64(8, now_ms)?
+                    .exec_done()?;
+
+                let site_key = format!("{}:{}:{}:hit", rel_path, line, col);
+                let up = db.prepare(
+                    "INSERT INTO site_facts (run_id, site_key, rel_path, line, col, end_line, end_col, fact_state, entity_kind, linked_symbol, caller_symbol, gap_code, hop_depth, receipt_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                     ON CONFLICT(run_id, site_key) DO UPDATE SET
+                       end_line = excluded.end_line,
+                       end_col = excluded.end_col,
+                       fact_state = excluded.fact_state,
+                       entity_kind = excluded.entity_kind,
+                       caller_symbol = excluded.caller_symbol,
+                       gap_code = excluded.gap_code,
+                       receipt_id = excluded.receipt_id",
+                )?;
+                up.bind_text(1, &ep.run_id)?
+                    .bind_text(2, &site_key)?
+                    .bind_text(3, rel_path)?
+                    .bind_i64(4, line as i64)?
+                    .bind_i64(5, col as i64)?
+                    .bind_i64(6, analysis.end_line as i64)?
+                    .bind_i64(7, analysis.end_col as i64)?
+                    .bind_text(8, analysis.fact_state)?
+                    .bind_text(9, &analysis.entity_kind)?
+                    .bind_text(10, &active_sym)?
+                    .bind_opt_text(11, analysis.caller_symbol.as_deref())?
+                    .bind_opt_text(12, analysis.gap_code.as_deref())?
+                    .bind_i64(13, hop as i64)?
+                    .bind_text(14, &receipt_id)?
+                    .exec_done()?;
+
+                for m_line in &analysis.unrelated_macro_lines {
+                    let uk = format!("{}:{}:1:unrelated_macro", rel_path, m_line);
+                    let u_st = db.prepare(
+                        "INSERT INTO site_facts (run_id, site_key, rel_path, line, col, fact_state, entity_kind, gap_code, hop_depth, receipt_id)
+                         VALUES (?1, ?2, ?3, ?4, 1, 'unrelated_gap', 'unrelated_macro_item', 'RUST_UNRELATED_MACRO_OBSERVED', ?5, ?6)
+                         ON CONFLICT(run_id, site_key) DO NOTHING",
+                    )?;
+                    u_st.bind_text(1, &ep.run_id)?
+                        .bind_text(2, &uk)?
+                        .bind_text(3, rel_path)?
+                        .bind_i64(4, *m_line as i64)?
+                        .bind_i64(5, hop as i64)?
+                        .bind_text(6, &receipt_id)?
+                        .exec_done()?;
+                }
+
+                for dep in &analysis.resolved_dep_files {
+                    let already_searched = {
+                        let chk = db.prepare(
+                            "SELECT COUNT(*) FROM site_facts WHERE run_id = ?1 AND rel_path = ?2 AND fact_state != 'pending_dep_hop'",
+                        )?;
+                        chk.bind_text(1, &ep.run_id)?.bind_text(2, dep)?;
+                        chk.step()? == SQLITE_ROW && chk.col_i64(0) > 0
+                    };
+                    if !already_searched && (hop + 1) <= ep.max_depth + 2 {
+                        let dk = format!("{dep}:1:1:dep_hop:{active_sym}");
+                        let d_st = db.prepare(
+                            "INSERT INTO site_facts (run_id, site_key, rel_path, line, col, fact_state, entity_kind, linked_symbol, hop_depth, receipt_id)
+                             VALUES (?1, ?2, ?3, 1, 1, 'pending_dep_hop', 'module_dep', ?4, ?5, ?6)
+                             ON CONFLICT(run_id, site_key) DO NOTHING",
+                        )?;
+                        d_st.bind_text(1, &ep.run_id)?
+                            .bind_text(2, &dk)?
+                            .bind_text(3, dep)?
+                            .bind_text(4, &active_sym)?
+                            .bind_i64(5, (hop + 1) as i64)?
+                            .bind_text(6, &receipt_id)?
+                            .exec_done()?;
+                    }
+                }
+
+                if ep.query_kind == QueryKind::Calls
+                    && analysis.fact_state == "verified_match"
+                    && (hop + 1) < ep.max_depth
+                {
+                    if let Some(ref next_caller) = analysis.linked_symbol {
+                        let already = {
+                            let chk = db.prepare(
+                                "SELECT COUNT(*) FROM receipts WHERE run_id = ?1 AND target_arg LIKE ?2",
+                            )?;
+                            let pat = format!("%\"symbol\":{}%", escape_json_str(next_caller));
+                            chk.bind_text(1, &ep.run_id)?.bind_text(2, &pat)?;
+                            chk.step()? == SQLITE_ROW && chk.col_i64(0) > 0
+                        };
+                        if !already {
+                            let ck = format!("*:1:1:call_hop:{next_caller}");
+                            let c_st = db.prepare(
+                                "INSERT INTO site_facts (run_id, site_key, rel_path, line, col, fact_state, entity_kind, linked_symbol, hop_depth, receipt_id)
+                                 VALUES (?1, ?2, '*', 1, 1, 'pending_dep_hop', 'call_chain_hop', ?3, ?4, ?5)
+                                 ON CONFLICT(run_id, site_key) DO NOTHING",
+                            )?;
+                            c_st.bind_text(1, &ep.run_id)?
+                                .bind_text(2, &ck)?
+                                .bind_text(3, next_caller)?
+                                .bind_i64(4, (hop + 1) as i64)?
+                                .bind_text(5, &receipt_id)?
+                                .exec_done()?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(receipt_id)
+        }
+
+        AtomicOp::StopAchieved | AtomicOp::StopNotFound | AtomicOp::StopIncomplete => {
+            Err("terminal ops do not emit tool receipts".to_string())
+        }
+    }
+}

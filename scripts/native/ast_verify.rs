@@ -1,0 +1,608 @@
+// Site-level multi-language structural AST / token-scope verifier (zero file-level collateral macro poisoning).
+
+use crate::encoder64::{AtomicOp, Lang, QueryKind};
+use crate::lexer::{tokenize, TokKind, Token};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+struct ItemBlock {
+    kind: &'static str, // "fn" | "type"
+    name: String,
+    start_line: usize,
+    end_line: usize,
+    cfg_conditional_non_test: bool,
+    params_and_locals: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SiteAnalysis {
+    pub fact_state: &'static str, // verified_match | verified_non_match | blocking_gap
+    pub entity_kind: String,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub caller_symbol: Option<String>,
+    pub linked_symbol: Option<String>,
+    pub resolved_dep_files: Vec<String>,
+    pub gap_code: Option<String>,
+    pub unrelated_macro_lines: Vec<usize>,
+}
+
+fn find_matching_delim(tokens: &[Token], open_idx: usize, open_ch: char, close_ch: char) -> usize {
+    let mut depth = 0i32;
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
+        if tok.kind == TokKind::Punct(open_ch) {
+            depth += 1;
+        } else if tok.kind == TokKind::Punct(close_ch) {
+            depth -= 1;
+            if depth <= 0 {
+                return idx;
+            }
+        }
+    }
+    tokens.len().saturating_sub(1)
+}
+
+pub fn resolve_module_candidates(
+    repo_root: &Path,
+    from_file: &str,
+    lang: Lang,
+    raw_spec: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let parent_dir = Path::new(from_file).parent().unwrap_or_else(|| Path::new(""));
+    let mut push_if_exists = |cand: PathBuf| {
+        if let Ok(canon) = fs::canonicalize(repo_root.join(&cand)) {
+            if canon.starts_with(repo_root) && canon.is_file() {
+                if let Ok(rel) = canon.strip_prefix(repo_root) {
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+    };
+
+    match lang {
+        Lang::Ts | Lang::Js => {
+            if raw_spec.starts_with('.') {
+                let base = parent_dir.join(raw_spec);
+                push_if_exists(base.clone());
+                let stem = if let Some(s) = raw_spec.strip_suffix(".js") {
+                    Some(parent_dir.join(s))
+                } else if let Some(s) = raw_spec.strip_suffix(".mjs") {
+                    Some(parent_dir.join(s))
+                } else {
+                    None
+                };
+                if let Some(st) = stem {
+                    for ext in ["ts", "tsx", "mts", "d.ts"] {
+                        push_if_exists(st.with_extension(ext));
+                    }
+                }
+                for ext in ["ts", "tsx", "mts", "js", "mjs", "jsx"] {
+                    let mut p = base.clone().into_os_string();
+                    p.push(".");
+                    p.push(ext);
+                    push_if_exists(PathBuf::from(p));
+                    push_if_exists(base.join(format!("index.{ext}")));
+                }
+            }
+        }
+        Lang::Rust => {
+            let cleaned = raw_spec
+                .trim_start_matches("crate::")
+                .trim_start_matches("self::")
+                .trim_start_matches("super::");
+            let first_seg = cleaned.split("::").next().unwrap_or("").trim();
+            if !first_seg.is_empty() {
+                for base_dir in [parent_dir, Path::new("src"), Path::new("")] {
+                    push_if_exists(base_dir.join(format!("{first_seg}.rs")));
+                    push_if_exists(base_dir.join(first_seg).join("mod.rs"));
+                }
+            }
+        }
+        Lang::Python => {
+            let cleaned = raw_spec.trim_start_matches('.');
+            let rel_mod = cleaned.replace('.', "/");
+            if !rel_mod.is_empty() {
+                for base_dir in [parent_dir, Path::new("")] {
+                    push_if_exists(base_dir.join(format!("{rel_mod}.py")));
+                    push_if_exists(base_dir.join(&rel_mod).join("__init__.py"));
+                }
+            }
+        }
+        Lang::Cpp => {
+            push_if_exists(parent_dir.join(raw_spec));
+            push_if_exists(Path::new("include").join(raw_spec));
+        }
+        _ => {}
+    }
+    out
+}
+
+fn extract_quoted_specifier(raw_line: &str) -> Option<String> {
+    for q in ['"', '\''] {
+        if let Some(start) = raw_line.find(q) {
+            if let Some(end) = raw_line[start + 1..].find(q) {
+                let spec = &raw_line[start + 1..start + 1 + end];
+                if !spec.is_empty() {
+                    return Some(spec.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn verify_site_ast(
+    repo_root: &Path,
+    rel_path: &str,
+    src: &str,
+    lang: Lang,
+    query_kind: QueryKind,
+    op: AtomicOp,
+    target_symbol: &str,
+    line: usize,
+    col: usize,
+    anchor_file: Option<&str>,
+    anchor_line: Option<usize>,
+) -> SiteAnalysis {
+    let tokens = tokenize(lang.lexer_lang(), src);
+    let lines: Vec<&str> = src.lines().collect();
+    let raw_line = lines.get(line.saturating_sub(1)).copied().unwrap_or("");
+
+    let mut blocks: Vec<ItemBlock> = Vec::new();
+    let mut unrelated_macros: Vec<usize> = Vec::new();
+    let mut target_inside_macro: Option<String> = None;
+
+    let mut i = 0usize;
+    let mut pending_cfg_non_test = false;
+    while i < tokens.len() {
+        if lang == Lang::Rust
+            && tokens[i].kind == TokKind::Punct('#')
+            && tokens.get(i + 1).map(|t| &t.kind) == Some(&TokKind::Punct('['))
+        {
+            let close = find_matching_delim(&tokens, i + 1, '[', ']');
+            let attr_idents: Vec<&str> = tokens[i + 2..close]
+                .iter()
+                .filter_map(|t| match &t.kind {
+                    TokKind::Ident(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if attr_idents.first().copied() == Some("cfg") && !attr_idents.contains(&"test") {
+                pending_cfg_non_test = true;
+            }
+            i = close + 1;
+            continue;
+        }
+
+        if lang == Lang::Rust {
+            if let TokKind::Ident(mac_name) = &tokens[i].kind {
+                if tokens.get(i + 1).map(|t| &t.kind) == Some(&TokKind::Punct('!')) {
+                    if let Some(delim_tok) = tokens.get(i + 2) {
+                        let pair = match delim_tok.kind {
+                            TokKind::Punct('(') => Some(('(', ')')),
+                            TokKind::Punct('{') => Some(('{', '}')),
+                            TokKind::Punct('[') => Some(('[', ']')),
+                            _ => None,
+                        };
+                        if let Some((op_c, cl_c)) = pair {
+                            let close = find_matching_delim(&tokens, i + 2, op_c, cl_c);
+                            let s_line = tokens[i].line;
+                            let e_line = tokens[close].line;
+                            let is_std_expr_macro = matches!(
+                                mac_name.as_str(),
+                                "format" | "println" | "eprintln" | "print" | "eprint"
+                                    | "write" | "writeln" | "vec" | "assert" | "assert_eq"
+                                    | "assert_ne" | "debug_assert" | "matches" | "panic" | "format_args"
+                            );
+                            if !is_std_expr_macro {
+                                if line >= s_line && line <= e_line && mac_name != target_symbol {
+                                    target_inside_macro = Some(mac_name.clone());
+                                } else {
+                                    unrelated_macros.push(s_line);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let TokKind::Ident(kw) = &tokens[i].kind {
+            let is_fn_kw = matches!(
+                (lang, kw.as_str()),
+                (Lang::Rust, "fn")
+                    | (Lang::Ts | Lang::Js, "function")
+                    | (Lang::Python, "def")
+                    | (Lang::Swift, "func")
+            );
+            if is_fn_kw {
+                if let Some(TokKind::Ident(fn_name)) = tokens.get(i + 1).map(|t| &t.kind) {
+                    let s_line = tokens[i].line;
+                    let mut params_and_locals = BTreeSet::new();
+                    let mut p_idx = i + 2;
+                    while p_idx < tokens.len() && tokens[p_idx].line <= s_line + 4 {
+                        if tokens[p_idx].kind == TokKind::Punct('(') {
+                            let close_p = find_matching_delim(&tokens, p_idx, '(', ')');
+                            for k in p_idx + 1..close_p {
+                                if let TokKind::Ident(id) = &tokens[k].kind {
+                                    let prev = tokens.get(k.saturating_sub(1)).map(|t| &t.kind);
+                                    let is_type_annot = matches!(prev, Some(TokKind::Punct(':')) | Some(TokKind::Arrow));
+                                    if !is_type_annot && id != "self" && id != "mut" && id != "ref" {
+                                        params_and_locals.insert(id.clone());
+                                    }
+                                }
+                            }
+                            p_idx = close_p + 1;
+                            break;
+                        }
+                        p_idx += 1;
+                    }
+
+                    let mut e_line = s_line;
+                    if lang == Lang::Python {
+                        let base_indent = tokens[i].indent;
+                        for tok in tokens.iter().skip(p_idx) {
+                            if tok.line > s_line && !matches!(tok.kind, TokKind::Newline) && tok.indent <= base_indent {
+                                break;
+                            }
+                            e_line = e_line.max(tok.line);
+                        }
+                    } else {
+                        let mut b_idx = p_idx;
+                        while b_idx < tokens.len() && tokens[b_idx].line <= s_line + 6 {
+                            if tokens[b_idx].kind == TokKind::Punct('{') {
+                                let close_b = find_matching_delim(&tokens, b_idx, '{', '}');
+                                e_line = tokens[close_b].line;
+                                for k in b_idx + 1..close_b {
+                                    if let TokKind::Ident(lk) = &tokens[k].kind {
+                                        if matches!(lk.as_str(), "let" | "const" | "var") {
+                                            let next_idx = if tokens
+                                                .get(k + 1)
+                                                .and_then(|t| match &t.kind {
+                                                    TokKind::Ident(s) if s == "mut" => Some(()),
+                                                    _ => None,
+                                                })
+                                                .is_some()
+                                            {
+                                                k + 2
+                                            } else {
+                                                k + 1
+                                            };
+                                            if let Some(TokKind::Ident(var_name)) = tokens.get(next_idx).map(|t| &t.kind) {
+                                                params_and_locals.insert(var_name.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                break;
+                            } else if tokens[b_idx].kind == TokKind::Punct(';') {
+                                e_line = tokens[b_idx].line;
+                                break;
+                            }
+                            b_idx += 1;
+                        }
+                    }
+
+                    blocks.push(ItemBlock {
+                        kind: "fn",
+                        name: fn_name.clone(),
+                        start_line: s_line,
+                        end_line: e_line,
+                        cfg_conditional_non_test: pending_cfg_non_test,
+                        params_and_locals,
+                    });
+                    pending_cfg_non_test = false;
+                }
+            } else if matches!(
+                kw.as_str(),
+                "struct" | "enum" | "trait" | "class" | "interface" | "type" | "const" | "static" | "mod"
+            ) {
+                if let Some(TokKind::Ident(item_name)) = tokens.get(i + 1).map(|t| &t.kind) {
+                    let s_line = tokens[i].line;
+                    let mut e_line = s_line;
+                    for b_idx in (i + 2)..tokens.len().min(i + 20) {
+                        if tokens[b_idx].kind == TokKind::Punct('{') {
+                            let close_b = find_matching_delim(&tokens, b_idx, '{', '}');
+                            e_line = tokens[close_b].line;
+                            break;
+                        } else if tokens[b_idx].kind == TokKind::Punct(';') {
+                            e_line = tokens[b_idx].line;
+                            break;
+                        }
+                    }
+                    blocks.push(ItemBlock {
+                        kind: "type",
+                        name: item_name.clone(),
+                        start_line: s_line,
+                        end_line: e_line,
+                        cfg_conditional_non_test: pending_cfg_non_test,
+                        params_and_locals: BTreeSet::new(),
+                    });
+                    pending_cfg_non_test = false;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mut hit_tok_idx: Option<usize> = None;
+    let mut best_dist = usize::MAX;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.line != line {
+            continue;
+        }
+        if let TokKind::Ident(ref name) = tok.kind {
+            if name == target_symbol {
+                let dist = tok.col.abs_diff(col);
+                if dist <= 6 && dist < best_dist {
+                    best_dist = dist;
+                    hit_tok_idx = Some(idx);
+                }
+            }
+        }
+    }
+
+    let Some(t_idx) = hit_tok_idx else {
+        return SiteAnalysis {
+            fact_state: "verified_non_match",
+            entity_kind: "comment_or_string_literal".to_string(),
+            end_line: line,
+            end_col: col + target_symbol.chars().count(),
+            caller_symbol: None,
+            linked_symbol: None,
+            resolved_dep_files: Vec::new(),
+            gap_code: None,
+            unrelated_macro_lines: unrelated_macros,
+        };
+    };
+
+    if let Some(mac) = target_inside_macro {
+        return SiteAnalysis {
+            fact_state: "blocking_gap",
+            entity_kind: "macro_interior_site".to_string(),
+            end_line: line,
+            end_col: tokens[t_idx].col + target_symbol.chars().count(),
+            caller_symbol: None,
+            linked_symbol: Some(mac),
+            resolved_dep_files: Vec::new(),
+            gap_code: Some("RUST_SITE_INSIDE_UNEXPANDED_MACRO".to_string()),
+            unrelated_macro_lines: unrelated_macros,
+        };
+    }
+
+    let enclosing_fn = blocks
+        .iter()
+        .filter(|b| b.kind == "fn" && line >= b.start_line && line <= b.end_line)
+        .min_by_key(|b| b.end_line.saturating_sub(b.start_line));
+
+    let enclosing_cfg_item = blocks
+        .iter()
+        .find(|b| b.cfg_conditional_non_test && line >= b.start_line && line <= b.end_line && b.name == target_symbol);
+
+    if enclosing_cfg_item.is_some() {
+        return SiteAnalysis {
+            fact_state: "blocking_gap",
+            entity_kind: "cfg_conditional_item".to_string(),
+            end_line: line,
+            end_col: tokens[t_idx].col + target_symbol.chars().count(),
+            caller_symbol: enclosing_fn.map(|f| f.name.clone()),
+            linked_symbol: None,
+            resolved_dep_files: Vec::new(),
+            gap_code: Some("RUST_SITE_CFG_CONDITIONAL".to_string()),
+            unrelated_macro_lines: unrelated_macros,
+        };
+    }
+
+    let prev1 = if t_idx >= 1 { Some(&tokens[t_idx - 1].kind) } else { None };
+    let prev2 = if t_idx >= 2 { Some(&tokens[t_idx - 2].kind) } else { None };
+    let next1 = tokens.get(t_idx + 1).map(|t| &t.kind);
+    let next2 = tokens.get(t_idx + 2).map(|t| &t.kind);
+
+    let trimmed_line = raw_line.trim_start();
+    let is_import_or_reexport_stmt = trimmed_line.starts_with("import ")
+        || (trimmed_line.starts_with("export ") && trimmed_line.contains(" from "))
+        || trimmed_line.starts_with("use ")
+        || trimmed_line.starts_with("pub use ")
+        || trimmed_line.starts_with("pub(crate) use ")
+        || (trimmed_line.starts_with("from ") && trimmed_line.contains(" import "))
+        || trimmed_line.starts_with("#include")
+        || (lang == Lang::Rust && (trimmed_line.starts_with("mod ") || trimmed_line.starts_with("pub mod ")) && trimmed_line.ends_with(';'));
+
+    if is_import_or_reexport_stmt {
+        let mut dep_files = Vec::new();
+        if let Some(spec) = extract_quoted_specifier(raw_line) {
+            dep_files = resolve_module_candidates(repo_root, rel_path, lang, &spec);
+        } else if lang == Lang::Rust {
+            if let Some(after_use) = trimmed_line.split("use ").nth(1) {
+                dep_files = resolve_module_candidates(repo_root, rel_path, lang, after_use.trim_end_matches(';'));
+            } else if let Some(after_mod) = trimmed_line.split("mod ").nth(1) {
+                dep_files = resolve_module_candidates(repo_root, rel_path, lang, after_mod.trim_end_matches(';'));
+            }
+        } else if lang == Lang::Python && trimmed_line.starts_with("from ") {
+            let mod_part = trimmed_line.trim_start_matches("from ").split_whitespace().next().unwrap_or("");
+            dep_files = resolve_module_candidates(repo_root, rel_path, lang, mod_part);
+        }
+
+        let is_reexport = trimmed_line.starts_with("export ") || trimmed_line.starts_with("pub use ") || trimmed_line.starts_with("pub mod ");
+        let _ = op;
+        return SiteAnalysis {
+            fact_state: if matches!(query_kind, QueryKind::Calls) {
+                "verified_non_match"
+            } else {
+                "verified_match"
+            },
+            entity_kind: if is_reexport {
+                "reexport_binding".to_string()
+            } else {
+                "import_reference".to_string()
+            },
+            end_line: line,
+            end_col: tokens[t_idx].col + target_symbol.chars().count(),
+            caller_symbol: None,
+            linked_symbol: Some(target_symbol.to_string()),
+            resolved_dep_files: dep_files,
+            gap_code: None,
+            unrelated_macro_lines: unrelated_macros,
+        };
+    }
+
+    let prev_is_decl_kw = matches!(
+        prev1,
+        Some(TokKind::Ident(k))
+            if matches!(
+                k.as_str(),
+                "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static" | "mod"
+                    | "function" | "class" | "interface" | "let" | "var" | "def" | "func"
+                    | "namespace" | "protocol" | "typealias"
+            )
+    ) || (matches!(prev1, Some(TokKind::Ident(k)) if k == "mut")
+        && matches!(prev2, Some(TokKind::Ident(k)) if k == "let"));
+
+    let is_top_or_type_decl = (prev_is_decl_kw
+        && (enclosing_fn.is_none()
+            || enclosing_fn.map(|f| f.start_line == line && f.name == target_symbol).unwrap_or(false)))
+        || (lang == Lang::Python && tokens[t_idx].indent == 0 && matches!(next1, Some(TokKind::Punct('='))))
+        || (lang == Lang::Cpp
+            && enclosing_fn
+                .map(|f| f.start_line == line && f.name == target_symbol)
+                .unwrap_or(enclosing_fn.is_none())
+            && matches!(prev1, Some(TokKind::Ident(_)))
+            && matches!(next1, Some(TokKind::Punct('('))));
+
+    if let Some(fn_blk) = enclosing_fn {
+        let anchor_is_inside_same_fn = anchor_file == Some(rel_path)
+            && anchor_line.map(|al| al >= fn_blk.start_line && al <= fn_blk.end_line).unwrap_or(false);
+        if fn_blk.name != target_symbol
+            && fn_blk.params_and_locals.contains(target_symbol)
+            && !anchor_is_inside_same_fn
+            && !matches!(prev1, Some(TokKind::Punct('.')) | Some(TokKind::DoubleColon))
+        {
+            return SiteAnalysis {
+                fact_state: "verified_non_match",
+                entity_kind: "local_shadow".to_string(),
+                end_line: line,
+                end_col: tokens[t_idx].col + target_symbol.chars().count(),
+                caller_symbol: Some(fn_blk.name.clone()),
+                linked_symbol: None,
+                resolved_dep_files: Vec::new(),
+                gap_code: None,
+                unrelated_macro_lines: unrelated_macros,
+            };
+        }
+    }
+
+    let is_call_expr = !is_top_or_type_decl
+        && (matches!(next1, Some(TokKind::Punct('(')))
+            || (matches!(next1, Some(TokKind::DoubleColon)) && matches!(next2, Some(TokKind::Punct('<')))));
+
+    let is_write_site = prev_is_decl_kw
+        || matches!(next1, Some(TokKind::Punct('=')) | Some(TokKind::AugAssign))
+        || enclosing_fn
+            .map(|f| f.start_line == line && f.params_and_locals.contains(target_symbol))
+            .unwrap_or(false);
+
+    let decl_end_line = blocks
+        .iter()
+        .find(|b| b.start_line == line && b.name == target_symbol)
+        .map(|b| b.end_line)
+        .unwrap_or(line);
+
+    match query_kind {
+        QueryKind::Symbols => SiteAnalysis {
+            fact_state: "verified_match",
+            entity_kind: if is_top_or_type_decl {
+                "declaration".to_string()
+            } else if is_call_expr {
+                "call_reference".to_string()
+            } else {
+                "reference".to_string()
+            },
+            end_line: if is_top_or_type_decl { decl_end_line } else { line },
+            end_col: tokens[t_idx].col + target_symbol.chars().count(),
+            caller_symbol: enclosing_fn.map(|f| f.name.clone()),
+            linked_symbol: None,
+            resolved_dep_files: Vec::new(),
+            gap_code: None,
+            unrelated_macro_lines: unrelated_macros,
+        },
+        QueryKind::Calls => {
+            if is_call_expr {
+                let caller = enclosing_fn
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| "<module_top_level>".to_string());
+                SiteAnalysis {
+                    fact_state: "verified_match",
+                    entity_kind: "call_edge".to_string(),
+                    end_line: line,
+                    end_col: tokens[t_idx].col + target_symbol.chars().count(),
+                    caller_symbol: Some(caller.clone()),
+                    linked_symbol: if caller != "<module_top_level>" && caller != target_symbol {
+                        Some(caller)
+                    } else {
+                        None
+                    },
+                    resolved_dep_files: Vec::new(),
+                    gap_code: None,
+                    unrelated_macro_lines: unrelated_macros,
+                }
+            } else {
+                SiteAnalysis {
+                    fact_state: "verified_non_match",
+                    entity_kind: if is_top_or_type_decl {
+                        "callee_declaration_anchor".to_string()
+                    } else {
+                        "non_call_reference".to_string()
+                    },
+                    end_line: decl_end_line,
+                    end_col: tokens[t_idx].col + target_symbol.chars().count(),
+                    caller_symbol: enclosing_fn.map(|f| f.name.clone()),
+                    linked_symbol: None,
+                    resolved_dep_files: Vec::new(),
+                    gap_code: None,
+                    unrelated_macro_lines: unrelated_macros,
+                }
+            }
+        }
+        QueryKind::ValueFlowOrigin => SiteAnalysis {
+            fact_state: if is_write_site { "verified_match" } else { "verified_non_match" },
+            entity_kind: if is_write_site {
+                "flow_origin_write".to_string()
+            } else {
+                "read_only_not_origin".to_string()
+            },
+            end_line: line,
+            end_col: tokens[t_idx].col + target_symbol.chars().count(),
+            caller_symbol: enclosing_fn.map(|f| f.name.clone()),
+            linked_symbol: None,
+            resolved_dep_files: Vec::new(),
+            gap_code: None,
+            unrelated_macro_lines: unrelated_macros,
+        },
+        QueryKind::ValueFlowSink => {
+            let is_pure_decl = prev_is_decl_kw && !is_call_expr;
+            SiteAnalysis {
+                fact_state: if !is_pure_decl { "verified_match" } else { "verified_non_match" },
+                entity_kind: if is_call_expr {
+                    "flow_sink_call".to_string()
+                } else if !is_pure_decl {
+                    "flow_sink_read".to_string()
+                } else {
+                    "decl_only_not_sink".to_string()
+                },
+                end_line: line,
+                end_col: tokens[t_idx].col + target_symbol.chars().count(),
+                caller_symbol: enclosing_fn.map(|f| f.name.clone()),
+                linked_symbol: None,
+                resolved_dep_files: Vec::new(),
+                gap_code: None,
+                unrelated_macro_lines: unrelated_macros,
+            }
+        }
+    }
+}

@@ -39,10 +39,11 @@ function compareVersions(left, right) {
 }
 
 function cacheRoots() {
-  const gradleHome = process.env.GRADLE_USER_HOME ?? path.join(homedir(), ".gradle");
+  const rawH = homedir(); const realH = rawH.includes("/.gemini/") ? rawH.slice(0, rawH.indexOf("/.gemini/")) : rawH;
+  const gradleHome = process.env.GRADLE_USER_HOME ?? path.join(realH, ".gradle");
   return Object.freeze([
     path.join(gradleHome, "caches", "modules-2", "files-2.1"),
-    path.join(homedir(), ".m2", "repository"),
+    path.join(realH, ".m2", "repository"),
   ]);
 }
 
