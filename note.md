@@ -1,5 +1,11 @@
 # 当前任务
 
+## 2026-12-12 浏览器基础操作与中止
+
+当前顺序见 [基础语义计划](docs/browser-foundation-plan.md)。本地 Chrome 普通音量控件可用人工给定的刻度执行一次拖动，已验证正向、反向和单格移动。离线页面不接收外部 URL。风控只中止，不执行验证。单表引擎的受控列表一次完成 200 条去重回放，另一运行遇提示停在 11 条。通过真实 Chrome 本地页面复验不可点击但可见的提示和遮挡对照，未使用个人 Profile。详见 [浏览器黑盒](tests/nn-browser-single-table.test.mjs) 和 [本地证据](file:///Volumes/extension/playground/nnanything-runs/query-reliability-20261211/foundation/)。
+
+旧基础分类器用既有合成配方拟合、保存并回载，尚无独立提升，未采用。既有基础回归缺历史权重，F17 缺原生 select 证据。原生动作策略尚未证明接入该分类器。未完成 Ego 实际驱动、每站同次查询绑定与 200 条实测。未开始未知采样。AppSDK 目录检查仍报告既有 lib/adapters 布局冲突。
+
 ## 2026-11-24 Jenny：任务收敛重新启动
 
 - 长期目标：交付 NN-Code 与浏览器训练的可用行为；当前主线验收仍以 `docs/autonomous-capability-roadmap.md` 的 2026-11-21 MVP 定义为准。
