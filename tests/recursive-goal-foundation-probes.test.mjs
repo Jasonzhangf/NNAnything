@@ -374,7 +374,8 @@ test("a ready subset remains visible when a pending sibling fails, without false
   assertResponseReferencesClosed(resumed);
 });
 
-test("an exhausted read leaves the independent sibling free to collect evidence", async () => {
+for (const extra of [[], ["safe1", "safe2"]]) {
+test(`exhausted reads leave the independent sibling free after ${extra.length} supplements`, async () => {
   const actions = [];
   const slots = ["missing", "independent"];
   const fixture = createFixtureAdapter({
@@ -387,16 +388,19 @@ test("an exhausted read leaves the independent sibling free to collect evidence"
     },
     executeAtomic(input) {
       actions.push(input.skill.id);
-      return input.skill.id === "missing"
-        ? { ...successfulAtomicReceipt({ count: 0 }), newState: null, evidence: [] }
+      return input.skill.id !== "independent"
+        ? { ...successfulAtomicReceipt({ count: 0 }), runId: input.skill.id, newState: null, evidence: [] }
         : successfulAtomicReceipt({ count: 1 });
     },
   });
   const report = responseReport(await runRecursiveGoal(makeRequest(), dependencies(fixture.adapter, {
-    enabledSkills: [skill("compose", "composite"), ...slots.map(id => skill(id, "atomic", { effectClass: "read_only" }))],
-    selectors: [selector("root-selector", ["compose"]), ...slots.map(id => selector(id, [id]))],
+    enabledSkills: [skill("compose", "composite"),
+      ...slots.map(id => skill(id, "atomic", { effectClass: "read_only" })),
+      ...extra.map(id => skill(id, "atomic", { effectClass: "read_only", retry: "completed_no_effect" }))],
+    selectors: [selector("root-selector", ["compose"]), selector("missing", ["missing", ...extra]),
+      selector("independent", ["independent"])],
   })));
-  assert.deepEqual(actions, slots);
+  assert.deepEqual(actions, ["missing", ...extra, "independent"]);
   assert.equal(conditionFact(report, "missing").fact, "unknown");
   const independent = conditionFact(report, "independent");
   assert.equal(independent.fact, "satisfied");
@@ -404,6 +408,7 @@ test("an exhausted read leaves the independent sibling free to collect evidence"
   assert.equal(report.rootEvaluation.result, "unsatisfied");
   assert.notEqual(report.control.outcome, "completed");
 });
+}
 
 function createPrerequisiteHarness({ supplyPrerequisite }) {
   const executions = [];

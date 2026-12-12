@@ -3771,7 +3771,8 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       frame.noProgressCount = 0;
     } else if (
       frame.safeRetrySkill &&
-      frame.lastAttemptEffectKnowledge === "none"
+      frame.lastAttemptEffectKnowledge === "none" &&
+      !this.needsReadOnlyEvidence(frame, current.result)
     ) {
       frame.noProgressCount += 1;
     }
@@ -5305,8 +5306,8 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
     );
   }
 
-  private needsReadOnlyEvidence(frame: InternalFrame<G, B, C>): boolean {
-    if (this.planningMode || this.retryPolicyAppliesToFrame(frame) || frame.fact !== "unknown" ||
+  private needsReadOnlyEvidence(frame: InternalFrame<G, B, C>, fact: RecursiveGoalFact = frame.fact): boolean {
+    if (this.planningMode || this.retryPolicyAppliesToFrame(frame) || fact !== "unknown" ||
         frame.pendingVerification !== null || frame.conditions.size > 0 || !frame.atomicResultRefs.length) return false;
     const last = this.atomicResults.find(result => result.dispatchId === frame.atomicResultRefs.at(-1));
     if (!last) return false;
