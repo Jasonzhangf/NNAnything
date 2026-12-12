@@ -7,7 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
-const BIN = join(ROOT, "dist", "bin", process.platform === "win32" ? "nn-code.exe" : "nn-code");
+const BIN = process.env.NN_CODE_TEST_BIN ?? join(ROOT, "dist", "bin", process.platform === "win32" ? "nn-code.exe" : "nn-code");
 const MODEL = join(ROOT, "dist", "models", "nn-code-policy.nnbin");
 
 function run(args) {
@@ -21,6 +21,75 @@ function run(args) {
   const out = res.stdout.trim();
   return { status: res.status, stdout: out, stderr: res.stderr.trim(), json: out ? JSON.parse(out) : null };
 }
+
+test("literal search trace retains exact match coordinates after the source changes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-search-trace-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    const source = join(dir, "sample.txt");
+    writeFileSync(source, "exact then exact\nexactly\n");
+    const search = run(["search", "--repo", dir, "--scope", "sample.txt", "--pattern", "exact", "--db-path", db]);
+    assert.equal(search.status, 0, search.stdout);
+    assert.deepEqual(search.json.matches.map(m => [m.line, m.col]), [[1, 1], [1, 12]]);
+
+    writeFileSync(source, "changed\n");
+    const trace = run(["trace", "--run-id", search.json.runId, "--db-path", db]);
+    assert.equal(trace.status, 0, trace.stdout);
+    assert.equal(trace.json.queryKind, "search");
+    assert.equal(trace.json.receipts.length, 1);
+    assert.deepEqual(trace.json.receipts[0].payload.matches, search.json.matches);
+    assert.equal(trace.json.receipts[0].payload.hitCount, 2);
+    assert.deepEqual(trace.json.decisionPath, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("literal search retains partial matches and a gap when discovery reaches its cap", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-search-cap-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    writeFileSync(join(dir, "many.txt"), "exact\n".repeat(513));
+    const search = run(["search", "--repo", dir, "--scope", "many.txt", "--pattern", "exact", "--db-path", db]);
+    assert.equal(search.status, 2, search.stdout);
+    assert.equal(search.json.status, "incomplete");
+    assert.equal(search.json.matchCount, 512);
+    assert.deepEqual(search.json.gaps, [{ code: "RG_HIT_LIMIT" }]);
+
+    const trace = run(["trace", "--run-id", search.json.runId, "--db-path", db]);
+    assert.equal(trace.status, 0, trace.stdout);
+    assert.equal(trace.json.status, "incomplete");
+    assert.equal(trace.json.terminalReason, "RG_HIT_LIMIT");
+    assert.equal(trace.json.receipts[0].truncated, true);
+    assert.deepEqual(trace.json.receipts[0].payload.matches, search.json.matches);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("literal search reports a failed receipt write and leaves no episode behind", t => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-search-write-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    writeFileSync(join(dir, "sample.txt"), "exact\n");
+    assert.equal(run(["table", "status", "--db-path", db]).status, 0);
+    const trigger = spawnSync("sqlite3", [
+      db, "CREATE TRIGGER receipt_fixture BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT, 'receipt fixture'); END",
+    ], { encoding: "utf8", timeout: 5_000 });
+    if (trigger.error?.code === "ENOENT") {
+      t.skip("sqlite3 CLI unavailable");
+      return;
+    }
+    assert.ifError(trigger.error);
+    assert.equal(trigger.status, 0, trigger.stderr);
+    const search = run(["search", "--repo", dir, "--scope", "sample.txt", "--pattern", "exact", "--db-path", db]);
+    assert.equal(search.status, 4, search.stdout);
+    assert.equal(search.json.reasonCode, "DB_WRITE_FAILED");
+    assert.equal(run(["table", "status", "--db-path", db]).json.episodes, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 function writeBrokenEarlyStopModel(outPath) {
   const src = Buffer.from(readFileSync(MODEL));
