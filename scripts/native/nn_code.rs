@@ -947,7 +947,7 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
             match run_flywheel_tick(
                 &db_path,
                 &base_path,
-                flywheel::MANUAL_TICK,
+                flywheel::ReplayTrigger::Manual,
                 promote_local,
                 force_train,
                 force_train_bucket,

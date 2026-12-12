@@ -555,19 +555,22 @@ fn replay_failures_json(db: &Db) -> Result<String, String> {
     Ok(format!("[{}]", rows.join(",")))
 }
 
-// @table:decisions object=FlywheelReplayQueue module=flywheel
 const REPLAY_QUEUE: &str = "SELECT e.run_id, f.run_id IS NULL AS ready
     FROM episodes e LEFT JOIN flywheel_replay_failures f USING(run_id)
     WHERE e.flywheel_queued = 1";
 
-pub struct ReplayTrigger {
+pub enum ReplayTrigger { Manual, Periodic }
+struct ReplayRule {
     name: &'static str,
     retry_pending: bool,
 }
-pub const MANUAL_TICK: ReplayTrigger = ReplayTrigger { name: "manual_tick", retry_pending: true };
-const PERIODIC: ReplayTrigger = ReplayTrigger { name: "periodic_daemon", retry_pending: false };
+// @table:decisions object=FlywheelReplayQueue module=flywheel
+const REPLAY_RULES: [ReplayRule; 2] = [
+    ReplayRule { name: "manual_tick", retry_pending: true },
+    ReplayRule { name: "periodic_daemon", retry_pending: false },
+];
 
-fn replay_batch(db: &Db, trigger: &ReplayTrigger) -> Result<(usize, Vec<String>), String> {
+fn replay_batch(db: &Db, trigger: &ReplayRule) -> Result<(usize, Vec<String>), String> {
     let st = db.prepare(&format!("{REPLAY_QUEUE} ORDER BY e.run_id"))?;
     let mut total = 0;
     let mut ids = Vec::new();
@@ -992,7 +995,7 @@ pub fn run_flywheel_label(
         if st.step()? != SQLITE_ROW { return Err("LABEL_EVIDENCE_RUN_NOT_FOUND".into()); }
         vec![id.to_owned()]
     } else {
-        replay_batch(db, &MANUAL_TICK)?.1
+        replay_batch(db, &REPLAY_RULES[ReplayTrigger::Manual as usize])?.1
     };
     let out = run_flywheel_label_outcome(db, ids, force_train_bucket)?;
     if !out.failures.is_empty() { return Err(out.failures.join("; ")); }
@@ -1367,6 +1370,7 @@ pub fn run_flywheel_tick(
     force_train: bool,
     force_train_bucket: bool,
 ) -> Result<String, String> {
+    let trigger = &REPLAY_RULES[trigger as usize];
     let trigger_mode = trigger.name;
     let started = now_ms();
     #[cfg(unix)]
@@ -1381,7 +1385,7 @@ pub fn run_flywheel_tick(
     };
 
     let db = Db::open_unified(db_path)?;
-    let (queued_before, ids) = replay_batch(&db, &trigger)?;
+    let (queued_before, ids) = replay_batch(&db, trigger)?;
     let initial_digest = load_nnbin(base_model_path)
         .map(|m| m.digest)
         .unwrap_or_default();
@@ -1751,7 +1755,7 @@ pub fn daemon_run_loop(
             let tick_result = run_flywheel_tick(
                 db_path,
                 base_model_path,
-                PERIODIC,
+                ReplayTrigger::Periodic,
                 true,
                 false,
                 false,
