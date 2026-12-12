@@ -395,6 +395,36 @@ test("TS ESM re-export hop, shadow exclusion, comment not_found, trace DAG & uni
   }
 });
 
+test("a candidate that learns to stop on an unresolved call still queues that evidence", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-unknown-call-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    writeFileSync(join(dir, "entry.ts"), "export function seed() { return 1; }\nseed();\nholder.other.seed();\n");
+    const query = ["calls", "--repo", dir, "--scope", "entry.ts", "--language", "ts",
+      "--symbol", "seed", "--anchor-file", "entry.ts", "--anchor-line", "1", "--db-path", db, "--full"];
+    const original = run([...query, "--model", MODEL]);
+    assert.equal(original.status, 2);
+    assert.equal(original.json.flywheelQueued, true);
+    const tick = run(["flywheel", "tick", "--db-path", db, "--base-model", MODEL, "--force-train-bucket"]);
+    assert.equal(tick.status, 0, tick.stdout);
+    assert.equal(tick.json.promoted, false);
+    const candidate = join(dir, "models-candidate", "nn-code-policy.candidate.nnbin");
+    const replay = run([...query, "--candidate-model", candidate]);
+    assert.equal(replay.status, 2, replay.stdout);
+    assert.equal(replay.json.terminalReason, "BLOCKING_SITE_GAP_PRESENT");
+    assert.deepEqual(replay.json.verifiedMatches.map(m => m.line), [2]);
+    assert.deepEqual(replay.json.gaps.map(g => [g.line, g.code]), [[3, "TSJS_MEMBER_BINDING_UNRESOLVED"]]);
+    assert.deepEqual(replay.json.gateRefusals, []);
+    assert.equal(replay.json.flywheelQueued, true);
+    const history = run(["flywheel", "history", "--db-path", db]);
+    assert.equal(history.json.cycles[0].training.candidateAdoption, "not_applied");
+    assert.ok(history.json.cycles[0].training.adoptionBlockers.includes("INDEPENDENT_EVIDENCE_INCOMPLETE"));
+    assert.equal(history.json.cycles[0].training.candidateModel, candidate);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("Flywheel trains and reloads a repaired candidate but holds adoption without independent evidence", () => {
   const dir = mkdtempSync(join(tmpdir(), "nn-fw-"));
   try {

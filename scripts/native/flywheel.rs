@@ -1289,6 +1289,7 @@ pub fn run_flywheel_tick(
         .unwrap_or_default();
 
     let mut replay_errors = Vec::new();
+    let mut training = None;
     let mut labeled = (0usize, 0usize, 0usize);
     let outcome = (|| -> Result<_, String> {
     let (lbl_ep, lbl_grp, skip_mut, train_status, init_l, fin_l, train_acc, reg_tot, promoted, active_digest) =
@@ -1334,6 +1335,7 @@ pub fn run_flywheel_tick(
                     prom_target,
                 )?;
                 let r_tot = (tr.reg_anchor + tr.reg_dev + tr.reg_ver) as i64;
+                training = Some(tr.json);
                 (
                     lbl.labeled_episodes,
                     lbl.labeled_groups,
@@ -1366,7 +1368,7 @@ pub fn run_flywheel_tick(
 
     let dur = (now_ms() - started).max(0);
     let detail_json = format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-tick.v1\",\"checkedAtMs\":{started},\"triggerMode\":{},\"queuedBefore\":{queued_before},\"labeledEpisodes\":{lbl_ep},\"labeledGroups\":{lbl_grp},\"skippedSourceMutated\":{skip_mut},\"status\":{},\"initialLoss\":{},\"finalLoss\":{},\"newTrainAccuracy\":{},\"regressionsTotal\":{},\"promoted\":{promoted},\"activeModelDigest\":{},\"durationMs\":{dur},\"trainingStatus\":{},\"replayFailures\":{failures_json},\"errors\":[{}]}}",
+        "{{\"schema\":\"nnanything.nn-code.flywheel-tick.v1\",\"checkedAtMs\":{started},\"triggerMode\":{},\"queuedBefore\":{queued_before},\"labeledEpisodes\":{lbl_ep},\"labeledGroups\":{lbl_grp},\"skippedSourceMutated\":{skip_mut},\"status\":{},\"initialLoss\":{},\"finalLoss\":{},\"newTrainAccuracy\":{},\"regressionsTotal\":{},\"promoted\":{promoted},\"activeModelDigest\":{},\"durationMs\":{dur},\"trainingStatus\":{},\"training\":{},\"replayFailures\":{failures_json},\"errors\":[{}]}}",
         escape_json_str(trigger_mode),
         escape_json_str(&train_status),
         init_l.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".to_string()),
@@ -1375,6 +1377,7 @@ pub fn run_flywheel_tick(
         reg_tot.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string()),
         escape_json_str(&active_digest),
         escape_json_str(&training_status),
+        training.as_deref().unwrap_or("null"),
         replay_errors.iter().map(|e| escape_json_str(e)).collect::<Vec<_>>().join(","),
     );
 

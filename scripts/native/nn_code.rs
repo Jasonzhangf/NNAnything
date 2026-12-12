@@ -281,7 +281,7 @@ fn run_single_symbol_episode(
 
     let mut final_status = "incomplete";
     let mut terminal_reason: Option<String> = None;
-    let mut flywheel_queued = false;
+    let mut had_refusal = false;
     let mut decision_idx: usize = 0;
 
     while ep.steps_executed < ep.max_steps {
@@ -294,7 +294,6 @@ fn run_single_symbol_episode(
             if candidates.is_empty() {
                 final_status = "incomplete";
                 terminal_reason = Some("NO_ENABLED_CANDIDATES".to_string());
-                flywheel_queued = true;
                 dispatched_or_terminated = true;
                 break;
             }
@@ -353,10 +352,9 @@ fn run_single_symbol_episode(
                 Ok(())
             })?;
 
-            if let Some(ref_code) = refusal_code {
-                flywheel_queued = true;
+            if refusal_code.is_some() {
+                had_refusal = true;
                 blocked_this_turn.insert(chosen.candidate_ref.clone());
-                let _ = ref_code;
                 continue;
             }
 
@@ -372,9 +370,7 @@ fn run_single_symbol_episode(
                     }
                     AtomicOp::StopIncomplete => {
                         final_status = "incomplete";
-                        let g_now = query_table_global_stats(db, &ep)?;
-                        if g_now.blocking_gaps == 0 {
-                            flywheel_queued = true;
+                        if g_stats.blocking_gaps == 0 {
                             terminal_reason = Some("MODEL_CHOSE_STOP_INCOMPLETE_WITHOUT_BLOCKING_GAP".to_string());
                         } else {
                             terminal_reason = Some("BLOCKING_SITE_GAP_PRESENT".to_string());
@@ -417,9 +413,15 @@ fn run_single_symbol_episode(
 
     if ep.steps_executed >= ep.max_steps && final_status == "incomplete" && terminal_reason.is_none() {
         terminal_reason = Some("STEP_BUDGET_EXHAUSTED".to_string());
-        flywheel_queued = true;
     }
 
+    // A correct abstention still carries an unresolved site for later learning.
+    let (exit_u8, flywheel_queued) = match final_status {
+        "achieved" => (0, had_refusal),
+        "not_found" => (1, had_refusal),
+        "incomplete" => (2, true),
+        _ => return Err(format!("invalid final query status: {final_status}")),
+    };
     let duration_ms = (now_ms() - started).max(0);
     {
         let up_ep = db.prepare(
@@ -438,12 +440,6 @@ fn run_single_symbol_episode(
     }
 
     let json_out = render_episode_response(db, db_path, &ep.run_id, declarations_only, full_output)?;
-    let exit_u8 = match final_status {
-        "achieved" => 0,
-        "not_found" => 1,
-        "incomplete" => 2,
-        _ => 4,
-    };
     Ok((json_out, exit_u8))
 }
 
