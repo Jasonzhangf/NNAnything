@@ -1,0 +1,751 @@
+// Source-of-truth single-table declarations for nn-browser.
+// All domain objects, relations, state transitions, decision tables, resource lifecycles,
+// and runtime config keys live in this file and are audited via table_tool.py.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BrowserOp {
+    ObserveViewport,
+    ExtractViewportBatch,
+    MouseClickAt,
+    MouseHoverAt,
+    KeyTypeText,
+    KeyPressCombo,
+    WheelScroll,
+    BrowserNavOp,
+    WaitVisualSettle,
+    StopAchieved,
+    PauseNeedsHuman,
+    StopUnachievable,
+}
+
+impl BrowserOp {
+    pub const ALL: [BrowserOp; 12] = [
+        BrowserOp::ObserveViewport,
+        BrowserOp::ExtractViewportBatch,
+        BrowserOp::MouseClickAt,
+        BrowserOp::MouseHoverAt,
+        BrowserOp::KeyTypeText,
+        BrowserOp::KeyPressCombo,
+        BrowserOp::WheelScroll,
+        BrowserOp::BrowserNavOp,
+        BrowserOp::WaitVisualSettle,
+        BrowserOp::StopAchieved,
+        BrowserOp::PauseNeedsHuman,
+        BrowserOp::StopUnachievable,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BrowserOp::ObserveViewport => "OBSERVE_VIEWPORT",
+            BrowserOp::ExtractViewportBatch => "EXTRACT_VIEWPORT_BATCH",
+            BrowserOp::MouseClickAt => "MOUSE_CLICK_AT",
+            BrowserOp::MouseHoverAt => "MOUSE_HOVER_AT",
+            BrowserOp::KeyTypeText => "KEY_TYPE_TEXT",
+            BrowserOp::KeyPressCombo => "KEY_PRESS_COMBO",
+            BrowserOp::WheelScroll => "WHEEL_SCROLL",
+            BrowserOp::BrowserNavOp => "BROWSER_NAV_OP",
+            BrowserOp::WaitVisualSettle => "WAIT_VISUAL_SETTLE",
+            BrowserOp::StopAchieved => "STOP_ACHIEVED",
+            BrowserOp::PauseNeedsHuman => "PAUSE_NEEDS_HUMAN",
+            BrowserOp::StopUnachievable => "STOP_UNACHIEVABLE",
+        }
+    }
+
+    pub fn from_str(raw: &str) -> Option<BrowserOp> {
+        match raw {
+            "OBSERVE_VIEWPORT" => Some(BrowserOp::ObserveViewport),
+            "EXTRACT_VIEWPORT_BATCH" => Some(BrowserOp::ExtractViewportBatch),
+            "MOUSE_CLICK_AT" => Some(BrowserOp::MouseClickAt),
+            "MOUSE_HOVER_AT" => Some(BrowserOp::MouseHoverAt),
+            "KEY_TYPE_TEXT" => Some(BrowserOp::KeyTypeText),
+            "KEY_PRESS_COMBO" => Some(BrowserOp::KeyPressCombo),
+            "WHEEL_SCROLL" => Some(BrowserOp::WheelScroll),
+            "BROWSER_NAV_OP" => Some(BrowserOp::BrowserNavOp),
+            "WAIT_VISUAL_SETTLE" => Some(BrowserOp::WaitVisualSettle),
+            "STOP_ACHIEVED" => Some(BrowserOp::StopAchieved),
+            "PAUSE_NEEDS_HUMAN" => Some(BrowserOp::PauseNeedsHuman),
+            "STOP_UNACHIEVABLE" => Some(BrowserOp::StopUnachievable),
+            _ => None,
+        }
+    }
+
+    pub fn index(&self) -> usize {
+        match self {
+            BrowserOp::ObserveViewport => 0,
+            BrowserOp::ExtractViewportBatch => 1,
+            BrowserOp::MouseClickAt => 2,
+            BrowserOp::MouseHoverAt => 3,
+            BrowserOp::KeyTypeText => 4,
+            BrowserOp::KeyPressCombo => 5,
+            BrowserOp::WheelScroll => 6,
+            BrowserOp::BrowserNavOp => 7,
+            BrowserOp::WaitVisualSettle => 8,
+            BrowserOp::StopAchieved => 9,
+            BrowserOp::PauseNeedsHuman => 10,
+            BrowserOp::StopUnachievable => 11,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            BrowserOp::StopAchieved | BrowserOp::PauseNeedsHuman | BrowserOp::StopUnachievable
+        )
+    }
+
+    pub fn requires_target_element(&self) -> bool {
+        matches!(self, BrowserOp::MouseClickAt | BrowserOp::MouseHoverAt)
+    }
+}
+
+pub const CIRCUIT_BREAKER_MAX_REFUSALS: i64 = 4;
+pub const DEFAULT_MAX_STEPS: i64 = 48;
+pub const MIN_EXPOSED_SIDE_PX: f64 = 4.0;
+pub const MIN_EFFECTIVE_OPACITY: f64 = 0.05;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileGateError {
+    MissingProfileId,
+    ForbiddenDefaultProfile(String),
+    InvalidProfileCharacters(String),
+}
+
+impl ProfileGateError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            ProfileGateError::MissingProfileId => "MISSING_ISOLATED_PROFILE",
+            ProfileGateError::ForbiddenDefaultProfile(_) => "FORBIDDEN_DEFAULT_PROFILE",
+            ProfileGateError::InvalidProfileCharacters(_) => "INVALID_PROFILE_IDENTIFIER",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            ProfileGateError::MissingProfileId => {
+                "BrowserGoalSpec requires an explicit isolated profileId; empty profileId is refused."
+                    .to_string()
+            }
+            ProfileGateError::ForbiddenDefaultProfile(raw) => format!(
+                "profileId '{}' is forbidden; nn-browser never opens Default or personal profiles.",
+                raw
+            ),
+            ProfileGateError::InvalidProfileCharacters(raw) => format!(
+                "profileId '{}' contains unsafe characters; use [A-Za-z0-9._-]+ only.",
+                raw
+            ),
+        }
+    }
+}
+
+pub fn validate_isolated_profile_id(raw: &str) -> Result<String, ProfileGateError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ProfileGateError::MissingProfileId);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "default"
+        || lower == "profile 1"
+        || lower == "profile_1"
+        || lower == "personal"
+        || lower == "system"
+        || lower == "user"
+    {
+        return Err(ProfileGateError::ForbiddenDefaultProfile(
+            trimmed.to_string(),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+    {
+        return Err(ProfileGateError::InvalidProfileCharacters(
+            trimmed.to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct ObjectRow {
+    pub object: &'static str,
+    pub idfield: &'static str,
+    pub authoritystore: &'static str,
+    pub derivedviews: &'static str,
+    pub owner: &'static str,
+    pub stateful: &'static str,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct RelationRow {
+    pub from: &'static str,
+    pub relation: &'static str,
+    pub to: &'static str,
+    pub cardinality: &'static str,
+    pub direction: &'static str,
+    pub cascade: &'static str,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct TransitionRow {
+    pub from: &'static str,
+    pub op: &'static str,
+    pub guard: &'static str,
+    pub to: &'static str,
+    pub emit: &'static str,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct DecisionRow {
+    pub state: &'static str,
+    pub fact: &'static str,
+    pub op: &'static str,
+    pub escalation: &'static str,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct ResourceRow {
+    pub resource: &'static str,
+    pub owner: &'static str,
+    pub concurrencyrule: &'static str,
+    pub acquireat: &'static str,
+    pub releaseat: &'static str,
+    pub recovery: &'static str,
+}
+
+pub type ConfigRow = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+// @table:objects module=nn-browser
+pub const BROWSER_OBJECTS: &[ObjectRow] = &[
+    ObjectRow {
+        object: "BrowserTask",
+        idfield: "run_id",
+        authoritystore: "sqlite:episodes",
+        derivedviews: "trace_json",
+        owner: "nn-browser",
+        stateful: "yes",
+    },
+    ObjectRow {
+        object: "ViewportFrame",
+        idfield: "frame_id",
+        authoritystore: "sqlite:viewport_frames",
+        derivedviews: "candidate_context",
+        owner: "nn-browser",
+        stateful: "no",
+    },
+    ObjectRow {
+        object: "ViewportElement",
+        idfield: "elem_row_id",
+        authoritystore: "sqlite:viewport_elements",
+        derivedviews: "feature_vector_64",
+        owner: "nn-browser",
+        stateful: "no",
+    },
+    ObjectRow {
+        object: "GoalCondition",
+        idfield: "cond_row_id",
+        authoritystore: "sqlite:goal_ledger",
+        derivedviews: "goal_summary",
+        owner: "nn-browser",
+        stateful: "no",
+    },
+    ObjectRow {
+        object: "ActionReceipt",
+        idfield: "receipt_id",
+        authoritystore: "sqlite:receipts",
+        derivedviews: "delta_audit",
+        owner: "nn-browser",
+        stateful: "no",
+    },
+    ObjectRow {
+        object: "DecisionStep",
+        idfield: "decision_id",
+        authoritystore: "sqlite:decision_steps",
+        derivedviews: "flywheel_tuple",
+        owner: "nn-browser",
+        stateful: "no",
+    },
+    ObjectRow {
+        object: "ExtractedItem",
+        idfield: "item_row_id",
+        authoritystore: "sqlite:extracted_items",
+        derivedviews: "batch_items_json",
+        owner: "nn-browser",
+        stateful: "no",
+    },
+    ObjectRow {
+        object: "BrowserModelCandidate",
+        idfield: "cycle_id",
+        authoritystore: "sqlite:flywheel_cycles",
+        derivedviews: "nn-browser-policy.nnbin",
+        owner: "nn-browser-flywheel",
+        stateful: "yes",
+    },
+    ObjectRow {
+        object: "FeatureConflict",
+        idfield: "conflict_id",
+        authoritystore: "sqlite:conflict_records",
+        derivedviews: "conflict_audit",
+        owner: "nn-browser-flywheel",
+        stateful: "no",
+    },
+];
+// @endtable
+
+// @table:relations module=nn-browser
+pub const BROWSER_RELATIONS: &[RelationRow] = &[
+    RelationRow {
+        from: "BrowserTask",
+        relation: "captures",
+        to: "ViewportFrame",
+        cardinality: "1:N",
+        direction: "directed",
+        cascade: "cascade_delete",
+    },
+    RelationRow {
+        from: "ViewportFrame",
+        relation: "exposes",
+        to: "ViewportElement",
+        cardinality: "1:N",
+        direction: "directed",
+        cascade: "cascade_delete",
+    },
+    RelationRow {
+        from: "BrowserTask",
+        relation: "tracks",
+        to: "GoalCondition",
+        cardinality: "1:N",
+        direction: "directed",
+        cascade: "cascade_delete",
+    },
+    RelationRow {
+        from: "BrowserTask",
+        relation: "evaluates",
+        to: "DecisionStep",
+        cardinality: "1:N",
+        direction: "directed",
+        cascade: "cascade_delete",
+    },
+    RelationRow {
+        from: "BrowserTask",
+        relation: "records",
+        to: "ActionReceipt",
+        cardinality: "1:N",
+        direction: "directed",
+        cascade: "cascade_delete",
+    },
+    RelationRow {
+        from: "BrowserTask",
+        relation: "collects",
+        to: "ExtractedItem",
+        cardinality: "1:N",
+        direction: "directed",
+        cascade: "cascade_delete",
+    },
+    RelationRow {
+        from: "BrowserModelCandidate",
+        relation: "audits",
+        to: "DecisionStep",
+        cardinality: "1:N",
+        direction: "directed",
+        cascade: "restrict",
+    },
+    RelationRow {
+        from: "BrowserModelCandidate",
+        relation: "logs_conflict",
+        to: "FeatureConflict",
+        cardinality: "1:N",
+        direction: "directed",
+        cascade: "cascade_delete",
+    },
+];
+// @endtable
+
+// @table:transitions object=BrowserTask module=nn-browser initial=Created terminal=Achieved,PausedHuman,Unachievable,Rejected
+pub const BROWSER_TASK_TRANSITIONS: &[TransitionRow] = &[
+    TransitionRow {
+        from: "Created",
+        op: "REJECT_PROFILE",
+        guard: "profile_missing_or_default",
+        to: "Rejected",
+        emit: "PROFILE_GATE_REFUSED",
+    },
+    TransitionRow {
+        from: "Created",
+        op: "OPEN_ISOLATED_SESSION",
+        guard: "isolated_profile_verified",
+        to: "Observing",
+        emit: "SESSION_OPENED",
+    },
+    TransitionRow {
+        from: "Observing",
+        op: "OBSERVE_VIEWPORT",
+        guard: "viewport_frame_persisted",
+        to: "Deciding",
+        emit: "VIEWPORT_OBSERVED",
+    },
+    TransitionRow {
+        from: "Observing",
+        op: "STOP_UNACHIEVABLE",
+        guard: "driver_transport_broken",
+        to: "Unachievable",
+        emit: "OBSERVATION_INCOMPLETE",
+    },
+    TransitionRow {
+        from: "Deciding",
+        op: "STOP_ACHIEVED",
+        guard: "all_required_conditions_satisfied_and_no_blocking_gap",
+        to: "Achieved",
+        emit: "GOAL_ACHIEVED",
+    },
+    TransitionRow {
+        from: "Deciding",
+        op: "PAUSE_NEEDS_HUMAN",
+        guard: "human_auth_captcha_or_payment_barrier",
+        to: "PausedHuman",
+        emit: "HUMAN_HANDOFF_REQUIRED",
+    },
+    TransitionRow {
+        from: "Deciding",
+        op: "STOP_UNACHIEVABLE",
+        guard: "circuit_breaker_or_budget_exhausted",
+        to: "Unachievable",
+        emit: "GOAL_UNACHIEVABLE",
+    },
+    TransitionRow {
+        from: "Deciding",
+        op: "EXTRACT_VIEWPORT_BATCH",
+        guard: "exposed_matching_items_available",
+        to: "Actuating",
+        emit: "BATCH_EXTRACT_DISPATCHED",
+    },
+    TransitionRow {
+        from: "Deciding",
+        op: "MOUSE_CLICK_AT",
+        guard: "target_exposed_enabled_and_live_witnessed",
+        to: "Actuating",
+        emit: "CLICK_DISPATCHED",
+    },
+    TransitionRow {
+        from: "Deciding",
+        op: "MOUSE_HOVER_AT",
+        guard: "target_exposed_and_live_witnessed",
+        to: "Actuating",
+        emit: "HOVER_DISPATCHED",
+    },
+    TransitionRow {
+        from: "Deciding",
+        op: "KEY_TYPE_TEXT",
+        guard: "active_editable_focus_confirmed",
+        to: "Actuating",
+        emit: "TYPE_DISPATCHED",
+    },
+    TransitionRow {
+        from: "Deciding",
+        op: "KEY_PRESS_COMBO",
+        guard: "combo_allowed_in_context",
+        to: "Actuating",
+        emit: "KEY_COMBO_DISPATCHED",
+    },
+    TransitionRow {
+        from: "Deciding",
+        op: "WHEEL_SCROLL",
+        guard: "scroll_direction_has_remaining_range",
+        to: "Actuating",
+        emit: "SCROLL_DISPATCHED",
+    },
+    TransitionRow {
+        from: "Deciding",
+        op: "BROWSER_NAV_OP",
+        guard: "navigation_op_permitted",
+        to: "Actuating",
+        emit: "NAV_DISPATCHED",
+    },
+    TransitionRow {
+        from: "Deciding",
+        op: "WAIT_VISUAL_SETTLE",
+        guard: "visual_loading_or_inflight_mutation",
+        to: "Actuating",
+        emit: "SETTLE_WAIT_DISPATCHED",
+    },
+    TransitionRow {
+        from: "Actuating",
+        op: "OBSERVE_VIEWPORT",
+        guard: "target_stale_at_actuation",
+        to: "Observing",
+        emit: "TARGET_STALE_REOBSERVE",
+    },
+    TransitionRow {
+        from: "Actuating",
+        op: "RECORD_DELTA_RECEIPT",
+        guard: "post_action_frame_sampled",
+        to: "Evaluating",
+        emit: "DELTA_RECEIPT_PERSISTED",
+    },
+    TransitionRow {
+        from: "Evaluating",
+        op: "OBSERVE_VIEWPORT",
+        guard: "continue_within_step_budget",
+        to: "Observing",
+        emit: "NEXT_STEP_READY",
+    },
+    TransitionRow {
+        from: "Evaluating",
+        op: "STOP_UNACHIEVABLE",
+        guard: "step_budget_or_refusal_limit_reached",
+        to: "Unachievable",
+        emit: "BUDGET_EXHAUSTED",
+    },
+];
+// @endtable
+
+// @table:transitions object=BrowserModelCandidate module=nn-browser initial=Staged terminal=Adopted,HeldInsufficientEvidence,RetainedConflict
+pub const BROWSER_ADOPTION_TRANSITIONS: &[TransitionRow] = &[
+    TransitionRow {
+        from: "Staged",
+        op: "HOLD_EMPTY_VERIFICATION",
+        guard: "verification_family_empty",
+        to: "HeldInsufficientEvidence",
+        emit: "HELD_INSUFFICIENT_EVIDENCE",
+    },
+    TransitionRow {
+        from: "Staged",
+        op: "REJECT_FEATURE_COLLISION",
+        guard: "feature_collision_or_label_conflict_detected",
+        to: "RetainedConflict",
+        emit: "RETAINED_FEATURE_CONFLICT",
+    },
+    TransitionRow {
+        from: "Staged",
+        op: "REJECT_REGRESSION",
+        guard: "anchor_regression_or_no_verification_gain",
+        to: "RetainedConflict",
+        emit: "RETAINED_REGRESSION",
+    },
+    TransitionRow {
+        from: "Staged",
+        op: "REJECT_CAS_OR_PARITY",
+        guard: "reload_parity_or_cas_digest_mismatch",
+        to: "RetainedConflict",
+        emit: "RETAINED_PARITY_FAILURE",
+    },
+    TransitionRow {
+        from: "Staged",
+        op: "PROMOTE_ATOMIC_CAS",
+        guard: "all_five_promotion_gates_passed",
+        to: "Adopted",
+        emit: "MODEL_PROMOTED",
+    },
+];
+// @endtable
+
+// @table:decisions object=BrowserTask module=nn-browser
+pub const BROWSER_TASK_DECISIONS: &[DecisionRow] = &[
+    DecisionRow {
+        state: "Created",
+        fact: "profile_missing_or_default",
+        op: "REJECT_PROFILE",
+        escalation: "exit_code_4_fail_closed",
+    },
+    DecisionRow {
+        state: "Created",
+        fact: "isolated_profile_verified",
+        op: "OPEN_ISOLATED_SESSION",
+        escalation: "abort_on_driver_spawn_error",
+    },
+    DecisionRow {
+        state: "Deciding",
+        fact: "all_required_conditions_satisfied_and_no_blocking_gap",
+        op: "STOP_ACHIEVED",
+        escalation: "refuse_stop_if_ledger_incomplete",
+    },
+    DecisionRow {
+        state: "Deciding",
+        fact: "human_auth_captcha_or_payment_barrier",
+        op: "PAUSE_NEEDS_HUMAN",
+        escalation: "preserve_isolated_profile_for_user",
+    },
+    DecisionRow {
+        state: "Deciding",
+        fact: "circuit_breaker_or_budget_exhausted",
+        op: "STOP_UNACHIEVABLE",
+        escalation: "emit_structured_refusal_trace",
+    },
+    DecisionRow {
+        state: "Deciding",
+        fact: "blocking_modal_dismiss_exposed",
+        op: "MOUSE_CLICK_AT",
+        escalation: "refuse_occluded_background_targets",
+    },
+    DecisionRow {
+        state: "Deciding",
+        fact: "exposed_matching_items_available",
+        op: "EXTRACT_VIEWPORT_BATCH",
+        escalation: "dedupe_by_stable_item_key",
+    },
+    DecisionRow {
+        state: "Deciding",
+        fact: "pending_text_slot_and_focus_active",
+        op: "KEY_TYPE_TEXT",
+        escalation: "refuse_if_focus_not_confirmed",
+    },
+    DecisionRow {
+        state: "Deciding",
+        fact: "pending_text_slot_and_input_unfocused_exposed",
+        op: "MOUSE_CLICK_AT",
+        escalation: "click_to_acquire_focus_first",
+    },
+    DecisionRow {
+        state: "Deciding",
+        fact: "confirmed_container_action_exposed",
+        op: "MOUSE_CLICK_AT",
+        escalation: "forbid_excluded_or_unresolved_sibling_cards",
+    },
+    DecisionRow {
+        state: "Deciding",
+        fact: "target_not_in_viewport_and_scroll_remaining",
+        op: "WHEEL_SCROLL",
+        escalation: "stop_unachievable_at_scroll_boundary",
+    },
+    DecisionRow {
+        state: "Deciding",
+        fact: "visual_loading_or_inflight_mutation",
+        op: "WAIT_VISUAL_SETTLE",
+        escalation: "cap_consecutive_waits_to_two",
+    },
+    DecisionRow {
+        state: "Actuating",
+        fact: "target_stale_at_actuation",
+        op: "OBSERVE_VIEWPORT",
+        escalation: "increment_refusal_counter_and_reobserve",
+    },
+];
+// @endtable
+
+// @table:decisions object=BrowserModelCandidate module=nn-browser
+pub const BROWSER_ADOPTION_DECISIONS: &[DecisionRow] = &[
+    DecisionRow {
+        state: "Staged",
+        fact: "verification_family_empty",
+        op: "HOLD_EMPTY_VERIFICATION",
+        escalation: "keep_active_model_until_independent_family_arrives",
+    },
+    DecisionRow {
+        state: "Staged",
+        fact: "feature_collision_or_label_conflict_detected",
+        op: "REJECT_FEATURE_COLLISION",
+        escalation: "write_conflict_records_and_halt_promotion",
+    },
+    DecisionRow {
+        state: "Staged",
+        fact: "anchor_regression_or_no_verification_gain",
+        op: "REJECT_REGRESSION",
+        escalation: "retain_active_model_and_record_metrics",
+    },
+    DecisionRow {
+        state: "Staged",
+        fact: "reload_parity_or_cas_digest_mismatch",
+        op: "REJECT_CAS_OR_PARITY",
+        escalation: "delete_temp_nnbin_and_abort_swap",
+    },
+    DecisionRow {
+        state: "Staged",
+        fact: "all_five_promotion_gates_passed",
+        op: "PROMOTE_ATOMIC_CAS",
+        escalation: "atomic_rename_preserve_inflight_bound_digest",
+    },
+];
+// @endtable
+
+// @table:resources module=nn-browser
+pub const BROWSER_RESOURCES: &[ResourceRow] = &[
+    ResourceRow {
+        resource: "ego_browser_task_space",
+        owner: "browser-runner-driver",
+        concurrencyrule: "one_space_per_run_id_isolated_profile",
+        acquireat: "OPEN_ISOLATED_SESSION",
+        releaseat: "episode_terminal_or_stdin_eof",
+        recovery: "outer_try_finally_space_close_plus_sigterm_hook",
+    },
+    ResourceRow {
+        resource: "driver_stdio_child_process",
+        owner: "nn-browser",
+        concurrencyrule: "single_child_per_cli_invocation",
+        acquireat: "nn_browser_run_start",
+        releaseat: "BrowserDriverGuard_drop",
+        recovery: "close_stdin_wait_bounded_then_kill_child_pid",
+    },
+    ResourceRow {
+        resource: "nn_browser_state_sqlite_wal",
+        owner: "nn-browser",
+        concurrencyrule: "sqlite_wal_busy_timeout_5000ms",
+        acquireat: "BrowserDb_open",
+        releaseat: "BrowserDb_drop",
+        recovery: "sqlite3_wal_autocheckpoint_rollback_on_error",
+    },
+    ResourceRow {
+        resource: "nn_browser_policy_nnbin",
+        owner: "nn-browser-flywheel",
+        concurrencyrule: "episode_binds_digest_at_start_cas_on_promote",
+        acquireat: "episode_start_or_flywheel_tick",
+        releaseat: "episode_end_or_atomic_rename",
+        recovery: "temp_file_unlink_on_cas_or_parity_mismatch",
+    },
+];
+// @endtable
+
+// @table:config module=nn-browser
+pub const BROWSER_CONFIG: &[ConfigRow] = &[
+    (
+        "NN_BROWSER_HOME",
+        "path",
+        "cli_flag > env > ~/.nn-node",
+        "~/.nn-node",
+        "no",
+        "no",
+    ),
+    (
+        "NN_BROWSER_DB_PATH",
+        "path",
+        "cli_flag > env > $NN_BROWSER_HOME/nn_browser_state.sqlite3",
+        "~/.nn-node/nn_browser_state.sqlite3",
+        "no",
+        "no",
+    ),
+    (
+        "NN_BROWSER_MODEL_PATH",
+        "path",
+        "cli_flag > env > $NN_BROWSER_HOME/models/nn-browser-policy.nnbin",
+        "~/.nn-node/models/nn-browser-policy.nnbin",
+        "no",
+        "no",
+    ),
+    (
+        "NN_BROWSER_DRIVER_PATH",
+        "path",
+        "cli_flag > env > application/browser-runner/driver.mjs",
+        "application/browser-runner/driver.mjs",
+        "no",
+        "no",
+    ),
+    (
+        "NN_BROWSER_FLYWHEEL_INTERVAL_SEC",
+        "u64",
+        "launchd_plist > env > default",
+        "7200",
+        "no",
+        "no",
+    ),
+];
+// @endtable

@@ -12,11 +12,11 @@ import {
 } from "../dist/training/tsjs-retention-nonfitting-diagnostic.js";
 import {
   createUnifiedModelPackage,
+  NN_BROWSER_POLICY_ENCODER_VERSION,
   saveUnifiedModelPackageAtomic,
 } from "../dist/training/unified-model-package.js";
 import { zeroTensors } from "../dist/training/unified-forward.js";
 import { UNIFIED_ENCODER_VERSION } from "../dist/training/unified-encoder.js";
-import { BA1_ENCODER_VERSION } from "../dist/training/b-a1-route-encoder.js";
 
 const THRESHOLDS_REF = "feature-thresholds.json";
 const MISSING_MODE_REF = "missing-mode.json";
@@ -379,8 +379,8 @@ test("retention diagnostic returns typed failures for package and comparison mis
       "renewed",
       baseTensors(),
       {
-        route: { domain: "browser", decisionKind: "R" },
-        encoderVersion: BA1_ENCODER_VERSION,
+        route: { domain: "browser", decisionKind: "A" },
+        encoderVersion: NN_BROWSER_POLICY_ENCODER_VERSION,
       },
     );
     const incompatible = await runTsjsRetentionNonfittingDiagnostic({

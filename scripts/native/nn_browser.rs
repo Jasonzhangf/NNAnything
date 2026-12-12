@@ -1,0 +1,2043 @@
+#![allow(dead_code)]
+// nn-browser: Single-table pure-viewport browser engine & causal flywheel CLI.
+// Strictly uses one SQLite WAL authority store (~/.nn-node/nn_browser_state.sqlite3),
+// one 64-dim NNBIN001 policy model (~/.nn-node/models/nn-browser-policy.nnbin),
+// and one thin humanized viewport driver (application/browser-runner/driver.mjs).
+
+mod browser_features;
+mod browser_flywheel;
+mod browser_schema;
+mod browser_tables;
+mod json;
+mod nnbin;
+mod sha256;
+
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use browser_features::{
+    detect_feature_collisions, enumerate_candidates, ActionCandidate, DecisionContext,
+    ElementSnapshot, FrameSnapshot, LedgerCondition, TargetAttemptHistory,
+    BROWSER_FEATURE_SLOT_NAMES, NN_BROWSER_POLICY_ENCODER_VERSION,
+};
+use browser_flywheel::{
+    bootstrap_browser_model, ensure_model_loaded, label_unlabeled_decisions, load_labeled_groups,
+    now_ms, run_flywheel_tick, serialize_candidates_json, split_bucket_for_family,
+};
+use browser_schema::{BrowserDb, SqlParam};
+use browser_tables::{
+    validate_isolated_profile_id, BrowserOp, BROWSER_CONFIG, BROWSER_OBJECTS,
+    DEFAULT_MAX_STEPS,
+};
+use json::{escape_json_str, parse_json, JsonVal};
+use nnbin::{forward_mlp64, load_nnbin};
+use sha256::short_id_hex;
+
+const EXIT_OK: i32 = 0;
+const EXIT_USAGE_OR_ERROR: i32 = 1;
+const EXIT_VERIFICATION_FAILED: i32 = 2;
+const EXIT_UNACHIEVABLE_OR_PAUSED: i32 = 3;
+const EXIT_PROFILE_GATE_REFUSED: i32 = 4;
+
+struct ResolvedPaths {
+    home_dir: PathBuf,
+    db_path: PathBuf,
+    model_path: PathBuf,
+    driver_path: PathBuf,
+}
+
+fn default_nn_home() -> PathBuf {
+    if let Ok(v) = env::var("NN_BROWSER_HOME") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        if let Some(idx) = home.find("/.gemini/") {
+            let real_home = &home[..idx];
+            if Path::new(real_home).exists() {
+                return PathBuf::from(real_home).join(".nn-node");
+            }
+        }
+        return PathBuf::from(home).join(".nn-node");
+    }
+    PathBuf::from(".nn-node")
+}
+
+fn resolve_driver_default() -> PathBuf {
+    if let Ok(v) = env::var("NN_BROWSER_DRIVER_PATH") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        // Check <repo>/dist/bin/nn-browser -> <repo>/application/browser-runner/driver.mjs
+        if let Some(repo_root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            let candidate = repo_root
+                .join("application")
+                .join("browser-runner")
+                .join("driver.mjs");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        // Check ~/.nn-node/bin/nn-browser -> ~/.nn-node/share/nn-browser/driver.mjs
+        if let Some(nn_root) = exe.parent().and_then(|p| p.parent()) {
+            let candidate = nn_root
+                .join("share")
+                .join("nn-browser")
+                .join("driver.mjs");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("application/browser-runner/driver.mjs")
+}
+
+fn resolve_paths(
+    db_flag: Option<&str>,
+    model_flag: Option<&str>,
+    driver_flag: Option<&str>,
+) -> ResolvedPaths {
+    let home_dir = default_nn_home();
+    let db_path = db_flag
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("NN_BROWSER_DB_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| home_dir.join("nn_browser_state.sqlite3"));
+    let model_path = model_flag
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("NN_BROWSER_MODEL_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| home_dir.join("models").join("nn-browser-policy.nnbin"));
+    let driver_path = driver_flag
+        .map(PathBuf::from)
+        .unwrap_or_else(resolve_driver_default);
+    ResolvedPaths {
+        home_dir,
+        db_path,
+        model_path,
+        driver_path,
+    }
+}
+
+struct BrowserDriverGuard {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl BrowserDriverGuard {
+    fn spawn(driver_path: &Path) -> Result<Self, String> {
+        if !driver_path.exists() {
+            return Err(format!(
+                "browser driver not found at {}",
+                driver_path.display()
+            ));
+        }
+        let backend_pref = env::var("NN_BROWSER_BACKEND").unwrap_or_default();
+        let use_ego = backend_pref != "http-viewport" && Command::new("ego-browser")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false);
+        let mut cmd = if use_ego {
+            let mut c = Command::new("ego-browser");
+            c.arg("nodejs").arg(driver_path);
+            c
+        } else {
+            let node_bin = env::var("NN_NODE_BIN").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| {
+                if Path::new("/opt/homebrew/bin/node").exists() {
+                    "/opt/homebrew/bin/node".to_string()
+                } else if Path::new("/usr/local/bin/node").exists() {
+                    "/usr/local/bin/node".to_string()
+                } else {
+                    "node".to_string()
+                }
+            });
+            let mut c = Command::new(&node_bin);
+            c.arg(driver_path);
+            c
+        };
+        cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn node {}: {}", driver_path.display(), e))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "failed to open driver stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "failed to open driver stdout".to_string())?;
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    fn request(&mut self, payload_line: &str) -> Result<JsonVal, String> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "driver stdin already closed".to_string())?;
+        stdin
+            .write_all(payload_line.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
+            .map_err(|e| format!("driver write failed: {}", e))?;
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self
+                .stdout
+                .read_line(&mut line)
+                .map_err(|e| format!("driver read failed: {}", e))?;
+            if n == 0 {
+                return Err("driver closed stdout unexpectedly (EOF)".to_string());
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = parse_json(trimmed) {
+                return Ok(val);
+            }
+        }
+    }
+}
+
+impl Drop for BrowserDriverGuard {
+    fn drop(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"{\"cmd\":\"CLOSE\"}\n");
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+        for _ in 0..15 {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ParsedGoalSpec {
+    profile_id: String,
+    url: String,
+    source_family: String,
+    split_bucket: String,
+    goal_kind: String,
+    max_steps: i64,
+    stop_before_pay: bool,
+    allow_nav_back: bool,
+    submit_on_enter: bool,
+    conditions: Vec<LedgerCondition>,
+    raw_json: String,
+}
+
+fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
+    let val = parse_json(raw).map_err(|_| "BrowserGoalSpec is not valid JSON".to_string())?;
+    let profile_id = val
+        .field_str("profileId")
+        .or_else(|| val.field_str("profile_id"))
+        .unwrap_or("")
+        .to_string();
+    let url = val.field_str("url").unwrap_or("").trim().to_string();
+    if url.is_empty() {
+        return Err("BrowserGoalSpec requires a non-empty 'url' field".to_string());
+    }
+    let source_family = val
+        .field_str("sourceFamily")
+        .or_else(|| val.field_str("source_family"))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("browser:default_family")
+        .to_string();
+    let split_bucket = val
+        .field_str("splitBucket")
+        .or_else(|| val.field_str("split_bucket"))
+        .filter(|s| matches!(*s, "train" | "dev" | "verification"))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| split_bucket_for_family(&source_family).to_string());
+    let goal_kind = val
+        .field_str("goalKind")
+        .or_else(|| val.field_str("goal_kind"))
+        .unwrap_or("browser_goal")
+        .to_string();
+    let max_steps = val
+        .field_i64("maxSteps")
+        .or_else(|| val.field_i64("max_steps"))
+        .unwrap_or(DEFAULT_MAX_STEPS)
+        .clamp(1, 200);
+    let stop_before_pay = val.field_bool("stopBeforePay").unwrap_or(true);
+    let allow_nav_back = val.field_bool("allowNavBack").unwrap_or(false);
+    let submit_on_enter = val.field_bool("submitOnEnter").unwrap_or(false);
+
+    let mut conditions = Vec::new();
+    if let Some(arr) = val.field("conditions").and_then(|v| v.as_arr()) {
+        for (idx, c) in arr.iter().enumerate() {
+            let cond_id = c
+                .field_str("id")
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("cond_{}", idx + 1));
+            let cond_kind = c
+                .field_str("kind")
+                .unwrap_or("reach_text")
+                .to_string();
+            let slot_name = c.field_str("slotName").unwrap_or("").to_string();
+            let expected_value = c.field_str("expectedValue").unwrap_or("").to_string();
+            let target_count = c.field_i64("targetCount").unwrap_or(1).max(1);
+            let required = c.field_bool("required").unwrap_or(true);
+            conditions.push(LedgerCondition {
+                cond_id,
+                cond_kind,
+                slot_name,
+                expected_value,
+                target_count,
+                current_count: 0,
+                required,
+                status: "pending".to_string(),
+                evidence: String::new(),
+            });
+        }
+    }
+    if conditions.is_empty() {
+        return Err("BrowserGoalSpec requires at least one entry in 'conditions'".to_string());
+    }
+
+    Ok(ParsedGoalSpec {
+        profile_id,
+        url,
+        source_family,
+        split_bucket,
+        goal_kind,
+        max_steps,
+        stop_before_pay,
+        allow_nav_back,
+        submit_on_enter,
+        conditions,
+        raw_json: raw.to_string(),
+    })
+}
+
+struct ParsedDriverFrame {
+    frame: FrameSnapshot,
+    elements: Vec<ElementSnapshot>,
+    visible_texts: Vec<String>,
+}
+
+fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> {
+    let doc_epoch = frame_val.field_i64("docEpoch").unwrap_or(1);
+    let frame_rev = frame_val.field_i64("frameRev").unwrap_or(1);
+    let vw = frame_val.field_f64("vw").unwrap_or(1280.0).max(1.0);
+    let vh = frame_val.field_f64("vh").unwrap_or(800.0).max(1.0);
+    let scroll_x = frame_val.field_f64("scrollX").unwrap_or(0.0);
+    let scroll_y = frame_val.field_f64("scrollY").unwrap_or(0.0);
+    let max_scroll_y = frame_val.field_f64("maxScrollY").unwrap_or(0.0).max(0.0);
+    let active_elem_key = frame_val.field_str("activeElemKey").unwrap_or("").to_string();
+    let active_editable = frame_val.field_bool("activeEditable").unwrap_or(false);
+    let has_blocking_modal = frame_val.field_bool("hasBlockingModal").unwrap_or(false);
+    let has_auth_barrier = frame_val.field_bool("hasAuthBarrier").unwrap_or(false);
+    let has_captcha_barrier = frame_val.field_bool("hasCaptchaBarrier").unwrap_or(false);
+    let has_payment_barrier = frame_val.field_bool("hasPaymentBarrier").unwrap_or(false);
+    let visual_loading = frame_val.field_bool("visualLoading").unwrap_or(false);
+    let inflight_mutations = frame_val.field_i64("inflightMutations").unwrap_or(0);
+    let unassessed_blocking_gap = frame_val
+        .field_bool("unassessedBlockingGap")
+        .unwrap_or(false);
+
+    let (unassessed_count, unassessed_json) =
+        if let Some(arr) = frame_val.field("unassessedRegions").and_then(|v| v.as_arr()) {
+            let items: Vec<String> = arr
+                .iter()
+                .map(|r| {
+                    let kind = r.field_str("kind").unwrap_or("unknown_surface");
+                    let reason = r.field_str("reason").unwrap_or("unassessed");
+                    format!(
+                        "{{\"kind\":{},\"reason\":{}}}",
+                        escape_json_str(kind),
+                        escape_json_str(reason)
+                    )
+                })
+                .collect();
+            (arr.len() as i64, format!("[{}]", items.join(",")))
+        } else {
+            (0, "[]".to_string())
+        };
+
+    let mut visible_texts = Vec::new();
+    if let Some(t_arr) = frame_val.field("visibleTexts").and_then(|v| v.as_arr()) {
+        for tv in t_arr {
+            if let Some(s) = tv.as_str() {
+                if !s.trim().is_empty() {
+                    visible_texts.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    let mut elements = Vec::new();
+    if let Some(e_arr) = frame_val.field("elements").and_then(|v| v.as_arr()) {
+        for ev in e_arr {
+            let clipped_x = ev.field_f64("clippedX").unwrap_or(0.0);
+            let clipped_y = ev.field_f64("clippedY").unwrap_or(0.0);
+            let clipped_w = ev.field_f64("clippedW").unwrap_or(0.0);
+            let clipped_h = ev.field_f64("clippedH").unwrap_or(0.0);
+            let effective_opacity = ev.field_f64("effectiveOpacity").unwrap_or(1.0);
+            // Hard Layer-1 invariant check at ingestion boundary: discard any off-viewport or tiny leak.
+            if clipped_w < 4.0
+                || clipped_h < 4.0
+                || effective_opacity <= 0.05
+                || clipped_x + clipped_w <= 0.0
+                || clipped_y + clipped_h <= 0.0
+                || clipped_x >= vw
+                || clipped_y >= vh
+            {
+                continue;
+            }
+            let visible_label = ev.field_str("visibleLabel").unwrap_or("").to_string();
+            if !visible_label.trim().is_empty() && ev.field_str("exposureState") == Some("exposed")
+            {
+                visible_texts.push(visible_label.clone());
+            }
+            elements.push(ElementSnapshot {
+                elem_key: ev.field_str("elemKey").unwrap_or("").to_string(),
+                container_elem_key: ev.field_str("containerElemKey").unwrap_or("").to_string(),
+                container_match_state: ev
+                    .field_str("containerMatchState")
+                    .unwrap_or("none")
+                    .to_string(),
+                tag: ev.field_str("tag").unwrap_or("div").to_string(),
+                role: ev.field_str("role").unwrap_or("generic").to_string(),
+                input_type: ev.field_str("inputType").unwrap_or("").to_string(),
+                surface_kind: ev.field_str("surfaceKind").unwrap_or("content").to_string(),
+                exposure_state: ev
+                    .field_str("exposureState")
+                    .unwrap_or("exposed")
+                    .to_string(),
+                enabled: ev.field_bool("enabled").unwrap_or(true),
+                editable: ev.field_bool("editable").unwrap_or(false),
+                focused: ev.field_bool("focused").unwrap_or(false),
+                in_modal: ev.field_bool("inModal").unwrap_or(false),
+                clipped_x,
+                clipped_y,
+                clipped_w,
+                clipped_h,
+                hit_x: ev.field_f64("hitX").unwrap_or(clipped_x + clipped_w * 0.5),
+                hit_y: ev.field_f64("hitY").unwrap_or(clipped_y + clipped_h * 0.5),
+                effective_opacity,
+                visible_label,
+                current_value: ev.field_str("currentValue").unwrap_or("").to_string(),
+                target_slot_name: ev.field_str("targetSlotName").unwrap_or("").to_string(),
+                goal_match_score: ev.field_f64("goalMatchScore").unwrap_or(0.0),
+                item_key: ev.field_str("itemKey").unwrap_or("").to_string(),
+                item_fields_json: ev.field_str("itemFieldsJson").unwrap_or("{}").to_string(),
+            });
+        }
+    }
+
+    Ok(ParsedDriverFrame {
+        frame: FrameSnapshot {
+            doc_epoch,
+            frame_rev,
+            vw,
+            vh,
+            scroll_x,
+            scroll_y,
+            max_scroll_y,
+            active_elem_key,
+            active_editable,
+            has_blocking_modal,
+            has_auth_barrier,
+            has_captcha_barrier,
+            has_payment_barrier,
+            visual_loading,
+            inflight_mutations,
+            unassessed_count,
+            unassessed_blocking_gap,
+            unassessed_json,
+        },
+        elements,
+        visible_texts,
+    })
+}
+
+fn persist_frame_and_elements(
+    db: &BrowserDb,
+    run_id: &str,
+    step_idx: i64,
+    parsed: &ParsedDriverFrame,
+) -> Result<i64, String> {
+    db.exec_batch("BEGIN IMMEDIATE;")?;
+    let res = (|| -> Result<i64, String> {
+    let ts = now_ms();
+    let f = &parsed.frame;
+    let frame_id = db.execute(
+        "INSERT INTO viewport_frames (
+            run_id, step_idx, doc_epoch, frame_rev, vw, vh, scroll_x, scroll_y, max_scroll_y,
+            active_elem_key, active_editable, has_blocking_modal, has_auth_barrier,
+            has_captcha_barrier, has_payment_barrier, visual_loading, inflight_mutations,
+            unassessed_count, unassessed_blocking_gap, unassessed_json, created_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        &[
+            SqlParam::Text(run_id.to_string()),
+            SqlParam::Int(step_idx),
+            SqlParam::Int(f.doc_epoch),
+            SqlParam::Int(f.frame_rev),
+            SqlParam::Float(f.vw),
+            SqlParam::Float(f.vh),
+            SqlParam::Float(f.scroll_x),
+            SqlParam::Float(f.scroll_y),
+            SqlParam::Float(f.max_scroll_y),
+            SqlParam::Text(f.active_elem_key.clone()),
+            SqlParam::Int(if f.active_editable { 1 } else { 0 }),
+            SqlParam::Int(if f.has_blocking_modal { 1 } else { 0 }),
+            SqlParam::Int(if f.has_auth_barrier { 1 } else { 0 }),
+            SqlParam::Int(if f.has_captcha_barrier { 1 } else { 0 }),
+            SqlParam::Int(if f.has_payment_barrier { 1 } else { 0 }),
+            SqlParam::Int(if f.visual_loading { 1 } else { 0 }),
+            SqlParam::Int(f.inflight_mutations),
+            SqlParam::Int(f.unassessed_count),
+            SqlParam::Int(if f.unassessed_blocking_gap { 1 } else { 0 }),
+            SqlParam::Text(f.unassessed_json.clone()),
+            SqlParam::Int(ts),
+        ],
+    )?;
+
+    for el in &parsed.elements {
+        db.execute(
+            "INSERT INTO viewport_elements (
+                frame_id, run_id, elem_key, container_elem_key, container_match_state,
+                tag, role, input_type, surface_kind, exposure_state,
+                enabled, editable, focused, in_modal,
+                clipped_x, clipped_y, clipped_w, clipped_h, hit_x, hit_y,
+                effective_opacity, visible_label, current_value, target_slot_name,
+                goal_match_score, item_key, item_fields_json
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24,
+                ?25, ?26, ?27
+            )",
+            &[
+                SqlParam::Int(frame_id),
+                SqlParam::Text(run_id.to_string()),
+                SqlParam::Text(el.elem_key.clone()),
+                SqlParam::Text(el.container_elem_key.clone()),
+                SqlParam::Text(el.container_match_state.clone()),
+                SqlParam::Text(el.tag.clone()),
+                SqlParam::Text(el.role.clone()),
+                SqlParam::Text(el.input_type.clone()),
+                SqlParam::Text(el.surface_kind.clone()),
+                SqlParam::Text(el.exposure_state.clone()),
+                SqlParam::Int(if el.enabled { 1 } else { 0 }),
+                SqlParam::Int(if el.editable { 1 } else { 0 }),
+                SqlParam::Int(if el.focused { 1 } else { 0 }),
+                SqlParam::Int(if el.in_modal { 1 } else { 0 }),
+                SqlParam::Float(el.clipped_x),
+                SqlParam::Float(el.clipped_y),
+                SqlParam::Float(el.clipped_w),
+                SqlParam::Float(el.clipped_h),
+                SqlParam::Float(el.hit_x),
+                SqlParam::Float(el.hit_y),
+                SqlParam::Float(el.effective_opacity),
+                SqlParam::Text(el.visible_label.clone()),
+                SqlParam::Text(el.current_value.clone()),
+                SqlParam::Text(el.target_slot_name.clone()),
+                SqlParam::Float(el.goal_match_score),
+                SqlParam::Text(el.item_key.clone()),
+                SqlParam::Text(el.item_fields_json.clone()),
+            ],
+        )?;
+    }
+    Ok(frame_id)
+    })();
+    match res {
+        Ok(fid) => {
+            db.exec_batch("COMMIT;")?;
+            Ok(fid)
+        }
+        Err(e) => {
+            let _ = db.exec_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+fn refresh_goal_ledger_from_observation(
+    db: &BrowserDb,
+    run_id: &str,
+    parsed: &ParsedDriverFrame,
+    clicked_label_ok: Option<(&str, &str)>,
+) -> Result<Vec<LedgerCondition>, String> {
+    let extracted_total = db.query_i64(
+        "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1",
+        &[SqlParam::Text(run_id.to_string())],
+    )?;
+    let rows = db.query(
+        "SELECT cond_id, cond_kind, slot_name, expected_value, target_count, current_count, required, status, evidence
+         FROM goal_ledger WHERE run_id = ?1 ORDER BY cond_row_id ASC",
+        &[SqlParam::Text(run_id.to_string())],
+    )?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let cond_id = r[0].as_str().to_string();
+        let cond_kind = r[1].as_str().to_string();
+        let slot_name = r[2].as_str().to_string();
+        let expected_value = r[3].as_str().to_string();
+        let target_count = r[4].as_i64();
+        let mut current_count = r[5].as_i64();
+        let required = r[6].as_i64() != 0;
+        let mut status = r[7].as_str().to_string();
+        let mut evidence = r[8].as_str().to_string();
+
+        match cond_kind.as_str() {
+            "fill_slot" => {
+                for el in &parsed.elements {
+                    if el.target_slot_name == slot_name && el.current_value == expected_value {
+                        current_count = 1;
+                        status = "satisfied".to_string();
+                        evidence = format!("echoed_in_{}", el.elem_key);
+                        break;
+                    }
+                }
+            }
+            "extract_items" => {
+                current_count = extracted_total;
+                if current_count >= target_count {
+                    status = "satisfied".to_string();
+                    evidence = format!("extracted_{}_of_{}", current_count, target_count);
+                }
+            }
+            "dismiss_modal" => {
+                if !parsed.frame.has_blocking_modal {
+                    current_count = 1;
+                    status = "satisfied".to_string();
+                    evidence = "no_blocking_modal_in_viewport".to_string();
+                }
+            }
+            "reach_text" => {
+                let needle = expected_value.to_ascii_lowercase();
+                if !needle.is_empty()
+                    && parsed
+                        .visible_texts
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().contains(&needle))
+                {
+                    current_count = 1;
+                    status = "satisfied".to_string();
+                    evidence = format!("visible_text_matched:{}", expected_value);
+                }
+            }
+            "click_target" => {
+                if status != "satisfied" {
+                    if let Some((clicked_elem, clicked_label)) = clicked_label_ok {
+                        let needle = expected_value.to_ascii_lowercase();
+                        if needle.is_empty()
+                            || clicked_label.to_ascii_lowercase().contains(&needle)
+                        {
+                            current_count = 1;
+                            status = "satisfied".to_string();
+                            evidence = format!("clicked_live_target:{}", clicked_elem);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        db.execute(
+            "UPDATE goal_ledger SET current_count = ?1, status = ?2, evidence = ?3
+             WHERE run_id = ?4 AND cond_id = ?5",
+            &[
+                SqlParam::Int(current_count),
+                SqlParam::Text(status.clone()),
+                SqlParam::Text(evidence.clone()),
+                SqlParam::Text(run_id.to_string()),
+                SqlParam::Text(cond_id.clone()),
+            ],
+        )?;
+
+        out.push(LedgerCondition {
+            cond_id,
+            cond_kind,
+            slot_name,
+            expected_value,
+            target_count,
+            current_count,
+            required,
+            status,
+            evidence,
+        });
+    }
+    Ok(out)
+}
+
+fn load_attempt_history(
+    db: &BrowserDb,
+    run_id: &str,
+) -> Result<(HashMap<String, TargetAttemptHistory>, HashSet<String>), String> {
+    let rows = db.query(
+        "SELECT chosen_op, target_elem_key, actuation_status, no_effect
+         FROM receipts WHERE run_id = ?1 ORDER BY receipt_id ASC",
+        &[SqlParam::Text(run_id.to_string())],
+    )?;
+    let mut by_elem: HashMap<String, TargetAttemptHistory> = HashMap::new();
+    let mut global_no_effect: HashSet<String> = HashSet::new();
+
+    for r in rows {
+        let op = r[0].as_str().to_string();
+        let elem = r[1].as_str().to_string();
+        let status = r[2].as_str();
+        let no_eff = r[3].as_i64() != 0;
+        if elem.is_empty() {
+            if no_eff {
+                global_no_effect.insert(op);
+            } else {
+                global_no_effect.remove(&op);
+            }
+        } else {
+            let entry = by_elem.entry(elem).or_default();
+            if status == "refused_stale" {
+                entry.last_refused_stale = true;
+            } else {
+                entry.last_refused_stale = false;
+                entry.attempted_ops.insert(op.clone());
+                if no_eff {
+                    entry.last_op_no_effect.insert(op);
+                } else {
+                    entry.last_op_no_effect.remove(&op);
+                }
+            }
+        }
+    }
+    Ok((by_elem, global_no_effect))
+}
+
+fn load_collected_keys(db: &BrowserDb, run_id: &str) -> Result<HashSet<String>, String> {
+    let rows = db.query(
+        "SELECT item_key FROM extracted_items WHERE run_id = ?1",
+        &[SqlParam::Text(run_id.to_string())],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| r[0].as_str().to_string())
+        .collect())
+}
+
+fn set_episode_status(
+    db: &BrowserDb,
+    run_id: &str,
+    next_status: &str,
+    stop_reason: &str,
+    step_count: i64,
+    refusal_count: i64,
+    consecutive_waits: i64,
+    obs_complete: bool,
+) -> Result<(), String> {
+    db.execute(
+        "UPDATE episodes
+         SET status = ?1, stop_reason = ?2, step_count = ?3, refusal_count = ?4,
+             consecutive_waits = ?5, observation_complete = ?6, updated_at_ms = ?7
+         WHERE run_id = ?8",
+        &[
+            SqlParam::Text(next_status.to_string()),
+            SqlParam::Text(stop_reason.to_string()),
+            SqlParam::Int(step_count),
+            SqlParam::Int(refusal_count),
+            SqlParam::Int(consecutive_waits),
+            SqlParam::Int(if obs_complete { 1 } else { 0 }),
+            SqlParam::Int(now_ms()),
+            SqlParam::Text(run_id.to_string()),
+        ],
+    )?;
+    Ok(())
+}
+
+fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
+    let ep_rows = db.query(
+        "SELECT profile_id, source_family, split_bucket, goal_kind, status, stop_reason,
+                bound_model_digest, max_steps, step_count, refusal_count, observation_complete
+         FROM episodes WHERE run_id = ?1",
+        &[SqlParam::Text(run_id.to_string())],
+    )?;
+    let Some(ep) = ep_rows.first() else {
+        return Err(format!("run_id '{}' not found in episodes", run_id));
+    };
+
+    let ledger_rows = db.query(
+        "SELECT cond_id, cond_kind, slot_name, expected_value, target_count, current_count, required, status, evidence
+         FROM goal_ledger WHERE run_id = ?1 ORDER BY cond_row_id ASC",
+        &[SqlParam::Text(run_id.to_string())],
+    )?;
+    let ledger_json: Vec<String> = ledger_rows
+        .iter()
+        .map(|r| {
+            format!(
+                "{{\"id\":{},\"kind\":{},\"slotName\":{},\"expectedValue\":{},\"targetCount\":{},\"currentCount\":{},\"required\":{},\"status\":{},\"evidence\":{}}}",
+                escape_json_str(r[0].as_str()),
+                escape_json_str(r[1].as_str()),
+                escape_json_str(r[2].as_str()),
+                escape_json_str(r[3].as_str()),
+                r[4].as_i64(),
+                r[5].as_i64(),
+                if r[6].as_i64() != 0 { "true" } else { "false" },
+                escape_json_str(r[7].as_str()),
+                escape_json_str(r[8].as_str()),
+            )
+        })
+        .collect();
+
+    let step_rows = db.query(
+        "SELECT d.step_idx, d.chosen_op, d.chosen_elem_key, d.label_status,
+                COALESCE(r.actuation_status, 'terminal'),
+                COALESCE(r.refusal_code, ''),
+                COALESCE(r.focus_acquired, 0),
+                COALESCE(r.echo_matched, 0),
+                COALESCE(r.popup_delta, 0),
+                COALESCE(r.scroll_delta, 0.0),
+                COALESCE(r.dom_added_count, 0),
+                COALESCE(r.extracted_delta, 0),
+                COALESCE(r.no_effect, 0)
+         FROM decision_steps d
+         LEFT JOIN receipts r ON r.run_id = d.run_id AND r.step_idx = d.step_idx
+         WHERE d.run_id = ?1
+         ORDER BY d.step_idx ASC, d.decision_id ASC",
+        &[SqlParam::Text(run_id.to_string())],
+    )?;
+    let steps_json: Vec<String> = step_rows
+        .iter()
+        .map(|r| {
+            format!(
+                "{{\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{:.2},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{}}}",
+                r[0].as_i64(),
+                escape_json_str(r[1].as_str()),
+                escape_json_str(r[2].as_str()),
+                escape_json_str(r[3].as_str()),
+                escape_json_str(r[4].as_str()),
+                escape_json_str(r[5].as_str()),
+                if r[6].as_i64() != 0 { "true" } else { "false" },
+                if r[7].as_i64() != 0 { "true" } else { "false" },
+                r[8].as_i64(),
+                r[9].as_f64(),
+                r[10].as_i64(),
+                r[11].as_i64(),
+                if r[12].as_i64() != 0 { "true" } else { "false" },
+            )
+        })
+        .collect();
+
+    let extracted_count = db.query_i64(
+        "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1",
+        &[SqlParam::Text(run_id.to_string())],
+    )?;
+    let frames_count = db.query_i64(
+        "SELECT COUNT(*) FROM viewport_frames WHERE run_id = ?1",
+        &[SqlParam::Text(run_id.to_string())],
+    )?;
+
+    Ok(format!(
+        "{{\"ok\":true,\"runId\":{},\"profileId\":{},\"sourceFamily\":{},\"splitBucket\":{},\"goalKind\":{},\"status\":{},\"stopReason\":{},\"boundModelDigest\":{},\"maxSteps\":{},\"stepCount\":{},\"refusalCount\":{},\"observationComplete\":{},\"framesCount\":{},\"extractedItemsCount\":{},\"goalLedger\":[{}],\"steps\":[{}]}}",
+        escape_json_str(run_id),
+        escape_json_str(ep[0].as_str()),
+        escape_json_str(ep[1].as_str()),
+        escape_json_str(ep[2].as_str()),
+        escape_json_str(ep[3].as_str()),
+        escape_json_str(ep[4].as_str()),
+        escape_json_str(ep[5].as_str()),
+        escape_json_str(ep[6].as_str()),
+        ep[7].as_i64(),
+        ep[8].as_i64(),
+        ep[9].as_i64(),
+        if ep[10].as_i64() != 0 { "true" } else { "false" },
+        frames_count,
+        extracted_count,
+        ledger_json.join(","),
+        steps_json.join(","),
+    ))
+}
+
+fn cmd_run(args: &[String]) -> i32 {
+    let mut goal_arg: Option<String> = None;
+    let mut run_id_arg: Option<String> = None;
+    let mut db_flag: Option<String> = None;
+    let mut model_flag: Option<String> = None;
+    let mut driver_flag: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--goal" if i + 1 < args.len() => {
+                goal_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--run-id" if i + 1 < args.len() => {
+                run_id_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--db-path" if i + 1 < args.len() => {
+                db_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--model-path" if i + 1 < args.len() => {
+                model_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--driver-path" if i + 1 < args.len() => {
+                driver_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json" => {
+                i += 1;
+            }
+            other => {
+                eprintln!(
+                    "{{\"ok\":false,\"errorCode\":\"INVALID_FLAG\",\"message\":{}}}",
+                    escape_json_str(&format!("unknown flag: {}", other))
+                );
+                return EXIT_USAGE_OR_ERROR;
+            }
+        }
+    }
+
+    let Some(goal_input) = goal_arg else {
+        eprintln!("{{\"ok\":false,\"errorCode\":\"MISSING_GOAL\",\"message\":\"--goal <json-or-file> is required\"}}");
+        return EXIT_USAGE_OR_ERROR;
+    };
+
+    let raw_goal = if goal_input.trim_start().starts_with('{') {
+        goal_input
+    } else {
+        match fs::read_to_string(&goal_input) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "{{\"ok\":false,\"errorCode\":\"GOAL_READ_ERROR\",\"message\":{}}}",
+                    escape_json_str(&format!("failed to read {}: {}", goal_input, e))
+                );
+                return EXIT_USAGE_OR_ERROR;
+            }
+        }
+    };
+
+    let goal = match parse_goal_spec(&raw_goal) {
+        Ok(g) => g,
+        Err(msg) => {
+            println!(
+                "{{\"ok\":false,\"errorCode\":\"INVALID_GOAL_SPEC\",\"message\":{}}}",
+                escape_json_str(&msg)
+            );
+            return EXIT_USAGE_OR_ERROR;
+        }
+    };
+
+    // Hard profile gate BEFORE touching driver or browser!
+    let verified_profile = match validate_isolated_profile_id(&goal.profile_id) {
+        Ok(p) => p,
+        Err(gate_err) => {
+            println!(
+                "{{\"ok\":false,\"status\":\"Rejected\",\"errorCode\":{},\"message\":{}}}",
+                escape_json_str(gate_err.code()),
+                escape_json_str(&gate_err.message())
+            );
+            return EXIT_PROFILE_GATE_REFUSED;
+        }
+    };
+
+    let paths = resolve_paths(
+        db_flag.as_deref(),
+        model_flag.as_deref(),
+        driver_flag.as_deref(),
+    );
+    let db = match BrowserDb::open(&paths.db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!(
+                "{{\"ok\":false,\"errorCode\":\"DB_OPEN_ERROR\",\"message\":{}}}",
+                escape_json_str(&e)
+            );
+            return EXIT_USAGE_OR_ERROR;
+        }
+    };
+
+    let bound_model = match ensure_model_loaded(&db, &paths.model_path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!(
+                "{{\"ok\":false,\"errorCode\":\"MODEL_LOAD_ERROR\",\"message\":{}}}",
+                escape_json_str(&e)
+            );
+            return EXIT_USAGE_OR_ERROR;
+        }
+    };
+
+    let ts = now_ms();
+    let run_id = run_id_arg.unwrap_or_else(|| {
+        format!(
+            "run-{}-{}",
+            ts,
+            short_id_hex(format!("{}:{}:{}", ts, verified_profile, goal.url).as_bytes())
+        )
+    });
+
+    if let Err(e) = db.execute(
+        "INSERT INTO episodes (
+            run_id, profile_id, source_family, split_bucket, goal_kind, goal_json,
+            status, stop_reason, bound_model_digest, max_steps, step_count,
+            refusal_count, consecutive_waits, observation_complete, created_at_ms, updated_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Created', '', ?7, ?8, 0, 0, 0, 1, ?9, ?9)",
+        &[
+            SqlParam::Text(run_id.clone()),
+            SqlParam::Text(verified_profile.clone()),
+            SqlParam::Text(goal.source_family.clone()),
+            SqlParam::Text(goal.split_bucket.clone()),
+            SqlParam::Text(goal.goal_kind.clone()),
+            SqlParam::Text(goal.raw_json.clone()),
+            SqlParam::Text(bound_model.digest.clone()),
+            SqlParam::Int(goal.max_steps),
+            SqlParam::Int(ts),
+        ],
+    ) {
+        eprintln!(
+            "{{\"ok\":false,\"errorCode\":\"EPISODE_INSERT_ERROR\",\"message\":{}}}",
+            escape_json_str(&e)
+        );
+        return EXIT_USAGE_OR_ERROR;
+    }
+
+    for cond in &goal.conditions {
+        let _ = db.execute(
+            "INSERT INTO goal_ledger (
+                run_id, cond_id, cond_kind, slot_name, expected_value,
+                target_count, current_count, required, status, evidence
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, 'pending', '')",
+            &[
+                SqlParam::Text(run_id.clone()),
+                SqlParam::Text(cond.cond_id.clone()),
+                SqlParam::Text(cond.cond_kind.clone()),
+                SqlParam::Text(cond.slot_name.clone()),
+                SqlParam::Text(cond.expected_value.clone()),
+                SqlParam::Int(cond.target_count),
+                SqlParam::Int(if cond.required { 1 } else { 0 }),
+            ],
+        );
+    }
+
+    let mut driver = match BrowserDriverGuard::spawn(&paths.driver_path) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = set_episode_status(
+                &db,
+                &run_id,
+                "Unachievable",
+                "OBSERVATION_INCOMPLETE",
+                0,
+                0,
+                0,
+                false,
+            );
+            println!(
+                "{{\"ok\":false,\"runId\":{},\"status\":\"Unachievable\",\"errorCode\":\"DRIVER_SPAWN_ERROR\",\"message\":{}}}",
+                escape_json_str(&run_id),
+                escape_json_str(&e)
+            );
+            return EXIT_UNACHIEVABLE_OR_PAUSED;
+        }
+    };
+
+    let open_req = format!(
+        "{{\"cmd\":\"OPEN\",\"runId\":{},\"profileId\":{},\"url\":{},\"goal\":{}}}",
+        escape_json_str(&run_id),
+        escape_json_str(&verified_profile),
+        escape_json_str(&goal.url),
+        goal.raw_json
+    );
+    match driver.request(&open_req) {
+        Ok(resp) if resp.field_bool("ok") == Some(true) => {
+            let _ = set_episode_status(&db, &run_id, "Observing", "", 0, 0, 0, true);
+        }
+        Ok(resp) => {
+            let err_code = resp.field_str("errorCode").unwrap_or("OPEN_FAILED");
+            let msg = resp.field_str("message").unwrap_or("driver failed to open session");
+            if err_code == "MISSING_ISOLATED_PROFILE" || err_code == "FORBIDDEN_DEFAULT_PROFILE" {
+                let _ = set_episode_status(&db, &run_id, "Rejected", err_code, 0, 0, 0, false);
+                println!(
+                    "{{\"ok\":false,\"runId\":{},\"status\":\"Rejected\",\"errorCode\":{},\"message\":{}}}",
+                    escape_json_str(&run_id),
+                    escape_json_str(err_code),
+                    escape_json_str(msg)
+                );
+                return EXIT_PROFILE_GATE_REFUSED;
+            }
+            let _ = set_episode_status(
+                &db,
+                &run_id,
+                "Unachievable",
+                "OBSERVATION_INCOMPLETE",
+                0,
+                0,
+                0,
+                false,
+            );
+            println!(
+                "{{\"ok\":false,\"runId\":{},\"status\":\"Unachievable\",\"errorCode\":{},\"message\":{}}}",
+                escape_json_str(&run_id),
+                escape_json_str(err_code),
+                escape_json_str(msg)
+            );
+            return EXIT_UNACHIEVABLE_OR_PAUSED;
+        }
+        Err(e) => {
+            let _ = set_episode_status(
+                &db,
+                &run_id,
+                "Unachievable",
+                "OBSERVATION_INCOMPLETE",
+                0,
+                0,
+                0,
+                false,
+            );
+            println!(
+                "{{\"ok\":false,\"runId\":{},\"status\":\"Unachievable\",\"errorCode\":\"DRIVER_IO_ERROR\",\"message\":{}}}",
+                escape_json_str(&run_id),
+                escape_json_str(&e)
+            );
+            return EXIT_UNACHIEVABLE_OR_PAUSED;
+        }
+    }
+
+    let mut step_idx = 0i64;
+    let mut refusal_count = 0i64;
+    let mut consecutive_waits = 0i64;
+    let mut cached_after_frame: Option<(i64, ParsedDriverFrame)> = None;
+    let mut final_status = "Unachievable".to_string();
+
+    loop {
+        // 1. OBSERVE_VIEWPORT (reuse post-action frame if already freshly sampled!)
+        let (before_frame_id, before_parsed) = if let Some(pair) = cached_after_frame.take() {
+            pair
+        } else {
+            let obs_resp = match driver.request("{\"cmd\":\"OBSERVE\"}") {
+                Ok(v) if v.field_bool("ok") == Some(true) => v,
+                Ok(v) => {
+                    let reason = v
+                        .field_str("errorCode")
+                        .unwrap_or("OBSERVATION_INCOMPLETE");
+                    let _ = set_episode_status(
+                        &db,
+                        &run_id,
+                        "Unachievable",
+                        reason,
+                        step_idx,
+                        refusal_count,
+                        consecutive_waits,
+                        false,
+                    );
+                    break;
+                }
+                Err(_) => {
+                    let _ = set_episode_status(
+                        &db,
+                        &run_id,
+                        "Unachievable",
+                        "OBSERVATION_INCOMPLETE",
+                        step_idx,
+                        refusal_count,
+                        consecutive_waits,
+                        false,
+                    );
+                    break;
+                }
+            };
+            let Some(f_val) = obs_resp.field("frame") else {
+                let _ = set_episode_status(
+                    &db,
+                    &run_id,
+                    "Unachievable",
+                    "OBSERVATION_INCOMPLETE",
+                    step_idx,
+                    refusal_count,
+                    consecutive_waits,
+                    false,
+                );
+                break;
+            };
+            let parsed = match parse_driver_frame(f_val) {
+                Ok(p) => p,
+                Err(_) => {
+                    let _ = set_episode_status(
+                        &db,
+                        &run_id,
+                        "Unachievable",
+                        "OBSERVATION_INCOMPLETE",
+                        step_idx,
+                        refusal_count,
+                        consecutive_waits,
+                        false,
+                    );
+                    break;
+                }
+            };
+            let fid = match persist_frame_and_elements(&db, &run_id, step_idx, &parsed) {
+                Ok(id) => id,
+                Err(_) => break,
+            };
+            (fid, parsed)
+        };
+
+        let obs_complete = !before_parsed.frame.unassessed_blocking_gap;
+        let ledger = match refresh_goal_ledger_from_observation(&db, &run_id, &before_parsed, None)
+        {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let (history_by_elem, global_no_effect_ops) =
+            match load_attempt_history(&db, &run_id) {
+                Ok(h) => h,
+                Err(_) => break,
+            };
+        let collected_item_keys = match load_collected_keys(&db, &run_id) {
+            Ok(k) => k,
+            Err(_) => break,
+        };
+
+        let _ = set_episode_status(
+            &db,
+            &run_id,
+            "Deciding",
+            "",
+            step_idx,
+            refusal_count,
+            consecutive_waits,
+            obs_complete,
+        );
+
+        // 2. Enumerate pure-viewport candidates & score with bound NNBIN001 policy MLP
+        let ctx = DecisionContext {
+            step_idx,
+            max_steps: goal.max_steps,
+            refusal_count,
+            consecutive_waits,
+            stop_before_pay: goal.stop_before_pay,
+            allow_nav_back: goal.allow_nav_back,
+            submit_on_enter: goal.submit_on_enter,
+            frame: before_parsed.frame.clone(),
+            elements: before_parsed.elements.clone(),
+            ledger,
+            collected_item_keys,
+            history_by_elem,
+            global_no_effect_ops,
+        };
+        let candidates = enumerate_candidates(&ctx);
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_score = f64::NEG_INFINITY;
+        for (idx, cand) in candidates.iter().enumerate() {
+            if !cand.gate_allowed {
+                continue;
+            }
+            let mlp_score = forward_mlp64(&bound_model, &cand.features);
+            if mlp_score > best_score {
+                best_score = mlp_score;
+                best_idx = Some(idx);
+            }
+        }
+
+        let chosen_idx = best_idx.unwrap_or_else(|| {
+            candidates
+                .iter()
+                .position(|c| c.op == BrowserOp::StopUnachievable)
+                .unwrap_or(candidates.len() - 1)
+        });
+        let chosen: ActionCandidate = candidates[chosen_idx].clone();
+        let candidates_json = serialize_candidates_json(&candidates);
+
+        let _ = db.execute(
+            "INSERT INTO decision_steps (
+                run_id, step_idx, frame_id, source_family, split_bucket, is_anchor,
+                bound_model_digest, chosen_idx, chosen_op, chosen_elem_key,
+                candidates_json, gold_idx, label_status, label_reason
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, -1, 'unlabeled', '')",
+            &[
+                SqlParam::Text(run_id.clone()),
+                SqlParam::Int(step_idx),
+                SqlParam::Int(before_frame_id),
+                SqlParam::Text(goal.source_family.clone()),
+                SqlParam::Text(goal.split_bucket.clone()),
+                SqlParam::Text(bound_model.digest.clone()),
+                SqlParam::Int(chosen_idx as i64),
+                SqlParam::Text(chosen.op.as_str().to_string()),
+                SqlParam::Text(chosen.target_elem_key.clone()),
+                SqlParam::Text(candidates_json),
+            ],
+        );
+
+        // 3. Check terminal operators
+        if chosen.op.is_terminal() {
+            let (term_state, stop_reason) = match chosen.op {
+                BrowserOp::StopAchieved => ("Achieved", "GOAL_ACHIEVED"),
+                BrowserOp::PauseNeedsHuman => ("PausedHuman", "HUMAN_HANDOFF_REQUIRED"),
+                _ => ("Unachievable", chosen.gate_reason.as_str()),
+            };
+            final_status = term_state.to_string();
+            let _ = set_episode_status(
+                &db,
+                &run_id,
+                term_state,
+                stop_reason,
+                step_idx + 1,
+                refusal_count,
+                consecutive_waits,
+                obs_complete,
+            );
+            break;
+        }
+
+        let _ = set_episode_status(
+            &db,
+            &run_id,
+            "Actuating",
+            "",
+            step_idx,
+            refusal_count,
+            consecutive_waits,
+            obs_complete,
+        );
+
+        // 4. Dispatch physical humanized operation with live frame_rev & target witness check
+        let act_req = format!(
+            "{{\"cmd\":\"ACTUATE\",\"op\":{},\"docEpoch\":{},\"frameRev\":{},\"targetElemKey\":{},\"hitX\":{:.2},\"hitY\":{:.2},\"expectedTag\":{},\"expectedRole\":{},\"expectedLabel\":{},\"textPayload\":{},\"comboPayload\":{},\"scrollDy\":{:.2},\"navKind\":{}}}",
+            escape_json_str(chosen.op.as_str()),
+            before_parsed.frame.doc_epoch,
+            before_parsed.frame.frame_rev,
+            escape_json_str(&chosen.target_elem_key),
+            chosen.hit_x,
+            chosen.hit_y,
+            escape_json_str(&chosen.expected_tag),
+            escape_json_str(&chosen.expected_role),
+            escape_json_str(&chosen.expected_label),
+            escape_json_str(&chosen.text_payload),
+            escape_json_str(&chosen.combo_payload),
+            chosen.scroll_dy,
+            escape_json_str(&chosen.nav_kind),
+        );
+
+        let act_resp = match driver.request(&act_req) {
+            Ok(v) if v.field_bool("ok") == Some(true) => v,
+            _ => {
+                let _ = set_episode_status(
+                    &db,
+                    &run_id,
+                    "Unachievable",
+                    "OBSERVATION_INCOMPLETE",
+                    step_idx + 1,
+                    refusal_count + 1,
+                    consecutive_waits,
+                    false,
+                );
+                break;
+            }
+        };
+
+        let act_status = act_resp
+            .field_str("actuationStatus")
+            .unwrap_or("executed")
+            .to_string();
+        let refusal_code = act_resp.field_str("refusalCode").unwrap_or("").to_string();
+        let dom_added_count = act_resp.field_i64("domAddedCount").unwrap_or(0);
+        let latency_ms = act_resp.field_i64("latencyMs").unwrap_or(0);
+
+        let mut extracted_delta = 0i64;
+        if let Some(items_arr) = act_resp.field("extractedItems").and_then(|v| v.as_arr()) {
+            for item_v in items_arr {
+                let ikey = item_v.field_str("itemKey").unwrap_or("").trim();
+                let fjson = item_v.field_str("fieldsJson").unwrap_or("{}");
+                if !ikey.is_empty() {
+                    let before_cnt = db
+                        .query_i64(
+                            "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1 AND item_key = ?2",
+                            &[
+                                SqlParam::Text(run_id.clone()),
+                                SqlParam::Text(ikey.to_string()),
+                            ],
+                        )
+                        .unwrap_or(0);
+                    if before_cnt == 0 {
+                        let _ = db.execute(
+                            "INSERT OR IGNORE INTO extracted_items (run_id, step_idx, item_key, fields_json)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            &[
+                                SqlParam::Text(run_id.clone()),
+                                SqlParam::Int(step_idx),
+                                SqlParam::Text(ikey.to_string()),
+                                SqlParam::Text(fjson.to_string()),
+                            ],
+                        );
+                        extracted_delta += 1;
+                    }
+                }
+            }
+        }
+
+        let Some(after_f_val) = act_resp.field("frame") else {
+            let _ = set_episode_status(
+                &db,
+                &run_id,
+                "Unachievable",
+                "OBSERVATION_INCOMPLETE",
+                step_idx + 1,
+                refusal_count + 1,
+                consecutive_waits,
+                false,
+            );
+            break;
+        };
+        let after_parsed = match parse_driver_frame(after_f_val) {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = set_episode_status(
+                    &db,
+                    &run_id,
+                    "Unachievable",
+                    "OBSERVATION_INCOMPLETE",
+                    step_idx + 1,
+                    refusal_count + 1,
+                    consecutive_waits,
+                    false,
+                );
+                break;
+            }
+        };
+        let after_frame_id =
+            match persist_frame_and_elements(&db, &run_id, step_idx + 1, &after_parsed) {
+                Ok(id) => id,
+                Err(_) => break,
+            };
+
+        // 5. Compute objective delta receipt
+        let focus_acquired = !before_parsed.frame.active_editable
+            && after_parsed.frame.active_editable
+            || (!chosen.target_elem_key.is_empty()
+                && after_parsed.frame.active_elem_key == chosen.target_elem_key
+                && before_parsed.frame.active_elem_key != chosen.target_elem_key);
+
+        let echo_matched = if chosen.op == BrowserOp::KeyTypeText && !chosen.text_payload.is_empty()
+        {
+            after_parsed
+                .elements
+                .iter()
+                .any(|el| el.current_value == chosen.text_payload)
+        } else {
+            false
+        };
+
+        let popup_delta = (after_parsed.frame.has_blocking_modal as i64)
+            - (before_parsed.frame.has_blocking_modal as i64);
+        let scroll_delta = after_parsed.frame.scroll_y - before_parsed.frame.scroll_y;
+        let doc_epoch_changed = after_parsed.frame.doc_epoch != before_parsed.frame.doc_epoch;
+        let frame_rev_changed = after_parsed.frame.frame_rev != before_parsed.frame.frame_rev;
+
+        let physical_effect = focus_acquired
+            || echo_matched
+            || popup_delta != 0
+            || scroll_delta.abs() > 2.0
+            || dom_added_count > 0
+            || extracted_delta > 0
+            || doc_epoch_changed
+            || (chosen.op == BrowserOp::WaitVisualSettle
+                && (!after_parsed.frame.visual_loading
+                    || after_parsed.frame.inflight_mutations == 0))
+            || (chosen.op == BrowserOp::MouseClickAt && frame_rev_changed);
+
+        let no_effect = act_status != "executed" || !physical_effect;
+
+        let _ = db.execute(
+            "INSERT INTO receipts (
+                run_id, step_idx, before_frame_id, after_frame_id, chosen_op, target_elem_key,
+                actuation_status, refusal_code, focus_acquired, echo_matched, popup_delta,
+                scroll_delta, dom_added_count, extracted_delta, no_effect, latency_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            &[
+                SqlParam::Text(run_id.clone()),
+                SqlParam::Int(step_idx),
+                SqlParam::Int(before_frame_id),
+                SqlParam::Int(after_frame_id),
+                SqlParam::Text(chosen.op.as_str().to_string()),
+                SqlParam::Text(chosen.target_elem_key.clone()),
+                SqlParam::Text(act_status.clone()),
+                SqlParam::Text(refusal_code.clone()),
+                SqlParam::Int(if focus_acquired { 1 } else { 0 }),
+                SqlParam::Int(if echo_matched { 1 } else { 0 }),
+                SqlParam::Int(popup_delta),
+                SqlParam::Float(scroll_delta),
+                SqlParam::Int(dom_added_count),
+                SqlParam::Int(extracted_delta),
+                SqlParam::Int(if no_effect { 1 } else { 0 }),
+                SqlParam::Int(latency_ms),
+            ],
+        );
+
+        if act_status == "refused_stale" {
+            refusal_count += 1;
+        } else if no_effect && chosen.op != BrowserOp::WaitVisualSettle {
+            refusal_count += 1;
+        }
+
+        if chosen.op == BrowserOp::WaitVisualSettle {
+            consecutive_waits += 1;
+        } else {
+            consecutive_waits = 0;
+        }
+
+        let clicked_ok = if chosen.op == BrowserOp::MouseClickAt && !no_effect {
+            Some((
+                chosen.target_elem_key.as_str(),
+                chosen.expected_label.as_str(),
+            ))
+        } else {
+            None
+        };
+        let _ =
+            refresh_goal_ledger_from_observation(&db, &run_id, &after_parsed, clicked_ok);
+
+        step_idx += 1;
+        let _ = set_episode_status(
+            &db,
+            &run_id,
+            "Evaluating",
+            "",
+            step_idx,
+            refusal_count,
+            consecutive_waits,
+            !after_parsed.frame.unassessed_blocking_gap,
+        );
+
+        cached_after_frame = Some((after_frame_id, after_parsed));
+
+        if step_idx > goal.max_steps + 1 {
+            final_status = "Unachievable".to_string();
+            let _ = set_episode_status(
+                &db,
+                &run_id,
+                "Unachievable",
+                "BUDGET_EXHAUSTED",
+                step_idx,
+                refusal_count,
+                consecutive_waits,
+                true,
+            );
+            break;
+        }
+    }
+
+    // Automatically run 1-step mechanical labeling on completed episode tuples
+    let _ = label_unlabeled_decisions(&db);
+
+    match build_trace_json(&db, &run_id) {
+        Ok(json_out) => println!("{}", json_out),
+        Err(e) => println!(
+            "{{\"ok\":false,\"runId\":{},\"message\":{}}}",
+            escape_json_str(&run_id),
+            escape_json_str(&e)
+        ),
+    }
+
+    if final_status == "Achieved" {
+        EXIT_OK
+    } else {
+        EXIT_UNACHIEVABLE_OR_PAUSED
+    }
+}
+
+fn cmd_trace(args: &[String]) -> i32 {
+    let mut run_id: Option<String> = None;
+    let mut db_flag: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--run-id" if i + 1 < args.len() => {
+                run_id = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--db-path" if i + 1 < args.len() => {
+                db_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let Some(rid) = run_id else {
+        eprintln!("{{\"ok\":false,\"errorCode\":\"MISSING_RUN_ID\",\"message\":\"--run-id <id> is required\"}}");
+        return EXIT_USAGE_OR_ERROR;
+    };
+    let paths = resolve_paths(db_flag.as_deref(), None, None);
+    let db = match BrowserDb::open(&paths.db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!(
+                "{{\"ok\":false,\"errorCode\":\"DB_OPEN_ERROR\",\"message\":{}}}",
+                escape_json_str(&e)
+            );
+            return EXIT_USAGE_OR_ERROR;
+        }
+    };
+    match build_trace_json(&db, &rid) {
+        Ok(s) => {
+            println!("{}", s);
+            EXIT_OK
+        }
+        Err(e) => {
+            println!(
+                "{{\"ok\":false,\"errorCode\":\"RUN_NOT_FOUND\",\"message\":{}}}",
+                escape_json_str(&e)
+            );
+            EXIT_USAGE_OR_ERROR
+        }
+    }
+}
+
+fn cmd_verify_features(args: &[String]) -> i32 {
+    let mut db_flag: Option<String> = None;
+    let mut model_flag: Option<String> = None;
+    let mut no_seed = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db-path" if i + 1 < args.len() => {
+                db_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--model-path" if i + 1 < args.len() => {
+                model_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--no-seed" => {
+                no_seed = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let paths = resolve_paths(db_flag.as_deref(), model_flag.as_deref(), None);
+    let db = match BrowserDb::open(&paths.db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}", e);
+            return EXIT_USAGE_OR_ERROR;
+        }
+    };
+    if !no_seed {
+        let _ = ensure_model_loaded(&db, &paths.model_path);
+    }
+
+    // Verify 0 forbidden identity tokens in slot names
+    for &slot_name in &BROWSER_FEATURE_SLOT_NAMES {
+        if slot_name.contains("url")
+            || slot_name.contains("selector")
+            || slot_name.contains("source_family")
+            || slot_name.contains("xpath")
+        {
+            println!(
+                "{{\"ok\":false,\"errorCode\":\"FORBIDDEN_SLOT_NAME\",\"slot\":{}}}",
+                escape_json_str(slot_name)
+            );
+            return EXIT_VERIFICATION_FAILED;
+        }
+    }
+
+    let groups = match load_labeled_groups(&db) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("{}", e);
+            return EXIT_USAGE_OR_ERROR;
+        }
+    };
+    let collisions = detect_feature_collisions(&groups);
+    if !collisions.is_empty() {
+        let ts = now_ms();
+        let cycle_id = format!("verify-{}", ts);
+        for c in &collisions {
+            let _ = db.execute(
+                "INSERT INTO conflict_records (
+                    cycle_id, feature_hash, decision_id_a, decision_id_b, op_a, op_b, detail, created_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                &[
+                    SqlParam::Text(cycle_id.clone()),
+                    SqlParam::Text(c.feature_hash.clone()),
+                    SqlParam::Int(c.decision_id_a),
+                    SqlParam::Int(c.decision_id_b),
+                    SqlParam::Text(c.op_a.clone()),
+                    SqlParam::Text(c.op_b.clone()),
+                    SqlParam::Text(c.detail.clone()),
+                    SqlParam::Int(ts),
+                ],
+            );
+        }
+        println!(
+            "{{\"ok\":false,\"encoderVersion\":{},\"featureDim\":64,\"labeledGroups\":{},\"collisionCount\":{},\"firstConflict\":{}}}",
+            escape_json_str(NN_BROWSER_POLICY_ENCODER_VERSION),
+            groups.len(),
+            collisions.len(),
+            escape_json_str(&collisions[0].detail)
+        );
+        return EXIT_VERIFICATION_FAILED;
+    }
+
+    println!(
+        "{{\"ok\":true,\"encoderVersion\":{},\"featureDim\":64,\"slotCount\":{},\"labeledGroups\":{},\"collisionCount\":0}}",
+        escape_json_str(NN_BROWSER_POLICY_ENCODER_VERSION),
+        BROWSER_FEATURE_SLOT_NAMES.len(),
+        groups.len()
+    );
+    EXIT_OK
+}
+
+fn cmd_table_status(args: &[String]) -> i32 {
+    let mut db_flag: Option<String> = None;
+    let mut model_flag: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db-path" if i + 1 < args.len() => {
+                db_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--model-path" if i + 1 < args.len() => {
+                model_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let paths = resolve_paths(db_flag.as_deref(), model_flag.as_deref(), None);
+    let db = match BrowserDb::open(&paths.db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}", e);
+            return EXIT_USAGE_OR_ERROR;
+        }
+    };
+    let model_digest = if paths.model_path.exists() {
+        load_nnbin(&paths.model_path)
+            .map(|m| m.digest)
+            .unwrap_or_else(|_| "unreadable".to_string())
+    } else {
+        "missing".to_string()
+    };
+
+    let episodes = db.query_i64("SELECT COUNT(*) FROM episodes", &[]).unwrap_or(0);
+    let frames = db.query_i64("SELECT COUNT(*) FROM viewport_frames", &[]).unwrap_or(0);
+    let elements = db.query_i64("SELECT COUNT(*) FROM viewport_elements", &[]).unwrap_or(0);
+    let ledger = db.query_i64("SELECT COUNT(*) FROM goal_ledger", &[]).unwrap_or(0);
+    let receipts = db.query_i64("SELECT COUNT(*) FROM receipts", &[]).unwrap_or(0);
+    let decisions = db.query_i64("SELECT COUNT(*) FROM decision_steps", &[]).unwrap_or(0);
+    let items = db.query_i64("SELECT COUNT(*) FROM extracted_items", &[]).unwrap_or(0);
+    let cycles = db.query_i64("SELECT COUNT(*) FROM flywheel_cycles", &[]).unwrap_or(0);
+    let conflicts = db.query_i64("SELECT COUNT(*) FROM conflict_records", &[]).unwrap_or(0);
+
+    println!(
+        "{{\"ok\":true,\"homeDir\":{},\"dbPath\":{},\"modelPath\":{},\"activeModelDigest\":{},\"declaredObjects\":{},\"declaredConfigKeys\":{},\"operators\":12,\"tables\":{{\"episodes\":{},\"viewport_frames\":{},\"viewport_elements\":{},\"goal_ledger\":{},\"receipts\":{},\"decision_steps\":{},\"extracted_items\":{},\"flywheel_cycles\":{},\"conflict_records\":{}}}}}",
+        escape_json_str(&paths.home_dir.to_string_lossy()),
+        escape_json_str(&paths.db_path.to_string_lossy()),
+        escape_json_str(&paths.model_path.to_string_lossy()),
+        escape_json_str(&model_digest),
+        BROWSER_OBJECTS.len(),
+        BROWSER_CONFIG.len(),
+        episodes,
+        frames,
+        elements,
+        ledger,
+        receipts,
+        decisions,
+        items,
+        cycles,
+        conflicts,
+    );
+    EXIT_OK
+}
+
+fn cmd_flywheel(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    let mut db_flag: Option<String> = None;
+    let mut model_flag: Option<String> = None;
+    let mut pkg_flag: Option<String> = None;
+    let mut promote_local = false;
+    let mut no_seed = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db-path" if i + 1 < args.len() => {
+                db_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--model-path" if i + 1 < args.len() => {
+                model_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--package-json" if i + 1 < args.len() => {
+                pkg_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--promote-local" => {
+                promote_local = true;
+                i += 1;
+            }
+            "--no-seed" => {
+                no_seed = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let paths = resolve_paths(db_flag.as_deref(), model_flag.as_deref(), None);
+    let db = match BrowserDb::open(&paths.db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}", e);
+            return EXIT_USAGE_OR_ERROR;
+        }
+    };
+
+    match sub {
+        "bootstrap" => {
+            let pkg_path = pkg_flag.map(PathBuf::from);
+            match bootstrap_browser_model(&db, &paths.model_path, pkg_path.as_deref()) {
+                Ok(m) => {
+                    println!(
+                        "{{\"ok\":true,\"modelId\":{},\"version\":{},\"encoderVersion\":{},\"digest\":{},\"modelPath\":{}}}",
+                        escape_json_str(&m.model_id),
+                        escape_json_str(&m.version),
+                        escape_json_str(&m.encoder_version),
+                        escape_json_str(&m.digest),
+                        escape_json_str(&paths.model_path.to_string_lossy())
+                    );
+                    EXIT_OK
+                }
+                Err(e) => {
+                    eprintln!(
+                        "{{\"ok\":false,\"errorCode\":\"BOOTSTRAP_FAILED\",\"message\":{}}}",
+                        escape_json_str(&e)
+                    );
+                    EXIT_VERIFICATION_FAILED
+                }
+            }
+        }
+        "label" => match label_unlabeled_decisions(&db) {
+            Ok((labeled, incomplete)) => {
+                println!(
+                    "{{\"ok\":true,\"labeled\":{},\"incomplete\":{}}}",
+                    labeled, incomplete
+                );
+                EXIT_OK
+            }
+            Err(e) => {
+                eprintln!("{}", e);
+                EXIT_USAGE_OR_ERROR
+            }
+        },
+        "tick" | "train" => {
+            let effective_promote = promote_local || sub == "train";
+            match run_flywheel_tick(&db, &paths.model_path, effective_promote, !no_seed) {
+                Ok(rep) => {
+                    println!(
+                        "{{\"ok\":true,\"cycleId\":{},\"outcome\":{},\"reason\":{},\"priorDigest\":{},\"candidateDigest\":{},\"trainGroups\":{},\"devGroups\":{},\"verificationGroups\":{},\"collisionCount\":{},\"priorAnchorAcc\":{:.4},\"candAnchorAcc\":{:.4},\"priorVerifAcc\":{:.4},\"candVerifAcc\":{:.4},\"reloadParityOk\":{},\"casOk\":{}}}",
+                        escape_json_str(&rep.cycle_id),
+                        escape_json_str(&rep.outcome),
+                        escape_json_str(&rep.reason),
+                        escape_json_str(&rep.prior_digest),
+                        escape_json_str(&rep.candidate_digest),
+                        rep.train_groups,
+                        rep.dev_groups,
+                        rep.verification_groups,
+                        rep.collision_count,
+                        rep.prior_anchor_acc,
+                        rep.cand_anchor_acc,
+                        rep.prior_verif_acc,
+                        rep.cand_verif_acc,
+                        if rep.reload_parity_ok { "true" } else { "false" },
+                        if rep.cas_ok { "true" } else { "false" },
+                    );
+                    EXIT_OK
+                }
+                Err(e) => {
+                    eprintln!(
+                        "{{\"ok\":false,\"errorCode\":\"FLYWHEEL_TICK_ERROR\",\"message\":{}}}",
+                        escape_json_str(&e)
+                    );
+                    EXIT_USAGE_OR_ERROR
+                }
+            }
+        }
+        "history" => {
+            let rows = db
+                .query(
+                    "SELECT cycle_id, outcome, reason, prior_model_digest, candidate_model_digest,
+                            train_groups, verification_groups, collision_count, prior_verif_acc, cand_verif_acc
+                     FROM flywheel_cycles ORDER BY started_at_ms DESC LIMIT 20",
+                    &[],
+                )
+                .unwrap_or_default();
+            let items: Vec<String> = rows
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{{\"cycleId\":{},\"outcome\":{},\"reason\":{},\"priorDigest\":{},\"candidateDigest\":{},\"trainGroups\":{},\"verificationGroups\":{},\"collisionCount\":{},\"priorVerifAcc\":{:.4},\"candVerifAcc\":{:.4}}}",
+                        escape_json_str(r[0].as_str()),
+                        escape_json_str(r[1].as_str()),
+                        escape_json_str(r[2].as_str()),
+                        escape_json_str(r[3].as_str()),
+                        escape_json_str(r[4].as_str()),
+                        r[5].as_i64(),
+                        r[6].as_i64(),
+                        r[7].as_i64(),
+                        r[8].as_f64(),
+                        r[9].as_f64(),
+                    )
+                })
+                .collect();
+            println!("{{\"ok\":true,\"cycles\":[{}]}}", items.join(","));
+            EXIT_OK
+        }
+        "conflicts" => {
+            let rows = db
+                .query(
+                    "SELECT conflict_id, cycle_id, feature_hash, decision_id_a, decision_id_b, op_a, op_b, detail
+                     FROM conflict_records ORDER BY conflict_id DESC LIMIT 50",
+                    &[],
+                )
+                .unwrap_or_default();
+            let items: Vec<String> = rows
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{{\"conflictId\":{},\"cycleId\":{},\"featureHash\":{},\"decisionA\":{},\"decisionB\":{},\"opA\":{},\"opB\":{},\"detail\":{}}}",
+                        r[0].as_i64(),
+                        escape_json_str(r[1].as_str()),
+                        escape_json_str(r[2].as_str()),
+                        r[3].as_i64(),
+                        r[4].as_i64(),
+                        escape_json_str(r[5].as_str()),
+                        escape_json_str(r[6].as_str()),
+                        escape_json_str(r[7].as_str()),
+                    )
+                })
+                .collect();
+            println!("{{\"ok\":true,\"conflicts\":[{}]}}", items.join(","));
+            EXIT_OK
+        }
+        _ => {
+            let labeled = db
+                .query_i64(
+                    "SELECT COUNT(*) FROM decision_steps WHERE label_status = 'labeled'",
+                    &[],
+                )
+                .unwrap_or(0);
+            let unlabeled = db
+                .query_i64(
+                    "SELECT COUNT(*) FROM decision_steps WHERE label_status = 'unlabeled'",
+                    &[],
+                )
+                .unwrap_or(0);
+            let incomplete = db
+                .query_i64(
+                    "SELECT COUNT(*) FROM decision_steps WHERE label_status = 'incomplete'",
+                    &[],
+                )
+                .unwrap_or(0);
+            let cycles = db
+                .query_i64("SELECT COUNT(*) FROM flywheel_cycles", &[])
+                .unwrap_or(0);
+            let conflicts = db
+                .query_i64("SELECT COUNT(*) FROM conflict_records", &[])
+                .unwrap_or(0);
+            let model_digest = if paths.model_path.exists() {
+                load_nnbin(&paths.model_path)
+                    .map(|m| m.digest)
+                    .unwrap_or_else(|_| "unreadable".to_string())
+            } else {
+                "missing".to_string()
+            };
+            println!(
+                "{{\"ok\":true,\"activeModelDigest\":{},\"labeledSteps\":{},\"unlabeledSteps\":{},\"incompleteSteps\":{},\"cyclesRun\":{},\"conflictRecords\":{},\"scheduleIntervalSec\":7200,\"scheduleMode\":\"launchd_single_shot_tick\"}}",
+                escape_json_str(&model_digest),
+                labeled,
+                unlabeled,
+                incomplete,
+                cycles,
+                conflicts,
+            );
+            EXIT_OK
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        "nn-browser (single-table pure-viewport browser engine)
+Usage:
+  nn-browser run --goal <json-or-file> [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
+  nn-browser trace --run-id <id> [--db-path <p>]
+  nn-browser verify-features [--db-path <p>] [--model-path <p>] [--no-seed]
+  nn-browser table status [--db-path <p>] [--model-path <p>]
+  nn-browser flywheel <bootstrap|label|tick|status|history|conflicts> [--promote-local] [--db-path <p>] [--model-path <p>]"
+    );
+}
+
+fn main() {
+    let argv: Vec<String> = env::args().collect();
+    if argv.len() < 2 {
+        print_help();
+        std::process::exit(EXIT_USAGE_OR_ERROR);
+    }
+    let code = match argv[1].as_str() {
+        "run" => cmd_run(&argv[2..]),
+        "trace" => cmd_trace(&argv[2..]),
+        "verify-features" => cmd_verify_features(&argv[2..]),
+        "table" => cmd_table_status(&argv[2..]),
+        "flywheel" => cmd_flywheel(&argv[2..]),
+        "--help" | "-h" | "help" => {
+            print_help();
+            EXIT_OK
+        }
+        other => {
+            eprintln!("unknown subcommand: {}", other);
+            print_help();
+            EXIT_USAGE_OR_ERROR
+        }
+    };
+    std::process::exit(code);
+}

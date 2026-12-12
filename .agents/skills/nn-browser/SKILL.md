@@ -1,0 +1,60 @@
+---
+name: nn-browser
+description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算子纯拟人浏览器操作优先入口。用于网页结构化目标执行、视口批量提取、动作回执审计与双小时自进化飞轮观测。"
+---
+
+# nn-browser 纯视口拟人浏览器引擎
+
+先定义独立 `profileId` 与结构化 `BrowserGoalSpec`。引擎仅观测当前视口 `[0, vw] x [0, vh]` 内的前景暴露元素，通过 64 维单一策略模型（`NNBIN001`）与物理门禁选择 12 个原子算子执行拟人动作，全程落盘唯一 SQLite WAL 状态表。
+
+| 任务场景 | 固定命令 | 说明 |
+| --- | --- | --- |
+| 执行结构化网页目标（输入、关弹窗、跨卡片点击、多屏批量提取） | `/Users/fanzhang/.local/bin/nn-browser run --goal "$GOAL_JSON_OR_FILE"` | 自动加载模型与状态表，返回完整 JSON 回执 |
+| 按 `runId` 回放目标账本、每步算子与物理增量回执 | `/Users/fanzhang/.local/bin/nn-browser trace --run-id "$RUN_ID"` | 核对 `focusAcquired`、`echoMatched`、`scrollDelta`、`extractedItemsCount` |
+| 查看全局唯一 SQLite 九张子表与当前生效模型摘要 | `/Users/fanzhang/.local/bin/nn-browser table status` | 检查 `episodes`、`decision_steps`、`flywheel_cycles`、`conflict_records` |
+| 校验 64 维纯视口特征零碰撞与零站点字符串泄漏 | `/Users/fanzhang/.local/bin/nn-browser verify-features` | 退出码 `0` 为零碰撞，退出码 `2` 为检测到冲突并已落表 |
+| 查看 2 小时周期自进化飞轮状态、历史与冲突记录 | `/Users/fanzhang/.local/bin/nn-browser flywheel <status\|history\|conflicts>` | 普通业务执行无需手工触发重训 |
+
+## 1. 固定入口与硬红线
+
+- 可执行文件：`/Users/fanzhang/.local/bin/nn-browser`（真实二进制位于 `~/.nn-node/bin/nn-browser`，薄驱动位于 `~/.nn-node/share/nn-browser/driver.mjs`）。
+- 唯一状态库：`~/.nn-node/nn_browser_state.sqlite3`；唯一策略权重：`~/.nn-node/models/nn-browser-policy.nnbin`（`nnanything.browser.single-table-policy.encoder.v1`，自动加载，禁止手传旧版多模型目录）。
+- 浏览器 Profile 隔离铁律：`profileId` 必填且必须为独立工作 Profile（仅允许 `[A-Za-z0-9._-]+`）。空值、`Default`、`Profile 1`、`personal`、`system`、`user` 一律在启动浏览器前直接拒绝并返回退出码 `4`（`MISSING_ISOLATED_PROFILE` / `FORBIDDEN_DEFAULT_PROFILE`），绝不读取或回退到个人默认 Profile。
+
+## 2. BrowserGoalSpec 精确 JSON 契约（不用猜）
+
+```json
+{
+  "profileId": "iso-task-worker-01",
+  "url": "https://example.com/pricing",
+  "sourceFamily": "pricing:plan_selection",
+  "maxSteps": 48,
+  "stopBeforePay": true,
+  "allowNavBack": false,
+  "submitOnEnter": false,
+  "containerFilter": { "mustInclude": ["Pro Tier"], "mustExclude": ["Sold Out"] },
+  "conditions": [
+    { "id": "fill_q", "kind": "fill_slot", "slotName": "query", "expectedValue": "annual", "required": true },
+    { "id": "pick_pro", "kind": "click_target", "expectedValue": "Select Plan", "required": true },
+    { "id": "collect_rows", "kind": "extract_items", "targetCount": 50, "required": false },
+    { "id": "verify_banner", "kind": "reach_text", "expectedValue": "Confirmed Pro Tier", "required": true }
+  ]
+}
+```
+
+`conditions[].kind` 固定为 5 类：
+1. `fill_slot`：先点击可编辑输入框获取焦点，再逐字符拟人键入并核验视口回显 `currentValue == expectedValue`。
+2. `click_target`：匹配前景暴露（`exposed`）且父容器不为 `excluded`/`unresolved` 的交互控件，执行贝塞尔轨迹点击并核验动作后增量。
+3. `extract_items`：通过 `EXTRACT_VIEWPORT_BATCH` 批量非变异读取当前视口暴露条目并按 `itemKey` 去重落库，配合 `WHEEL_SCROLL` 多屏推进。
+4. `dismiss_modal`：当前视口无阻断遮罩（`hasBlockingModal == false`）。
+5. `reach_text`：当前视口前景可见文本包含 `expectedValue`。
+
+## 3. 两层语义与 12 个全局原子算子
+
+- Layer 1（纯视口人类感知）：严格裁剪 `[0, vw] x [0, vh]`（暴露宽高 `>= 4px`、`effectiveOpacity > 0.05`），屏外元素零泄漏；5 点 `elementsFromPoint` 前景命中见证区分 `exposed` 与 `occluded`；跨域 `iframe` / `<canvas>` 记入 `unassessedRegions` 覆盖缺口；内存 `WeakRef` 绑定 `(docEpoch, frameRev)`，动作前实时核验节点连通性、标签与前景命中，SPA 换节点时返回 `TARGET_STALE_AT_ACTUATION` 拒绝盲点并重采样。
+- Layer 2（12 个纯拟人算子）：`OBSERVE_VIEWPORT`、`EXTRACT_VIEWPORT_BATCH`、`MOUSE_CLICK_AT`（贝塞尔微抖动轨迹）、`MOUSE_HOVER_AT`、`KEY_TYPE_TEXT`（焦点门控逐字输入，禁 `el.value`）、`KEY_PRESS_COMBO`、`WHEEL_SCROLL`（分段滚轮脉冲，禁 `scrollIntoView`）、`BROWSER_NAV_OP`、`WAIT_VISUAL_SETTLE`（锚定静止窗口，禁裸 `sleep`），以及硬门控终点 `STOP_ACHIEVED`、`PAUSE_NEEDS_HUMAN`、`STOP_UNACHIEVABLE`（含 4 次拒绝确定性熔断）。
+
+## 4. 退出码与双小时无轮询自进化
+
+- 退出码：`0` 为 `Achieved`；`1` 为参数或目标 JSON 错误；`2` 为特征碰撞或门禁未达标；`3` 为 `PausedHuman`（登录/验证码/支付屏障交接人类）或 `Unachievable`；`4` 为 `Rejected`（`profileId` 缺失或禁用 `Default`）。
+- 双小时（7200s）自进化：由 macOS `launchd` `StartInterval = 7200` 定时单次触发 `nn-browser flywheel tick --promote-local`（无常驻 `sleep` 轮询）。执行当下冻结 1-step 64 维候选与客观 delta 回执（观测不全标 `incomplete` 绝不打标），按 5 条件门禁（独立 `verification` 非空、零特征碰撞、锚点零退化、`verification` 严格增益、重载前向一致 + 磁盘摘要 CAS）原子晋升。

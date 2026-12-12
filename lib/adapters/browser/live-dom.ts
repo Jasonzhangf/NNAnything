@@ -2,7 +2,13 @@ import { declaredTabIndexKind, hasNonFormatDirectText, shapeAppearanceMeasuremen
 import { isSafeRuleAttribute, type ForegroundState, type ObservationCurrentView, type ObservationNode, type PageObservation, type Rect } from "./observation.js";
 import { buildExplorationInputs, type ExplorationInputV1, type UnassessedInteriorKind } from "./exploration-input.js";
 import { deriveBasicKindContentRelations } from "./content-relations.js";
-import type { SearchInputHostBoundedMeasurements } from "./search-input-host-projection.js";
+
+export interface BoundedCandidateMeasurements {
+  readonly cssHidden: boolean | null;
+  readonly intersectsViewport: boolean | null;
+  readonly explicitTabIndexKind: "none" | "negative" | "zero" | "positive" | "invalid";
+  readonly tabIndexFocus: boolean | null;
+}
 import {
   axisLinearGradientDomain,
   axisLinearGradientPaintRect,
@@ -141,7 +147,7 @@ export interface LiveDomSnapshot {
   readonly properties: ReadonlyMap<string, BasicKindProperties>;
   readonly evidence: ReadonlyMap<string, LiveDomEvidence>;
   readonly coverage: LiveCaptureCoverage;
-  readonly boundedCandidateMeasurements?: ReadonlyMap<string, SearchInputHostBoundedMeasurements>;
+  readonly boundedCandidateMeasurements?: ReadonlyMap<string, BoundedCandidateMeasurements>;
   readonly explorationInputs?: ReadonlyMap<string, ExplorationInputV1>;
   resolveElement(nodeRef: string): Element | null;
 }
@@ -2438,7 +2444,7 @@ function boundedCandidateMeasurement(
   window: Window,
   ancestry: ElementAncestry,
   viewport: Rect,
-): SearchInputHostBoundedMeasurements {
+): BoundedCandidateMeasurements {
   let cssHidden: boolean | null = false;
   let cssHiddenKnown = true;
   let effectiveOpacity = 1;
@@ -2475,7 +2481,7 @@ function boundedCandidateMeasurement(
   return {
     cssHidden,
     intersectsViewport,
-    explicitTabIndexKind: item.explicitTabIndexKind as SearchInputHostBoundedMeasurements["explicitTabIndexKind"],
+    explicitTabIndexKind: item.explicitTabIndexKind as BoundedCandidateMeasurements["explicitTabIndexKind"],
     tabIndexFocus: typeof item.tabIndexFocus === "boolean" ? item.tabIndexFocus : null,
   };
 }

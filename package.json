@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "bin": {
-    "nn-code": "./dist/bin/nn-code"
+    "nn-code": "./dist/bin/nn-code",
+    "nn-browser": "./dist/bin/nn-browser"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -65,38 +66,6 @@
       "types": "./dist/recursive-goal.d.ts",
       "import": "./dist/recursive-goal.js"
     },
-    "./browser-single-action": {
-      "types": "./dist/browser-single-action.d.ts",
-      "import": "./dist/browser-single-action.js"
-    },
-    "./browser-feedback": {
-      "types": "./dist/browser-feedback.d.ts",
-      "import": "./dist/browser-feedback.js"
-    },
-    "./browser-strategy": {
-      "types": "./dist/browser-strategy.d.ts",
-      "import": "./dist/browser-strategy.js"
-    },
-    "./browser-search": {
-      "types": "./dist/browser-search.d.ts",
-      "import": "./dist/browser-search.js"
-    },
-    "./search-input-host": {
-      "types": "./dist/search-input-host.d.ts",
-      "import": "./dist/search-input-host.js"
-    },
-    "./browser-input": {
-      "types": "./dist/browser-input.d.ts",
-      "import": "./dist/browser-input.js"
-    },
-    "./browser-receipt": {
-      "types": "./dist/browser-receipt.d.ts",
-      "import": "./dist/browser-receipt.js"
-    },
-    "./b-a1-observation-driver": {
-      "types": "./dist/b-a1-observation-driver.d.ts",
-      "import": "./dist/b-a1-observation-driver.js"
-    },
     "./training": {
       "types": "./dist/training.d.ts",
       "import": "./dist/training.js"
@@ -135,7 +104,7 @@
     "build:extension": "npm run build && node scripts/build-extension.mjs",
     "typecheck:ui": "tsc -p playground/overlay/tsconfig.json --noEmit",
     "bump-version": "node scripts/bump-version.mjs",
-    "deploy:global": "node application/cli-runner/install-global.mjs"
+    "deploy:global": "node application/cli-runner/install-global.mjs && node application/browser-runner/install-global.mjs --skip-build"
   },
   "dependencies": {
     "flowed": "1.15.0",

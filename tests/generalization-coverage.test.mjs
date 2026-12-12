@@ -662,9 +662,6 @@ test("A1-7: portable six-unit converter separates teacher_conditioned from candi
       mode: "audit_diagnostic",
       cliPathReportPath: fixture.pathReportPath,
       domResultPath: fixture.domResultPath,
-      browserAtomicProfilePath: null,
-      browserFeedbackProfilePath: null,
-      browserStrategyProfilePath: null,
     };
     const bundleWithCandidates = convertAllExistingUnitsToCoverageReport({
       ...commonOptions,
@@ -743,27 +740,8 @@ test("A1-7: portable six-unit converter separates teacher_conditioned from candi
     assert.equal(domNoCand.domPairedTransitions.historicalResultSource, fixture.domResultPath);
     assert.equal(domNoCand.domPairedTransitions.splits.train.eligibleCount, 1);
 
-    const saNoCand = bundleWithoutCandidates.units["browser.single-action-policy.v1"];
-    assert.equal(saNoCand.candidateInferenceStatus, "not_available");
-    assert.equal(
-      "browser.single-action.capability-3x8.candidate_inference" in saNoCand.headGroups,
-      false,
-    );
-    assert.equal(
-      "browser.single-action.capability-3x8.teacher_conditioned" in saNoCand.headGroups,
-      true,
-    );
-
-    const f2NoCand = bundleWithoutCandidates.units["browser.strategy-policy.v1"];
-    assert.equal(f2NoCand.candidateInferenceStatus, "not_available");
-    assert.equal(
-      "browser.strategy.candidate-2x10.candidate_inference" in f2NoCand.headGroups,
-      false,
-    );
-    assert.equal(
-      "browser.strategy.candidate-2x10.handwired_reference_diagnostic" in f2NoCand.headGroups,
-      true,
-    );
+    assert.equal("browser.single-action-policy.v1" in bundleWithoutCandidates.units, false);
+    assert.equal("browser.strategy-policy.v1" in bundleWithoutCandidates.units, false);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -883,9 +861,6 @@ test("A1-9: diverging path candidate profile proves candidate_inference uses rol
       cliPathProfilePath: divergingProfilePath,
       cliPathReportPath: null,
       domResultPath: null,
-      browserAtomicProfilePath: null,
-      browserFeedbackProfilePath: null,
-      browserStrategyProfilePath: null,
       includeUpstreamCandidateInference: false,
     });
 

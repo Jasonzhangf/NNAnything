@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
+const nativeDir = resolve(rootDir, "scripts/native");
 const outDir = resolve(rootDir, "dist/bin");
 const modelsOutDir = resolve(rootDir, "dist/models");
 
@@ -33,6 +34,13 @@ if (!env.CARGO_HOME && existsSync(join(realHome, ".cargo"))) {
 const cargoRustc = join(realHome, ".cargo", "bin", process.platform === "win32" ? "rustc.exe" : "rustc");
 const rustcBin = existsSync(cargoRustc) ? cargoRustc : "rustc";
 
+const latestSrcMtime = Math.max(
+  statSync(fileURLToPath(import.meta.url)).mtimeMs,
+  ...readdirSync(nativeDir)
+    .filter((f) => f.endsWith(".rs"))
+    .map((f) => statSync(join(nativeDir, f)).mtimeMs),
+);
+
 const targets = [
   {
     src: resolve(rootDir, "scripts/native/nn_infer.rs"),
@@ -44,12 +52,22 @@ const targets = [
     bin: resolve(outDir, process.platform === "win32" ? "nn-code.exe" : "nn-code"),
     label: "Rust single-table nn-code CLI binary",
   },
+  {
+    src: resolve(rootDir, "scripts/native/nn_browser.rs"),
+    bin: resolve(outDir, process.platform === "win32" ? "nn-browser.exe" : "nn-browser"),
+    label: "Rust single-table nn-browser CLI binary",
+  },
 ];
 
 await mkdir(outDir, { recursive: true });
 await mkdir(modelsOutDir, { recursive: true });
 
+const forceRebuild = env.NN_FORCE_NATIVE_BUILD === "1";
+
 for (const target of targets) {
+  if (!forceRebuild && existsSync(target.bin) && statSync(target.bin).mtimeMs >= latestSrcMtime) {
+    continue;
+  }
   execFileSync(rustcBin, ["--edition", "2021", "-O", target.src, "-o", target.bin], {
     stdio: "inherit",
     env,
@@ -66,4 +84,31 @@ if (!existsSync(defaultPolicyBin)) {
     ["flywheel", "bootstrap", "--out", defaultPolicyBin, "--package-out", defaultPolicyPkg],
     { stdio: "inherit", env },
   );
+}
+
+const nnBrowserBin = targets[2].bin;
+const defaultBrowserPolicyBin = resolve(modelsOutDir, "nn-browser-policy.nnbin");
+const defaultBrowserPolicyPkg = resolve(modelsOutDir, "nn-browser-policy.package.json");
+if (!existsSync(defaultBrowserPolicyBin)) {
+  const tmpBootstrapDb = resolve(modelsOutDir, `.bootstrap-browser-${process.pid}.sqlite3`);
+  try {
+    execFileSync(
+      nnBrowserBin,
+      [
+        "flywheel",
+        "bootstrap",
+        "--db-path",
+        tmpBootstrapDb,
+        "--model-path",
+        defaultBrowserPolicyBin,
+        "--package-json",
+        defaultBrowserPolicyPkg,
+      ],
+      { stdio: "inherit", env },
+    );
+  } finally {
+    for (const suffix of ["", "-wal", "-shm"]) {
+      rmSync(tmpBootstrapDb + suffix, { force: true });
+    }
+  }
 }

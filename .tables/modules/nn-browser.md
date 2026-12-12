@@ -1,0 +1,144 @@
+---
+module: nn-browser
+mode: extracted
+updated_at: 2026-12-12T07:40:36Z
+verified_commit: 2c74d10
+source_paths:
+  - scripts/native/browser_tables.rs
+initial_states: Created,Staged
+terminal_states: Achieved,Adopted,HeldInsufficientEvidence,PausedHuman,Rejected,RetainedConflict,Unachievable
+---
+
+# Module: nn-browser
+
+## Objects
+
+| Object | IdField | AuthorityStore | DerivedViews | Owner | Stateful |
+| --- | --- | --- | --- | --- | --- |
+| BrowserTask | run_id | sqlite:episodes | trace_json | nn-browser | yes |
+| ViewportFrame | frame_id | sqlite:viewport_frames | candidate_context | nn-browser | no |
+| ViewportElement | elem_row_id | sqlite:viewport_elements | feature_vector_64 | nn-browser | no |
+| GoalCondition | cond_row_id | sqlite:goal_ledger | goal_summary | nn-browser | no |
+| ActionReceipt | receipt_id | sqlite:receipts | delta_audit | nn-browser | no |
+| DecisionStep | decision_id | sqlite:decision_steps | flywheel_tuple | nn-browser | no |
+| ExtractedItem | item_row_id | sqlite:extracted_items | batch_items_json | nn-browser | no |
+| BrowserModelCandidate | cycle_id | sqlite:flywheel_cycles | nn-browser-policy.nnbin | nn-browser-flywheel | yes |
+| FeatureConflict | conflict_id | sqlite:conflict_records | conflict_audit | nn-browser-flywheel | no |
+
+## Relations
+
+| From | Relation | To | Cardinality | Direction | Cascade |
+| --- | --- | --- | --- | --- | --- |
+| BrowserTask | captures | ViewportFrame | 1:N | directed | cascade_delete |
+| ViewportFrame | exposes | ViewportElement | 1:N | directed | cascade_delete |
+| BrowserTask | tracks | GoalCondition | 1:N | directed | cascade_delete |
+| BrowserTask | evaluates | DecisionStep | 1:N | directed | cascade_delete |
+| BrowserTask | records | ActionReceipt | 1:N | directed | cascade_delete |
+| BrowserTask | collects | ExtractedItem | 1:N | directed | cascade_delete |
+| BrowserModelCandidate | audits | DecisionStep | 1:N | directed | restrict |
+| BrowserModelCandidate | logs_conflict | FeatureConflict | 1:N | directed | cascade_delete |
+
+## Transitions
+
+| Object | From | Op | Guard | To | Emit | Source |
+| --- | --- | --- | --- | --- | --- | --- |
+| BrowserTask | Created | REJECT_PROFILE | profile_missing_or_default | Rejected | PROFILE_GATE_REFUSED | scripts/native/browser_tables.rs:377 |
+| BrowserTask | Created | OPEN_ISOLATED_SESSION | isolated_profile_verified | Observing | SESSION_OPENED | scripts/native/browser_tables.rs:384 |
+| BrowserTask | Observing | OBSERVE_VIEWPORT | viewport_frame_persisted | Deciding | VIEWPORT_OBSERVED | scripts/native/browser_tables.rs:391 |
+| BrowserTask | Observing | STOP_UNACHIEVABLE | driver_transport_broken | Unachievable | OBSERVATION_INCOMPLETE | scripts/native/browser_tables.rs:398 |
+| BrowserTask | Deciding | STOP_ACHIEVED | all_required_conditions_satisfied_and_no_blocking_gap | Achieved | GOAL_ACHIEVED | scripts/native/browser_tables.rs:405 |
+| BrowserTask | Deciding | PAUSE_NEEDS_HUMAN | human_auth_captcha_or_payment_barrier | PausedHuman | HUMAN_HANDOFF_REQUIRED | scripts/native/browser_tables.rs:412 |
+| BrowserTask | Deciding | STOP_UNACHIEVABLE | circuit_breaker_or_budget_exhausted | Unachievable | GOAL_UNACHIEVABLE | scripts/native/browser_tables.rs:419 |
+| BrowserTask | Deciding | EXTRACT_VIEWPORT_BATCH | exposed_matching_items_available | Actuating | BATCH_EXTRACT_DISPATCHED | scripts/native/browser_tables.rs:426 |
+| BrowserTask | Deciding | MOUSE_CLICK_AT | target_exposed_enabled_and_live_witnessed | Actuating | CLICK_DISPATCHED | scripts/native/browser_tables.rs:433 |
+| BrowserTask | Deciding | MOUSE_HOVER_AT | target_exposed_and_live_witnessed | Actuating | HOVER_DISPATCHED | scripts/native/browser_tables.rs:440 |
+| BrowserTask | Deciding | KEY_TYPE_TEXT | active_editable_focus_confirmed | Actuating | TYPE_DISPATCHED | scripts/native/browser_tables.rs:447 |
+| BrowserTask | Deciding | KEY_PRESS_COMBO | combo_allowed_in_context | Actuating | KEY_COMBO_DISPATCHED | scripts/native/browser_tables.rs:454 |
+| BrowserTask | Deciding | WHEEL_SCROLL | scroll_direction_has_remaining_range | Actuating | SCROLL_DISPATCHED | scripts/native/browser_tables.rs:461 |
+| BrowserTask | Deciding | BROWSER_NAV_OP | navigation_op_permitted | Actuating | NAV_DISPATCHED | scripts/native/browser_tables.rs:468 |
+| BrowserTask | Deciding | WAIT_VISUAL_SETTLE | visual_loading_or_inflight_mutation | Actuating | SETTLE_WAIT_DISPATCHED | scripts/native/browser_tables.rs:475 |
+| BrowserTask | Actuating | OBSERVE_VIEWPORT | target_stale_at_actuation | Observing | TARGET_STALE_REOBSERVE | scripts/native/browser_tables.rs:482 |
+| BrowserTask | Actuating | RECORD_DELTA_RECEIPT | post_action_frame_sampled | Evaluating | DELTA_RECEIPT_PERSISTED | scripts/native/browser_tables.rs:489 |
+| BrowserTask | Evaluating | OBSERVE_VIEWPORT | continue_within_step_budget | Observing | NEXT_STEP_READY | scripts/native/browser_tables.rs:496 |
+| BrowserTask | Evaluating | STOP_UNACHIEVABLE | step_budget_or_refusal_limit_reached | Unachievable | BUDGET_EXHAUSTED | scripts/native/browser_tables.rs:503 |
+| BrowserModelCandidate | Staged | HOLD_EMPTY_VERIFICATION | verification_family_empty | HeldInsufficientEvidence | HELD_INSUFFICIENT_EVIDENCE | scripts/native/browser_tables.rs:515 |
+| BrowserModelCandidate | Staged | REJECT_FEATURE_COLLISION | feature_collision_or_label_conflict_detected | RetainedConflict | RETAINED_FEATURE_CONFLICT | scripts/native/browser_tables.rs:522 |
+| BrowserModelCandidate | Staged | REJECT_REGRESSION | anchor_regression_or_no_verification_gain | RetainedConflict | RETAINED_REGRESSION | scripts/native/browser_tables.rs:529 |
+| BrowserModelCandidate | Staged | REJECT_CAS_OR_PARITY | reload_parity_or_cas_digest_mismatch | RetainedConflict | RETAINED_PARITY_FAILURE | scripts/native/browser_tables.rs:536 |
+| BrowserModelCandidate | Staged | PROMOTE_ATOMIC_CAS | all_five_promotion_gates_passed | Adopted | MODEL_PROMOTED | scripts/native/browser_tables.rs:543 |
+
+## Decisions
+
+| Object | State | Fact | Op | Escalation | Source |
+| --- | --- | --- | --- | --- | --- |
+| BrowserTask | Created | profile_missing_or_default | REJECT_PROFILE | exit_code_4_fail_closed | scripts/native/browser_tables.rs:555 |
+| BrowserTask | Created | isolated_profile_verified | OPEN_ISOLATED_SESSION | abort_on_driver_spawn_error | scripts/native/browser_tables.rs:561 |
+| BrowserTask | Deciding | all_required_conditions_satisfied_and_no_blocking_gap | STOP_ACHIEVED | refuse_stop_if_ledger_incomplete | scripts/native/browser_tables.rs:567 |
+| BrowserTask | Deciding | human_auth_captcha_or_payment_barrier | PAUSE_NEEDS_HUMAN | preserve_isolated_profile_for_user | scripts/native/browser_tables.rs:573 |
+| BrowserTask | Deciding | circuit_breaker_or_budget_exhausted | STOP_UNACHIEVABLE | emit_structured_refusal_trace | scripts/native/browser_tables.rs:579 |
+| BrowserTask | Deciding | blocking_modal_dismiss_exposed | MOUSE_CLICK_AT | refuse_occluded_background_targets | scripts/native/browser_tables.rs:585 |
+| BrowserTask | Deciding | exposed_matching_items_available | EXTRACT_VIEWPORT_BATCH | dedupe_by_stable_item_key | scripts/native/browser_tables.rs:591 |
+| BrowserTask | Deciding | pending_text_slot_and_focus_active | KEY_TYPE_TEXT | refuse_if_focus_not_confirmed | scripts/native/browser_tables.rs:597 |
+| BrowserTask | Deciding | pending_text_slot_and_input_unfocused_exposed | MOUSE_CLICK_AT | click_to_acquire_focus_first | scripts/native/browser_tables.rs:603 |
+| BrowserTask | Deciding | confirmed_container_action_exposed | MOUSE_CLICK_AT | forbid_excluded_or_unresolved_sibling_cards | scripts/native/browser_tables.rs:609 |
+| BrowserTask | Deciding | target_not_in_viewport_and_scroll_remaining | WHEEL_SCROLL | stop_unachievable_at_scroll_boundary | scripts/native/browser_tables.rs:615 |
+| BrowserTask | Deciding | visual_loading_or_inflight_mutation | WAIT_VISUAL_SETTLE | cap_consecutive_waits_to_two | scripts/native/browser_tables.rs:621 |
+| BrowserTask | Actuating | target_stale_at_actuation | OBSERVE_VIEWPORT | increment_refusal_counter_and_reobserve | scripts/native/browser_tables.rs:627 |
+| BrowserModelCandidate | Staged | verification_family_empty | HOLD_EMPTY_VERIFICATION | keep_active_model_until_independent_family_arrives | scripts/native/browser_tables.rs:638 |
+| BrowserModelCandidate | Staged | feature_collision_or_label_conflict_detected | REJECT_FEATURE_COLLISION | write_conflict_records_and_halt_promotion | scripts/native/browser_tables.rs:644 |
+| BrowserModelCandidate | Staged | anchor_regression_or_no_verification_gain | REJECT_REGRESSION | retain_active_model_and_record_metrics | scripts/native/browser_tables.rs:650 |
+| BrowserModelCandidate | Staged | reload_parity_or_cas_digest_mismatch | REJECT_CAS_OR_PARITY | delete_temp_nnbin_and_abort_swap | scripts/native/browser_tables.rs:656 |
+| BrowserModelCandidate | Staged | all_five_promotion_gates_passed | PROMOTE_ATOMIC_CAS | atomic_rename_preserve_inflight_bound_digest | scripts/native/browser_tables.rs:662 |
+
+## Resources
+
+| Resource | Owner | ConcurrencyRule | AcquireAt | ReleaseAt | Recovery | Source |
+| --- | --- | --- | --- | --- | --- | --- |
+| ego_browser_task_space | browser-runner-driver | one_space_per_run_id_isolated_profile | OPEN_ISOLATED_SESSION | episode_terminal_or_stdin_eof | outer_try_finally_space_close_plus_sigterm_hook | scripts/native/browser_tables.rs:673 |
+| driver_stdio_child_process | nn-browser | single_child_per_cli_invocation | nn_browser_run_start | BrowserDriverGuard_drop | close_stdin_wait_bounded_then_kill_child_pid | scripts/native/browser_tables.rs:681 |
+| nn_browser_state_sqlite_wal | nn-browser | sqlite_wal_busy_timeout_5000ms | BrowserDb_open | BrowserDb_drop | sqlite3_wal_autocheckpoint_rollback_on_error | scripts/native/browser_tables.rs:689 |
+| nn_browser_policy_nnbin | nn-browser-flywheel | episode_binds_digest_at_start_cas_on_promote | episode_start_or_flywheel_tick | episode_end_or_atomic_rename | temp_file_unlink_on_cas_or_parity_mismatch | scripts/native/browser_tables.rs:697 |
+
+## Config
+
+| Key | Type | SourcePriority | Default | HotReload | Sensitive | Source |
+| --- | --- | --- | --- | --- | --- | --- |
+| NN_BROWSER_HOME | path | cli_flag > env > ~/.nn-node | ~/.nn-node | no | no | scripts/native/browser_tables.rs:710 |
+| NN_BROWSER_DB_PATH | path | cli_flag > env > $NN_BROWSER_HOME/nn_browser_state.sqlite3 | ~/.nn-node/nn_browser_state.sqlite3 | no | no | scripts/native/browser_tables.rs:718 |
+| NN_BROWSER_MODEL_PATH | path | cli_flag > env > $NN_BROWSER_HOME/models/nn-browser-policy.nnbin | ~/.nn-node/models/nn-browser-policy.nnbin | no | no | scripts/native/browser_tables.rs:726 |
+| NN_BROWSER_DRIVER_PATH | path | cli_flag > env > application/browser-runner/driver.mjs | application/browser-runner/driver.mjs | no | no | scripts/native/browser_tables.rs:734 |
+| NN_BROWSER_FLYWHEEL_INTERVAL_SEC | u64 | launchd_plist > env > default | 7200 | no | no | scripts/native/browser_tables.rs:742 |
+
+## DAG
+
+```mermaid
+flowchart TD
+    subgraph BrowserModelCandidate["BrowserModelCandidate"]
+        BrowserModelCandidate_Staged["Staged"] -->|"HOLD_EMPTY_VERIFICATION [verification_family_empty] / HELD_INSUFFICIENT_EVIDENCE"| BrowserModelCandidate_HeldInsufficientEvidence["HeldInsufficientEvidence"]
+        BrowserModelCandidate_Staged["Staged"] -->|"REJECT_FEATURE_COLLISION [feature_collision_or_label_conflict_detected] / RETAINED_FEATURE_CONFLICT"| BrowserModelCandidate_RetainedConflict["RetainedConflict"]
+        BrowserModelCandidate_Staged["Staged"] -->|"REJECT_REGRESSION [anchor_regression_or_no_verification_gain] / RETAINED_REGRESSION"| BrowserModelCandidate_RetainedConflict["RetainedConflict"]
+        BrowserModelCandidate_Staged["Staged"] -->|"REJECT_CAS_OR_PARITY [reload_parity_or_cas_digest_mismatch] / RETAINED_PARITY_FAILURE"| BrowserModelCandidate_RetainedConflict["RetainedConflict"]
+        BrowserModelCandidate_Staged["Staged"] -->|"PROMOTE_ATOMIC_CAS [all_five_promotion_gates_passed] / MODEL_PROMOTED"| BrowserModelCandidate_Adopted["Adopted"]
+    end
+    subgraph BrowserTask["BrowserTask"]
+        BrowserTask_Created["Created"] -->|"REJECT_PROFILE [profile_missing_or_default] / PROFILE_GATE_REFUSED"| BrowserTask_Rejected["Rejected"]
+        BrowserTask_Created["Created"] -->|"OPEN_ISOLATED_SESSION [isolated_profile_verified] / SESSION_OPENED"| BrowserTask_Observing["Observing"]
+        BrowserTask_Observing["Observing"] -->|"OBSERVE_VIEWPORT [viewport_frame_persisted] / VIEWPORT_OBSERVED"| BrowserTask_Deciding["Deciding"]
+        BrowserTask_Observing["Observing"] -->|"STOP_UNACHIEVABLE [driver_transport_broken] / OBSERVATION_INCOMPLETE"| BrowserTask_Unachievable["Unachievable"]
+        BrowserTask_Deciding["Deciding"] -->|"STOP_ACHIEVED [all_required_conditions_satisfied_and_no_blocking_gap] / GOAL_ACHIEVED"| BrowserTask_Achieved["Achieved"]
+        BrowserTask_Deciding["Deciding"] -->|"PAUSE_NEEDS_HUMAN [human_auth_captcha_or_payment_barrier] / HUMAN_HANDOFF_REQUIRED"| BrowserTask_PausedHuman["PausedHuman"]
+        BrowserTask_Deciding["Deciding"] -->|"STOP_UNACHIEVABLE [circuit_breaker_or_budget_exhausted] / GOAL_UNACHIEVABLE"| BrowserTask_Unachievable["Unachievable"]
+        BrowserTask_Deciding["Deciding"] -->|"EXTRACT_VIEWPORT_BATCH [exposed_matching_items_available] / BATCH_EXTRACT_DISPATCHED"| BrowserTask_Actuating["Actuating"]
+        BrowserTask_Deciding["Deciding"] -->|"MOUSE_CLICK_AT [target_exposed_enabled_and_live_witnessed] / CLICK_DISPATCHED"| BrowserTask_Actuating["Actuating"]
+        BrowserTask_Deciding["Deciding"] -->|"MOUSE_HOVER_AT [target_exposed_and_live_witnessed] / HOVER_DISPATCHED"| BrowserTask_Actuating["Actuating"]
+        BrowserTask_Deciding["Deciding"] -->|"KEY_TYPE_TEXT [active_editable_focus_confirmed] / TYPE_DISPATCHED"| BrowserTask_Actuating["Actuating"]
+        BrowserTask_Deciding["Deciding"] -->|"KEY_PRESS_COMBO [combo_allowed_in_context] / KEY_COMBO_DISPATCHED"| BrowserTask_Actuating["Actuating"]
+        BrowserTask_Deciding["Deciding"] -->|"WHEEL_SCROLL [scroll_direction_has_remaining_range] / SCROLL_DISPATCHED"| BrowserTask_Actuating["Actuating"]
+        BrowserTask_Deciding["Deciding"] -->|"BROWSER_NAV_OP [navigation_op_permitted] / NAV_DISPATCHED"| BrowserTask_Actuating["Actuating"]
+        BrowserTask_Deciding["Deciding"] -->|"WAIT_VISUAL_SETTLE [visual_loading_or_inflight_mutation] / SETTLE_WAIT_DISPATCHED"| BrowserTask_Actuating["Actuating"]
+        BrowserTask_Actuating["Actuating"] -->|"OBSERVE_VIEWPORT [target_stale_at_actuation] / TARGET_STALE_REOBSERVE"| BrowserTask_Observing["Observing"]
+        BrowserTask_Actuating["Actuating"] -->|"RECORD_DELTA_RECEIPT [post_action_frame_sampled] / DELTA_RECEIPT_PERSISTED"| BrowserTask_Evaluating["Evaluating"]
+        BrowserTask_Evaluating["Evaluating"] -->|"OBSERVE_VIEWPORT [continue_within_step_budget] / NEXT_STEP_READY"| BrowserTask_Observing["Observing"]
+        BrowserTask_Evaluating["Evaluating"] -->|"STOP_UNACHIEVABLE [step_budget_or_refusal_limit_reached] / BUDGET_EXHAUSTED"| BrowserTask_Unachievable["Unachievable"]
+    end
+```

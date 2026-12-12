@@ -5,7 +5,6 @@ import {
   type UnifiedTensors,
 } from "./unified-forward.js";
 import { UNIFIED_INPUT_SCHEMA, UNIFIED_ENCODER_VERSION } from "./unified-encoder.js";
-import { BA1_ENCODER_VERSION } from "./b-a1-route-encoder.js";
 import { CLI_ENCODER_VERSION, CLI_RAW_ENCODER_VERSION } from "./cli-route-encoder.js";
 import { isLiteralSearchEncoder, LITERAL_SEARCH_RESOURCE_SCHEMAS } from "./literal-search-encoder.js";
 import {
@@ -175,23 +174,7 @@ export function pythonAnalysisModel(encoderVersion: string) {
   return undefined;
 }
 
-export const BR_ENCODER_VERSION = "nnanything.browser.b-r-basic-kind.encoder.v1";
-export const L2_SEARCH_LINKS_ENCODER_VERSION = "nnanything.browser.l2-search-result-links.encoder.v1";
-export const L2_PAGINATION_ENCODER_VERSION = "nnanything.browser.l2-pagination-control.encoder.v1";
-export const L2_PAGE_ACTION_ENCODER_VERSION = "nnanything.browser.l2-page-action.encoder.v1";
-export const L2_PAGE_BOTTOM_ENCODER_VERSION = "nnanything.browser.l2-page-bottom.encoder.v1";
-export const L2_DEDUP_ENCODER_VERSION = "nnanything.browser.l2-dedup-relation.encoder.v1";
-export const L2_COUNT_SATISFACTION_ENCODER_VERSION = "nnanything.browser.l2-count-satisfaction.encoder.v1";
-export const L2_COMMENT_BLOCK_ENCODER_VERSION = "nnanything.browser.l2-comment-block.encoder.v1";
-export const L2_COMMENT_ROLE_ENCODER_VERSION = "nnanything.browser.l2-comment-role.encoder.v1";
-export const L2_COMMENT_CONTROL_ENCODER_VERSION = "nnanything.browser.l2-comment-control.encoder.v1";
-export const L2_COMMENT_BOTTOM_ENCODER_VERSION = "nnanything.browser.l2-comment-bottom.encoder.v1";
-export const L2_COMMENT_ACTION_ENCODER_VERSION = "nnanything.browser.l2-comment-action.encoder.v1";
-export const L2_DETAIL_CONTENT_BLOCK_ENCODER_VERSION = "nnanything.browser.l2-detail-content-block.encoder.v1";
-export const L2_AUTH_CONTROL_ENCODER_VERSION = "nnanything.browser.l2-auth-control.encoder.v1";
-export const L2_AUTH_ACTION_ENCODER_VERSION = "nnanything.browser.l2-auth-action.encoder.v1";
-export const L2_TICKET_CONTROL_ENCODER_VERSION = "nnanything.browser.l2-ticket-control.encoder.v1";
-export const L2_TICKET_ACTION_ENCODER_VERSION = "nnanything.browser.l2-ticket-action.encoder.v1";
+export const NN_BROWSER_POLICY_ENCODER_VERSION = "nnanything.browser.single-table-policy.encoder.v1";
 
 export const UNIFIED_MODEL_PACKAGE_SCHEMA = "nnanything.unified.model-package.v1";
 export const MODEL_NOT_FOUND = "MODEL_NOT_FOUND" as const;
@@ -405,13 +388,9 @@ function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): vo
     || encoderVersion === NAMED_DECLARATION_ENCODER_VERSION || encoderVersion === NAMED_REEXPORT_ENCODER_VERSION)
     && route.domain === "tsjs" && route.decisionKind === "R") return;
   if (
-    (encoderVersion === BA1_ENCODER_VERSION
-      || encoderVersion === BR_ENCODER_VERSION
-      || encoderVersion === L2_SEARCH_LINKS_ENCODER_VERSION
-      || encoderVersion === L2_PAGINATION_ENCODER_VERSION
-      || encoderVersion === L2_DEDUP_ENCODER_VERSION)
+    encoderVersion === NN_BROWSER_POLICY_ENCODER_VERSION
     && route.domain === "browser"
-    && route.decisionKind === "R"
+    && route.decisionKind === "A"
   ) {
     return;
   }
@@ -419,55 +398,6 @@ function validateRouteEncoderPair(route: ModelRoute, encoderVersion: string): vo
     (encoderVersion === CLI_ENCODER_VERSION || encoderVersion === CLI_RAW_ENCODER_VERSION
       || isLiteralSearchEncoder(encoderVersion))
     && route.domain === "cli"
-    && route.decisionKind === "A"
-  ) {
-    return;
-  }
-  if (
-    (encoderVersion === L2_PAGE_BOTTOM_ENCODER_VERSION
-      || encoderVersion === L2_COUNT_SATISFACTION_ENCODER_VERSION)
-    && route.domain === "browser"
-    && route.decisionKind === "E"
-  ) {
-    return;
-  }
-  if (
-    encoderVersion === L2_PAGE_ACTION_ENCODER_VERSION
-    && route.domain === "browser"
-    && route.decisionKind === "A"
-  ) {
-    return;
-  }
-  if (
-    (encoderVersion === L2_COMMENT_BLOCK_ENCODER_VERSION
-      || encoderVersion === L2_COMMENT_ROLE_ENCODER_VERSION
-      || encoderVersion === L2_COMMENT_CONTROL_ENCODER_VERSION
-      || encoderVersion === L2_DETAIL_CONTENT_BLOCK_ENCODER_VERSION
-      || encoderVersion === L2_AUTH_CONTROL_ENCODER_VERSION
-      || encoderVersion === L2_TICKET_CONTROL_ENCODER_VERSION)
-    && route.domain === "browser"
-    && route.decisionKind === "R"
-  ) {
-    return;
-  }
-  if (
-    (encoderVersion === L2_AUTH_ACTION_ENCODER_VERSION
-      || encoderVersion === L2_TICKET_ACTION_ENCODER_VERSION)
-    && route.domain === "browser"
-    && route.decisionKind === "A"
-  ) {
-    return;
-  }
-  if (
-    encoderVersion === L2_COMMENT_BOTTOM_ENCODER_VERSION
-    && route.domain === "browser"
-    && route.decisionKind === "E"
-  ) {
-    return;
-  }
-  if (
-    encoderVersion === L2_COMMENT_ACTION_ENCODER_VERSION
-    && route.domain === "browser"
     && route.decisionKind === "A"
   ) {
     return;
