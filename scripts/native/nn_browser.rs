@@ -301,6 +301,7 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
     let submit_on_enter = val.field_bool("submitOnEnter").unwrap_or(false);
 
     let mut conditions = Vec::new();
+    let mut condition_ids = HashSet::new();
     if let Some(arr) = val.field("conditions").and_then(|v| v.as_arr()) {
         for (idx, c) in arr.iter().enumerate() {
             let cond_id = c
@@ -308,6 +309,9 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("cond_{}", idx + 1));
+            if !condition_ids.insert(cond_id.clone()) {
+                return Err(format!("duplicate condition id: {}", cond_id));
+            }
             let cond_kind = c
                 .field_str("kind")
                 .unwrap_or("reach_text")
@@ -821,7 +825,7 @@ fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
 
     let step_rows = db.query(
         "SELECT d.step_idx, d.chosen_op, d.chosen_elem_key, d.label_status,
-                COALESCE(r.actuation_status, 'terminal'),
+                r.actuation_status,
                 COALESCE(r.refusal_code, ''),
                 COALESCE(r.focus_acquired, 0),
                 COALESCE(r.echo_matched, 0),
@@ -839,21 +843,27 @@ fn build_trace_json(db: &BrowserDb, run_id: &str) -> Result<String, String> {
     let steps_json: Vec<String> = step_rows
         .iter()
         .map(|r| {
+            let status = match &r[4] {
+                SqlParam::Null if BrowserOp::from_str(r[1].as_str()).is_some_and(|op| op.is_terminal()) => "terminal",
+                SqlParam::Null => "unknown",
+                value => value.as_str(),
+            };
+            let delta = |value: String| if status == "unknown" { "null".to_string() } else { value };
             format!(
-                "{{\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{:.2},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{}}}",
+                "{{\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{}}}",
                 r[0].as_i64(),
                 escape_json_str(r[1].as_str()),
                 escape_json_str(r[2].as_str()),
                 escape_json_str(r[3].as_str()),
-                escape_json_str(r[4].as_str()),
+                escape_json_str(status),
                 escape_json_str(r[5].as_str()),
-                if r[6].as_i64() != 0 { "true" } else { "false" },
-                if r[7].as_i64() != 0 { "true" } else { "false" },
-                r[8].as_i64(),
-                r[9].as_f64(),
-                r[10].as_i64(),
-                r[11].as_i64(),
-                if r[12].as_i64() != 0 { "true" } else { "false" },
+                delta((r[6].as_i64() != 0).to_string()),
+                delta((r[7].as_i64() != 0).to_string()),
+                delta(r[8].as_i64().to_string()),
+                delta(format!("{:.2}", r[9].as_f64())),
+                delta(r[10].as_i64().to_string()),
+                delta(r[11].as_i64().to_string()),
+                delta((r[12].as_i64() != 0).to_string()),
             )
         })
         .collect();
@@ -1011,47 +1021,53 @@ fn cmd_run(args: &[String]) -> i32 {
         )
     });
 
-    if let Err(e) = db.execute(
-        "INSERT INTO episodes (
-            run_id, profile_id, source_family, split_bucket, goal_kind, goal_json,
-            status, stop_reason, bound_model_digest, max_steps, step_count,
-            refusal_count, consecutive_waits, observation_complete, created_at_ms, updated_at_ms
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Created', '', ?7, ?8, 0, 0, 0, 1, ?9, ?9)",
-        &[
-            SqlParam::Text(run_id.clone()),
-            SqlParam::Text(verified_profile.clone()),
-            SqlParam::Text(goal.source_family.clone()),
-            SqlParam::Text(goal.split_bucket.clone()),
-            SqlParam::Text(goal.goal_kind.clone()),
-            SqlParam::Text(goal.raw_json.clone()),
-            SqlParam::Text(bound_model.digest.clone()),
-            SqlParam::Int(goal.max_steps),
-            SqlParam::Int(ts),
-        ],
-    ) {
+    // A run is executable only after all conditions have been committed together.
+    let create_episode = || -> Result<(), String> {
+        db.exec_batch("BEGIN IMMEDIATE;")?;
+        db.execute(
+            "INSERT INTO episodes (
+                run_id, profile_id, source_family, split_bucket, goal_kind, goal_json,
+                status, stop_reason, bound_model_digest, max_steps, step_count,
+                refusal_count, consecutive_waits, observation_complete, created_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Created', '', ?7, ?8, 0, 0, 0, 1, ?9, ?9)",
+            &[
+                SqlParam::Text(run_id.clone()),
+                SqlParam::Text(verified_profile.clone()),
+                SqlParam::Text(goal.source_family.clone()),
+                SqlParam::Text(goal.split_bucket.clone()),
+                SqlParam::Text(goal.goal_kind.clone()),
+                SqlParam::Text(goal.raw_json.clone()),
+                SqlParam::Text(bound_model.digest.clone()),
+                SqlParam::Int(goal.max_steps),
+                SqlParam::Int(ts),
+            ],
+        )?;
+        for cond in &goal.conditions {
+            db.execute(
+                "INSERT INTO goal_ledger (
+                    run_id, cond_id, cond_kind, slot_name, expected_value,
+                    target_count, current_count, required, status, evidence
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, 'pending', '')",
+                &[
+                    SqlParam::Text(run_id.clone()),
+                    SqlParam::Text(cond.cond_id.clone()),
+                    SqlParam::Text(cond.cond_kind.clone()),
+                    SqlParam::Text(cond.slot_name.clone()),
+                    SqlParam::Text(cond.expected_value.clone()),
+                    SqlParam::Int(cond.target_count),
+                    SqlParam::Int(if cond.required { 1 } else { 0 }),
+                ],
+            )?;
+        }
+        db.exec_batch("COMMIT;")
+    };
+    if let Err(e) = create_episode() {
+        // Returning drops this connection and rolls back any open transaction.
         eprintln!(
             "{{\"ok\":false,\"errorCode\":\"EPISODE_INSERT_ERROR\",\"message\":{}}}",
             escape_json_str(&e)
         );
         return EXIT_USAGE_OR_ERROR;
-    }
-
-    for cond in &goal.conditions {
-        let _ = db.execute(
-            "INSERT INTO goal_ledger (
-                run_id, cond_id, cond_kind, slot_name, expected_value,
-                target_count, current_count, required, status, evidence
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, 'pending', '')",
-            &[
-                SqlParam::Text(run_id.clone()),
-                SqlParam::Text(cond.cond_id.clone()),
-                SqlParam::Text(cond.cond_kind.clone()),
-                SqlParam::Text(cond.slot_name.clone()),
-                SqlParam::Text(cond.expected_value.clone()),
-                SqlParam::Int(cond.target_count),
-                SqlParam::Int(if cond.required { 1 } else { 0 }),
-            ],
-        );
     }
 
     let mut driver = match BrowserDriverGuard::spawn(&paths.driver_path) {
@@ -1138,13 +1154,57 @@ fn cmd_run(args: &[String]) -> i32 {
         }
     }
 
+    let achieved = match run_steps(&db, &run_id, &goal, &bound_model, &mut driver) {
+        Ok(achieved) => achieved,
+        Err(error) => {
+            // Preserve the original write failure even if the database remains unavailable.
+            let status = db.execute(
+                "UPDATE episodes SET status='Unachievable', stop_reason='EVIDENCE_WRITE_ERROR',
+                 observation_complete=0, updated_at_ms=?1 WHERE run_id=?2",
+                &[SqlParam::Int(now_ms()), SqlParam::Text(run_id.clone())],
+            );
+            let message = match status {
+                Ok(_) => error,
+                Err(reason) => format!("{}; recording failure: {}", error, reason),
+            };
+            eprintln!(
+                "{{\"ok\":false,\"runId\":{},\"errorCode\":\"EVIDENCE_WRITE_ERROR\",\"message\":{}}}",
+                escape_json_str(&run_id), escape_json_str(&message)
+            );
+            return EXIT_USAGE_OR_ERROR;
+        }
+    };
+    let _ = label_unlabeled_decisions(&db);
+    match build_trace_json(&db, &run_id) {
+        Ok(json_out) => println!("{}", json_out),
+        Err(e) => {
+            eprintln!(
+                "{{\"ok\":false,\"runId\":{},\"message\":{}}}",
+                escape_json_str(&run_id), escape_json_str(&e)
+            );
+            return EXIT_USAGE_OR_ERROR;
+        }
+    }
+    if achieved { EXIT_OK } else { EXIT_UNACHIEVABLE_OR_PAUSED }
+}
+
+fn run_steps(
+    db: &BrowserDb,
+    run_id: &str,
+    goal: &ParsedGoalSpec,
+    bound_model: &nnbin::Model,
+    driver: &mut BrowserDriverGuard,
+) -> Result<bool, String> {
     let mut step_idx = 0i64;
     let mut refusal_count = 0i64;
     let mut consecutive_waits = 0i64;
     let mut cached_after_frame: Option<(i64, ParsedDriverFrame)> = None;
-    let mut final_status = "Unachievable".to_string();
 
     loop {
+        let incomplete = |reason: &str, step, refusals| {
+            set_episode_status(db, run_id, "Unachievable", reason, step, refusals, consecutive_waits, false)?;
+            Ok(false)
+        };
         // 1. OBSERVE_VIEWPORT (reuse post-action frame if already freshly sampled!)
         let (before_frame_id, before_parsed) = if let Some(pair) = cached_after_frame.take() {
             pair
@@ -1155,94 +1215,32 @@ fn cmd_run(args: &[String]) -> i32 {
                     let reason = v
                         .field_str("errorCode")
                         .unwrap_or("OBSERVATION_INCOMPLETE");
-                    let _ = set_episode_status(
-                        &db,
-                        &run_id,
-                        "Unachievable",
-                        reason,
-                        step_idx,
-                        refusal_count,
-                        consecutive_waits,
-                        false,
-                    );
-                    break;
+                    return incomplete(reason, step_idx, refusal_count);
                 }
-                Err(_) => {
-                    let _ = set_episode_status(
-                        &db,
-                        &run_id,
-                        "Unachievable",
-                        "OBSERVATION_INCOMPLETE",
-                        step_idx,
-                        refusal_count,
-                        consecutive_waits,
-                        false,
-                    );
-                    break;
-                }
+                Err(_) => return incomplete("OBSERVATION_INCOMPLETE", step_idx, refusal_count),
             };
-            let Some(f_val) = obs_resp.field("frame") else {
-                let _ = set_episode_status(
-                    &db,
-                    &run_id,
-                    "Unachievable",
-                    "OBSERVATION_INCOMPLETE",
-                    step_idx,
-                    refusal_count,
-                    consecutive_waits,
-                    false,
-                );
-                break;
+            let Some(parsed) = obs_resp.field("frame").and_then(|v| parse_driver_frame(v).ok()) else {
+                return incomplete("OBSERVATION_INCOMPLETE", step_idx, refusal_count);
             };
-            let parsed = match parse_driver_frame(f_val) {
-                Ok(p) => p,
-                Err(_) => {
-                    let _ = set_episode_status(
-                        &db,
-                        &run_id,
-                        "Unachievable",
-                        "OBSERVATION_INCOMPLETE",
-                        step_idx,
-                        refusal_count,
-                        consecutive_waits,
-                        false,
-                    );
-                    break;
-                }
-            };
-            let fid = match persist_frame_and_elements(&db, &run_id, step_idx, &parsed) {
-                Ok(id) => id,
-                Err(_) => break,
-            };
+            let fid = persist_frame_and_elements(db, run_id, step_idx, &parsed)?;
             (fid, parsed)
         };
 
         let obs_complete = !before_parsed.frame.unassessed_blocking_gap;
-        let ledger = match refresh_goal_ledger_from_observation(&db, &run_id, &before_parsed, None)
-        {
-            Ok(l) => l,
-            Err(_) => break,
-        };
-        let (history_by_elem, global_no_effect_ops) =
-            match load_attempt_history(&db, &run_id) {
-                Ok(h) => h,
-                Err(_) => break,
-            };
-        let collected_item_keys = match load_collected_keys(&db, &run_id) {
-            Ok(k) => k,
-            Err(_) => break,
-        };
+        let ledger = refresh_goal_ledger_from_observation(db, run_id, &before_parsed, None)?;
+        let (history_by_elem, global_no_effect_ops) = load_attempt_history(db, run_id)?;
+        let collected_item_keys = load_collected_keys(db, run_id)?;
 
-        let _ = set_episode_status(
-            &db,
-            &run_id,
+        set_episode_status(
+            db,
+            run_id,
             "Deciding",
             "",
             step_idx,
             refusal_count,
             consecutive_waits,
             obs_complete,
-        );
+        )?;
 
         // 2. Enumerate pure-viewport candidates & score with bound NNBIN001 policy MLP
         let ctx = DecisionContext {
@@ -1268,7 +1266,7 @@ fn cmd_run(args: &[String]) -> i32 {
             if !cand.gate_allowed {
                 continue;
             }
-            let mlp_score = forward_mlp64(&bound_model, &cand.features);
+            let mlp_score = forward_mlp64(bound_model, &cand.features);
             if mlp_score > best_score {
                 best_score = mlp_score;
                 best_idx = Some(idx);
@@ -1284,14 +1282,14 @@ fn cmd_run(args: &[String]) -> i32 {
         let chosen: ActionCandidate = candidates[chosen_idx].clone();
         let candidates_json = serialize_candidates_json(&candidates);
 
-        let _ = db.execute(
+        db.execute(
             "INSERT INTO decision_steps (
                 run_id, step_idx, frame_id, source_family, split_bucket, is_anchor,
                 bound_model_digest, chosen_idx, chosen_op, chosen_elem_key,
                 candidates_json, gold_idx, label_status, label_reason
             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, -1, 'unlabeled', '')",
             &[
-                SqlParam::Text(run_id.clone()),
+                SqlParam::Text(run_id.to_string()),
                 SqlParam::Int(step_idx),
                 SqlParam::Int(before_frame_id),
                 SqlParam::Text(goal.source_family.clone()),
@@ -1302,7 +1300,7 @@ fn cmd_run(args: &[String]) -> i32 {
                 SqlParam::Text(chosen.target_elem_key.clone()),
                 SqlParam::Text(candidates_json),
             ],
-        );
+        )?;
 
         // 3. Check terminal operators
         if chosen.op.is_terminal() {
@@ -1311,30 +1309,29 @@ fn cmd_run(args: &[String]) -> i32 {
                 BrowserOp::PauseNeedsHuman => ("PausedHuman", "HUMAN_HANDOFF_REQUIRED"),
                 _ => ("Unachievable", chosen.gate_reason.as_str()),
             };
-            final_status = term_state.to_string();
-            let _ = set_episode_status(
-                &db,
-                &run_id,
+            set_episode_status(
+                db,
+                run_id,
                 term_state,
                 stop_reason,
                 step_idx + 1,
                 refusal_count,
                 consecutive_waits,
                 obs_complete,
-            );
-            break;
+            )?;
+            return Ok(chosen.op == BrowserOp::StopAchieved);
         }
 
-        let _ = set_episode_status(
-            &db,
-            &run_id,
+        set_episode_status(
+            db,
+            run_id,
             "Actuating",
             "",
             step_idx,
             refusal_count,
             consecutive_waits,
             obs_complete,
-        );
+        )?;
 
         // 4. Dispatch physical humanized operation with live frame_rev & target witness check
         let act_req = format!(
@@ -1356,25 +1353,14 @@ fn cmd_run(args: &[String]) -> i32 {
 
         let act_resp = match driver.request(&act_req) {
             Ok(v) if v.field_bool("ok") == Some(true) => v,
-            _ => {
-                let _ = set_episode_status(
-                    &db,
-                    &run_id,
-                    "Unachievable",
-                    "OBSERVATION_INCOMPLETE",
-                    step_idx + 1,
-                    refusal_count + 1,
-                    consecutive_waits,
-                    false,
-                );
-                break;
-            }
+            _ => return incomplete("OBSERVATION_INCOMPLETE", step_idx + 1, refusal_count + 1),
         };
-
-        let act_status = act_resp
-            .field_str("actuationStatus")
-            .unwrap_or("executed")
-            .to_string();
+        let Some(act_status) = act_resp.field_str("actuationStatus").filter(|s| !s.is_empty()) else {
+            return incomplete("OBSERVATION_INCOMPLETE", step_idx + 1, refusal_count + 1);
+        };
+        let Some(after_parsed) = act_resp.field("frame").and_then(|v| parse_driver_frame(v).ok()) else {
+            return incomplete("OBSERVATION_INCOMPLETE", step_idx + 1, refusal_count + 1);
+        };
         let refusal_code = act_resp.field_str("refusalCode").unwrap_or("").to_string();
         let dom_added_count = act_resp.field_i64("domAddedCount").unwrap_or(0);
         let latency_ms = act_resp.field_i64("latencyMs").unwrap_or(0);
@@ -1389,62 +1375,28 @@ fn cmd_run(args: &[String]) -> i32 {
                         .query_i64(
                             "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1 AND item_key = ?2",
                             &[
-                                SqlParam::Text(run_id.clone()),
+                                SqlParam::Text(run_id.to_string()),
                                 SqlParam::Text(ikey.to_string()),
                             ],
-                        )
-                        .unwrap_or(0);
+                        )?;
                     if before_cnt == 0 {
-                        let _ = db.execute(
+                        db.execute(
                             "INSERT OR IGNORE INTO extracted_items (run_id, step_idx, item_key, fields_json)
                              VALUES (?1, ?2, ?3, ?4)",
                             &[
-                                SqlParam::Text(run_id.clone()),
+                                SqlParam::Text(run_id.to_string()),
                                 SqlParam::Int(step_idx),
                                 SqlParam::Text(ikey.to_string()),
                                 SqlParam::Text(fjson.to_string()),
                             ],
-                        );
+                        )?;
                         extracted_delta += 1;
                     }
                 }
             }
         }
 
-        let Some(after_f_val) = act_resp.field("frame") else {
-            let _ = set_episode_status(
-                &db,
-                &run_id,
-                "Unachievable",
-                "OBSERVATION_INCOMPLETE",
-                step_idx + 1,
-                refusal_count + 1,
-                consecutive_waits,
-                false,
-            );
-            break;
-        };
-        let after_parsed = match parse_driver_frame(after_f_val) {
-            Ok(p) => p,
-            Err(_) => {
-                let _ = set_episode_status(
-                    &db,
-                    &run_id,
-                    "Unachievable",
-                    "OBSERVATION_INCOMPLETE",
-                    step_idx + 1,
-                    refusal_count + 1,
-                    consecutive_waits,
-                    false,
-                );
-                break;
-            }
-        };
-        let after_frame_id =
-            match persist_frame_and_elements(&db, &run_id, step_idx + 1, &after_parsed) {
-                Ok(id) => id,
-                Err(_) => break,
-            };
+        let after_frame_id = persist_frame_and_elements(db, run_id, step_idx + 1, &after_parsed)?;
 
         // 5. Compute objective delta receipt
         let focus_acquired = !before_parsed.frame.active_editable
@@ -1483,20 +1435,20 @@ fn cmd_run(args: &[String]) -> i32 {
 
         let no_effect = act_status != "executed" || !physical_effect;
 
-        let _ = db.execute(
+        db.execute(
             "INSERT INTO receipts (
                 run_id, step_idx, before_frame_id, after_frame_id, chosen_op, target_elem_key,
                 actuation_status, refusal_code, focus_acquired, echo_matched, popup_delta,
                 scroll_delta, dom_added_count, extracted_delta, no_effect, latency_ms
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             &[
-                SqlParam::Text(run_id.clone()),
+                SqlParam::Text(run_id.to_string()),
                 SqlParam::Int(step_idx),
                 SqlParam::Int(before_frame_id),
                 SqlParam::Int(after_frame_id),
                 SqlParam::Text(chosen.op.as_str().to_string()),
                 SqlParam::Text(chosen.target_elem_key.clone()),
-                SqlParam::Text(act_status.clone()),
+                SqlParam::Text(act_status.to_string()),
                 SqlParam::Text(refusal_code.clone()),
                 SqlParam::Int(if focus_acquired { 1 } else { 0 }),
                 SqlParam::Int(if echo_matched { 1 } else { 0 }),
@@ -1507,7 +1459,7 @@ fn cmd_run(args: &[String]) -> i32 {
                 SqlParam::Int(if no_effect { 1 } else { 0 }),
                 SqlParam::Int(latency_ms),
             ],
-        );
+        )?;
 
         if act_status == "refused_stale" {
             refusal_count += 1;
@@ -1529,55 +1481,35 @@ fn cmd_run(args: &[String]) -> i32 {
         } else {
             None
         };
-        let _ =
-            refresh_goal_ledger_from_observation(&db, &run_id, &after_parsed, clicked_ok);
+        refresh_goal_ledger_from_observation(db, run_id, &after_parsed, clicked_ok)?;
 
         step_idx += 1;
-        let _ = set_episode_status(
-            &db,
-            &run_id,
+        set_episode_status(
+            db,
+            run_id,
             "Evaluating",
             "",
             step_idx,
             refusal_count,
             consecutive_waits,
             !after_parsed.frame.unassessed_blocking_gap,
-        );
+        )?;
 
         cached_after_frame = Some((after_frame_id, after_parsed));
 
         if step_idx > goal.max_steps + 1 {
-            final_status = "Unachievable".to_string();
-            let _ = set_episode_status(
-                &db,
-                &run_id,
+            set_episode_status(
+                db,
+                run_id,
                 "Unachievable",
                 "BUDGET_EXHAUSTED",
                 step_idx,
                 refusal_count,
                 consecutive_waits,
                 true,
-            );
-            break;
+            )?;
+            return Ok(false);
         }
-    }
-
-    // Automatically run 1-step mechanical labeling on completed episode tuples
-    let _ = label_unlabeled_decisions(&db);
-
-    match build_trace_json(&db, &run_id) {
-        Ok(json_out) => println!("{}", json_out),
-        Err(e) => println!(
-            "{{\"ok\":false,\"runId\":{},\"message\":{}}}",
-            escape_json_str(&run_id),
-            escape_json_str(&e)
-        ),
-    }
-
-    if final_status == "Achieved" {
-        EXIT_OK
-    } else {
-        EXIT_UNACHIEVABLE_OR_PAUSED
     }
 }
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -99,6 +99,92 @@ test("browser installer preserves an already installed nn-code table audit", () 
     ], { encoding: "utf8" });
     assert.equal(browser.status, 0, browser.stderr || browser.stdout);
     assert.equal(JSON.parse(browser.stdout).collisionCount, 0);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("a goal cannot dispatch or claim success with a partial condition ledger", () => {
+  const sb = makeSandbox("ledger");
+  try {
+    const actionLogPath = join(sb.dir, "actions.jsonl");
+    const url = writeViewportFixture(sb.dir, "goal", {
+      actionLogPath,
+      nodes: [{ id: "go", tag: "button", role: "button", surfaceKind: "control", label: "Submit",
+        x: 50, y: 60, w: 120, h: 40, onClickEffect: { addTexts: ["Submitted"] } }],
+    });
+    const run = (firstId, secondId) => runNnBrowser([
+      "run", "--db-path", sb.dbPath, "--model-path", sb.modelPath, "--run-id", "ledger",
+      "--goal", JSON.stringify({ profileId: "iso-ledger", url, conditions: [
+        { id: firstId, kind: "click_target", expectedValue: "Submit" },
+        { id: secondId, kind: "reach_text", expectedValue: "Submitted" },
+      ] }),
+    ]);
+    for (const ids of [["same", "same"], [undefined, "cond_1"]]) {
+      const rejected = run(...ids);
+      assert.equal(rejected.status, 1, rejected.stdout);
+      assert.equal(JSON.parse(rejected.stdout).errorCode, "INVALID_GOAL_SPEC");
+      assert.equal(existsSync(sb.dbPath), false);
+    }
+    const init = runNnBrowser(["verify-features", "--db-path", sb.dbPath, "--model-path", sb.modelPath]);
+    assert.equal(init.status, 0, init.stderr);
+    const sql = statement => {
+      const result = spawnSync("sqlite3", [sb.dbPath, statement], { encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    sql("CREATE TRIGGER refuse_second BEFORE INSERT ON goal_ledger WHEN NEW.cond_id='done' BEGIN SELECT RAISE(ABORT,'ledger unavailable'); END;");
+    const failed = run("send", "done");
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /ledger unavailable/);
+    assert.equal(sql("SELECT count(*) FROM episodes WHERE run_id='ledger'"), "0");
+    assert.equal(sql("SELECT count(*) FROM goal_ledger WHERE run_id='ledger'"), "0");
+    assert.equal(existsSync(actionLogPath), false);
+    sql("DROP TRIGGER refuse_second");
+    const completed = run("send", "done");
+    assert.equal(completed.status, 0, completed.stderr || completed.stdout);
+    assert.equal(sql("SELECT count(*) FROM goal_ledger WHERE run_id='ledger' AND status='satisfied'"), "2");
+    assert.equal(readFileSync(actionLogPath, "utf8").trim().split("\n").length, 1);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+for (const [table, event, clicks] of [
+  ["decision_steps", "INSERT", 0],
+  ["receipts", "INSERT", 1],
+  ["goal_ledger", "UPDATE", 1],
+]) test(`failed ${table} persistence cannot cause success or a repeated action`, () => {
+  const sb = makeSandbox("missing-receipt");
+  try {
+    const actionLogPath = join(sb.dir, "actions.jsonl");
+    const url = writeViewportFixture(sb.dir, "submit", { actionLogPath, nodes: [
+      { id: "go", tag: "button", role: "button", surfaceKind: "control", label: "Submit",
+        x: 50, y: 60, w: 120, h: 40, onClickEffect: { addTexts: ["Submitted"] } },
+    ] });
+    const paths = ["--db-path", sb.dbPath, "--model-path", sb.modelPath];
+    assert.equal(runNnBrowser(["verify-features", ...paths]).status, 0);
+    const trigger = spawnSync("sqlite3", [sb.dbPath,
+      `CREATE TRIGGER unavailable BEFORE ${event} ON ${table}
+       WHEN NEW.run_id='submit' ${table === "goal_ledger" ? "AND NEW.status='satisfied'" : ""}
+       BEGIN SELECT RAISE(ABORT,'unavailable'); END;`], { encoding: "utf8" });
+    assert.equal(trigger.status, 0, trigger.stderr);
+    const result = runNnBrowser(["run", ...paths, "--run-id", "submit", "--goal",
+      JSON.stringify({ profileId: "iso-submit", url, conditions: [
+        { id: "send", kind: "click_target", expectedValue: "Submit" },
+      ] })]);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /unavailable/);
+    const trace = runNnBrowser(["trace", ...paths, "--run-id", "submit"]);
+    const report = JSON.parse(trace.stdout);
+    assert.equal(report.observationComplete, false);
+    assert.equal(report.stopReason, "EVIDENCE_WRITE_ERROR");
+    if (table === "receipts") {
+      assert.equal(report.steps[0].actuationStatus, "unknown");
+      assert.equal(report.steps[0].noEffect, null);
+      assert.equal(report.steps[0].focusAcquired, null);
+    }
+    assert.equal(existsSync(actionLogPath) ? readFileSync(actionLogPath, "utf8").trim().split("\n").length : 0, clicks);
   } finally {
     sb.cleanup();
   }
