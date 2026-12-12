@@ -1485,7 +1485,6 @@ pub fn daemon_status_json(db: &Db, db_path: &Path) -> String {
 }
 
 pub fn daemon_stop(db_path: &Path) -> Result<String, String> {
-    let lock_path = daemon_lock_path_for(db_path);
     let pid_path = daemon_pid_path_for(db_path);
     if !is_daemon_running(db_path) {
         let _ = fs::remove_file(&pid_path);
@@ -1496,13 +1495,11 @@ pub fn daemon_stop(db_path: &Path) -> Result<String, String> {
     }
 
     let (pid_opt, _) = read_daemon_pid_meta(db_path);
+    let pid = pid_opt.filter(|p| (2..=i32::MAX as i64).contains(p))
+        .ok_or("DAEMON_PID_UNAVAILABLE: daemon lock held without a valid PID")?;
     #[cfg(unix)]
-    if let Some(pid) = pid_opt {
-        if pid > 1 {
-            unsafe {
-                let _ = unix_sys::kill(pid as std::os::raw::c_int, unix_sys::SIGTERM);
-            }
-        }
+    if unsafe { unix_sys::kill(pid as std::os::raw::c_int, unix_sys::SIGTERM) } != 0 {
+        return Err(format!("daemon stop failed: {}", std::io::Error::last_os_error()));
     }
 
     for _ in 0..60 {
@@ -1511,8 +1508,9 @@ pub fn daemon_stop(db_path: &Path) -> Result<String, String> {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    let _ = fs::remove_file(&pid_path);
-    let _ = lock_path;
+    if is_daemon_running(db_path) {
+        return Err("DAEMON_STOP_TIMEOUT: daemon lock still held".to_string());
+    }
 
     Ok(format!(
         "{{\"schema\":\"nnanything.nn-code.flywheel-daemon.v1\",\"status\":\"stopped\",\"stoppedPid\":{}}}",
@@ -1540,7 +1538,7 @@ pub fn daemon_start(
                 escape_json_str(&flywheel_log_path_for(db_path).to_string_lossy()),
             ));
         }
-        let _ = daemon_stop(db_path);
+        daemon_stop(db_path)?;
     }
 
     let exe = env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;

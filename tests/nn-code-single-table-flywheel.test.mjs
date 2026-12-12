@@ -568,6 +568,16 @@ test("Periodic tick retains the active model without independent evidence, recor
     const st = run(["flywheel", "status", "--db-path", db, "--base-model", liveModel]);
     assert.equal(st.json.daemon.running, true);
     assert.equal(st.json.daemon.intervalSec, 7200);
+    const pidFile = join(dir, "d.daemon.pid");
+    const metadata = readFileSync(pidFile);
+    rmSync(pidFile);
+    try {
+      const missing = run(["flywheel", "daemon", "stop", "--db-path", db]);
+      assert.notEqual(missing.status, 0);
+      assert.match(missing.stderr + missing.stdout, /DAEMON_PID_UNAVAILABLE/);
+    } finally {
+      writeFileSync(pidFile, metadata);
+    }
 
     const hist = run(["flywheel", "history", "--db-path", db, "--limit", "10"]);
     assert.equal(hist.status, 0);
