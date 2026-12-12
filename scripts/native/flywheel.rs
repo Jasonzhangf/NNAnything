@@ -582,14 +582,15 @@ const REPLAY_QUEUE: &str = "SELECT e.run_id, f.run_id IS NULL AS ready
     WHERE e.flywheel_queued = 1";
 
 pub enum ReplayTrigger { Manual, Periodic }
+enum ReplayOp { RetryPending, ReadyOnly }
 struct ReplayRule {
-    name: &'static str,
-    retry_pending: bool,
+    fact: &'static str,
+    op: ReplayOp,
 }
 // @table:decisions object=FlywheelReplayQueue module=flywheel
 const REPLAY_RULES: [ReplayRule; 2] = [
-    ReplayRule { name: "manual_tick", retry_pending: true },
-    ReplayRule { name: "periodic_daemon", retry_pending: false },
+    ReplayRule { fact: "manual_tick", op: ReplayOp::RetryPending },
+    ReplayRule { fact: "periodic_daemon", op: ReplayOp::ReadyOnly },
 ];
 
 fn replay_batch(db: &Db, trigger: &ReplayRule) -> Result<(usize, Vec<String>), String> {
@@ -598,7 +599,7 @@ fn replay_batch(db: &Db, trigger: &ReplayRule) -> Result<(usize, Vec<String>), S
     let mut ids = Vec::new();
     while st.step()? == SQLITE_ROW {
         total += 1;
-        if trigger.retry_pending || st.col_i64(1) != 0 { ids.push(st.col_text(0)); }
+        if matches!(trigger.op, ReplayOp::RetryPending) || st.col_i64(1) != 0 { ids.push(st.col_text(0)); }
     }
     Ok((total, ids))
 }
@@ -1396,7 +1397,7 @@ pub fn run_flywheel_tick(
     force_train_bucket: bool,
 ) -> Result<String, String> {
     let trigger = &REPLAY_RULES[trigger as usize];
-    let trigger_mode = trigger.name;
+    let trigger_mode = trigger.fact;
     let started = now_ms();
     #[cfg(unix)]
     let _tick_guard = match unix_sys::try_acquire_exclusive_lock(&tick_lock_path_for(db_path))? {
