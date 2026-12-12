@@ -62,30 +62,38 @@ async function connection(values) {
   const dir = join(home, binding.workspace);
   const socket = join(dir, "server.sock");
   if (Buffer.byteLength(socket) > 100) throw new Error("Index socket path is too long; set a shorter NN_CODE_TABLE_HOME");
-  return { ...binding, dir, socket, store: databasePath(), lock: join(dir, "writer.lock") };
+  const store = databasePath();
+  return { ...binding, dir, socket, store, lock: join(store + ".index-locks", binding.workspace + ".lock") };
 }
 
 async function ensureService(binding, runId) {
   if (!binding.repo) throw new Error("build requires --repo");
   await privateDirectory(home);
   await privateDirectory(binding.dir);
+  await privateDirectory(binding.store + ".index-locks");
   const logfile = join(binding.dir, "startup.log");
   let child;
   let exit;
   let spawnError;
   const startupDeadline = Date.now() + replyTimeoutMs;
-  for (let attempt = 0; Date.now() < startupDeadline; attempt += 1) {
+  while (Date.now() < startupDeadline) {
     try {
-      return await call(binding.socket, "build", {}, runId);
+      return await call(binding.socket, "build", {}, runId, binding.store);
     } catch (error) {
       if (!isOffline(error)) throw error;
     }
     if (spawnError) throw spawnError;
+    if (exit === 73) {
+      const owner = JSON.parse(await readFile(binding.lock, "utf8"));
+      if (owner.socket !== binding.socket) {
+        throw new Error("Repository index writer is already active for this database and workspace");
+      }
+    }
     if (exit !== undefined && exit !== 73) {
       const log = await readFile(logfile, "utf8");
       throw new Error("Index service exited (" + exit + "): " + log.slice(-2000).trim());
     }
-    if (!child || (exit === 73 && attempt % 10 === 0)) {
+    if (!child) {
       const log = await open(logfile, "a", 0o600);
       try {
         exit = undefined;
@@ -104,11 +112,11 @@ async function ensureService(binding, runId) {
   throw new Error("Timed out waiting for the index API to listen");
 }
 
-async function waitForStop(socket) {
+async function waitForStop(socket, store) {
   const deadline = Date.now() + 50000;
   while (Date.now() < deadline) {
     try {
-      await call(socket, "status");
+      await call(socket, "status", {}, undefined, store);
     } catch (error) {
       if (isOffline(error)) return;
       if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
@@ -193,12 +201,9 @@ async function execute(operation, args, runId) {
   try {
     binding = await connection(command);
     const reply = operation === "build"
-      ? await ensureService(binding, runId) : await call(binding.socket, operation, command.parameters, runId);
-    if (reply.body.dbPath && reply.body.dbPath !== binding.store) {
-      throw new Error("Workspace service uses a different SQLite database: " + reply.body.dbPath);
-    }
+      ? await ensureService(binding, runId) : await call(binding.socket, operation, command.parameters, runId, binding.store);
     if (operation === "stop" && reply.body.status === "stopped") {
-      await waitForStop(binding.socket);
+      await waitForStop(binding.socket, binding.store);
     }
     const { runId: apiRunId, logError: apiLogError, ...body } = reply.body;
     return { exit: tableExitCode(reply.status), body: {
