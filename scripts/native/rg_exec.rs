@@ -318,8 +318,10 @@ fn parse_rg_hits(repo_root: &Path, stdout: &[u8], source_file: Option<&str>) -> 
         let Some(rel_path) = source_file.map(str::to_string).or_else(|| normalize_rel_path(repo_root, raw_path)) else {
             continue;
         };
-        if verify_confined_rel_path(repo_root, &rel_path).is_err() {
-            continue;
+        // Only live search supplies untrusted paths. A snapshot already has
+        // a confined name and immutable bytes, even after a rename on disk.
+        if source_file.is_none() {
+            verify_confined_rel_path(repo_root, &rel_path)?;
         }
         let line_num = data.field_i64("line_number").unwrap_or(1).max(1) as usize;
         let snippet = data
@@ -356,6 +358,14 @@ fn parse_rg_hits(repo_root: &Path, stdout: &[u8], source_file: Option<&str>) -> 
     }
 
     Ok(hits)
+}
+
+#[test]
+fn snapshot_hit_survives_missing_live_path() {
+    // The source was removed after the caller read its bytes.
+    let err = verify_rg_snapshot(Path::new("/"), "dev/null/removed.ts",
+        b"seed();\n", true, "seed", &[]).unwrap_err();
+    assert!(err.starts_with("RG_SOURCE_VERSION_MISMATCH:"), "{err}");
 }
 
 // Search the exact bytes used for the version, not another disk observation.
