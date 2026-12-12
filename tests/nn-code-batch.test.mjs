@@ -56,7 +56,7 @@ test("calls rejects discovery whose complete hit set predates the recorded file 
   }
 });
 
-for (const scenario of ["zero-file-edit", "all-zero-edit", "file-added", "file-deleted"]) {
+for (const scenario of ["zero-file-edit", "all-zero-edit", "file-added", "file-deleted", "transient-zero"]) {
   test(`directory discovery rejects ${scenario} after rg reads its input`, () => {
     const dir = mkdtempSync(join(tmpdir(), "nn-code-zero-coverage-"));
     try {
@@ -64,10 +64,12 @@ for (const scenario of ["zero-file-edit", "all-zero-edit", "file-added", "file-d
       mkdirSync(repo);
       const db = join(dir, "state.sqlite3");
       const source = join(repo, "zero.ts");
-      const initial = "export const other = 1;\n";
+      const initial = scenario === "transient-zero" ? "seed();\n" : "export const other = 1;\n";
       writeFileSync(source, initial);
       if (scenario !== "all-zero-edit") writeFileSync(join(repo, "hit.ts"), "export function seed() {}\nseed();\n");
-      const mutation = scenario === "file-added"
+      const mutation = scenario === "transient-zero"
+        ? `fs.writeFileSync(file, ''); const during = fs.readFileSync(file); fs.writeFileSync(file, before); process.stdout.write(during); process.exit(0);`
+        : scenario === "file-added"
         ? `fs.writeFileSync(${JSON.stringify(join(repo, "added.ts"))}, 'seed();\\n');`
         : scenario === "file-deleted" ? "fs.unlinkSync(file);" : "fs.appendFileSync(file, 'seed();\\n');";
       const pre = join(dir, "read-then-edit");

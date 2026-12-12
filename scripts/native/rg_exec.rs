@@ -187,6 +187,13 @@ fn apply_rg_scope(cmd: &mut Command, lang: Lang, target_is_file: bool) {
 pub fn observe_rg_scope(
     repo_root: &Path, scope: &str, lang: Lang,
 ) -> Result<BTreeMap<String, String>, String> {
+    inspect_rg_scope(repo_root, scope, lang, |_, _| Ok(()))
+}
+
+fn inspect_rg_scope(
+    repo_root: &Path, scope: &str, lang: Lang,
+    mut inspect: impl FnMut(&str, &[u8]) -> Result<(), String>,
+) -> Result<BTreeMap<String, String>, String> {
     let target = verify_confined_rel_path(repo_root, scope)?;
     let mut cmd = Command::new(resolve_rg_bin());
     cmd.current_dir(repo_root).args(["--files", "-0", "--no-messages"]);
@@ -202,6 +209,7 @@ pub fn observe_rg_scope(
         let file = normalize_rel_path(repo_root, raw).ok_or("RG_SCOPE_PATH_INVALID")?;
         let path = verify_confined_rel_path(repo_root, &file)?;
         let bytes = fs::read(path).map_err(|e| format!("RG_SCOPE_READ_FAILED: {file}: {e}"))?;
+        inspect(&file, &bytes)?;
         versions.insert(file, sha256_hex(&bytes));
     }
     Ok(versions)
@@ -477,12 +485,6 @@ pub fn execute_atomic_operator(
             let (mut hits, exit_code) =
                 run_rg_json_complete(&ep.repo_root, scope, ep.lang, fixed_word, &pattern)?;
 
-            // Zero-hit files and additions/deletions are part of discovery evidence.
-            let after = observe_rg_scope(&ep.repo_root, scope, ep.lang)
-                .map_err(|e| format!("RG_SOURCE_VERSION_MISMATCH: {scope}: {e}"))?;
-            if after != file_versions {
-                return Err(format!("RG_SOURCE_VERSION_MISMATCH: {scope}: scope inventory or bytes changed during search"));
-            }
             let mut checked = BTreeSet::new();
             for h in &hits {
                 if checked.insert(h.rel_path.clone()) {
@@ -493,6 +495,19 @@ pub fn execute_atomic_operator(
                     let expected: Vec<_> = hits.iter().filter(|hit| hit.rel_path == h.rel_path).collect();
                     verify_rg_snapshot(&ep.repo_root, &h.rel_path, &bytes, fixed_word, &pattern, &expected)?;
                 }
+            }
+            // Even equal inventories can bracket a transient edit. Prove absence
+            // from the bytes we version. All four patterns require the literal
+            // symbol. Let rg handle word boundaries, regexes and encoded input.
+            let after = inspect_rg_scope(&ep.repo_root, scope, ep.lang, |file, bytes| {
+                if checked.contains(file)
+                    || std::str::from_utf8(bytes).is_ok_and(|text| !text.contains(sym)) {
+                    return Ok(());
+                }
+                verify_rg_snapshot(&ep.repo_root, file, bytes, fixed_word, &pattern, &[])
+            }).map_err(|e| format!("RG_SOURCE_VERSION_MISMATCH: {scope}: {e}"))?;
+            if after != file_versions {
+                return Err(format!("RG_SOURCE_VERSION_MISMATCH: {scope}: scope inventory or bytes changed during search"));
             }
             let truncated = hits.len() > RG_HIT_CAP;
             hits.truncate(RG_HIT_CAP);
