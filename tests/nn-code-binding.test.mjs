@@ -286,6 +286,33 @@ for (const language of ["js", "ts"]) {
   });
 }
 
+test("direct imports cannot bind to a same-line private block declaration", () => {
+  const repo = mkdtempSync(join(tmpdir(),"nn-import-column-"));
+  try {
+    const db = join(repo,"state.db");
+    const source = "export function bump() { { const bump = () => 99; if (bump() !== 99) throw Error(); } return 42; }\n";
+    writeFileSync(join(repo,"package.json"),'{"type":"module"}');
+    writeFileSync(join(repo,"source.js"),source);
+    writeFileSync(join(repo,"entry.js"),"import { bump } from './source.js';\nconsole.log(bump());\n");
+    const actual = spawnSync(process.execPath,[join(repo,"entry.js")],{encoding:"utf8",timeout:5000});
+    assert.equal(actual.status,0,actual.stderr);
+    assert.equal(actual.stdout.trim(),"42");
+    const query = (...extra) => run(["calls","--repo",repo,"--scope","entry.js","--language","js",
+      "--symbol","bump","--anchor-file","source.js","--anchor-line","1","--max-depth","1","--db-path",db,"--full",...extra]);
+    const inner = query("--anchor-column","34");
+    assert.ok(!inner.json.verifiedMatches.some(m=>m.file==="entry.js"),JSON.stringify(inner.json.verifiedMatches));
+    const outer = query("--anchor-column","17");
+    assert.deepEqual(outer.json.verifiedMatches.map(m=>[m.file,m.line]),[["entry.js",2]]);
+    const unclear = query();
+    assert.equal(unclear.status,2);
+    assert.ok(unclear.json.gaps.some(g=>g.file==="entry.js" && g.code==="TSJS_LEXICAL_BINDING_UNRESOLVED"));
+    writeFileSync(join(repo,"source.js"),source.replace("99","19"));
+    const stale = run(["flywheel","label","--run-id",outer.json.runId,"--db-path",db]);
+    assert.equal(stale.status,4);
+    assert.match(stale.json.message,/LABEL_EVIDENCE_VERSION_CHANGED/);
+  } finally { rmSync(repo,{recursive:true,force:true}); }
+});
+
 test("same-line block declarations need an unambiguous declaration column", () => {
   const repo = mkdtempSync(join(tmpdir(),"nn-binding-column-"));
   try {

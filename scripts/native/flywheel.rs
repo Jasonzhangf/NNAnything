@@ -4,7 +4,7 @@
 // 3. Inherited L_group post-trainer with strict zero-regression promotion gate
 // 4. Periodic 2-hour (7200s) self-evolution daemon, non-overlapping flock tick, and SQLite cycle audit log
 
-use crate::ast_verify::verify_site_ast;
+use crate::ast_verify::{verify_site_ast, PreparedSiteAst};
 use crate::encoder64::{
     blob_to_features, encode_candidate_64, AtomicOp, CandidateTargetFeatures, Feature, Lang, QueryKind,
     TableGlobalStats,
@@ -707,6 +707,10 @@ fn label_receipted_episode(
                 let arg = parse_json(&st.col_text(1)).map_err(|_| format!("LABEL_EVIDENCE_INVALID_RECEIPT run={run_id}"))?;
                 let payload = parse_json(&st.col_text(5)).map_err(|_| format!("LABEL_EVIDENCE_INVALID_RECEIPT run={run_id}"))?;
                 let mut observed = Vec::new();
+                if let Some(version) = payload.field_str("anchorVersion") {
+                    let file = anchor_f.as_ref().ok_or_else(|| format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id}"))?;
+                    observed.push((file.clone(), version.to_owned()));
+                }
                 if let Some(version) = st.col_opt_text(2) {
                     let file = arg.field_str("file").ok_or_else(|| format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id}"))?;
                     observed.push((file.to_string(), version));
@@ -781,6 +785,8 @@ fn label_receipted_episode(
         }
 
         let qk = QueryKind::from_str(qk_s).ok_or_else(|| format!("LABEL_EVIDENCE_QUERY_INVALID run={run_id}"))?;
+        let anchor_ast = anchor_f.as_ref().filter(|_| matches!(lang, Lang::Ts | Lang::Js))
+            .and_then(|file| sources.get(file)).map(|src| PreparedSiteAst::new(src, lang));
         let mode_all = mode_s == "all";
         let scopes: Vec<String> = parse_json(scopes_json)
             .ok()
@@ -849,6 +855,7 @@ fn label_receipted_episode(
                     anchor_f.as_deref(),
                     anchor_l.filter(|_| &cur_sym == sym),
                     *anchor_c,
+                    anchor_ast.as_ref(),
                 );
                 if ans.fact_state == "verified_match" {
                     oracle_verified_matches += 1;

@@ -762,11 +762,17 @@ pub fn execute_atomic_operator(
                 return Err(format!("VERIFY_SOURCE_VERSION_UNRESOLVED: {rel_path}:{line}:{col}"));
             }
             let prepared = PreparedSiteAst::new(&text, file_lang);
+            let anchor_line = ep.anchor_line.filter(|_| active_sym == ep.target_symbol);
+            let imported = ep.anchor_file.as_deref().filter(|a| *a != rel_path && anchor_line.is_some()
+                && ep.query_kind != QueryKind::Symbols && matches!(file_lang, Lang::Ts | Lang::Js)
+                && prepared.imports_from(&ep.repo_root, rel_path, file_lang, &active_sym, a))
+                .map(|a| record_file_blob(db, &ep.repo_id, &ep.repo_root, a)).transpose()?;
+            let anchor_ast = imported.as_ref().map(|(_, src)| PreparedSiteAst::new(src, file_lang));
             let analyses: Vec<_> = sites.iter().map(|&(site_line, site_col)| {
                 (site_line, site_col, verify_prepared_site_ast(
                     &ep.repo_root, rel_path, &prepared, file_lang, ep.query_kind, op,
-                    &active_sym, site_line, site_col, ep.anchor_file.as_deref(), ep.anchor_line.filter(|_| active_sym == ep.target_symbol),
-                    ep.anchor_col,
+                    &active_sym, site_line, site_col, ep.anchor_file.as_deref(), anchor_line,
+                    ep.anchor_col, anchor_ast.as_ref(),
                 ))
             }).collect();
             let analysis = &analyses.iter().find(|(l, c, _)| *l == line && *c == col).unwrap().2;
@@ -793,7 +799,8 @@ pub fn execute_atomic_operator(
                 a.unrelated_macro_lines.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
                 escape_json_str(&source_receipts[&(*l, *c)]),
             )).collect();
-            let payload = format!("{},\"parseCount\":1,\"sites\":[{}]}}", payload.trim_end_matches('}'), site_payloads.join(","));
+            let anchor_version = imported.as_ref().map(|(version, _)| format!(",\"anchorVersion\":{}", escape_json_str(version))).unwrap_or_default();
+            let payload = format!("{}{anchor_version},\"parseCount\":1,\"sites\":[{}]}}", payload.trim_end_matches('}'), site_payloads.join(","));
 
             db.with_tx(|| {
                 let ins_r = db.prepare(

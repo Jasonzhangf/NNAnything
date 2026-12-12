@@ -341,10 +341,11 @@ pub fn verify_site_ast(
     anchor_file: Option<&str>,
     anchor_line: Option<usize>,
     anchor_col: Option<usize>,
+    imported_anchor: Option<&PreparedSiteAst<'_>>,
 ) -> SiteAnalysis {
     let prepared = PreparedSiteAst::new(src, lang);
     verify_prepared_site_ast(repo_root, rel_path, &prepared, lang, query_kind, op,
-        target_symbol, line, col, anchor_file, anchor_line, anchor_col)
+        target_symbol, line, col, anchor_file, anchor_line, anchor_col, imported_anchor)
 }
 
 // Request-local parse only. Its borrowed source cannot outlive or cross the file snapshot.
@@ -414,6 +415,24 @@ fn lexical_bindings(tokens: &[Token]) -> BTreeMap<String, Vec<LocalBinding>> {
 impl<'a> PreparedSiteAst<'a> {
     pub fn new(src: &'a str, lang: Lang) -> Self {
         prepare_site_ast(src, lang)
+    }
+
+    pub fn imports_from(&self, root: &Path, file: &str, lang: Lang, symbol: &str, anchor: &str) -> bool {
+        matches!(module_binding(self, root, file, lang, symbol, anchor), ModuleBinding::Imported)
+    }
+
+    // Only a uniquely identified outer declaration can supply a direct named import.
+    fn lexical_anchor(&self, symbol: &str, line: usize, col: Option<usize>) -> Result<Option<usize>, ()> {
+        let mut declarations = self.tokens.windows(2).enumerate().filter(|(i, pair)| {
+            pair[1].line == line && col.is_none_or(|c| pair[1].col == c)
+                && matches!(&pair[1].kind, TokKind::Ident(s) if s == symbol)
+                && matches!(&pair[0].kind, TokKind::Ident(k) if matches!(k.as_str(), "let" | "const" | "var" | "function" | "class"))
+                && tsjs_decl_position(&self.tokens, *i)
+        });
+        let (i, _) = declarations.next().ok_or(())?;
+        if declarations.next().is_some() { return Err(()); }
+        Ok(self.lexical.get(symbol).and_then(|locals| locals.iter()
+            .find(|b| b.declaration == i + 1).map(|b| b.declaration)))
     }
 }
 
@@ -666,6 +685,7 @@ pub fn verify_prepared_site_ast(
     anchor_file: Option<&str>,
     anchor_line: Option<usize>,
     anchor_col: Option<usize>,
+    imported_anchor: Option<&PreparedSiteAst<'_>>,
 ) -> SiteAnalysis {
     let tokens = &prepared.tokens;
     let blocks = &prepared.blocks;
@@ -864,24 +884,14 @@ pub fn verify_prepared_site_ast(
 
     let block_shadow = if let Some(locals) = prepared.lexical.get(target_symbol) {
         let site = locals.iter().filter(|b| b.scope.contains(&t_idx)).max_by_key(|b| b.scope.start);
-        let mut anchor = None;
-        if anchor_file == Some(rel_path) && anchor_line.is_some() {
-            let mut declarations = tokens.windows(2).enumerate().filter(|(i, pair)| {
-                Some(pair[1].line) == anchor_line && anchor_col.is_none_or(|col| pair[1].col == col)
-                    && matches!(&pair[1].kind, TokKind::Ident(s) if s == target_symbol)
-                    && matches!(&pair[0].kind, TokKind::Ident(k) if matches!(k.as_str(), "let" | "const" | "var" | "function" | "class"))
-                    && tsjs_decl_position(tokens, *i)
-            });
-            let first = declarations.next();
-            if declarations.next().is_some() || (first.is_none() && anchor_col.is_some()) {
-                return binding_result(LOCAL_BINDING_RULES, false, unrelated_macros);
+        let anchor = if let Some(line) = anchor_line.filter(|_| anchor_file == Some(rel_path)) {
+            match prepared.lexical_anchor(target_symbol, line, anchor_col) {
+                Ok(binding) => binding,
+                Err(()) => return binding_result(LOCAL_BINDING_RULES, false, unrelated_macros),
             }
-            if let Some((i, _)) = first {
-                anchor = locals.iter().find(|b| b.declaration == i + 1);
-            }
-        }
+        } else { None };
         (anchor_file.is_some() || enclosing_fn.is_some())
-            && site.map(|b| b.declaration) != anchor.map(|b| b.declaration)
+            && site.map(|b| b.declaration) != anchor
     } else { false };
     let function_shadow = enclosing_fn.is_some_and(|fn_blk| {
         let anchor_is_inside_same_fn = anchor_file == Some(rel_path)
@@ -915,6 +925,11 @@ pub fn verify_prepared_site_ast(
             let binding = module_binding(prepared, repo_root, rel_path, lang, target_symbol, anchor);
             if !matches!(binding, ModuleBinding::Imported) {
                 return binding_result(MODULE_BINDING_RULES, matches!(binding, ModuleBinding::Local), unrelated_macros);
+            }
+            match imported_anchor.zip(anchor_line).map(|(src, line)| src.lexical_anchor(target_symbol, line, anchor_col)) {
+                Some(Ok(None)) => {}
+                Some(Ok(Some(_))) => return binding_result(LOCAL_BINDING_RULES, true, unrelated_macros),
+                _ => return binding_result(LOCAL_BINDING_RULES, false, unrelated_macros),
             }
         }
     }
