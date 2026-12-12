@@ -200,10 +200,13 @@ fn named_import(tokens: &[Token], start: usize, lines: &[&str]) -> Option<NamedI
             [Token { kind: TokKind::Ident(s), .. }] => Some(s.clone()),
             _ => None,
         }).collect();
-    let tail: String = lines.get(from.line - 1)?.chars().skip(from.col - 1 + 4).collect();
-    let quoted = tail.trim_start();
-    let quote = quoted.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
-    let spec = quoted[1..].split_once(quote)?.0.to_string();
+    // The lexer skips comments and records the position just after a string.
+    // The module literal and the "from" token need not share a line.
+    let literal = tokens.get(close + 2)?;
+    if literal.kind != TokKind::Number { return None; }
+    let mut prefix: String = lines.get(literal.line - 1)?.chars().take(literal.col - 1).collect();
+    let quote = prefix.pop().filter(|c| matches!(c, '\'' | '"'))?;
+    let spec = prefix.rsplit_once(quote)?.1.to_string();
     Some(NamedImport { start, end: close, spec, direct })
 }
 

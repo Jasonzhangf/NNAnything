@@ -144,7 +144,7 @@ for (const language of ["js", "ts"]) {
       const other = "other." + language;
       writeFileSync(join(repo,"package.json"), '{"type":"module"}');
       writeFileSync(join(repo,source), "export const amount = 41;\nexport function bump(n) { return n + 1; }\n");
-      writeFileSync(join(repo,entry), `import { amount, bump } from './${source}';\nconsole.log(bump(amount));\n`);
+      writeFileSync(join(repo,entry), `import { amount, bump } from\n './${source}';\nconsole.log(bump(amount));\n`);
       writeFileSync(join(repo,other), "export const amount = 900;\nexport function bump(n) { return n - 1; }\nconsole.log(bump(amount));\n");
       for (const [file, value] of [[entry, "42"], [other, "899"]]) {
         const actual = spawnSync(process.execPath, [join(repo,file)], {encoding:"utf8",timeout:5000});
@@ -153,8 +153,8 @@ for (const language of ["js", "ts"]) {
       }
       const cases = [
         [["value-flow","--direction","origin"],"amount",1,source,1,"flow_origin_write"],
-        [["value-flow","--direction","sink"],"amount",1,entry,2,"flow_sink_read"],
-        [["calls"],"bump",2,entry,2,"call_edge"],
+        [["value-flow","--direction","sink"],"amount",1,entry,3,"flow_sink_read"],
+        [["calls"],"bump",2,entry,3,"call_edge"],
       ];
       for (const [command,symbol,anchor,file,line,kind] of cases) {
         const result = run([...command,"--repo",repo,"--scope",".","--language",language,
@@ -201,6 +201,7 @@ test("an indirect module binding stays unknown beside a verified direct call and
 
 for (const [name,body,line,expected] of [
   ["multiline", "import {\n  seed,\n} from './source.js';\nconsole.log(seed());", 4, "call_edge"],
+  ["split module URL", "import { seed } from\n /* path */ './source.js';\nconsole.log(seed());", 3, "call_edge"],
   ["same line", "import {seed} from './source.js'; console.log(seed());", 1, "call_edge"],
   ["forwarded alias", "import {seed as orig} from './source.js';\nexport const seed = orig;\nconsole.log(seed());", 3, "TSJS_MODULE_BINDING_UNRESOLVED"],
   ["explicit JS extension", "import {seed} from './source.js';\nconsole.log(seed());", 2, "call_edge"],
