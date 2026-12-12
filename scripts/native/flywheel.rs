@@ -532,24 +532,36 @@ fn replay_failures_json(db: &Db) -> Result<String, String> {
     Ok(format!("[{}]", rows.join(",")))
 }
 
+// @table:decisions object=FlywheelReplayQueue module=flywheel
+const REPLAY_QUEUE: &str = "SELECT e.run_id, f.run_id IS NULL AS ready
+    FROM episodes e LEFT JOIN flywheel_replay_failures f USING(run_id)
+    WHERE e.flywheel_queued = 1";
+
+pub struct ReplayTrigger {
+    name: &'static str,
+    retry_pending: bool,
+}
+pub const MANUAL_TICK: ReplayTrigger = ReplayTrigger { name: "manual_tick", retry_pending: true };
+const PERIODIC: ReplayTrigger = ReplayTrigger { name: "periodic_daemon", retry_pending: false };
+
+fn replay_batch(db: &Db, trigger: &ReplayTrigger) -> Result<(usize, Vec<String>), String> {
+    let st = db.prepare(&format!("{REPLAY_QUEUE} ORDER BY e.run_id"))?;
+    let mut total = 0;
+    let mut ids = Vec::new();
+    while st.step()? == SQLITE_ROW {
+        total += 1;
+        if trigger.retry_pending || st.col_i64(1) != 0 { ids.push(st.col_text(0)); }
+    }
+    Ok((total, ids))
+}
+
 /// Same-verifier replay proposals, not compiler truth or independent verification.
 /// Incomplete replay evidence fails before any labels for that episode are written.
-pub fn run_flywheel_label_outcome(
+fn run_flywheel_label_outcome(
     db: &Db,
-    only_run_id: Option<&str>,
+    run_ids: Vec<String>,
     force_train_bucket: bool,
 ) -> Result<LabelOutcome, String> {
-    let mut run_ids = Vec::new();
-    let st = db.prepare(if only_run_id.is_some() {
-        "SELECT run_id FROM episodes WHERE run_id = ?1"
-    } else {
-        "SELECT run_id FROM episodes WHERE flywheel_queued = 1 ORDER BY run_id"
-    })?;
-    if let Some(run_id) = only_run_id { st.bind_text(1, run_id)?; }
-    while st.step()? == SQLITE_ROW { run_ids.push(st.col_text(0)); }
-    if only_run_id.is_some() && run_ids.is_empty() {
-        return Err("LABEL_EVIDENCE_RUN_NOT_FOUND".to_string());
-    }
     let mut out = LabelOutcome { labeled_episodes: 0, labeled_groups: 0, skipped_mutated: 0, failures: Vec::new() };
     for run_id in run_ids {
         match label_receipted_episode(db, &run_id, force_train_bucket) {
@@ -940,7 +952,15 @@ pub fn run_flywheel_label(
     only_run_id: Option<&str>,
     force_train_bucket: bool,
 ) -> Result<String, String> {
-    let out = run_flywheel_label_outcome(db, only_run_id, force_train_bucket)?;
+    let ids = if let Some(id) = only_run_id {
+        let st = db.prepare("SELECT run_id FROM episodes WHERE run_id = ?1")?;
+        st.bind_text(1, id)?;
+        if st.step()? != SQLITE_ROW { return Err("LABEL_EVIDENCE_RUN_NOT_FOUND".into()); }
+        vec![id.to_owned()]
+    } else {
+        replay_batch(db, &MANUAL_TICK)?.1
+    };
+    let out = run_flywheel_label_outcome(db, ids, force_train_bucket)?;
     if !out.failures.is_empty() { return Err(out.failures.join("; ")); }
     Ok(format!(
         "{{\"schema\":\"nnanything.nn-code.flywheel-label.v1\",\"status\":\"ok\",\"supervisionSource\":{},\"independentEvidence\":false,\"labeledEpisodes\":{},\"labeledGroups\":{},\"skippedSourceMutated\":{}}}",
@@ -1309,11 +1329,12 @@ fn append_flywheel_log_line(db_path: &Path, line_json: &str) {
 pub fn run_flywheel_tick(
     db_path: &Path,
     base_model_path: &Path,
-    trigger_mode: &str,
+    trigger: ReplayTrigger,
     promote_local: bool,
     force_train: bool,
     force_train_bucket: bool,
 ) -> Result<String, String> {
+    let trigger_mode = trigger.name;
     let started = now_ms();
     #[cfg(unix)]
     let _tick_guard = match unix_sys::try_acquire_exclusive_lock(&tick_lock_path_for(db_path))? {
@@ -1327,10 +1348,7 @@ pub fn run_flywheel_tick(
     };
 
     let db = Db::open_unified(db_path)?;
-    let queued_before = {
-        let s = db.prepare("SELECT COUNT(*) FROM episodes WHERE flywheel_queued = 1")?;
-        if s.step()? == SQLITE_ROW { s.col_i64(0).max(0) as usize } else { 0 }
-    };
+    let (queued_before, ids) = replay_batch(&db, &trigger)?;
     let initial_digest = load_nnbin(base_model_path)
         .map(|m| m.digest)
         .unwrap_or_default();
@@ -1340,12 +1358,12 @@ pub fn run_flywheel_tick(
     let mut labeled = (0usize, 0usize, 0usize);
     let outcome = (|| -> Result<_, String> {
     let (lbl_ep, lbl_grp, skip_mut, train_status, init_l, fin_l, train_acc, reg_tot, promoted, active_digest) =
-        if queued_before == 0 && !force_train {
+        if ids.is_empty() && !force_train {
             (
                 0usize,
                 0usize,
                 0usize,
-                "NOOP_QUEUE_EMPTY".to_string(),
+                if queued_before == 0 { "NOOP_QUEUE_EMPTY" } else { "WAITING_FOR_EVIDENCE" }.to_string(),
                 None,
                 None,
                 None,
@@ -1354,7 +1372,7 @@ pub fn run_flywheel_tick(
                 initial_digest.clone(),
             )
         } else {
-            let lbl = run_flywheel_label_outcome(&db, None, force_train_bucket)?;
+            let lbl = run_flywheel_label_outcome(&db, ids, force_train_bucket)?;
             replay_errors = lbl.failures;
             labeled = (lbl.labeled_episodes, lbl.labeled_groups, lbl.skipped_mutated);
             if lbl.labeled_groups == 0 && !force_train {
@@ -1700,7 +1718,7 @@ pub fn daemon_run_loop(
             let tick_result = run_flywheel_tick(
                 db_path,
                 base_model_path,
-                "periodic_daemon",
+                PERIODIC,
                 true,
                 false,
                 false,
@@ -1782,9 +1800,10 @@ pub fn query_flywheel_status(
         let s = db.prepare("SELECT COUNT(*) FROM episodes")?;
         if s.step()? == SQLITE_ROW { s.col_i64(0) } else { 0 }
     };
-    let queued_ep = {
-        let s = db.prepare("SELECT COUNT(*) FROM episodes WHERE flywheel_queued = 1")?;
-        if s.step()? == SQLITE_ROW { s.col_i64(0) } else { 0 }
+    let (queued_ep, ready_ep) = {
+        let s = db.prepare(&format!("SELECT COUNT(*), COUNT(*) FILTER (WHERE ready) FROM ({REPLAY_QUEUE})"))?;
+        if s.step()? != SQLITE_ROW { return Err("REPLAY_COUNTS_UNAVAILABLE".into()); }
+        (s.col_i64(0), s.col_i64(1))
     };
     let ref_steps = {
         let s = db.prepare("SELECT COUNT(*) FROM decision_steps WHERE gate_refused IS NOT NULL")?;
@@ -1835,7 +1854,7 @@ pub fn query_flywheel_status(
     let replay_failures = replay_failures_json(db)?;
 
     Ok(format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-status.v1\",\"totalEpisodes\":{total_ep},\"queuedEpisodes\":{queued_ep},\"gateRefusals\":{ref_steps},\"labeledCandidateRows\":{labeled_rows},\"buckets\":{{\"trainGroups\":{},\"devGroups\":{},\"verificationGroups\":{}}},\"sourceIsolation\":{isolation},\"incomplete\":{incomplete},\"activeModel\":{model_json},\"daemon\":{daemon_json},\"replayFailures\":{replay_failures}}}",
+        "{{\"schema\":\"nnanything.nn-code.flywheel-status.v1\",\"totalEpisodes\":{total_ep},\"queuedEpisodes\":{queued_ep},\"readyEpisodes\":{ready_ep},\"gateRefusals\":{ref_steps},\"labeledCandidateRows\":{labeled_rows},\"buckets\":{{\"trainGroups\":{},\"devGroups\":{},\"verificationGroups\":{}}},\"sourceIsolation\":{isolation},\"incomplete\":{incomplete},\"activeModel\":{model_json},\"daemon\":{daemon_json},\"replayFailures\":{replay_failures}}}",
         counts.col_i64(0), counts.col_i64(1), counts.col_i64(2),
     ))
 }

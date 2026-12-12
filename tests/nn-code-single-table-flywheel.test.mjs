@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
@@ -105,6 +106,51 @@ function writeBrokenEarlyStopModel(outPath) {
     set(w3 + h, Math.abs(get(w3 + h)) + 3.0);
   }
   writeFileSync(outPath, src);
+}
+
+for (const withFresh of [false, true]) {
+  test("periodic daemon parks failed evidence " + (withFresh ? "and labels fresh work" : "without claiming an empty queue"), async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nn-replay-park-"));
+    const db = join(dir, "state.sqlite3");
+    const wheel = (...args) => run(["flywheel", ...args, "--db-path", db]);
+    const query = symbol => {
+      writeFileSync(join(dir, symbol + ".ts"), "export function " + symbol + "() {}\n");
+      const q = run(["discover-verify", "--repo", dir, "--scope", symbol + ".ts",
+        "--language", "ts", "--symbol", symbol, "--model", MODEL, "--max-steps", "1", "--db-path", db]);
+      assert.equal(q.status, 2, q.stdout);
+      return q.json.runId;
+    };
+    try {
+      const stale = query("prior");
+      const file = join(dir, "prior.ts");
+      const original = readFileSync(file);
+      writeFileSync(file, "export function prior() { return 2; }\n");
+      assert.equal(wheel("label", "--run-id", stale).status, 4);
+      const before = wheel("status").json.replayFailures;
+      assert.equal(before[0].runId, stale);
+      if (withFresh) query("fresh");
+      assert.equal(wheel("daemon", "start", "--base-model", MODEL, "--interval-sec", "7200").status, 0);
+      const limit = Date.now() + 10000;
+      let cycle;
+      while (!(cycle = wheel("history").json.cycles[0]) && Date.now() < limit) await delay(100);
+      assert.equal(cycle?.triggerMode, "periodic_daemon");
+      assert.deepEqual(cycle.replayFailures, before);
+      assert.deepEqual(cycle.errors, []);
+      assert.equal(cycle.queuedBefore, withFresh ? 2 : 1);
+      assert.equal(cycle.labeledEpisodes, withFresh ? 1 : 0);
+      if (!withFresh) assert.equal(cycle.status, "WAITING_FOR_EVIDENCE");
+      const held = wheel("status").json;
+      assert.equal(held.queuedEpisodes, 1);
+      assert.equal(held.readyEpisodes, 0);
+      assert.equal(held.labeledCandidateRows > 0, withFresh);
+      writeFileSync(file, original);
+      assert.equal(wheel("label", "--run-id", stale).status, 0);
+      assert.deepEqual(wheel("status").json.replayFailures, []);
+    } finally {
+      assert.equal(wheel("daemon", "stop").status, 0);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 }
 
 test("RG-only replay rejects changed bytes and persists recovery evidence without labels", () => {
