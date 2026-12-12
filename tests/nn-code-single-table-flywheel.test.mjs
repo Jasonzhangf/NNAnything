@@ -107,6 +107,42 @@ function writeBrokenEarlyStopModel(outPath) {
   writeFileSync(outPath, src);
 }
 
+for (const scenario of ["truncated", "missing-scope", "invalid-utf8"]) {
+  test(`Flywheel refuses ${scenario} replay evidence before writing labels`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "nn-label-evidence-"));
+    try {
+      const repo = join(dir, "repo");
+      const db = join(dir, "state.sqlite3");
+      mkdirSync(join(repo, "src"), { recursive: true });
+      const source = join(repo, "src", "sample.ts");
+      const text = scenario === "truncated"
+        ? "dispatchJob();\n".repeat(513)
+        : "export function dispatchJob() {}\n";
+      writeFileSync(source, scenario === "invalid-utf8"
+        ? Buffer.concat([Buffer.from(text), Buffer.from([0xff])])
+        : text);
+      const query = run(["discover-verify", "--repo", repo, "--scope", "src", "--language", "ts",
+        "--symbol", "dispatchJob", "--model", MODEL, "--max-steps", "1", "--db-path", db]);
+      assert.equal(query.status, 2, query.stdout);
+      if (scenario === "missing-scope") rmSync(join(repo, "src"), { recursive: true });
+
+      const label = run(["flywheel", "label", "--run-id", query.json.runId, "--db-path", db]);
+      assert.equal(label.status, 4, label.stdout);
+      assert.equal(label.json.reasonCode, "FLYWHEEL_LABEL_FAILED");
+      assert.match(label.json.message, /LABEL_EVIDENCE_(TRUNCATED|SEARCH_FAILED|READ_FAILED)/);
+      const status = run(["flywheel", "status", "--db-path", db, "--base-model", MODEL]);
+      assert.equal(status.json.labeledCandidateRows, 0);
+      assert.equal(status.json.queuedEpisodes, 1);
+      const tick = run(["flywheel", "tick", "--db-path", db, "--base-model", MODEL]);
+      assert.equal(tick.status, 4, tick.stdout);
+      assert.equal(tick.json.reasonCode, "FLYWHEEL_TICK_FAILED");
+      assert.match(tick.json.message, /LABEL_EVIDENCE_(TRUNCATED|SEARCH_FAILED|READ_FAILED)/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("version & Rust non-collateral macro verification + call edges + honest macro-interior gap", () => {
   assert.equal(run(["--version"]).status, 0);
   const dir = mkdtempSync(join(tmpdir(), "nn-rust-"));
@@ -182,7 +218,7 @@ test("TS ESM re-export hop, shadow exclusion, comment not_found, trace DAG & uni
   }
 });
 
-test("Self-Evolving Flywheel: Soundness Gate refuses premature stop -> Oracle labels (+ skips mutated) -> L_group retrain fixes failure with 0 regressions", () => {
+test("Flywheel trains and reloads a repaired candidate but holds adoption without independent evidence", () => {
   const dir = mkdtempSync(join(tmpdir(), "nn-fw-"));
   try {
     const db = join(dir, "fw.sqlite3");
@@ -190,6 +226,7 @@ test("Self-Evolving Flywheel: Soundness Gate refuses premature stop -> Oracle la
     const cand = join(dir, "cand.nnbin");
     const candPkg = join(dir, "cand.package.json");
     writeBrokenEarlyStopModel(broken);
+    const originalModel = readFileSync(broken);
 
     const repo = join(dir, "repo");
     mkdirSync(join(repo, "src"), { recursive: true });
@@ -210,15 +247,24 @@ test("Self-Evolving Flywheel: Soundness Gate refuses premature stop -> Oracle la
     assert.equal(lbl.status, 0);
     assert.equal(lbl.json.labeledEpisodes, 1);
     assert.equal(lbl.json.skippedSourceMutated, 1);
+    assert.equal(lbl.json.supervisionSource, "same_verifier_counterfactual_v1");
+    assert.equal(lbl.json.independentEvidence, false);
 
     // Mutated episode must also be dequeued so periodic ticks never re-poll it endlessly
     const stAfterLabel = run(["flywheel", "status", "--db-path", db, "--base-model", broken]);
     assert.equal(stAfterLabel.json.queuedEpisodes, 0);
 
-    const trn = run(["flywheel", "train", "--db-path", db, "--base-model", broken, "--out", cand, "--package-out", candPkg]);
+    const trn = run(["flywheel", "train", "--db-path", db, "--base-model", broken, "--out", cand, "--package-out", candPkg, "--promote-local"]);
     assert.equal(trn.status, 0, trn.stdout);
-    assert.equal(trn.json.status, "READY_FOR_ADOPTION");
-    assert.equal(trn.json.gatePassed, true);
+    assert.equal(trn.json.status, "HELD_INSUFFICIENT_EVIDENCE");
+    assert.equal(trn.json.gatePassed, false);
+    assert.equal(trn.json.promoted, false);
+    assert.equal(trn.json.candidateAdoption, "not_applied");
+    assert.equal(trn.json.dbVerificationGroups, 0);
+    assert.ok(trn.json.adoptionBlockers.includes("INDEPENDENT_EVIDENCE_INCOMPLETE"));
+    assert.ok(trn.json.adoptionBlockers.includes("INDEPENDENT_IMPROVEMENT_UNASSESSED"));
+    assert.ok(trn.json.adoptionBlockers.includes("CONFLICTS_UNASSESSED"));
+    assert.deepEqual(readFileSync(broken), originalModel);
     assert.equal(trn.json.regressions.anchor, 0);
     assert.equal(JSON.parse(readFileSync(candPkg, "utf8")).architecture.parameterCount, 8385);
 
@@ -232,12 +278,54 @@ test("Self-Evolving Flywheel: Soundness Gate refuses premature stop -> Oracle la
   }
 });
 
-test("Periodic self-evolution tick & daemon lifecycle: NOOP when clean, auto-promotes on failure, records history, and stops deterministically", async () => {
+test("Nonempty same-verifier verification buckets do not supply independent evidence or improvement", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-fw-partitions-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    const repo = join(dir, "repo");
+    const live = join(dir, "live.nnbin");
+    const candidate = join(dir, "candidate.nnbin");
+    const originalModel = readFileSync(MODEL);
+    writeFileSync(live, originalModel);
+    mkdirSync(repo);
+    let buckets;
+    for (let n = 0; n < 100; n += 1) {
+      const symbol = `knownSymbol${n}`;
+      const file = `source${n}.ts`;
+      writeFileSync(join(repo, file), `export function ${symbol}() {}\n`);
+      const query = run(["discover-verify", "--repo", repo, "--scope", file, "--language", "ts",
+        "--symbol", symbol, "--model", live, "--max-steps", "1", "--db-path", db]);
+      assert.equal(query.status, 2, query.stdout);
+      const label = run(["flywheel", "label", "--run-id", query.json.runId, "--db-path", db]);
+      assert.equal(label.status, 0, label.stdout);
+      assert.equal(label.json.independentEvidence, false);
+      buckets = run(["flywheel", "status", "--db-path", db, "--base-model", live]).json.buckets;
+      if (Object.values(buckets).every(count => count > 0)) break;
+    }
+    assert.ok(Object.values(buckets).every(count => count > 0), JSON.stringify(buckets));
+    const train = run(["flywheel", "train", "--db-path", db, "--base-model", live,
+      "--out", candidate, "--promote-local"]);
+    assert.equal(train.status, 0, train.stdout);
+    assert.ok(train.json.dbDevGroups > 0 && train.json.dbVerificationGroups > 0);
+    assert.equal(train.json.status, "HELD_INSUFFICIENT_EVIDENCE");
+    assert.equal(train.json.independentEvidence, false);
+    assert.equal(train.json.gatePassed, false);
+    assert.equal(train.json.promoted, false);
+    assert.ok(train.json.adoptionBlockers.includes("INDEPENDENT_IMPROVEMENT_UNASSESSED"));
+    assert.ok(train.json.adoptionBlockers.includes("INDEPENDENT_EVIDENCE_INCOMPLETE"));
+    assert.deepEqual(readFileSync(live), originalModel);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Periodic tick retains the active model without independent evidence, records history, and stops its daemon", async () => {
   const dir = mkdtempSync(join(tmpdir(), "nn-daemon-"));
   const db = join(dir, "d.sqlite3");
   const liveModel = join(dir, "live.nnbin");
   try {
     writeBrokenEarlyStopModel(liveModel);
+    const originalModel = readFileSync(liveModel);
 
     // 1. Clean queue -> tick records NOOP_QUEUE_EMPTY in <5ms
     const noopTick = run(["flywheel", "tick", "--db-path", db, "--base-model", liveModel, "--promote-local"]);
@@ -252,14 +340,16 @@ test("Periodic self-evolution tick & daemon lifecycle: NOOP when clean, auto-pro
     const bad = run(["discover-verify", "--repo", repo, "--scope", "src", "--language", "ts", "--symbol", "processBatch", "--model", liveModel, "--db-path", db]);
     assert.equal(bad.json.flywheelQueued, true);
 
-    // 3. Atomic tick labels, retrains, passes 0-regression gate, and promotes liveModel in-place
+    // The forced training bucket supplies no independent verification. Keep the active bytes.
     const evolveTick = run(["flywheel", "tick", "--db-path", db, "--base-model", liveModel, "--promote-local", "--force-train-bucket"]);
     assert.equal(evolveTick.status, 0, evolveTick.stdout);
-    assert.equal(evolveTick.json.status, "READY_FOR_ADOPTION");
-    assert.equal(evolveTick.json.promoted, true);
+    assert.equal(evolveTick.json.status, "HELD_INSUFFICIENT_EVIDENCE");
+    assert.equal(evolveTick.json.promoted, false);
+    assert.deepEqual(readFileSync(liveModel), originalModel);
 
-    // 4. Promoted liveModel now succeeds with 0 gate refusals
-    const good = run(["discover-verify", "--repo", repo, "--scope", "src", "--language", "ts", "--symbol", "processBatch", "--model", liveModel, "--db-path", db]);
+    // A new process can still load the saved candidate and repair the original failure.
+    const candidate = join(dir, "models-candidate", "nn-code-policy.candidate.nnbin");
+    const good = run(["discover-verify", "--repo", repo, "--scope", "src", "--language", "ts", "--symbol", "processBatch", "--candidate-model", candidate, "--db-path", db]);
     assert.equal(good.status, 0);
     assert.equal(good.json.gateRefusals.length, 0);
 
@@ -276,11 +366,15 @@ test("Periodic self-evolution tick & daemon lifecycle: NOOP when clean, auto-pro
     const hist = run(["flywheel", "history", "--db-path", db, "--limit", "10"]);
     assert.equal(hist.status, 0);
     assert.ok(hist.json.count >= 2);
+    assert.ok(hist.json.cycles.some(c => c.status === "HELD_INSUFFICIENT_EVIDENCE" && c.promoted === false));
   } finally {
-    const dStop = run(["flywheel", "daemon", "stop", "--db-path", db]);
-    assert.equal(dStop.status, 0);
-    const stStopped = run(["flywheel", "daemon", "status", "--db-path", db]);
-    assert.equal(stStopped.json.daemon.running, false);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      const dStop = run(["flywheel", "daemon", "stop", "--db-path", db]);
+      assert.equal(dStop.status, 0);
+      const stStopped = run(["flywheel", "daemon", "status", "--db-path", db]);
+      assert.equal(stStopped.json.daemon.running, false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
