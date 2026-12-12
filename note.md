@@ -5254,7 +5254,7 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 
 [隔离回放](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/proof/candidate/tick.json)完成拟合，候选未采用。当前策略在部分精确命中后仍会选择 incomplete，回执保留命中并入队。测试中的 Node 运行值是独立的业务对照，位置断言来自固定样例。此处没有独立模型晋升评分。同仓不同符号可分入不同分桶，不能据此认定跨仓泛化。
 
-## 2026-12-12 nn-code 来源隔离与完成判断
+## 2026-12-12 nn-code 来源隔离与完成判断（v2 历史分区）
 
 用 `nn-code flywheel status` 查看常规分桶、`sourceIsolation` 和 `incomplete`。上节同仓跨桶现象在新标签已修复。常规分区只按规范仓库路径对应的 repo_id 计算。不同路径的克隆和工作树仍可能来自同一项目。旧标签来源不明，保留但不参加拟合或冲突判断。自然标签出现跨桶冲突时隔离该仓。历史缺证可使整轮报告 REPLAY_FAILED，有效新查询仍可得到标注。achievedAvailable 表示当时停止规则允许完成，结果正确性仍需外部对照。
 
@@ -5263,6 +5263,8 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 回归命令沿用上节。公开入口用例覆盖同仓重复采样、旧标签与真实冲突的区别、诊断输出保护、候选重载和终态统计。原始记录见[本轮验证目录](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/source)。
 
 ## 2026-12-12 定时回放恢复与 Git 关联来源
+
+本节取代上一节的 v2 自然分区。父目录与工作树根查询同一文件的来源数由 2 修正为 1，见[修复前](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/recovery/parent-red.log)与[修复后](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/recovery/parent-green.log)的同一公开断言。
 
 `nn-code flywheel status` 的 queuedEpisodes 包含待补证记录，readyEpisodes 是下轮定时回放可处理的数量。缺证回放首次失败仍记录原错误。后续两小时轮次保留其 runId、失败时间和恢复条件，仅回放新条目。只有待补证记录时返回 WAITING_FOR_EVIDENCE。手动 tick 和批量 label 仍会重试全部排队项。恢复原始范围、内容和版本证据后，用 `nn-code flywheel label --run-id <runId>` 显式复验。成功后当前待办清除，历史轮次保留。无法恢复时重新查询，旧记录不变。
 
