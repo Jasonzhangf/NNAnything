@@ -20,6 +20,11 @@ def serve():
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit(73)
+    # Publish the owner's endpoint under the same kernel lock. A contender at
+    # that endpoint may wait for startup; another runtime home must fail.
+    binding = json.loads(args[-1])
+    os.ftruncate(fd, 0)
+    os.write(fd, json.dumps({"socket": binding["socket"]}).encode("utf-8"))
     os.set_inheritable(fd, True)
     os.execv(executable, [executable, *args])
 

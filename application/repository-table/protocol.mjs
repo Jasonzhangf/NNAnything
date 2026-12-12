@@ -18,12 +18,15 @@ export const queryOptions = Object.freeze({
   version: "string", limit: "string", offset: "string",
 });
 
-export function call(socketPath, operation, parameters = {}, relatedRunId) {
+export function call(socketPath, operation, parameters = {}, relatedRunId, store) {
   const route = endpoints[operation];
   const search = new URLSearchParams(parameters).toString();
   const path = route.path + (search ? "?" + search : "");
   return new Promise((resolve, reject) => {
-    const headers = relatedRunId ? { "x-nn-code-request-id": relatedRunId } : undefined;
+    const headers = {
+      ...(relatedRunId ? { "x-nn-code-request-id": relatedRunId } : {}),
+      ...(store ? { "x-nn-code-database": encodeURIComponent(store) } : {}),
+    };
     const pending = request({ socketPath, method: route.method, path, headers, agent: false }, response => {
       let body = "";
       response.setEncoding("utf8");

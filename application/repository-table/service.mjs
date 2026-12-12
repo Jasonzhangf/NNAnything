@@ -4,7 +4,7 @@ import { lstat, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { evaluateTableTransition } from "../../lib/core/table-engine.ts";
-import { loadSnapshot, publishSnapshot } from "./storage.mjs";
+import { databasePath, loadSnapshot, publishSnapshot } from "./storage.mjs";
 import { endpoints, replyTimeoutMs, tableExitCode } from "./protocol.mjs";
 import { beginRequest, finishRequest, tableRunId } from "./request-log.mjs";
 import { indexView, queryRequest } from "./query.mjs";
@@ -239,6 +239,18 @@ export async function serve({ repo, identity, workspace, socket, store }) {
     const responses = connections.get(req.socket);
     responses.add(res);
     res.once("close", () => responses.delete(res));
+    // Direct API clients bind to the socket. CLI clients additionally bind the
+    // selected database before routing or writing an API receipt.
+    const requestedStore = req.headers["x-nn-code-database"];
+    if (requestedStore !== undefined) {
+      let matches = false;
+      try { matches = databasePath(decodeURIComponent(requestedStore)) === store; } catch { /* invalid identity */ }
+      if (!matches) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ code: "TABLE_DATABASE_MISMATCH", status: "rejected", dbPath: store }) + "\n");
+        return;
+      }
+    }
     const relatedRunId = req.headers["x-nn-code-request-id"];
     const record = beginRequest("api", ["api", req.method ?? "", req.url ?? ""], {
       workspace, repo,
