@@ -165,6 +165,14 @@ const MEMBER_BINDING_RULES: &[MemberBindingRule] = &[
 // arrow property, no receiver escape/shadow/write, and only direct member calls.
 // Anything outside this closed shape stays unresolved; this is not alias analysis.
 fn independent_object_property(tokens: &[Token], site: usize, symbol: &str) -> bool {
+    // A name after a dot belongs to the preceding receiver, even when it has
+    // the same spelling as our lexical const (holder.other / holder?.other).
+    let is_direct_member_receiver = |idx: usize| {
+        (idx == 0 || tokens[idx - 1].kind != TokKind::Punct('.'))
+            && tokens.get(idx + 1).map(|t| &t.kind) == Some(&TokKind::Punct('.'))
+            && tokens.get(idx + 2).map(|t| &t.kind) == Some(&TokKind::Ident(symbol.to_string()))
+            && tokens.get(idx + 3).map(|t| &t.kind) == Some(&TokKind::Punct('('))
+    };
     let mut brace_depth = 0usize;
     for start in 0..tokens.len().saturating_sub(4) {
         match tokens[start].kind {
@@ -203,7 +211,7 @@ fn independent_object_property(tokens: &[Token], site: usize, symbol: &str) -> b
         }
         let is_member_site = site >= 2
             && tokens[site - 2].kind == TokKind::Ident(receiver.clone())
-            && tokens[site - 1].kind == TokKind::Punct('.');
+            && is_direct_member_receiver(site - 2);
         if site != property && !is_member_site {
             continue;
         }
@@ -212,9 +220,7 @@ fn independent_object_property(tokens: &[Token], site: usize, symbol: &str) -> b
                 return true;
             }
             idx > close
-                && tokens.get(idx + 1).map(|t| &t.kind) == Some(&TokKind::Punct('.'))
-                && tokens.get(idx + 2).map(|t| &t.kind) == Some(&TokKind::Ident(symbol.to_string()))
-                && tokens.get(idx + 3).map(|t| &t.kind) == Some(&TokKind::Punct('('))
+                && is_direct_member_receiver(idx)
         });
         if receiver_is_closed {
             return true;

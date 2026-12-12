@@ -69,6 +69,42 @@ for (const language of ["ts", "js"]) {
       }
     });
 
+    for (const expression of ["holder.other.seed()", "holder?.other.seed()", "holder.other?.seed()", "other?.seed()"]) {
+      test(`${language} ${command}: ${expression} retains its exact member gap`, () => {
+        const repo = mkdtempSync(join(tmpdir(), "nn-binding-chain-"));
+        try {
+          const file = `entry.${language}`;
+          const db = join(repo, "state.sqlite3");
+          const sourceLine = `${expression};`;
+          const col = sourceLine.indexOf("seed") + 1;
+          writeFileSync(join(repo, file), [
+            "export function seed() { return 1; }",
+            "const other = { seed: () => 2 };",
+            "const holder = { ['other']: { seed } };",
+            sourceLine,
+            "seed();",
+          ].join("\n") + "\n");
+          const result = run([command, "--repo", repo, "--scope", file, "--language", language,
+            "--symbol", "seed", "--anchor-file", file, "--anchor-line", "1", "--model", MODEL, "--db-path", db]);
+          assert.equal(result.status, 2, JSON.stringify(result.json));
+          assert.ok(result.json.verifiedMatches.some(m => m.file === file && m.line === 5 && m.col === 1));
+          assert.ok(!result.json.verifiedMatches.some(m => m.file === file && m.line === 4 && m.col === col));
+          assert.ok(result.json.gaps.some(g => g.file === file && g.line === 4 && g.col === col
+            && g.code === "TSJS_MEMBER_BINDING_UNRESOLVED"), JSON.stringify(result.json));
+          const trace = run(["trace", "--run-id", result.json.runId, "--db-path", db]);
+          const sites = trace.json.receipts.flatMap(r => (r.payload.sites ?? []).map(p => ({ ...p, receiptId: r.receiptId })));
+          const site = sites.find(p => p.file === file && p.symbol === "seed" && p.line === 4 && p.col === col);
+          assert.ok(site, JSON.stringify(trace.json));
+          assert.equal(site.factState, "blocking_gap");
+          assert.equal(site.entityKind, "unresolved_member_binding");
+          assert.equal(site.gapCode, "TSJS_MEMBER_BINDING_UNRESOLVED");
+          assert.ok(result.json.gaps.some(g => g.receiptId === site.receiptId), JSON.stringify({ site, gaps: result.json.gaps }));
+        } finally {
+          rmSync(repo, { recursive: true, force: true });
+        }
+      });
+    }
+
     test(`${language} ${command}: uncertain members retain gaps and direct calls remain verified`, () => {
       const repo = mkdtempSync(join(tmpdir(), "nn-binding-gap-"));
       try {
