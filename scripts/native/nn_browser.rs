@@ -445,7 +445,7 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
                 surface_kind: ev.field_str("surfaceKind").unwrap_or("content").to_string(),
                 exposure_state: ev
                     .field_str("exposureState")
-                    .unwrap_or("exposed")
+                    .unwrap_or("unknown")
                     .to_string(),
                 enabled: ev.field_bool("enabled").unwrap_or(true),
                 editable: ev.field_bool("editable").unwrap_or(false),
@@ -463,7 +463,7 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
                 target_slot_name: ev.field_str("targetSlotName").unwrap_or("").to_string(),
                 goal_match_score: ev.field_f64("goalMatchScore").unwrap_or(0.0),
                 item_key: ev.field_str("itemKey").unwrap_or("").trim().to_string(),
-                item_fields_json: ev.field_str("itemFieldsJson").unwrap_or("{}").to_string(),
+                item_fields_json: ev.field_str("itemFieldsJson").unwrap_or("").to_string(),
             });
         }
     }
@@ -1427,32 +1427,33 @@ fn run_steps(
         if let Some(items_arr) = act_resp.field("extractedItems").and_then(|v| v.as_arr())
             .filter(|_| chosen.op == BrowserOp::ExtractViewportBatch && act_status == "executed"
                 && !after_parsed.frame.has_captcha_barrier) {
+            let mut witnessed = Vec::new();
             for item_v in items_arr {
                 let ikey = item_v.field_str("itemKey").unwrap_or("").trim();
-                let fjson = item_v.field_str("fieldsJson").unwrap_or("{}");
-                if !ikey.is_empty() {
-                    let before_cnt = db
-                        .query_i64(
-                            "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1 AND item_key = ?2",
-                            &[
-                                SqlParam::Text(run_id.to_string()),
-                                SqlParam::Text(ikey.to_string()),
-                            ],
-                        )?;
-                    if before_cnt == 0 {
-                        db.execute_one(
-                            "INSERT INTO extracted_items (run_id, step_idx, item_key, fields_json)
-                             VALUES (?1, ?2, ?3, ?4)",
-                            &[
-                                SqlParam::Text(run_id.to_string()),
-                                SqlParam::Int(step_idx),
-                                SqlParam::Text(ikey.to_string()),
-                                SqlParam::Text(fjson.to_string()),
-                            ],
-                        )?;
-                        extracted_delta += 1;
-                    }
+                let fjson = item_v.field_str("fieldsJson").unwrap_or("");
+                if ikey.is_empty() || fjson.is_empty() || !after_parsed.elements.iter().any(|el|
+                    el.exposure_state == "exposed" && el.surface_kind == "item"
+                        && el.item_key == ikey && el.item_fields_json == fjson) {
+                    return incomplete("OBSERVATION_INCOMPLETE", step_idx + 1, refusal_count + 1);
                 }
+                witnessed.push((ikey, fjson));
+            }
+            let mut collected = ctx.collected_item_keys;
+            for (ikey, fjson) in witnessed {
+                if !collected.insert(ikey.to_string()) {
+                    continue;
+                }
+                db.execute_one(
+                    "INSERT INTO extracted_items (run_id, step_idx, item_key, fields_json)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    &[
+                        SqlParam::Text(run_id.to_string()),
+                        SqlParam::Int(step_idx),
+                        SqlParam::Text(ikey.to_string()),
+                        SqlParam::Text(fjson.to_string()),
+                    ],
+                )?;
+                extracted_delta += 1;
             }
         }
 

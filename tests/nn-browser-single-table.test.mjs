@@ -578,6 +578,32 @@ test("one run collects 200 distinct foreground items and exports only witnessed 
   } finally { sb.cleanup(); }
 });
 
+test("unwitnessed extraction fields cannot satisfy the item goal", () => {
+  const sb = makeSandbox("missing-witness");
+  try {
+    const driver = join(sb.dir, "mismatch.mjs");
+    writeFileSync(driver, `
+      const write = process.stdout.write.bind(process.stdout);
+      process.stdout.write = line => {
+        const out = JSON.parse(line);
+        if (out.extractedItems?.length) out.extractedItems[0].fieldsJson = '{"different":true}';
+        return write(JSON.stringify(out) + "\\n");
+      };
+      await import(${JSON.stringify(pathToFileURL(DRIVER_PATH).href)});
+    `);
+    const url = writeViewportFixture(sb.dir, "mismatch", {vw:720,vh:400,nodes:[
+      {id:"item",tag:"article",surfaceKind:"item",itemKey:"one",label:"One",x:10,y:20,w:300,h:70},
+    ]});
+    const goal = {profileId:"iso-fields",url,conditions:[{id:"feed",kind:"extract_items",targetCount:1}]};
+    const r = runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
+      "--driver-path",driver,"--goal",JSON.stringify(goal)]);
+    assert.equal(r.status, 3, r.stderr);
+    const report = JSON.parse(r.stdout);
+    assert.equal(report.stopReason, "OBSERVATION_INCOMPLETE");
+    assert.equal(report.extractedItemsCount, 0);
+  } finally { sb.cleanup(); }
+});
+
 test("offline Chrome distinguishes painted notices from covered noninteractive text", {
   skip: !process.env.NN_TEST_PLAYWRIGHT && "set NN_TEST_PLAYWRIGHT to an absolute Playwright module path",
 }, () => {
@@ -593,9 +619,9 @@ test("offline Chrome distinguishes painted notices from covered noninteractive t
       };
     `);
     const page = join(sb.dir, "notice.html");
-    for (const covered of [false, true]) {
+    for (const [covered, prompt] of [[false,"访问异常"],[true,"访问异常"],[false,"<span>访问</span><b>异常</b>"]]) {
       writeFileSync(page, '<meta charset="utf-8"><h1>搜索结果</h1>' +
-        '<div style="position:absolute;top:150px;pointer-events:none">访问异常</div>' +
+        '<div style="position:absolute;top:150px;pointer-events:none">' + prompt + '</div>' +
         (covered ? '<div style="position:fixed;inset:100px 0 0;background:white"></div>' : ''));
       const goal = {profileId:"iso-risk-chrome",url:pathToFileURL(page).href,
         conditions:[{id:"ready",kind:"reach_text",expectedValue:"搜索结果"}]};

@@ -288,22 +288,20 @@ async function openEgoBrowserBackend(profileId, url, goal) {
 
       // A plain notice may have no role. Witness the text itself, not
       // an on-screen ancestor with hidden or off-screen descendants.
-      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-      for (let t; (t = walker.nextNode());) {
-        if (!prompt.test(t.data.trim())) continue;
+      const visibleFragment = async t => {
         const el = t.parentElement;
-        if (!el || effOpacity(el) <= 0.05) continue;
+        if (!el || effOpacity(el) <= 0.05) return false;
         const range = document.createRange();
         range.selectNodeContents(t);
         const inView = [...range.getClientRects()].some(r => {
           const x = r.left + r.width / 2, y = r.top + r.height / 2;
           return x >= 0 && x < vw && y >= 0 && y < vh;
         });
-        if (!inView) continue;
+        if (!inView) return false;
         if (getComputedStyle(el).pointerEvents === "none") {
           // Hit testing skips noninteractive text. Check painted visibility separately.
           if (!("isVisible" in IntersectionObserverEntry.prototype)) throw new Error("RISK_VISIBILITY_UNKNOWN");
-          hasCaptchaBarrier = await new Promise((resolve, reject) => {
+          return new Promise((resolve, reject) => {
             const observer = new IntersectionObserver(([entry]) => {
               clearTimeout(deadline);
               observer.disconnect();
@@ -315,11 +313,28 @@ async function openEgoBrowserBackend(profileId, url, goal) {
             }, 1500);
             observer.observe(el);
           });
-        } else {
-          hasCaptchaBarrier = [...range.getClientRects()].some(r =>
-            document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === el);
         }
-        if (hasCaptchaBarrier) break;
+        return [...range.getClientRects()].some(r =>
+          document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === el);
+      };
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      const blocks = new Map();
+      for (let t; (t = walker.nextNode());) {
+        if (!t.data.trim() || t.parentElement.closest("script, style, noscript")) continue;
+        let block = t.parentElement;
+        while (block.parentElement && getComputedStyle(block).display === "inline") block = block.parentElement;
+        if (!blocks.has(block)) blocks.set(block, []);
+        blocks.get(block).push(t);
+      }
+      for (const parts of blocks.values()) {
+        if (!parts.some(t => prompt.test(t.data.trim())) &&
+            !prompt.test(parts.map(t => t.data.trim()).join(""))) continue;
+        const visible = await Promise.all(parts.map(visibleFragment));
+        const text = parts.filter((_, i) => visible[i]).map(t => t.data.trim());
+        if (text.some(s => prompt.test(s)) || prompt.test(text.join(""))) {
+          hasCaptchaBarrier = true;
+          break;
+        }
       }
 
       for (const el of allNodes) {
