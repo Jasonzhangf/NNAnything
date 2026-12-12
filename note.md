@@ -5219,3 +5219,13 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 本机全局入口已切到 query-reliability-20261211，代码截至 49232fe。批量核验在 81 个位点中识别 80 次调用，文件变化后当前事实查表排除旧证据，历史回执仍可回放。工作区关系与规则入口见 [索引与审计](docs/skills/nn-code/repository-table.md)。目录搜索按范围和实际字节复核零命中，旧回执缺证时保留待补证状态。同源标签只作候选监督。独立验证未接入，使用模型未替换。模型选择查表或搜索、跨变量值流仍待验证与实现。
 
 本机[执行记录](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/plan.md)包含公开入口红绿测与独立复核，安装回执见 [global-install.log](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/global-install.log)。两小时守护进程从稳定安装目录运行。
+
+## 2026-12-12 通用递归引擎的补证与续接
+
+`nnanything/recursive-goal` 在子任务评价前耗尽预算时保留未评价状态。已完成的子任务释放动作进度基线，并与父条件同步执行状态。无副作用失败隔离后保留原错，把动作前评价失效投影为未知。同状态续接保留独立成果，不重放失败动作。无证据的成功只读操作可在[原选择和授权范围](docs/recursive-goal-module.md)内继续只读补证，用尽后明确报告证据不足。
+
+[本机执行记录](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/plan.md)关联公开回归、跨进程预算与真实 CLI 验收。旧 CLI hybrid 单独测试依赖的外部 cli-hybrid-package.json 缺失，未计为通过。此次未改原生 nn-code、nn-browser 的决策逻辑，未验证两者共享续接。浏览器主线 3b9634d 已推送，单次任务间隔 7200 秒，首次 tick 无验证增益，保留原模型。旧 browser-search 观测仅适用于清退前的版本。
+
+首轮独立审查复现两处组合错误。读取技能的安全重试声明曾重新开放写入，子任务补证耗尽曾阻断兄弟任务。修正后的选择只提供未尝试的只读技能，子任务耗尽后由父级继续调度。[连续与断点补证](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/engine-retry-green.log)与[独立子任务](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/engine-independent-green.log)均已回归。
+
+复审新增的多次补证问题在 d61d65f 修复。不同只读技能的补证消耗执行预算，不再累计为无进展重试。原有安全重试停止条件保持有效。[独立复核通过](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/engine-explicit/result.md)，[组合回归](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/engine-final-tests.log)及[跨进程续接](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/engine-final-cross.log)均通过。
