@@ -1039,6 +1039,20 @@ fn main() -> ExitCode {
     }
 
     if sub == "table" {
+        if argv.get(1).is_some_and(|a| a == "index" || a == "audit") {
+            let script = match env::current_exe().and_then(fs::canonicalize) {
+                Ok(exe) => exe.parent().and_then(Path::parent).and_then(Path::parent)
+                    .map(|root| root.join("application/repository-table/cli.mjs")),
+                Err(_) => None,
+            };
+            let Some(script) = script else {
+                return reject_json("TABLE_ENTRY_UNAVAILABLE", "Cannot locate repository table CLI beside the local build");
+            };
+            return match std::process::Command::new("node").arg(script).args(&argv[1..]).status() {
+                Ok(status) => ExitCode::from(status.code().unwrap_or(4) as u8),
+                Err(error) => reject_json("TABLE_ENTRY_FAILED", &error.to_string()),
+            };
+        }
         return handle_table_subcommand(&argv[1..]);
     }
     if sub == "flywheel" {
