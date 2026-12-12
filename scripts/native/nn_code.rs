@@ -34,6 +34,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use table_policy::{check_soundness_gate, enumerate_table_candidates, query_table_global_stats};
 
 const CLI_VERSION: &str = "2.0.0-single-table";
+const LITERAL_SEARCH_RECEIPT: &str = "rg-literal-receipt";
+
+fn recorded_query_kind<'a>(kind: &'a str, model_id: &str) -> &'a str {
+    if model_id == LITERAL_SEARCH_RECEIPT { "search" } else { kind }
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -589,7 +594,7 @@ fn render_episode_response(
         "{{\"schema\":\"nnanything.nn-code.single-table.v1\",\"runId\":{},\"status\":{},\"queryKind\":{},\"symbol\":{},\"language\":{},\"authorizedScopes\":{scopes_json},\"resultMode\":{},\"repoRoot\":{},\"dbPath\":{},\"model\":{{\"modelId\":{},\"blake3\":{},\"encoderVersion\":\"nnanything.nn-code.single-table.encoder.v1\"}},\"stepsExecuted\":{steps_exec},\"durationMs\":{dur},\"terminalReason\":{},\"flywheelQueued\":{fw_queued},\"gateRefusals\":[{}],\"verifiedCount\":{},\"verifiedMatches\":[{}],\"gaps\":[{}],\"unrelatedGaps\":[{}],\"unverifiedCandidates\":[{}],\"decisionPath\":[{}]{receipts_field},\"provenanceCommand\":{}}}",
         escape_json_str(run_id),
         escape_json_str(&status),
-        escape_json_str(&qk),
+        escape_json_str(recorded_query_kind(&qk, &model_id)),
         escape_json_str(&sym),
         escape_json_str(&lang),
         escape_json_str(&mode),
@@ -723,7 +728,7 @@ fn handle_table_subcommand(args: &[String]) -> ExitCode {
         "episodes" => {
             let mut rows = Vec::new();
             if let Ok(st) = db.prepare(
-                "SELECT run_id, query_kind, target_symbol, language_filter, status, steps_executed, flywheel_queued, duration_ms
+                "SELECT run_id, query_kind, target_symbol, language_filter, status, steps_executed, flywheel_queued, duration_ms, model_id
                  FROM episodes ORDER BY started_at_ms DESC LIMIT ?1",
             ) {
                 let _ = st.bind_i64(1, limit.max(1));
@@ -731,7 +736,7 @@ fn handle_table_subcommand(args: &[String]) -> ExitCode {
                     rows.push(format!(
                         "{{\"runId\":{},\"queryKind\":{},\"symbol\":{},\"language\":{},\"status\":{},\"steps\":{},\"flywheelQueued\":{},\"durationMs\":{}}}",
                         escape_json_str(&st.col_text(0)),
-                        escape_json_str(&st.col_text(1)),
+                        escape_json_str(recorded_query_kind(&st.col_text(1), &st.col_text(8))),
                         escape_json_str(&st.col_text(2)),
                         escape_json_str(&st.col_text(3)),
                         escape_json_str(&st.col_text(4)),
@@ -1045,24 +1050,54 @@ fn main() -> ExitCode {
             .and_then(Lang::from_alias)
             .unwrap_or(Lang::ConfigOrOther);
         let started = now_ms();
-        let run_id = format!("nn-code-{started}-{}", &short_id_hex(format!("{started}:{sym}").as_bytes())[..8]);
+        let seed = format!("{started}:{}:search:{sym}", std::process::id());
+        let run_id = format!("nn-code-{started}-{}", &short_id_hex(seed.as_bytes())[..8]);
         let scopes_json = format!(
             "[{}]",
             norm_scopes.iter().map(|s| escape_json_str(s)).collect::<Vec<_>>().join(",")
         );
         let mut all_hits = Vec::new();
+        let mut truncated = false;
+        let mut rg_exit = 1;
         for sc in &norm_scopes {
-            match run_rg_json(&repo_canon, sc, lang, true, sym) {
-                Ok((hits, _, _)) => all_hits.extend(hits),
+            let (hits, scope_truncated, scope_exit) = match run_rg_json(&repo_canon, sc, lang, true, sym) {
+                Ok(observation) => observation,
                 Err(e) => return reject_json("SEARCH_RG_FAILED", &e),
-            }
+            };
+            all_hits.extend(hits);
+            truncated |= scope_truncated;
+            rg_exit = match (rg_exit, scope_exit) {
+                (0 | 1, 0 | 1) => rg_exit.min(scope_exit),
+                (0 | 1, failure) => failure,
+                (failure, _) => failure,
+            };
         }
-        let status = if all_hits.is_empty() { "not_found" } else { "achieved" };
+        let gap_codes = [
+            (!matches!(rg_exit, 0 | 1)).then_some("RG_SEARCH_NONZERO_EXIT"),
+            truncated.then_some("RG_HIT_LIMIT"),
+        ];
+        let terminal_reason = gap_codes.iter().copied().flatten().next();
+        let (status, exit) = match (terminal_reason, all_hits.is_empty()) {
+            (Some(_), _) => ("incomplete", 2),
+            (None, true) => ("not_found", 1),
+            (None, false) => ("achieved", 0),
+        };
+        let gaps_json = gap_codes.into_iter().flatten()
+            .map(|code| format!("{{\"code\":{}}}", escape_json_str(code)))
+            .collect::<Vec<_>>().join(",");
+        let matches_json = all_hits.iter().map(|h| format!(
+            "{{\"file\":{},\"line\":{},\"col\":{},\"snippet\":{}}}",
+            escape_json_str(&h.rel_path), h.line, h.col, escape_json_str(&h.snippet)
+        )).collect::<Vec<_>>().join(",");
+        let receipt_payload = format!(
+            "{{\"hitCount\":{},\"matches\":[{matches_json}],\"gaps\":[{gaps_json}]}}",
+            all_hits.len(),
+        );
         let dur = (now_ms() - started).max(0);
-        let _ = db.with_tx(|| {
+        if let Err(e) = db.with_tx(|| {
             let ins = db.prepare(
-                "INSERT INTO episodes (run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, max_depth, max_steps, steps_executed, model_id, model_blake3, status, flywheel_queued, started_at_ms, duration_ms)
-                 VALUES (?1, ?2, ?3, 'symbols', ?4, ?5, ?6, 'all', 1, 1, 1, 'rg-literal-receipt', 'literal', ?7, 0, ?8, ?9)",
+                "INSERT INTO episodes (run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, max_depth, max_steps, steps_executed, model_id, model_blake3, status, terminal_reason, flywheel_queued, started_at_ms, duration_ms)
+                 VALUES (?1, ?2, ?3, 'symbols', ?4, ?5, ?6, 'all', 1, 1, 1, ?7, 'literal', ?8, ?9, 0, ?10, ?11)",
             )?;
             ins.bind_text(1, &run_id)?
                 .bind_text(2, &repo_id)?
@@ -1070,48 +1105,39 @@ fn main() -> ExitCode {
                 .bind_text(4, sym)?
                 .bind_text(5, lang.as_str())?
                 .bind_text(6, &scopes_json)?
-                .bind_text(7, status)?
-                .bind_i64(8, started)?
-                .bind_i64(9, dur)?
+                .bind_text(7, LITERAL_SEARCH_RECEIPT)?
+                .bind_text(8, status)?
+                .bind_opt_text(9, terminal_reason)?
+                .bind_i64(10, started)?
+                .bind_i64(11, dur)?
                 .exec_done()?;
             let rec_id = format!("{run_id}:step-0:RG_EXACT");
             let ins_r = db.prepare(
                 "INSERT INTO receipts (receipt_id, run_id, step_idx, op, target_arg, truncated, exit_code, raw_payload, created_at_ms)
-                 VALUES (?1, ?2, 0, 'RG_EXACT', ?3, 0, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, 0, 'RG_EXACT', ?3, ?4, ?5, ?6, ?7)",
             )?;
             ins_r
                 .bind_text(1, &rec_id)?
                 .bind_text(2, &run_id)?
-                .bind_text(3, &format!("{{\"symbol\":{}}}", escape_json_str(sym)))?
-                .bind_i64(4, if all_hits.is_empty() { 1 } else { 0 })?
-                .bind_text(5, &format!("{{\"hitCount\":{}}}", all_hits.len()))?
-                .bind_i64(6, now_ms())?
+                .bind_text(3, &format!("{{\"symbol\":{},\"scopes\":{scopes_json}}}", escape_json_str(sym)))?
+                .bind_i64(4, i64::from(truncated))?
+                .bind_i64(5, i64::from(rg_exit))?
+                .bind_text(6, &receipt_payload)?
+                .bind_i64(7, now_ms())?
                 .exec_done()?;
             Ok(())
-        });
-
-        let matches_json: Vec<String> = all_hits
-            .iter()
-            .map(|h| {
-                format!(
-                    "{{\"file\":{},\"line\":{},\"col\":{},\"snippet\":{}}}",
-                    escape_json_str(&h.rel_path),
-                    h.line,
-                    h.col,
-                    escape_json_str(&h.snippet)
-                )
-            })
-            .collect();
+        }) {
+            return reject_json("DB_WRITE_FAILED", &e);
+        }
         println!(
-            "{{\"schema\":\"nnanything.nn-code.search.v1\",\"runId\":{},\"status\":{},\"pattern\":{},\"dbPath\":{},\"matchCount\":{},\"matches\":[{}],\"durationMs\":{dur}}}",
+            "{{\"schema\":\"nnanything.nn-code.search.v1\",\"runId\":{},\"status\":{},\"pattern\":{},\"dbPath\":{},\"matchCount\":{},\"matches\":[{matches_json}],\"gaps\":[{gaps_json}],\"durationMs\":{dur}}}",
             escape_json_str(&run_id),
             escape_json_str(status),
             escape_json_str(sym),
             escape_json_str(&db_path.to_string_lossy()),
             all_hits.len(),
-            matches_json.join(","),
         );
-        return ExitCode::from(if all_hits.is_empty() { 1 } else { 0 });
+        return ExitCode::from(exit);
     }
 
     let lang = if let Some(ref lr) = lang_raw {
