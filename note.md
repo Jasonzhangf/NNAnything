@@ -5289,3 +5289,11 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 `symbols --declarations-only` 曾在跨进程回放时多出调用。现在查询和 trace 都从 episodes 读取筛选条件，完整回执同时展示声明锚点与实际深度、步数上限。历史记录缺失筛选条件时显示 null，保留原有未筛选的历史投影。见[原查询与回放差异](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/bridge/red.log)和[真实旧库升级后回执](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/bridge/legacy.json)。
 
 关系评价只将最后一步的显式 judge 计入最终预测。先判断再观察时保留逐步成绩，最终预测记缺失。[原评价反例](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/bridge/oracle-red.log)与[公开入口回归](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/bridge/green.log)覆盖该行为。JS/TS 工程夹具用编译器辨别导入和遮蔽，再用真实 calls 回执核对动作及执行证据。测试内将轨迹交给既有评价器，未提供逐步状态身份、终态语义判断和根目标证明时仍为 incomplete。未接入正式留出集、未改变训练或采用条件。
+
+## 2026-12-12 CLI 逐步状态关联
+
+用 `nn-code trace --run-id <runId>` 或完整查询的 `--full` 查看 `policyStates[]`。选中动作的 `preStateRef` 指向评分与门禁使用的全局观测，执行回执通过 `receiptId` 关联。工具执行后，`postStateRef` 指向同一运行内更新后的观测，下一步复用该状态。步数耗尽也保留末次观测。拒绝会影响下次决策，拒绝与 STOP 均无工具后态。历史缺失不回填，纯字面量搜索没有策略状态。
+
+[实际 Rust 符号查询](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/steps/current.json)记录发现、核验、停止。与[旧版同一查询](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/steps/old.json)逐候选比较，动作、目标、分数、选择和拒绝一致。[原缺口](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/steps/red.log)与[回归](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/steps/green.log)覆盖预算、拒绝、部分命中及源码变更后的回放。stats 是策略统计，包含筛选前的已核验数量，不能将其当成独立关系判断。JS/TS 工程评价已传递实际后态引用，仍缺终态 judge、独立根评价与完成证据。
+
+独立审查发现工具已执行而后态写入失败时，原实现会丢失回执关联并保留 running。[故障注入](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/steps/write-red.log)已复现。现在先保留工具回执关联，观测保存失败时返回退出码 4 和 runId。回放显示 rejected、POLICY_STATE_FAILED、实际执行步数与空后态，不入训练队列。见[同入口复验](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/steps/write-green.log)。
