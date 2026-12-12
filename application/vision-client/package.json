@@ -1,0 +1,10 @@
+{
+  "name": "nn-vision",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {"nn-vision": "nn-vision.mjs"},
+  "exports": "./nn-vision.mjs",
+  "files": ["nn-vision.mjs"],
+  "engines": {"node": ">=20"}
+}

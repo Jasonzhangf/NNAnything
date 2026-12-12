@@ -1,5 +1,7 @@
 # NNAnything Application Layer
 
+[nn-vision](vision-client/README.md) 提供独立的 HTTP 客户端。服务发现和推理分别调用外部视觉网关的 `GET /v1/services` 和 `POST /v1/infer`。模型、推理后端与服务生命周期由 video/serving 维护。
+
 `application/` 承载独立的应用层编排与非模型兜底能力（浏览器驱动接入、媒体下载、结构化目录落盘），与模型特征编码、权重和推理引擎彻底解耦：
 
 1. **模型产物独立编译**：训练好的 `.package.json` 经 `scripts/compile-model-bin.mjs` 编译为独立的二进制模型文件（`NNBIN001` `.nnbin`）。
