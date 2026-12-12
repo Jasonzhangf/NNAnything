@@ -662,7 +662,7 @@ fn label_receipted_episode(
 ) -> Result<LabelOutcome, String> {
     let mut episodes_to_label = Vec::new();
     {
-        let st = db.prepare("SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, anchor_file, anchor_line
+        let st = db.prepare("SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, anchor_file, anchor_line, anchor_col
              FROM episodes WHERE run_id = ?1")?;
         st.bind_text(1, run_id)?;
         while st.step()? == SQLITE_ROW {
@@ -677,6 +677,7 @@ fn label_receipted_episode(
                 st.col_text(7),
                 st.col_opt_text(8),
                 st.col_opt_i64(9).map(|v| v as usize),
+                st.col_opt_i64(10).map(|v| v as usize),
             ));
         }
     }
@@ -684,7 +685,7 @@ fn label_receipted_episode(
     let mut labeled_episodes = 0usize;
     let mut labeled_groups = 0usize;
 
-    for (run_id, repo_id, repo_root_s, qk_s, sym, lang_s, scopes_json, mode_s, anchor_f, anchor_l) in &episodes_to_label {
+    for (run_id, repo_id, repo_root_s, qk_s, sym, lang_s, scopes_json, mode_s, anchor_f, anchor_l, anchor_c) in &episodes_to_label {
         let repo_root = PathBuf::from(repo_root_s);
         if !repo_root.is_dir() {
             return Err(format!("LABEL_EVIDENCE_SEARCH_FAILED run={run_id}: repository missing"));
@@ -847,6 +848,7 @@ fn label_receipted_episode(
                     h.col,
                     anchor_f.as_deref(),
                     anchor_l.filter(|_| &cur_sym == sym),
+                    *anchor_c,
                 );
                 if ans.fact_state == "verified_match" {
                     oracle_verified_matches += 1;

@@ -181,6 +181,13 @@ const MODULE_BINDING_RULES: &[BindingRule] = &[
     },
 ];
 
+// @table:decisions object=TsJsLexicalBinding module=ast_verify
+const LOCAL_BINDING_RULES: &[BindingRule] = &[
+    BindingRule { fact: true, op: "verified_non_match", state: "local_shadow", escalation: None },
+    BindingRule { fact: false, op: "blocking_gap", state: "unresolved_lexical_binding",
+        escalation: Some("TSJS_LEXICAL_BINDING_UNRESOLVED") },
+];
+
 enum ModuleBinding { Local, Imported, Unknown }
 
 struct NamedImport {
@@ -333,10 +340,11 @@ pub fn verify_site_ast(
     col: usize,
     anchor_file: Option<&str>,
     anchor_line: Option<usize>,
+    anchor_col: Option<usize>,
 ) -> SiteAnalysis {
     let prepared = PreparedSiteAst::new(src, lang);
     verify_prepared_site_ast(repo_root, rel_path, &prepared, lang, query_kind, op,
-        target_symbol, line, col, anchor_file, anchor_line)
+        target_symbol, line, col, anchor_file, anchor_line, anchor_col)
 }
 
 // Request-local parse only. Its borrowed source cannot outlive or cross the file snapshot.
@@ -354,6 +362,13 @@ pub struct PreparedSiteAst<'a> {
 struct LocalBinding {
     declaration: usize,
     scope: std::ops::Range<usize>,
+}
+
+fn tsjs_decl_position(tokens: &[Token], keyword: usize) -> bool {
+    // A property or TS assertion can end a statement without a semicolon.
+    let prev = keyword.checked_sub(1).map(|i| &tokens[i].kind);
+    !matches!(prev, Some(TokKind::Punct('.')))
+        && !matches!(prev, Some(TokKind::Ident(s)) if s == "as")
 }
 
 // Block declarations bind throughout their own braces, including the
@@ -375,7 +390,7 @@ fn lexical_bindings(tokens: &[Token]) -> BTreeMap<String, Vec<LocalBinding>> {
                     }
                 }
             }
-            TokKind::Ident(kw) if matches!(kw.as_str(), "let" | "const") => {
+            TokKind::Ident(kw) if matches!(kw.as_str(), "let" | "const") && tsjs_decl_position(tokens, i) => {
                 let Some(TokKind::Ident(name)) = tokens.get(i + 1).map(|t| &t.kind) else { continue };
                 if i >= 2 && tokens[i-1].kind == TokKind::Punct('(')
                     && matches!(&tokens[i-2].kind, TokKind::Ident(s) if s == "for") {
@@ -650,6 +665,7 @@ pub fn verify_prepared_site_ast(
     col: usize,
     anchor_file: Option<&str>,
     anchor_line: Option<usize>,
+    anchor_col: Option<usize>,
 ) -> SiteAnalysis {
     let tokens = &prepared.tokens;
     let blocks = &prepared.blocks;
@@ -825,7 +841,7 @@ pub fn verify_prepared_site_ast(
     let prev_is_decl_kw = matches!(
         prev1,
         Some(TokKind::Ident(k))
-            if matches!(
+            if (!matches!(lang, Lang::Ts | Lang::Js) || tsjs_decl_position(tokens, t_idx - 1)) && matches!(
                 k.as_str(),
                 "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static" | "mod"
                     | "function" | "class" | "interface" | "let" | "var" | "def" | "func"
@@ -846,13 +862,27 @@ pub fn verify_prepared_site_ast(
             && matches!(prev1, Some(TokKind::Ident(_)))
             && matches!(next1, Some(TokKind::Punct('('))));
 
-    let block_shadow = prepared.lexical.get(target_symbol).is_some_and(|locals| {
+    let block_shadow = if let Some(locals) = prepared.lexical.get(target_symbol) {
         let site = locals.iter().filter(|b| b.scope.contains(&t_idx)).max_by_key(|b| b.scope.start);
-        let anchor = locals.iter().find(|b| anchor_file == Some(rel_path)
-            && Some(tokens[b.declaration].line) == anchor_line);
+        let mut anchor = None;
+        if anchor_file == Some(rel_path) && anchor_line.is_some() {
+            let mut declarations = tokens.windows(2).enumerate().filter(|(i, pair)| {
+                Some(pair[1].line) == anchor_line && anchor_col.is_none_or(|col| pair[1].col == col)
+                    && matches!(&pair[1].kind, TokKind::Ident(s) if s == target_symbol)
+                    && matches!(&pair[0].kind, TokKind::Ident(k) if matches!(k.as_str(), "let" | "const" | "var" | "function" | "class"))
+                    && tsjs_decl_position(tokens, *i)
+            });
+            let first = declarations.next();
+            if declarations.next().is_some() || (first.is_none() && anchor_col.is_some()) {
+                return binding_result(LOCAL_BINDING_RULES, false, unrelated_macros);
+            }
+            if let Some((i, _)) = first {
+                anchor = locals.iter().find(|b| b.declaration == i + 1);
+            }
+        }
         (anchor_file.is_some() || enclosing_fn.is_some())
             && site.map(|b| b.declaration) != anchor.map(|b| b.declaration)
-    });
+    } else { false };
     let function_shadow = enclosing_fn.is_some_and(|fn_blk| {
         let anchor_is_inside_same_fn = anchor_file == Some(rel_path)
             && anchor_line.map(|al| al >= fn_blk.start_line && al <= fn_blk.end_line).unwrap_or(false);
@@ -861,17 +891,7 @@ pub fn verify_prepared_site_ast(
             && !anchor_is_inside_same_fn
     });
     if (block_shadow || function_shadow) && !is_member_site && !matches!(prev1, Some(TokKind::DoubleColon)) {
-        return SiteAnalysis {
-            fact_state: "verified_non_match",
-            entity_kind: "local_shadow".to_string(),
-            end_line: line,
-            end_col: tokens[t_idx].col + target_symbol.chars().count(),
-            caller_symbol: enclosing_fn.map(|f| f.name.clone()),
-            linked_symbol: None,
-            resolved_dep_files: Vec::new(),
-            gap_code: None,
-            unrelated_macro_lines: unrelated_macros,
-        };
+        return binding_result(LOCAL_BINDING_RULES, true, unrelated_macros);
     }
 
     let is_call_expr = !is_top_or_type_decl

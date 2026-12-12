@@ -180,6 +180,7 @@ Core Query Options:
   --result-mode <all|one>        Closure mode (default: all)
   --anchor-file <rel_path>       Optional repo-relative anchor file
   --anchor-line <line>           Optional 1-based anchor line
+  --anchor-column <column>       1-based declaration column for same-line TS/JS block bindings
   --max-depth <n>                Call / import hop depth (default: 2)
   --max-steps <n>                Maximum model-driven atomic tool steps (default: 48)
   --declarations-only            Filter verifiedMatches to declarations & re-export bindings

@@ -265,9 +265,14 @@ for (const language of ["js", "ts"]) {
         }
         const result = run([...command,...args,"--language",language,"--scope",".","--symbol",symbol,
           "--anchor-file",source,"--anchor-line",anchor,"--full"]);
+        assert.ok([0,2].includes(result.status));
+        assert.equal(result.json.status, result.status === 0 ? "achieved" : "incomplete");
+        if (result.status === 2) assert.equal(result.json.flywheelQueued, true);
         observed.push(...result.json.verifiedMatches.map(m=>[m.file,m.line,m.col,m.kind]));
         assert.deepEqual(result.json.gaps,[]);
-        const trace = run(["trace","--db-path",db,"--run-id",result.json.runId]).json;
+        const replay = run(["trace","--db-path",db,"--run-id",result.json.runId]);
+        assert.equal(replay.status, 0);
+        const trace = replay.json;
         assert.deepEqual(trace.verifiedMatches,result.json.verifiedMatches);
         for (const match of trace.verifiedMatches) assert.ok(trace.receipts.some(r=>r.receiptId===match.receiptId));
         const evidence = trace.receipts.flatMap(r=>r.payload.sites ?? []);
@@ -280,6 +285,30 @@ for (const language of ["js", "ts"]) {
     } finally { rmSync(repo,{recursive:true,force:true}); }
   });
 }
+
+test("same-line block declarations need an unambiguous declaration column", () => {
+  const repo = mkdtempSync(join(tmpdir(),"nn-binding-column-"));
+  try {
+    const code = "const tick = () => 1; tick(); { const tick = () => 2; tick(); } tick();";
+    writeFileSync(join(repo,"entry.js"),code);
+    const db = join(repo,"state.db");
+    const query = (...extra) => run(["calls","--repo",repo,"--scope","entry.js","--language","js",
+      "--symbol","tick","--anchor-file","entry.js","--anchor-line","1","--db-path",db,"--full",...extra]);
+    for (const [col, expected] of [[7,[23,65]],[39,[55]]]) {
+      const result = query("--anchor-column",String(col));
+      assert.deepEqual(result.json.verifiedMatches.map(m=>m.col),expected);
+      assert.deepEqual(result.json.gaps,[]);
+    }
+    for (const args of [[],["--anchor-column","1"]]) {
+      const unclear = query(...args);
+      assert.equal(unclear.status,2);
+      assert.deepEqual(unclear.json.verifiedMatches,[]);
+      assert.ok(unclear.json.gaps.some(g=>g.code==="TSJS_LEXICAL_BINDING_UNRESOLVED"));
+      const label = run(["flywheel","label","--run-id",unclear.json.runId,"--db-path",db]);
+      assert.equal(label.status,0,JSON.stringify(label.json));
+    }
+  } finally { rmSync(repo,{recursive:true,force:true}); }
+});
 
 // Run both independent modules. A shared spelling does not create a binding.
 for (const language of ["js", "ts"]) {
@@ -384,6 +413,21 @@ for (const [name,body,line,expected] of [
     } finally {rmSync(repo,{recursive:true,force:true});}
   });
 }
+test("a keyword property before a line break does not declare the next call", () => {
+  const repo = mkdtempSync(join(tmpdir(),"nn-binding-property-"));
+  try {
+    writeFileSync(join(repo,"package.json"),'{"type":"module"}');
+    writeFileSync(join(repo,"source.js"),"export function seed() { console.log(7); }\n");
+    writeFileSync(join(repo,"entry.js"),"import { seed } from './source.js';\n{ const obj = { const: 0 }; obj.const\nseed();\nseed(); }\n");
+    const actual = spawnSync(process.execPath,[join(repo,"entry.js")],{encoding:"utf8",timeout:5000});
+    assert.equal(actual.status,0,actual.stderr);
+    assert.equal(actual.stdout.trim(),"7\n7");
+    const result=run(["calls","--repo",repo,"--scope",".","--language","js","--symbol","seed",
+      "--anchor-file","source.js","--anchor-line","1","--db-path",join(repo,"state.db"),"--full"]);
+    assert.deepEqual(result.json.verifiedMatches.map(m=>[m.file,m.line]),[["entry.js",3],["entry.js",4]]);
+  } finally { rmSync(repo,{recursive:true,force:true}); }
+});
+
 test("second hop keeps the member binding guard",()=>{
   const repo=mkdtempSync(join(tmpdir(),"nn-hop-binding-"));
   try {
