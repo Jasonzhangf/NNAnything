@@ -20,7 +20,7 @@ for (const command of ['train', 'tick']) {
         const base = join(dir, 'base.nnbin');
         const db = join(dir, 'state.sqlite3');
         const out = command === 'tick'
-          ? join(dir, 'models-candidate/nn-code-policy.candidate.nnbin') : join(dir, 'out.nnbin');
+          ? join(dir, 'models-candidate/nn-code-policy.diagnostic.nnbin') : join(dir, 'out.nnbin');
         const pkg = out.replace(/\.nnbin$/, '.package.json');
         mkdirSync(dirname(out), { recursive: true });
         copyFileSync(MODEL, base);
@@ -43,8 +43,8 @@ for (const command of ['train', 'tick']) {
         assert.equal(run([...query, '--max-steps', '1']).status, 2);
         assert.equal(run(['flywheel', 'label', '--db-path', db, '--force-train-bucket']).status, 0);
         const result = run(command === 'tick'
-          ? ['flywheel', 'tick', '--db-path', db, '--base-model', base, '--force-train']
-          : ['flywheel', 'train', '--db-path', db, '--base-model', base, '--out', out, '--package-out', pkg], true);
+          ? ['flywheel', 'tick', '--db-path', db, '--base-model', base, '--force-train', '--force-train-bucket']
+          : ['flywheel', 'train', '--db-path', db, '--base-model', base, '--out', out, '--package-out', pkg, '--force-train-bucket'], true);
         assert.ok(readFileSync(base).equals(protectedBytes), 'temporary collision must not overwrite the active model');
         assert.equal(run(query).status, 0, 'a fresh process must still infer with the protected model');
         if (scenario === 'normal') {

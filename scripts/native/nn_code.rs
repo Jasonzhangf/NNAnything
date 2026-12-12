@@ -194,7 +194,8 @@ Self-Evolving Flywheel Options:
   nn-code flywheel tick [--promote-local]           Run one atomic non-overlapping check -> label -> zero-reg train cycle
   nn-code flywheel daemon <start|stop|status> [--interval-sec 7200]
   nn-code flywheel label [--force-train-bucket]     Run offline Counterfactual Exhaustive Oracle auto-labeling
-  nn-code flywheel train [--promote-local]          Run inherited L_group post-training with zero-regression gate"
+  nn-code flywheel train [--promote-local]          Run inherited L_group post-training with zero-regression gate
+  --force-train-bucket                             label/tick/train: isolated diagnostic samples only, never promoted"
     );
 }
 
@@ -370,11 +371,7 @@ fn run_single_symbol_episode(
                     }
                     AtomicOp::StopIncomplete => {
                         final_status = "incomplete";
-                        if g_stats.blocking_gaps == 0 {
-                            terminal_reason = Some("MODEL_CHOSE_STOP_INCOMPLETE_WITHOUT_BLOCKING_GAP".to_string());
-                        } else {
-                            terminal_reason = Some("BLOCKING_SITE_GAP_PRESENT".to_string());
-                        }
+                        terminal_reason = Some(table_policy::abstention_reason(&ep, &g_stats).to_string());
                     }
                     _ => unreachable!(),
                 }
@@ -1040,7 +1037,7 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
             let cand_out = out_raw.map(PathBuf::from).unwrap_or_else(|| {
                 resolve_nn_node_home()
                     .join("models-candidate")
-                    .join("nn-code-policy.candidate.nnbin")
+                    .join(flywheel::candidate_filename(force_train_bucket))
             });
             let cand_pkg = pkg_raw.map(PathBuf::from).or_else(|| {
                 Some(cand_out.with_extension("package.json"))
@@ -1056,6 +1053,7 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
                 &cand_out,
                 cand_pkg.as_deref(),
                 promote_target.as_deref(),
+                force_train_bucket,
             ) {
                 Ok(j) => {
                     println!("{j}");

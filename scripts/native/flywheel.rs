@@ -131,11 +131,15 @@ pub fn flywheel_log_path_for(db_path: &Path) -> PathBuf {
     db_path.with_extension("flywheel.log")
 }
 
-fn candidate_model_path_for(db_path: &Path) -> PathBuf {
+pub fn candidate_filename(diagnostic: bool) -> &'static str {
+    if diagnostic { "nn-code-policy.diagnostic.nnbin" } else { "nn-code-policy.candidate.nnbin" }
+}
+
+fn candidate_model_path_for(db_path: &Path, diagnostic: bool) -> PathBuf {
     let base_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
     base_dir
         .join("models-candidate")
-        .join("nn-code-policy.candidate.nnbin")
+        .join(candidate_filename(diagnostic))
 }
 
 fn mk_cand(
@@ -473,11 +477,18 @@ pub fn bootstrap_baseline_policy(
     ))
 }
 
-fn deterministic_partition_bucket(repo_id: &str, symbol: &str, force_train: bool) -> &'static str {
+const NATURAL: &str = "same_verifier_repo_v2";
+const DIAGNOSTIC: &str = "same_verifier_forced_v2";
+
+fn label_source(diagnostic: bool) -> &'static str {
+    if diagnostic { DIAGNOSTIC } else { NATURAL }
+}
+
+fn deterministic_partition_bucket(repo_id: &str, force_train: bool) -> &'static str {
     if force_train {
         return "train";
     }
-    let h = sha256_hex(format!("{repo_id}::{symbol}").as_bytes());
+    let h = sha256_hex(repo_id.as_bytes());
     let bucket_num = u16::from_str_radix(&h[0..4], 16).unwrap_or(0) % 100;
     if bucket_num < 70 {
         "train"
@@ -545,6 +556,7 @@ pub fn run_flywheel_label_outcome(
             Ok(labeled) => {
                 out.labeled_episodes += labeled.labeled_episodes;
                 out.labeled_groups += labeled.labeled_groups;
+                out.failures.extend(labeled.failures);
             }
             Err(error) => {
                 db.with_tx(|| {
@@ -826,9 +838,16 @@ fn label_receipted_episode(
             }
         }
 
-        let bucket = deterministic_partition_bucket(repo_id, sym, force_train_bucket);
+        let bucket = deterministic_partition_bucket(repo_id, force_train_bucket);
+        let source = label_source(force_train_bucket);
 
-        db.with_tx(|| {
+        let accepted = db.with_tx(|| {
+            let prior = db.prepare("SELECT 1 FROM decision_steps WHERE run_id=?1 AND oracle_allowed IS NOT NULL
+                AND (oracle_source IS NOT ?2 OR partition_bucket IS NOT ?3) LIMIT 1")?;
+            prior.bind_text(1, run_id)?.bind_text(2, source)?.bind_text(3, bucket)?;
+            if prior.step()? == SQLITE_ROW {
+                return Ok(false);
+            }
             for (_s_idx, cands) in &by_step {
                 if cands.len() < 2 {
                     continue;
@@ -877,7 +896,7 @@ fn label_receipted_episode(
 
                     let up = db.prepare(
                         "UPDATE decision_steps
-                         SET oracle_allowed = ?1, oracle_source = 'same_verifier_counterfactual_v1', partition_bucket = ?2
+                         SET oracle_allowed = ?1, oracle_source = ?6, partition_bucket = ?2
                          WHERE run_id = ?3 AND step_idx = ?4 AND cand_idx = ?5",
                     )?;
                     up.bind_i64(1, if allowed { 1 } else { 0 })?
@@ -885,6 +904,7 @@ fn label_receipted_episode(
                         .bind_text(3, run_id)?
                         .bind_i64(4, *_s_idx)?
                         .bind_i64(5, *c_idx)?
+                        .bind_text(6, source)?
                         .exec_done()?;
                 }
                 labeled_groups += 1;
@@ -894,8 +914,16 @@ fn label_receipted_episode(
             done_ep.bind_text(1, run_id)?.exec_done()?;
             let clear = db.prepare("DELETE FROM flywheel_replay_failures WHERE run_id = ?1")?;
             clear.bind_text(1, run_id)?.exec_done()?;
-            Ok(())
+            Ok(true)
         })?;
+        if !accepted {
+            // Reject relabeling without turning the original episode into a
+            // replay failure or changing its queue state.
+            return Ok(LabelOutcome {
+                labeled_episodes: 0, labeled_groups: 0, skipped_mutated: 0,
+                failures: vec![format!("PARTITION_SOURCE_MISMATCH run={run_id}")],
+            });
+        }
         labeled_episodes += 1;
     }
 
@@ -915,20 +943,37 @@ pub fn run_flywheel_label(
     let out = run_flywheel_label_outcome(db, only_run_id, force_train_bucket)?;
     if !out.failures.is_empty() { return Err(out.failures.join("; ")); }
     Ok(format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-label.v1\",\"status\":\"ok\",\"supervisionSource\":\"same_verifier_counterfactual_v1\",\"independentEvidence\":false,\"labeledEpisodes\":{},\"labeledGroups\":{},\"skippedSourceMutated\":{}}}",
+        "{{\"schema\":\"nnanything.nn-code.flywheel-label.v1\",\"status\":\"ok\",\"supervisionSource\":{},\"independentEvidence\":false,\"labeledEpisodes\":{},\"labeledGroups\":{},\"skippedSourceMutated\":{}}}",
+        escape_json_str(label_source(force_train_bucket)),
         out.labeled_episodes, out.labeled_groups, out.skipped_mutated
     ))
 }
 
-fn load_db_groups_by_bucket(db: &Db, bucket: &str, weight: f64) -> Result<Vec<TrainGroup>, String> {
+// v1 did not distinguish forced samples. Keep them in the ledger, never
+// infer their provenance from the bucket. Use this projection for both
+// training and status so excluded rows cannot masquerade as holdout data.
+fn partition_query(sql: &str) -> String {
+    format!("WITH labeled AS (
+        SELECT e.repo_id, d.* FROM decision_steps d JOIN episodes e USING(run_id)
+        WHERE d.oracle_allowed IS NOT NULL
+    ), conflicts AS (
+        SELECT repo_id FROM labeled WHERE oracle_source IS NOT '{DIAGNOSTIC}'
+        GROUP BY repo_id HAVING COUNT(DISTINCT partition_bucket)>1
+    ), eligible AS (
+        SELECT * FROM labeled WHERE oracle_source=?1
+        AND ((oracle_source='{DIAGNOSTIC}' AND partition_bucket='train')
+             OR (oracle_source='{NATURAL}' AND repo_id NOT IN (SELECT repo_id FROM conflicts)))
+    ) {sql}")
+}
+
+fn load_db_groups_by_bucket(db: &Db, bucket: &str, weight: f64, diagnostic: bool) -> Result<Vec<TrainGroup>, String> {
     let mut raw_groups: BTreeMap<(String, i64), Vec<TrainCandidate>> = BTreeMap::new();
-    let st = db.prepare(
+    let st = db.prepare(&partition_query(
         "SELECT run_id, step_idx, candidate_ref, features_blob, oracle_allowed
-         FROM decision_steps
-         WHERE partition_bucket = ?1 AND oracle_allowed IS NOT NULL
+         FROM eligible WHERE partition_bucket = ?2
          ORDER BY run_id ASC, step_idx ASC, cand_idx ASC",
-    )?;
-    st.bind_text(1, bucket)?;
+    ))?;
+    st.bind_text(1, label_source(diagnostic))?.bind_text(2, bucket)?;
     while st.step()? == SQLITE_ROW {
         let rid = st.col_text(0);
         let s_idx = st.col_i64(1);
@@ -1120,16 +1165,19 @@ pub fn run_flywheel_train_outcome(
     candidate_out_nnbin: &Path,
     candidate_out_pkg: Option<&Path>,
     promote_to_path: Option<&Path>,
+    diagnostic: bool,
 ) -> Result<TrainCycleResult, String> {
     validate_candidate_outputs(base_model_path, candidate_out_nnbin, candidate_out_pkg, promote_to_path)?;
     let base_model = load_nnbin(base_model_path)?;
-    let db_train = load_db_groups_by_bucket(db, "train", 2.5)?;
-    let db_dev = load_db_groups_by_bucket(db, "dev", 1.0)?;
-    let db_ver = load_db_groups_by_bucket(db, "verification", 1.0)?;
+    let (db_train, db_dev, db_ver) = db.with_tx(|| Ok((
+        load_db_groups_by_bucket(db, "train", 2.5, diagnostic)?,
+        load_db_groups_by_bucket(db, "dev", 1.0, diagnostic)?,
+        load_db_groups_by_bucket(db, "verification", 1.0, diagnostic)?,
+    )))?;
 
     if db_train.is_empty() {
         let j = format!(
-            "{{\"schema\":\"nnanything.nn-code.flywheel-train.v1\",\"status\":\"NO_ELIGIBLE_TRAIN_GROUPS\",\"baseModel\":{},\"trainGroups\":0,\"promoted\":false}}",
+            "{{\"schema\":\"nnanything.nn-code.flywheel-train.v1\",\"status\":\"NO_ELIGIBLE_TRAIN_GROUPS\",\"diagnostic\":{diagnostic},\"baseModel\":{},\"trainGroups\":0,\"promoted\":false,\"independentEvidence\":false}}",
             escape_json_str(&base_model_path.to_string_lossy())
         );
         return Ok(TrainCycleResult {
@@ -1188,7 +1236,7 @@ pub fn run_flywheel_train_outcome(
         false, // No independent conflict assessment.
         false, // Training fit is not a verified capability improvement.
     ]);
-    let gate_passed = adoption_blockers.is_empty();
+    let gate_passed = !diagnostic && adoption_blockers.is_empty();
 
     let saved_cand = save_nnbin_atomic(candidate_out_nnbin, &outcome.model)?;
     if let Some(pkg) = candidate_out_pkg {
@@ -1210,7 +1258,7 @@ pub fn run_flywheel_train_outcome(
     }
 
     let json = format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-train.v1\",\"status\":{},\"baseModel\":{},\"candidateModel\":{},\"candidateAdoption\":\"not_applied\",\"dbTrainGroups\":{},\"dbDevGroups\":{},\"dbVerificationGroups\":{},\"anchorGroups\":{},\"epochsRun\":{},\"initialLoss\":{:.6},\"finalLoss\":{:.6},\"newTrainAccuracy\":{:.4},\"regressions\":{{\"anchor\":{anchor_reg},\"dev\":{dev_reg},\"verification\":{ver_reg}}},\"gatePassed\":{gate_passed},\"promoted\":{promoted},\"independentEvidence\":false,\"adoptionBlockers\":[{}]}}",
+        "{{\"schema\":\"nnanything.nn-code.flywheel-train.v1\",\"status\":{},\"diagnostic\":{diagnostic},\"baseModel\":{},\"candidateModel\":{},\"candidateAdoption\":\"not_applied\",\"dbTrainGroups\":{},\"dbDevGroups\":{},\"dbVerificationGroups\":{},\"anchorGroups\":{},\"epochsRun\":{},\"initialLoss\":{:.6},\"finalLoss\":{:.6},\"newTrainAccuracy\":{:.4},\"regressions\":{{\"anchor\":{anchor_reg},\"dev\":{dev_reg},\"verification\":{ver_reg}}},\"gatePassed\":{gate_passed},\"promoted\":{promoted},\"independentEvidence\":false,\"adoptionBlockers\":[{}]}}",
         escape_json_str(status_str),
         escape_json_str(&base_model_path.to_string_lossy()),
         escape_json_str(&candidate_out_nnbin.to_string_lossy()),
@@ -1251,6 +1299,7 @@ pub fn run_flywheel_train(
     candidate_out_nnbin: &Path,
     candidate_out_pkg: Option<&Path>,
     promote_to_path: Option<&Path>,
+    diagnostic: bool,
 ) -> Result<String, String> {
     Ok(run_flywheel_train_outcome(
         db,
@@ -1258,6 +1307,7 @@ pub fn run_flywheel_train(
         candidate_out_nnbin,
         candidate_out_pkg,
         promote_to_path,
+        diagnostic,
     )?
     .json)
 }
@@ -1334,7 +1384,7 @@ pub fn run_flywheel_tick(
                     initial_digest.clone(),
                 )
             } else {
-                let cand_out = candidate_model_path_for(db_path);
+                let cand_out = candidate_model_path_for(db_path, force_train_bucket);
                 let cand_pkg = cand_out.with_extension("package.json");
                 let prom_target = if promote_local { Some(base_model_path) } else { None };
                 let tr = run_flywheel_train_outcome(
@@ -1343,6 +1393,7 @@ pub fn run_flywheel_tick(
                     &cand_out,
                     Some(&cand_pkg),
                     prom_target,
+                    force_train_bucket,
                 )?;
                 let r_tot = (tr.reg_anchor + tr.reg_dev + tr.reg_ver) as i64;
                 training = Some(tr.json);
@@ -1756,22 +1807,30 @@ pub fn query_flywheel_status(
         if s.step()? == SQLITE_ROW { s.col_i64(0) } else { 0 }
     };
 
-    let count_bucket = |b: &str| -> i64 {
-        db.prepare(
-            "SELECT COUNT(DISTINCT run_id || ':' || step_idx)
-             FROM decision_steps WHERE partition_bucket = ?1 AND oracle_allowed IS NOT NULL",
-        )
-        .ok()
-        .and_then(|st| {
-            let _ = st.bind_text(1, b);
-            if st.step().ok() == Some(SQLITE_ROW) {
-                Some(st.col_i64(0))
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0)
-    };
+    let counts = db.prepare(&partition_query(&format!(
+        "SELECT COUNT(*) FILTER (WHERE partition_bucket='train'),
+                COUNT(*) FILTER (WHERE partition_bucket='dev'),
+                COUNT(*) FILTER (WHERE partition_bucket='verification'),
+                (SELECT COUNT(*) FROM conflicts),
+                (SELECT COUNT(*) FROM (SELECT DISTINCT run_id,step_idx FROM labeled WHERE oracle_source='{DIAGNOSTIC}')),
+                (SELECT COUNT(*) FROM (SELECT DISTINCT run_id,step_idx FROM labeled WHERE oracle_source IS NOT '{NATURAL}' AND oracle_source IS NOT '{DIAGNOSTIC}')),
+                (SELECT COUNT(*) FROM flywheel_replay_failures WHERE status='pending_evidence')
+         FROM (SELECT DISTINCT run_id, step_idx, partition_bucket FROM eligible)"
+    )))?;
+    counts.bind_text(1, NATURAL)?;
+    if counts.step()? != SQLITE_ROW { return Err("PARTITION_COUNTS_UNAVAILABLE".into()); }
+    let isolation = format!("{{\"key\":\"repo_id\",\"independentEvidence\":false,\"conflictingRepositories\":{},\"diagnosticGroups\":{},\"legacyGroups\":{},\"pendingEvidenceEpisodes\":{}}}",
+        counts.col_i64(3), counts.col_i64(4), counts.col_i64(5), counts.col_i64(6));
+    let stops = db.prepare("SELECT COUNT(*),
+        COUNT(*) FILTER (WHERE terminal_reason='BLOCKING_SITE_GAP_PRESENT'),
+        COUNT(*) FILTER (WHERE terminal_reason='MODEL_ABSTAINED_ACHIEVED_AVAILABLE'),
+        COUNT(*) FILTER (WHERE terminal_reason='MODEL_ABSTAINED_NOT_FOUND_AVAILABLE'),
+        COUNT(*) FILTER (WHERE terminal_reason='STEP_BUDGET_EXHAUSTED')
+        FROM episodes WHERE status='incomplete'")?;
+    if stops.step()? != SQLITE_ROW { return Err("STOP_COUNTS_UNAVAILABLE".into()); }
+    let other = stops.col_i64(0) - (1..=4).map(|i| stops.col_i64(i)).sum::<i64>();
+    let incomplete = format!("{{\"total\":{},\"blockingGap\":{},\"achievedAvailable\":{},\"notFoundAvailable\":{},\"budgetExhausted\":{},\"otherOrHistorical\":{other}}}",
+        stops.col_i64(0), stops.col_i64(1), stops.col_i64(2), stops.col_i64(3), stops.col_i64(4));
 
     let model_json = match active_model_path.and_then(|p| load_nnbin(p).ok().map(|m| (p, m))) {
         Some((p, m)) => format!(
@@ -1788,9 +1847,7 @@ pub fn query_flywheel_status(
     let replay_failures = replay_failures_json(db)?;
 
     Ok(format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-status.v1\",\"totalEpisodes\":{total_ep},\"queuedEpisodes\":{queued_ep},\"gateRefusals\":{ref_steps},\"labeledCandidateRows\":{labeled_rows},\"buckets\":{{\"trainGroups\":{},\"devGroups\":{},\"verificationGroups\":{}}},\"activeModel\":{model_json},\"daemon\":{daemon_json},\"replayFailures\":{replay_failures}}}",
-        count_bucket("train"),
-        count_bucket("dev"),
-        count_bucket("verification"),
+        "{{\"schema\":\"nnanything.nn-code.flywheel-status.v1\",\"totalEpisodes\":{total_ep},\"queuedEpisodes\":{queued_ep},\"gateRefusals\":{ref_steps},\"labeledCandidateRows\":{labeled_rows},\"buckets\":{{\"trainGroups\":{},\"devGroups\":{},\"verificationGroups\":{}}},\"sourceIsolation\":{isolation},\"incomplete\":{incomplete},\"activeModel\":{model_json},\"daemon\":{daemon_json},\"replayFailures\":{replay_failures}}}",
+        counts.col_i64(0), counts.col_i64(1), counts.col_i64(2),
     ))
 }

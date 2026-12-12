@@ -180,7 +180,7 @@ test("mixed tick isolates truncated replay, trains the valid item, and records i
     const daemon = run(["flywheel", "daemon", "status", "--db-path", db]).json.daemon;
     assert.equal(daemon.lastCycleStatus, "PARTIAL_REPLAY_FAILURE");
     assert.equal(daemon.nextCheckDueAtMs, hist.json.cycles[0].checkedAtMs + 7_200_000);
-    const candidate = join(dir, "models-candidate", "nn-code-policy.candidate.nnbin");
+    const candidate = join(dir, "models-candidate", "nn-code-policy.diagnostic.nnbin");
     assert.equal(run(["discover-verify", "--repo", dir, "--scope", "good.ts", "--language", "ts",
       "--symbol", "processBatch", "--candidate-model", candidate, "--db-path", db]).status, 0);
   } finally {
@@ -408,7 +408,7 @@ test("a candidate that learns to stop on an unresolved call still queues that ev
     const tick = run(["flywheel", "tick", "--db-path", db, "--base-model", MODEL, "--force-train-bucket"]);
     assert.equal(tick.status, 0, tick.stdout);
     assert.equal(tick.json.promoted, false);
-    const candidate = join(dir, "models-candidate", "nn-code-policy.candidate.nnbin");
+    const candidate = join(dir, "models-candidate", "nn-code-policy.diagnostic.nnbin");
     const replay = run([...query, "--candidate-model", candidate]);
     assert.equal(replay.status, 2, replay.stdout);
     assert.equal(replay.json.terminalReason, "BLOCKING_SITE_GAP_PRESENT");
@@ -418,6 +418,7 @@ test("a candidate that learns to stop on an unresolved call still queues that ev
     assert.equal(replay.json.flywheelQueued, true);
     const history = run(["flywheel", "history", "--db-path", db]);
     assert.equal(history.json.cycles[0].training.candidateAdoption, "not_applied");
+    assert.equal(history.json.cycles[0].training.diagnostic, true);
     assert.ok(history.json.cycles[0].training.adoptionBlockers.includes("INDEPENDENT_EVIDENCE_INCOMPLETE"));
     assert.equal(history.json.cycles[0].training.candidateModel, candidate);
   } finally {
@@ -460,7 +461,11 @@ test("Flywheel trains and reloads a repaired candidate but holds adoption withou
     assert.equal(stAfterLabel.json.replayFailures.length, 1);
     assert.ok(stAfterLabel.json.labeledCandidateRows > 0);
 
-    const trn = run(["flywheel", "train", "--db-path", db, "--base-model", broken, "--out", cand, "--package-out", candPkg, "--promote-local"]);
+    assert.ok(stAfterLabel.json.sourceIsolation.diagnosticGroups > 0);
+    assert.deepEqual(Object.values(stAfterLabel.json.buckets), [0,0,0]);
+    const normal = run(["flywheel", "train", "--db-path", db, "--base-model", broken, "--out", cand]);
+    assert.equal(normal.json.status, "NO_ELIGIBLE_TRAIN_GROUPS");
+    const trn = run(["flywheel", "train", "--db-path", db, "--base-model", broken, "--out", cand, "--package-out", candPkg, "--promote-local", "--force-train-bucket"]);
     assert.equal(trn.status, 0, trn.stdout);
     assert.equal(trn.json.status, "HELD_INSUFFICIENT_EVIDENCE");
     assert.equal(trn.json.gatePassed, false);
@@ -488,14 +493,14 @@ test("Nonempty same-verifier verification buckets do not supply independent evid
   const dir = mkdtempSync(join(tmpdir(), "nn-fw-partitions-"));
   try {
     const db = join(dir, "state.sqlite3");
-    const repo = join(dir, "repo");
     const live = join(dir, "live.nnbin");
     const candidate = join(dir, "candidate.nnbin");
     const originalModel = readFileSync(MODEL);
     writeFileSync(live, originalModel);
-    mkdirSync(repo);
     let buckets;
     for (let n = 0; n < 100; n += 1) {
+      const repo = join(dir, "repo" + n);
+      mkdirSync(repo);
       const symbol = `knownSymbol${n}`;
       const file = `source${n}.ts`;
       writeFileSync(join(repo, file), `export function ${symbol}() {}\n`);
@@ -554,7 +559,7 @@ test("Periodic tick retains the active model without independent evidence, recor
     assert.deepEqual(readFileSync(liveModel), originalModel);
 
     // A new process can still load the saved candidate and repair the original failure.
-    const candidate = join(dir, "models-candidate", "nn-code-policy.candidate.nnbin");
+    const candidate = join(dir, "models-candidate", "nn-code-policy.diagnostic.nnbin");
     const good = run(["discover-verify", "--repo", repo, "--scope", "src", "--language", "ts", "--symbol", "processBatch", "--candidate-model", candidate, "--db-path", db]);
     assert.equal(good.status, 0);
     assert.equal(good.json.gateRefusals.length, 0);
@@ -593,4 +598,72 @@ test("Periodic tick retains the active model without independent evidence, recor
       rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+test("one repository stays in one natural bucket across symbols and replay cycles", () => {
+  const repo = mkdtempSync(join(tmpdir(), "nn-family-"));
+  try {
+    const db = join(repo, "state.sqlite3");
+    const symbols = Array.from({length:16}, (_, i) => "member" + i);
+    writeFileSync(join(repo, "lib.ts"), symbols.map(s => "export function " + s + "() {}").join("\n"));
+    const ids = symbols.map(symbol => run(["symbols", "--repo", repo, "--scope", "lib.ts",
+      "--symbol", symbol, "--max-steps", "1", "--db-path", db]).json.runId);
+    const label = run(["flywheel","label","--db-path",db]);
+    assert.equal(label.status,0,label.stdout);
+    assert.equal(label.json.labeledEpisodes,ids.length);
+    const status = () => run(["flywheel","status","--db-path",db]).json;
+    const natural = status();
+    assert.equal(Object.values(natural.buckets).filter(n=>n>0).length,1,JSON.stringify(natural.buckets));
+    assert.equal(natural.sourceIsolation.conflictingRepositories,0);
+    assert.equal(natural.incomplete.budgetExhausted,ids.length);
+    const before = run(["trace","--run-id",ids[0],"--db-path",db]).json;
+    const forced = run(["flywheel","label","--run-id",ids[0],"--db-path",db,"--force-train-bucket"]);
+    assert.equal(forced.status,4);
+    assert.match(forced.json.message,/PARTITION_SOURCE_MISMATCH/);
+    assert.deepEqual(status().buckets,natural.buckets);
+    assert.equal(status().queuedEpisodes,0);
+    assert.deepEqual(status().replayFailures,[]);
+    assert.deepEqual(run(["trace","--run-id",ids[0],"--db-path",db]).json.decisionPath,before.decisionPath);
+    const mix = spawnSync("sqlite3",[db,`UPDATE decision_steps SET partition_bucket=CASE WHEN run_id='${ids[0]}' THEN 'verification' ELSE 'train' END, oracle_source='same_verifier_counterfactual_v1' WHERE oracle_allowed IS NOT NULL`],{encoding:"utf8"});
+    assert.equal(mix.status,0,mix.stderr);
+    const held = status();
+    assert.equal(held.sourceIsolation.conflictingRepositories,1);
+    assert.ok(held.sourceIsolation.legacyGroups>0);
+    assert.deepEqual(Object.values(held.buckets),[0,0,0]);
+    assert.equal(held.labeledCandidateRows,natural.labeledCandidateRows);
+    const train=run(["flywheel","train","--db-path",db,"--out",join(repo,"blocked.nnbin")]);
+    assert.equal(train.json.status,"NO_ELIGIBLE_TRAIN_GROUPS");
+    assert.equal(train.json.promoted,false);
+  } finally {rmSync(repo,{recursive:true,force:true});}
+});
+
+test("status separates proven gaps, admissible completion and pending replay", () => {
+  const dir=mkdtempSync(join(tmpdir(),"nn-termination-"));
+  try {
+    const db=join(dir,"state.sqlite3");
+    const repo=join(dir,"project");
+    mkdirSync(repo);
+    writeFileSync(join(repo,"source.js"),"export const amount = 41;\nexport function bump(n) { return n + 1; }\n");
+    writeFileSync(join(repo,"entry.js"),"import { amount, bump } from './source.js';\nconst total = bump(amount);\nconsole.log(total);\n");
+    writeFileSync(join(repo,"other.js"),"const amount = 900;\nconsole.log(amount);\nfunction bump(n) {return n-1;}\nbump(5);\n");
+    const sink=run(["value-flow","--direction","sink","--repo",repo,"--scope",".","--language","js",
+      "--symbol","amount","--anchor-file","source.js","--anchor-line","1","--model",MODEL,"--db-path",db]);
+    assert.deepEqual(sink.json.verifiedMatches.map(m=>m.file),["entry.js"]);
+    assert.equal(sink.json.terminalReason,"MODEL_ABSTAINED_ACHIEVED_AVAILABLE");
+    writeFileSync(join(dir,"gap.ts"),"export function seed() { return 1; }\nseed();\nholder.other.seed();\n");
+    const gap=run(["calls","--repo",dir,"--scope","gap.ts","--language","ts","--symbol","seed",
+      "--anchor-file","gap.ts","--anchor-line","1","--model",MODEL,"--db-path",db]);
+    assert.equal(gap.json.terminalReason,"BLOCKING_SITE_GAP_PRESENT");
+    writeFileSync(join(dir,"gap.ts"),"export function changed() {}\n");
+    const tick=run(["flywheel","tick","--db-path",db]);
+    assert.equal(tick.status,4,tick.stdout);
+    const status=run(["flywheel","status","--db-path",db]).json;
+    assert.equal(status.incomplete.achievedAvailable,1);
+    assert.equal(status.incomplete.blockingGap,1);
+    assert.equal(status.sourceIsolation.pendingEvidenceEpisodes,1);
+    assert.equal(status.queuedEpisodes,1);
+    assert.equal(status.replayFailures[0].runId,gap.json.runId);
+    assert.ok(status.labeledCandidateRows>0);
+    assert.equal(run(["flywheel","history","--db-path",db]).json.cycles[0].status,"PARTIAL_REPLAY_FAILURE");
+  } finally {rmSync(dir,{recursive:true,force:true});}
 });

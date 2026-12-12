@@ -456,6 +456,26 @@ pub fn check_soundness_gate(
         .map_or(Ok(()), |row| Err(row.escalation))
 }
 
+// Read-only counterfactuals. These never change the selected stop or exit code.
+struct AbstentionRule {
+    op: AtomicOp,
+    reason: &'static str,
+}
+
+// @table:decisions object=CliAvailableStop module=table_policy
+const AVAILABLE_STOPS: &[AbstentionRule] = &[
+    AbstentionRule { op: AtomicOp::StopAchieved, reason: "MODEL_ABSTAINED_ACHIEVED_AVAILABLE" },
+    AbstentionRule { op: AtomicOp::StopNotFound, reason: "MODEL_ABSTAINED_NOT_FOUND_AVAILABLE" },
+];
+
+pub fn abstention_reason(ep: &EpisodeMeta, g: &TableGlobalStats) -> &'static str {
+    if g.blocking_gaps > 0 {
+        return "BLOCKING_SITE_GAP_PRESENT";
+    }
+    AVAILABLE_STOPS.iter().find(|r| check_soundness_gate(ep, g, r.op).is_ok())
+        .map_or("MODEL_CHOSE_STOP_INCOMPLETE_WITHOUT_BLOCKING_GAP", |r| r.reason)
+}
+
 #[cfg(test)]
 mod operation_spec_tests {
     use super::*;
@@ -487,10 +507,12 @@ mod operation_spec_tests {
         check(&ep, &g, AtomicOp::StopAchieved, "REFUSED_PREMATURE_ACHIEVED_UNVERIFIED_SITES_REMAIN");
         g.slice_observed_hits = 0;
         check(&ep, &g, AtomicOp::StopAchieved, "REFUSED_PREMATURE_ACHIEVED_PENDING_DEP_HOPS");
+        assert_eq!(abstention_reason(&ep, &g), "MODEL_CHOSE_STOP_INCOMPLETE_WITHOUT_BLOCKING_GAP");
         ep.result_mode_all = false;
         g.has_full_exact_rg = false;
         g.unverified_hits = 1;
         assert_eq!(check_soundness_gate(&ep, &g, AtomicOp::StopAchieved), Ok(()));
+        assert_eq!(abstention_reason(&ep, &g), "MODEL_ABSTAINED_ACHIEVED_AVAILABLE");
         for all in [false, true] {
             ep.result_mode_all = all;
             g.blocking_gaps = 1;
@@ -502,8 +524,10 @@ mod operation_spec_tests {
             g.unverified_hits = 0;
             g.pending_dep_hops = 0;
             check(&ep, &g, AtomicOp::StopNotFound, "REFUSED_PREMATURE_NOT_FOUND_BLOCKING_GAP");
+            assert_eq!(abstention_reason(&ep, &g), "BLOCKING_SITE_GAP_PRESENT");
             g.blocking_gaps = 0;
             assert_eq!(check_soundness_gate(&ep, &g, AtomicOp::StopNotFound), Ok(()));
+            assert_eq!(abstention_reason(&ep, &g), "MODEL_ABSTAINED_NOT_FOUND_AVAILABLE");
             assert_eq!(check_soundness_gate(&ep, &g, AtomicOp::StopIncomplete), Ok(()));
             assert_eq!(check_soundness_gate(&ep, &g, AtomicOp::ReadSlice), Ok(()));
             g.has_full_exact_rg = false;
