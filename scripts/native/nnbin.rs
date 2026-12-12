@@ -4,6 +4,7 @@
 use crate::json::{escape_json_str, parse_json};
 use crate::sha256::short_id_hex;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"NNBIN001";
@@ -184,21 +185,30 @@ pub fn load_nnbin(path: &Path) -> Result<Model, String> {
     parse_nnbin_bytes(&buf)
 }
 
-pub fn save_nnbin_atomic(path: &Path, model: &Model) -> Result<Model, String> {
+fn publish_bytes(path: &Path, extension: &str, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
+    let tmp = path.with_extension(format!("{extension}.{}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
+        .map_err(|e| format!("create temporary {}: {e}", tmp.display()))?;
+    let write = file.write_all(bytes);
+    drop(file);
+    if let Err(error) = write.and_then(|_| fs::rename(&tmp, path)) {
+        let message = format!("publish {}: {error}", path.display());
+        fs::remove_file(&tmp).map_err(|e| format!("{message}, cleanup {}: {e}", tmp.display()))?;
+        return Err(message);
+    }
+    Ok(())
+}
+
+pub fn save_nnbin_atomic(path: &Path, model: &Model) -> Result<Model, String> {
     let bytes = serialize_nnbin(model)?;
-    let tmp = path.with_extension(format!("nnbin.{}.tmp", std::process::id()));
-    fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
+    publish_bytes(path, "nnbin", &bytes)?;
     parse_nnbin_bytes(&bytes)
 }
 
 pub fn save_unified_package_json_atomic(path: &Path, model: &Model) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
     let fmt_vec = |v: &[f64]| -> String {
         v.iter().map(|x| format!("{x:.12}")).collect::<Vec<_>>().join(",")
     };
@@ -215,10 +225,7 @@ pub fn save_unified_package_json_atomic(path: &Path, model: &Model) -> Result<()
         fmt_vec(&model.wout),
         model.bout,
     );
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-    Ok(())
+    publish_bytes(path, "json", json.as_bytes())
 }
 
 /// Deterministic Mulberry32 Xavier initialization for repeatable bootstrap training.
