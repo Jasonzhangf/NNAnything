@@ -40,6 +40,13 @@ description: 唯一 SQLite 表驱动、64 维两层 MLP 模型多步调用 rg �
 nn-code value-flow --repo "$REPO" --scope src/entry.mjs --language js --symbol amount --direction sink --anchor-file src/entry.mjs --anchor-line 12
 ```
 
+查 TS 与 `.mjs` 之间的反向直接调用时，传入声明文件、声明行号和调用方所在范围。结果为 `incomplete` 时，保留 `verifiedMatches[]`，同时检查 `terminalReason`。`MODEL_ABSTAINED_ACHIEVED_AVAILABLE` 表示已有确证位点但模型未选择完成。`TSJS_MODULE_BINDING_UNRESOLVED` 表示该处模块身份仍需核验。NodeNext 中 `.mjs` 通过 `.js` 路径导入 `.ts` 源码可能返回此缺口。
+
+```sh
+nn-code calls --repo "$REPO" --scope src/leaf.mjs --scope src/entry.ts \
+  --language ts --symbol perform --anchor-file src/leaf.mjs --anchor-line 1 --max-depth 1
+```
+
 核验同一 C++ 翻译单元内的直接调用时，使用一个源文件和 `--max-depth 1`。此入口在 macOS 通过受限 Clang 核对声明身份。目录、跨翻译单元或更深调用若无法闭合，结果保留已核实边及具体缺口。下例查询单文件反向调用。
 
 ```sh

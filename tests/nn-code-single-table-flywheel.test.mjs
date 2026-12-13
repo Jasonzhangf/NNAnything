@@ -514,6 +514,35 @@ test("version & Rust non-collateral macro verification + call edges + honest mac
   }
 });
 
+test("mixed TypeScript and MJS calls retain verified witnesses from the selected model action", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-code-mixed-calls-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    writeFileSync(join(dir, "leaf.mjs"), "export function jsTarget() { return 7; }\n");
+    writeFileSync(join(dir, "entry.ts"), "import { jsTarget } from './leaf.mjs';\nexport function entry() { return jsTarget(); }\n");
+    writeFileSync(join(dir, "peer.ts"), "export function tsTarget(): number { return 8; }\n");
+    writeFileSync(join(dir, "alt.mjs"), "import { tsTarget } from './peer.ts';\nexport function alt() { return tsTarget(); }\n");
+    for (const [lang, symbol, declaration, consumer, caller, column] of [
+      ["ts", "jsTarget", "leaf.mjs", "entry.ts", "entry", 34],
+      ["js", "tsTarget", "peer.ts", "alt.mjs", "alt", 32],
+    ]) {
+      const query = run(["calls", "--repo", dir, "--scope", declaration, "--scope", consumer,
+        "--language", lang, "--symbol", symbol, "--max-depth", "1", "--anchor-file", declaration,
+        "--anchor-line", "1", "--db-path", db]);
+      const matches = query.json.verifiedMatches;
+      assert.deepEqual(matches.map(({ file, line, col, kind, caller }) => [file, line, col, kind, caller]),
+        [[consumer, 2, column, "call_edge", caller]], query.stdout);
+      const trace = run(["trace", "--run-id", query.json.runId, "--db-path", db]);
+      assert.equal(trace.status, 0, trace.stdout);
+      assert.ok(trace.json.decisionPath.some(decision => decision.op === "VERIFY_CALL_AT"
+        && decision.selected && decision.receiptId === matches[0].receiptId));
+      assert.deepEqual(query.json.gaps, []);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("C++ call verification uses the bound Clang declaration and preserves requested depth", t => {
   if (process.platform !== "darwin") return t.skip("requires the confined Apple Clang observer");
   const dir = mkdtempSync(join(tmpdir(), "nn-cpp-direct-call-"));
