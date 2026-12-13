@@ -18,6 +18,8 @@ test('invalid or conflicting status conditions fail before opening any database'
   for(const statusCondition of [{mode:'IF',to:''},{mode:'WHEN',to:'Ready'},
     ...[null,{status:'',equals:'Ready'},{op:'OR',args:[]},{op:'NOT',args:[]},
       {element:'Option',property:'checked',equals:'false'},
+      {element:'Option',property:'checked',equals:true,operation:'READ_FOCUS'},
+      {element:'Option',property:'pressed',equals:true,attribute:'aria-expanded'},
       {element:' ',property:'enabled',equals:true},{element:'Option',property:'invented',equals:true},
       {element:'Option',property:'checked',equals:true,extra:1},
       {op:'AND',args:[{status:'load',equals:'Ready'}]},{op:'XOR',args:[]},

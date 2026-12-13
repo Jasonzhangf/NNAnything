@@ -76,8 +76,10 @@ async function browser(cwd,scene,variant) {
     if(rule) {
       const samples=readFileSync(join(cwd,'observations.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
       const frames=rows('SELECT frame_id,doc_epoch,frame_rev FROM viewport_frames WHERE run_id=? ORDER BY frame_id');
-      const observations=frames.map(f=>({...f,edge:samples.find(s=>
-        f.doc_epoch===s.docEpoch && f.frame_rev===s.frameRev)?.edge}));
+      const observations=frames.map(f=>{
+        const sample=samples.find(s=>f.doc_epoch===s.docEpoch && f.frame_rev===s.frameRev);
+        return {...f,edge:sample?.edge,requests:sample?.requests};
+      });
       const stopReason=scene.reason;
       const success=stopReason==='GOAL_ACHIEVED', risk=stopReason==='RISK_CONTROL_DETECTED';
       const expected={stopReason,status:success?'Achieved':risk?'PausedHuman':'Unachievable'};

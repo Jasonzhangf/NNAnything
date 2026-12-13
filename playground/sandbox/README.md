@@ -131,6 +131,8 @@ node --test tests/browser-properties.test.mjs
 
 [场景表](triggers.mjs)在另一张卡片保留同名控件。核对 dev.jsonl 中的 input.statusCondition.expr、witness.observations[].edge.facts、witness.clicks 和 evidence.stopReason。已知属性的 value 是布尔值。unknown 和 conflict 不提供 value。enabled 同时观测同一节点的两种属性及另一状态节点。conflict 在 OR 另有真分支时仍须零点击。revoked 和 replaced 覆盖移入后改值与同值换节点。
 
+在 `witness.observations[].requests` 查看真实发送的读取请求，在 `edge.facts` 查看当帧回复。新增属性时在场景表加入成功与拒绝对照，并给公开回归指定预期结果。测试从 `nn-browser table properties` 读取所有绑定，逐行比对真实请求，并检查每个属性都经过 Chrome。缺失算子的协议故障用例单独运行，不进入训练集。
+
 ## 风控解除
 
 沿用 Chrome 沙箱的环境和独立输出目录。

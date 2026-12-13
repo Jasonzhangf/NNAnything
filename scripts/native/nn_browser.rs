@@ -34,6 +34,7 @@ use browser_schema::{BrowserDb, SqlParam};
 use browser_tables::{
     validate_isolated_profile_id, BrowserOp, BROWSER_CONFIG, BROWSER_OBJECTS,
     DEFAULT_MAX_STEPS, Truth, RiskObservation, RECOVERY_STABLE_MS, RECOVERY_MAX_MS,
+    ElementProperty, ELEMENT_PROPERTIES,
 };
 use json::{escape_json_str, parse_json, JsonVal};
 use nnbin::{forward_mlp64, load_nnbin};
@@ -265,18 +266,31 @@ struct ParsedGoalSpec {
     raw_json: String,
 }
 
+impl ElementProperty {
+    fn lookup(property: &str) -> Option<&'static Self> {
+        ELEMENT_PROPERTIES.iter().find(|row| row.property==property)
+    }
+
+    fn message(&self, name: Option<&str>) -> String {
+        let binding = name.map(|v| format!(r#","name":{}"#,escape_json_str(v))).unwrap_or_default();
+        let parameter = self.attribute.map(|v| format!(r#","attribute":{}"#,escape_json_str(v))).unwrap_or_default();
+        format!(r#"{{"property":{},"operation":{},"selector":{}{}{}}}"#,
+            escape_json_str(self.property),escape_json_str(self.operation),escape_json_str(self.selector),
+            parameter,binding)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 enum FactKey {
     Status(String),
-    Property(String, String),
+    Property(String, &'static ElementProperty),
 }
 
 impl FactKey {
     fn request(&self) -> String {
         match self {
             Self::Status(name) => escape_json_str(name),
-            Self::Property(name, property) => format!(r#"{{"name":{},"property":{}}}"#,
-                escape_json_str(name), escape_json_str(property)),
+            Self::Property(name, row) => row.message(Some(name)),
         }
     }
 }
@@ -294,11 +308,11 @@ impl StatusExpr {
         let invalid = "invalid status expression";
         let size = v.as_obj().ok_or(invalid)?.len();
         let leaf = if let Some(name) = v.field_str("element") {
-            let property = v.field_str("property").ok_or(invalid)?;
-            if size!=3 || name.trim().is_empty() || !browser_tables::ELEMENT_PROPERTIES.contains(&property) {
+            let row = v.field_str("property").and_then(ElementProperty::lookup).ok_or(invalid)?;
+            if size!=3 || name.trim().is_empty() {
                 return Err(invalid.into());
             }
-            Some((FactKey::Property(name.into(),property.into()),v.field_bool("equals").ok_or(invalid)?.to_string()))
+            Some((FactKey::Property(name.into(),row),v.field_bool("equals").ok_or(invalid)?.to_string()))
         } else if size!=2 { return Err(invalid.into()); }
         else if let Some(name) = v.field_str("status") {
             let value = v.field_str("equals").ok_or(invalid)?.trim();
@@ -558,7 +572,7 @@ impl EdgeObservation {
             for row in rows.as_arr()? {
                 let name = row.field_str("name")?;
                 let key = match row.field("property") {
-                    Some(p) => FactKey::Property(name.into(),p.as_str()?.into()),
+                    Some(p) => FactKey::Property(name.into(),ElementProperty::lookup(p.as_str()?)?),
                     None => FactKey::Status(name.into()),
                 };
                 let value = match row.field_str("state")? {
@@ -2374,6 +2388,7 @@ Usage:
   nn-browser verify-features [--db-path <p>] [--model-path <p>] [--no-seed]
   nn-browser behavior-report --model-path <p>
   nn-browser table status [--db-path <p>] [--model-path <p>]
+  nn-browser table properties
   nn-browser flywheel <bootstrap|label|tick|status|history|conflicts> [--promote-local] [--db-path <p>] [--model-path <p>]"
     );
 }
@@ -2397,6 +2412,14 @@ fn main() {
             }
             _ => { eprintln!("expected --model-path <p>"); EXIT_USAGE_OR_ERROR }
         },
+        "table" if argv.get(2).map(String::as_str)==Some("properties") => {
+            if argv.len()!=3 { eprintln!("expected table properties"); EXIT_USAGE_OR_ERROR }
+            else {
+                let rows=ELEMENT_PROPERTIES.iter().map(|r|r.message(None)).collect::<Vec<_>>().join(",");
+                println!(r#"{{"schema":"nn-browser.element-properties.v1","fields":{{"element":"string","property":"enum","equals":"boolean"}},"rows":[{}]}}"#,rows);
+                EXIT_OK
+            }
+        }
         "table" => cmd_table_status(&argv[2..]),
         "flywheel" => cmd_flywheel(&argv[2..]),
         "--help" | "-h" | "help" => {

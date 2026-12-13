@@ -11,6 +11,7 @@
 | T03 移除与 T18 有界等待 | [黑盒回归](tests/browser-wait.test.mjs)核对节点断开、遮挡、移出视口、换绑、等待边界、风控和单次后验。[样本说明](playground/sandbox/README.md#节点移除与有界等待) | 仅覆盖同卡加载与已绑定状态对象 |
 | T05 同卡组合 | [IF 表达式](docs/browser-conditions/README.md#同卡当前状态组合)支持 AND、OR、NOT。[离线 Chrome 回归](tests/browser-logic.test.mjs)核对未知、同名冲突、跨卡干扰、风控和动作前失效 | 仅开发对照。跨帧组合、独立留出和模型学习未完成 |
 | 历史页面 | [几何回放](playground/sandbox/replay.mjs)验证矩形，数据留在 quarantine | 元素关系与操作前后状态仍需独立证据 |
+| 消息与表单 | [扩展合同](docs/design.md#116-消息驱动与能力表单)首个实例为 [table properties](docs/browser-conditions/README.md#属性表单与观察消息)。pressed 复用现有读取，focused 增加观察算子。公开回归对照表行与真实消息 | 当前迁移仅覆盖浏览器布尔属性，其他域和动作未迁移 |
 | 同卡属性与关联操作 | [IF 属性合同](docs/browser-conditions/README.md#同卡元素属性)复用三值判断与动作前复核。[Chrome 对照](tests/browser-properties.test.mjs)覆盖可见、可用、勾选、选择、展开及与状态文字混用 | 仅同卡当前状态与唯一按钮。跨帧出现、跨卡消歧、训练和独立留出仍未完成 |
 | T19 风控解除 | [可选只读观察](docs/browser-conditions/README.md#风控解除的只读观察)区分仍受限、前景恢复和证据不足。[Chrome 回归](tests/browser-risk-recovery.test.mjs)核对延迟恢复、短暂消失、重复锚点和零派发 | 同源前景恢复不代表原任务成功。真实站点与人工操作未验收 |
 | 模型训练 | [课程与分区说明](docs/browser-conditions/training.md)定义监督要求 | 未做新拟合，未见验证与晋升未开放 |

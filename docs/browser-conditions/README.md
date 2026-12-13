@@ -160,8 +160,22 @@ element 精确匹配前景节点的 aria-label，保留首尾空格。条件元�
 | checked | 原生 checkbox 和 radio 的当前勾选值 | 半选为未知。原生值与 aria-checked 矛盾时为冲突，包括半选时声明明确布尔值 |
 | selected | role 为 tab 或 option 的 aria-selected | 无明确布尔声明时为未知 |
 | expanded | button 或 role 为 button 的 aria-expanded | 无明确布尔声明时为未知 |
+| pressed | button 或 role 为 button 的 aria-pressed | mixed、缺测或非法值为未知 |
+| focused | 当前文档 activeElement 与具名节点的身份关系 | 无法唯一绑定时保留未知或冲突 |
 
 同一名称出现多个前景候选时保留冲突。即使 OR 另有真分支也不能以冲突绑定发起点击。按下前复核全部读数和节点键。此入口只判断当前状态，不能证明从无到有的上升沿，也不在多个同名目标按钮之间自动消歧。见[属性回归](../../playground/sandbox/README.md#同卡元素属性)。
+
+#### 属性表单与观察消息
+
+运行 `nn-browser table properties` 读取 `nn-browser.element-properties.v1`。该命令只读编译进当前引擎的定义，无需加载模型、打开数据库或启动浏览器。调用方按 fields 构造 IF 叶子，例如 `{"element":"Pin","property":"pressed","equals":true}`。rows 中的 operation、selector、attribute 由引擎绑定，调用方不得在目标中传入。
+
+| 消息 | 内容与责任 |
+|---|---|
+| OPEN.statusTo.names | 引擎按名称和属性去重，给每个属性观察请求绑定表行。原状态文字仍用名称字符串 |
+| OBSERVE → frame.edge.facts | 驱动按作用范围读取前景节点，回复属性、键、状态和已知值。没有匹配的读取算子时观察失败 |
+| ACTUATE → 回执 | 复核同一组事实与绑定，沿用原动作、风险和后验判断 |
+
+[ELEMENT_PROPERTIES](../../scripts/native/browser_tables.rs) 是属性与读取算子绑定的唯一真源。给现有布尔 ARIA 算子增加 pressed 只需添加一行，复用按钮范围并填入 aria-pressed。focused 用新读取算子复用视口已有的 focused 证据。两者均不增加动作编号、推理分支或独立采样流程。发布时需要重编原生入口并配套使用新版驱动。
 
 ### 单状态对照
 

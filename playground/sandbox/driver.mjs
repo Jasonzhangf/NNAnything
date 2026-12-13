@@ -18,7 +18,8 @@ globalThis.taskSpace = async () => {
       const result=await evaluate(...args);
       if(result?.frameRev && Array.isArray(result.elements)) {
         const {frameRev,docEpoch,edge,recoveryWitness}=result;
-        appendFileSync('observations.jsonl',JSON.stringify({frameRev,docEpoch,edge,recoveryWitness})+'\n');
+        const requests=args[1]?.statusTo?.names;
+        appendFileSync('observations.jsonl',JSON.stringify({frameRev,docEpoch,edge,recoveryWitness,requests})+'\n');
         if(frameRev===1) await evaluate(()=>window.publish());
         if(frameRev===3) await evaluate(()=>window.advance?.());
       }

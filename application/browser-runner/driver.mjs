@@ -583,15 +583,14 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
             };
             const conflict = Symbol("conflict");
             const readers = {
-              visible:()=>true,
-              enabled:el=>{
-                if (!el.matches("button,input,textarea,select")) return;
+              READ_EXPOSURE:()=>true,
+              READ_FOCUS:(_el,_attribute,item)=>item.focused,
+              READ_ENABLED:el=>{
                 if (el.matches(":disabled") || el.closest('[inert],[aria-disabled="true" i]')) return false;
                 if (el.hasAttribute("aria-disabled") && ariaBool(el,"aria-disabled")===undefined) return;
                 return true;
               },
-              checked:el=>{
-                if (!el.matches('input[type="checkbox"],input[type="radio"]')) return;
+              READ_CHECKED:el=>{
                 if (el.indeterminate) {
                   const raw=el.getAttribute("aria-checked")?.toLowerCase();
                   return raw===undefined || raw==="mixed" ? undefined : conflict;
@@ -599,13 +598,15 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
                 if (el.hasAttribute("aria-checked") && ariaBool(el,"aria-checked")!==el.checked) return conflict;
                 return el.checked;
               },
-              selected:el=>el.matches('[role="tab"],[role="option"]') ? ariaBool(el,"aria-selected") : undefined,
-              expanded:el=>el.matches('button,[role="button"]') ? ariaBool(el,"aria-expanded") : undefined,
+              READ_ARIA_BOOL:ariaBool,
             };
             const sameCard = elements.filter(e=>e.containerElemKey===target.containerElemKey);
             for (const request of statusTo.names) {
-              const query = typeof request==="string" ? {name:request} : request;
+              const query = typeof request==="string" ? {name:request} :
+                {name:request.name,property:request.property};
               const {name,property} = query;
+              if (property && !Object.hasOwn(readers,request.operation))
+                throw new Error("UNKNOWN_PROPERTY_OPERATION");
               const matches = (property ? sameCard : statuses).filter(s =>
                 (!property || s.exposureState==="exposed") &&
                 st.keyToWeak.get(s.elemKey)?.deref()?.getAttribute("aria-label") === name);
@@ -615,7 +616,9 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
               }
               const key = matches[0].elemKey;
               const el = st.keyToWeak.get(key)?.deref();
-              const value = property ? el && readers[property](el) : await paintedValue(matches[0], el);
+              const value = property ?
+                (el?.matches(request.selector) ? readers[request.operation](el,request.attribute,matches[0]) : undefined) :
+                await paintedValue(matches[0], el);
               if (value===conflict) readings.push({...query,key,state:"conflict"});
               else if (value===undefined || value==="") readings.push({...query,key,state:"unknown"});
               else readings.push({...query,key,state:"known",value});

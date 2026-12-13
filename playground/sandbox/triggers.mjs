@@ -71,6 +71,13 @@ const allowed=and(load,not(locked));
 const prop=(property,equals=true)=>({element:'Option',property,equals});
 const check=prop('checked');
 const propertyRows=[
+  ['pressed',prop('pressed'),'GOAL_ACHIEVED',
+    'option.outerHTML=\'<button aria-label="Option" aria-pressed="true">Pin</button>\'',{pressed:true}],
+  ['pressed-mixed',not(prop('pressed')),'EDGE_UNKNOWN',
+    'option.outerHTML=\'<button aria-label="Option" aria-pressed="mixed">Pin</button>\''],
+  ['wrong-control',prop('pressed'),'EDGE_UNKNOWN','option.setAttribute("aria-pressed","true")'],
+  ['focused',prop('focused'),'GOAL_ACHIEVED','option.focus()',{focused:true}],
+  ['blurred',prop('focused'),'EDGE_EXPIRED','option.focus();action.onmouseenter=()=>option.blur()'],
   ['self',{element:'Continue',property:'expanded',equals:false},'EDGE_UNKNOWN',
     'action.setAttribute("aria-label","Continue");action.setAttribute("aria-expanded","false")'],
   ['mixed-conflict',or(load,check),'EDGE_UNKNOWN','option.indeterminate=true;option.setAttribute("aria-checked","false")'],

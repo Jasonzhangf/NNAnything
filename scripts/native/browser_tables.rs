@@ -5,7 +5,25 @@
 // Shared with the physical WAIT_VISUAL_SETTLE gate.
 pub const MAX_CONSECUTIVE_WAITS: i64 = 2;
 
-pub const ELEMENT_PROPERTIES: &[&str] = &["visible", "enabled", "checked", "selected", "expanded"];
+// The public form and the OPEN observation plan project the same rows.
+#[derive(Debug, Eq, PartialEq, Hash)]
+pub struct ElementProperty {
+    pub property: &'static str,
+    pub operation: &'static str,
+    pub selector: &'static str,
+    pub attribute: Option<&'static str>,
+}
+
+const BUTTONS: &str = r#"button,[role="button"]"#;
+pub const ELEMENT_PROPERTIES: &[ElementProperty] = &[
+    ElementProperty { property:"visible", operation:"READ_EXPOSURE", selector:"*", attribute:None },
+    ElementProperty { property:"enabled", operation:"READ_ENABLED", selector:"button,input,textarea,select", attribute:None },
+    ElementProperty { property:"checked", operation:"READ_CHECKED", selector:r#"input[type="checkbox"],input[type="radio"]"#, attribute:None },
+    ElementProperty { property:"selected", operation:"READ_ARIA_BOOL", selector:r#"[role="tab"],[role="option"]"#, attribute:Some("aria-selected") },
+    ElementProperty { property:"expanded", operation:"READ_ARIA_BOOL", selector:BUTTONS, attribute:Some("aria-expanded") },
+    ElementProperty { property:"pressed", operation:"READ_ARIA_BOOL", selector:BUTTONS, attribute:Some("aria-pressed") },
+    ElementProperty { property:"focused", operation:"READ_FOCUS", selector:"*", attribute:None },
+];
 
 pub const RECOVERY_STABLE_MS: u64 = 300;
 pub const RECOVERY_MAX_MS: u64 = 120_000;
