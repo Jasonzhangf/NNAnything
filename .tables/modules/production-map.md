@@ -1,10 +1,15 @@
 ---
 module: production-map
 mode: manual
-updated_at: 2026-12-13T03:11:10Z
-verified_commit: 14a6a36
+updated_at: 2026-12-13T03:53:11Z
+verified_commit: 8d3042a
 source_paths:
   - package.json
+  - lib/index.ts
+  - lib/core/conditions.ts
+  - lib/workflow/goal-schedule.ts
+  - lib/workflow/recursive-goal/module.ts
+  - lib/training/layered-samples.ts
   - lib/core/contracts.ts
   - lib/recursive-goal.ts
   - lib/workflow/compiler.ts
@@ -67,6 +72,8 @@ source_paths:
 | Object | IdField | AuthorityStore | DerivedViews | Owner | Stateful |
 | --- | --- | --- | --- | --- | --- |
 | NNAnything | package.name | package.json | dist exports; extension bundle; native binaries | package.json; scripts build tools | no |
+| GoalTask | id | scheduleGoals invocation | observed evidence; terminal result | lib/workflow/goal-schedule.ts | yes |
+| LayeredSample | id | external review and ordered batch metadata | domain, layer and split JSONL | lib/training/layered-samples.ts | yes |
 | WorkflowDefinition | graph.id | workflows/*.graph.json + *.workflow.json | compiled nodeBindings | lib/workflow/compiler.ts | no |
 | RecursiveGoalRequest | requestId | caller request envelope | admission result; root bindings | lib/workflow/recursive-goal/contracts.ts | no |
 | RecursiveGoalRun | requestId | invocation-local controller | report; trace; control; effect ledger | lib/workflow/recursive-goal/module.ts | yes |
@@ -91,6 +98,8 @@ source_paths:
 | NNAnything | exposes browser/classify and extension consumers | BrowserDocument | 1:N | outward | package.json; lib/browser-classify.ts; extension/content.ts |
 | NNAnything | exposes single-table nn-browser pure-viewport engine | BrowserTaskSpace | 1:N | outward | package.json; scripts/native/nn_browser.rs; application/browser-runner/driver.mjs |
 | NNAnything | exposes training and explicit model consumers | ModelProfile | 1:N | outward | lib/training.ts; candidate is not automatic adoption |
+| GoalTask | invokes subject to root effects and budget | RecursiveGoalRun | 1:0..N | forward | lib/workflow/goal-schedule.ts; recursiveStep |
+| NNAnything | reads reviewed partitions | LayeredSample | 1:N | outward | lib/training/layered-samples.ts |
 | RecursiveGoalRequest | admits into | RecursiveGoalRun | 1:0..1 | forward | rejected admission does not create an executing controller |
 | WorkflowDefinition | binds recursive bind/run/report operators | RecursiveGoalRun | 1:N | forward | workflows/recursive-goal.workflow.json; module.ts owns all three nodes |
 | RecursiveGoalRun | owns | RecursiveGoalFrame | 1:N | downward | module.ts owns frame dispatch; do not merge frame phase with invocation lifecycle |
@@ -110,6 +119,7 @@ source_paths:
 | --- | --- | --- | --- | --- | --- |
 | req_in | package export | nnanything/recursive-goal | RecursiveGoalRequest | runRecursiveGoal | lib/recursive-goal.ts |
 | req_in | package export | nnanything/cli-search | CliSession + typed exact-name request | runCliEntrySearchGoal | lib/cli-search.ts |
+| req_in | package export | nnanything | GoalTask array and shared limits or reviewed LayeredSample partition | check; branch; scheduleGoals; appendSamples; readSamples | lib/index.ts; lib/workflow/goal-schedule.ts; lib/training/layered-samples.ts |
 | req_in | package export | nnanything/cli-content-search | CliSession + typed byte needle | runCliContentSearchGoal | package.json; workflows/cli-content-search.graph.json |
 | req_in | package export | nnanything/cli-command-search | CliSession + explicit model package and scopes | runCliCommandSearchGoal | package.json; lib/adapters/cli/command-search-recursive.ts |
 | req_in | package export | nnanything/cli-read | CliSession + exact child source/range | runCliReadCompositionGoal | lib/cli-read.ts |
