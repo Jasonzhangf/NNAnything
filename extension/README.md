@@ -6,9 +6,13 @@ Local Chrome/Chromium browser extension and evaluation test harness for NNAnythi
 
 加载 `artifacts/chrome-extension`，在普通 HTTP 或 HTTPS 页面点击扩展图标，选择「操作示范」。选择任务提示，点击「开始示范」。无需启动 nn-browser、模型或采集服务。隐私窗口不提供入口。
 
-搜索打开新标签时，保留原页，在结果页点带「续」的扩展图标，再点「在此页继续示范」。看到「示范中」后再操作，最后点「完成」并确认保存。确认接续前不采集新页操作。关闭提示会保留原页草稿。接续成功后只有结果页持有草稿。
+0.2.0 起，开始示范即在扩展本地 IndexedDB 创建草稿，一个普通浏览器档案同时保留一份。点击、输入、回车等操作立即提交，渲染后的观测和暂停、撤销、标错等变化也会更新草稿。写入尚未提交时强制退出可能丢失最后一次更新。
 
-只支持浏览器能识别来源的同窗口直接子标签。结果页再次加载、原页修改草稿或撤销后，旧提示失效。无法接续时回原页核对。请勿刷新或关闭仍持有草稿的页面。
+搜索打开新标签页后，在结果页的「有未完成的示范」提示中点「在此页继续示范」。看到「示范中」后再操作。无需保留原页，也无需再次点击工具栏。刷新或重启后也能从本地恢复。关闭提示只隐藏本页提示。已进入核对或放弃确认的草稿恢复到原步骤，不自动开录。
+
+为自动提示，扩展声明普通 HTTP/HTTPS 顶层页面的内容脚本。更新后请在扩展管理页确认版本和站点访问权限，刷新已打开的页面。系统页面、隐私窗口和未授权站点无法自动提示。每个可访问的前台页面都可能提示，包括无关网站。确认前只检查草稿状态，不采集该页面上的操作。确认后旧页面不能再修改草稿。
+
+搜索表单、搜索框角色和搜索回车提示可以标识普通文本搜索框。没有标记时，录制条会暂停询问。确认是公开搜索框后点「确认是搜索框」，重新点击该框并输入。只对当前元素有效。不要确认个人信息输入框。
 
 | 页面操作 | 记录边界 |
 | --- | --- |
@@ -16,18 +20,18 @@ Local Chrome/Chromium browser extension and evaluation test harness for NNAnythi
 | 撤销上一步 | 删除最后一条记录并暂停。请自行恢复网页后继续 |
 | 完成 | 进入核对。标记错误保留错误供复核，从这里重做会删除本步及以后记录 |
 | 确认完成并保存 | 保存到本扩展的 IndexedDB 待分析区，可在本地示范库导出 JSON 或删除 |
-| 取消 → 放弃并删除 | 丢弃本次草稿。刷新、离开页面也会丢弃未提交草稿 |
+| 取消 → 放弃并删除 | 删除本地草稿，不进入已保存示范库 |
 
 可左右移动工具条。遇到密码、部分支付或验证表单、部分验证提示时暂停，识别范围有限。不要在敏感页面示范。录制过程不保存 URL、页面文字、输入原文、截图或键盘序列。搜索输入以操作类型合并，搜索框回车、按钮点击、滚轮和原生选择框变化按事件记录。只记录顶层文档，不跨框架。网页真实操作不会随草稿撤销。
 
 序号 # 表示本次示范内的元素引用。点击前优先取指针按下时的状态，其他事件在捕获时观察。后态取下一次渲染回调或下一操作前的观测，节点消失保留 null。状态包括焦点、可用性及页面纵向滚动位置。只表明当时观测结果，不能证明异步业务完成。导出文件交给[样本分析 Skill](../.agents/skills/nnanything-sample-analysis/SKILL.md)分段检查，不能作为训练真值。删除库中示范不会删除已导出的副本。
 
-用 `node scripts/build-extension.mjs` 构建。设置 NN_TEST_PLAYWRIGHT 和 NN_TEST_CHROMIUM 后运行 `node --test tests/extension-demo.test.mjs`。测试专用临时副本只为本地夹具添加访问授权，正式扩展仍使用 activeTab 和 scripting。
+用 `node scripts/build-extension.mjs` 构建。设置 NN_TEST_PLAYWRIGHT 和 NN_TEST_CHROMIUM 后运行 `node --test tests/extension-demo.test.mjs`。测试副本为本地夹具添加工具栏注入授权，重启恢复测试使用正式 manifest。
 
 ## Architecture & Features
 
 1. **Manifest V3 Extension Shell (`extension/`)**:
-   - Permissions: Strictly `activeTab` and `scripting` only. No host permissions, no downloads, no storage, no network permissions.
+   - The inspector uses `activeTab` and `scripting`. A declarative content script checks for unfinished demonstrations on top-level HTTP and HTTPS pages with site access. Drafts and confirmed records use extension-local IndexedDB.
    - Background service worker: Handles action click to toggle the inspector on the active tab; validates page protocols and flags restricted URLs (`chrome://`, `edge://`, `about:`, etc.) via extension badge (`ERR`) without throwing unhandled exceptions.
    - Content script: Executes in the extension's isolated world as a singleton controller.
 

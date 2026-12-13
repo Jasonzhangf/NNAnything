@@ -4,7 +4,7 @@ declare namespace chrome {
     const id: string;
     function sendMessage<T={ok:boolean}>(message:unknown):Promise<T>;
     function openOptionsPage():Promise<void>;
-    type Listener=(message:any,sender:{id?:string;tab?:chrome.tabs.Tab;frameId?:number},
+    type Listener=(message:any,sender:{id?:string;tab?:chrome.tabs.Tab;frameId?:number;documentId?:string},
         reply:(value:unknown)=>void)=>boolean;
     const onMessage: {
       addListener(listener:Listener):void;
@@ -31,10 +31,9 @@ declare namespace chrome {
       title?: string;
       [key: string]: unknown;
     }
-    export const onCreated:{addListener(listener:(tab:Tab)=>void):void};
-    export const onUpdated:{addListener(listener:(id:number,change:{status?:string},tab:Tab)=>void):void};
+    export const onActivated:{addListener(listener:(info:{tabId:number})=>void):void};
     export function get(tabId:number):Promise<Tab>;
-    export function sendMessage(tabId:number,message:unknown,options:{frameId:number}):Promise<any>;
+    export function sendMessage(tabId:number,message:unknown,options:{frameId:number}|{documentId:string}):Promise<any>;
   }
 
   export namespace scripting {

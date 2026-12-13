@@ -25,9 +25,10 @@ test('isolated extension records only confirmed demonstration segments', {skip:!
   });
   await new Promise(r=>server.listen(0,'127.0.0.1',r));
   t.after(()=>server.close());
-  const context=await chromium.launchPersistentContext(join(tmp,'profile'),{
+  const launch=()=>chromium.launchPersistentContext(join(tmp,'profile'),{
     executablePath:process.env.NN_TEST_CHROMIUM,headless:true,
     ignoreDefaultArgs:['--disable-extensions'],args:['--headless=new','--disable-extensions-except='+ext,'--load-extension='+ext]});
+  const context=await launch();
   t.after(async()=>context.close());
   const worker=context.serviceWorkers()[0]??await context.waitForEvent('serviceworker',{timeout:10000});
   let page=context.pages()[0];
@@ -41,15 +42,31 @@ test('isolated extension records only confirmed demonstration segments', {skip:!
     await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});
   });
   const button=label=>page.getByRole('button',{name:label,exact:true});
+  let testWindow;
+  const panelText=()=>worker.evaluate(async windowId=>{
+    const [tab]=await chrome.tabs.query(windowId?{active:true,windowId}:{active:true,lastFocusedWindow:true});
+    const [entry]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>
+      chrome.dom.openOrClosedShadowRoot(document.querySelector('#nn-demonstration')).querySelector('section').textContent});
+    return entry.result;
+  },testWindow);
+  const waitRecording=async()=>{
+    const end=Date.now()+4000;
+    while(Date.now()<end) if((await panelText()).includes('● 示范中')) return;
+    assert.fail(await panelText());
+  };
   const click=async label=>{
     if(label==='操作示范') return button(label).click({timeout:4000});
-    const point=await worker.evaluate(async label=>{
-      const [tab]=await chrome.tabs.query({active:true,lastFocusedWindow:true});
+    const point=await worker.evaluate(async ([label,windowId])=>{
+      const [tab]=await chrome.tabs.query(windowId?{active:true,windowId}:{active:true,lastFocusedWindow:true});
       const [entry]=await chrome.scripting.executeScript({target:{tabId:tab.id},args:[label],func:async label=>{
         const root=chrome.dom.openOrClosedShadowRoot(document.querySelector('#nn-demonstration'));
-        if(root.querySelector('header')?.textContent.includes('正在保存')){
-          await new Promise(resolve=>{
-            const observer=new MutationObserver(()=>{observer.disconnect();resolve();});
+        const busy=()=>/正在保存|正在接续示范/.test(root.querySelector('header')?.textContent);
+        if(busy()){
+          await new Promise((resolve,reject)=>{
+            const timeout=setTimeout(()=>{observer.disconnect();reject(new Error('demo stayed busy'));},4000);
+            const observer=new MutationObserver(()=>{
+              if(!busy()){clearTimeout(timeout);observer.disconnect();resolve();}
+            });
             observer.observe(root,{subtree:true,childList:true});
           });
         }
@@ -59,9 +76,10 @@ test('isolated extension records only confirmed demonstration segments', {skip:!
         return {x:r.x+r.width/2,y:r.y+r.height/2};
       }});
       return entry.result;
-    },label);
+    },[label,testWindow]);
     assert.ok(point?.x,label+' '+point?.error);
     await page.mouse.click(point.x,point.y);
+    if(label==='放弃并删除') await page.locator('#nn-demonstration').waitFor({state:'detached',timeout:4000});
   };
   await inject();
   await click('操作示范');
@@ -175,10 +193,9 @@ test('isolated extension records only confirmed demonstration segments', {skip:!
   await click('开始示范');
   await page.locator('#wrong').click();
   await page.reload();
-  await inject();
-  await click('操作示范');
-  await click('开始示范');
-  await page.locator('#wrong').click();
+  await page.locator('#nn-demonstration').waitFor({timeout:3000});
+  assert.match(await panelText(),/1 步/);
+  await click('在此页继续示范');await waitRecording();
   await click('暂停');
   await page.locator('input').click();
   await click('完成');
@@ -204,16 +221,10 @@ test('isolated extension records only confirmed demonstration segments', {skip:!
   page=await popup;
   await page.waitForURL('**/results*');
   await page.bringToFront();
-  assert.equal(await worker.evaluate(async()=>{
-    const [tab]=await chrome.tabs.query({active:true,lastFocusedWindow:true});
-    return chrome.action.getBadgeText({tabId:tab.id});
-  }),'续');
-  assert.equal(await page.locator('#nn-demonstration').count(),0);
-  await inject();
   await page.locator('#nn-demonstration').waitFor({timeout:3000});
   await evidence('offer');
   await click('在此页继续示范');
-  await origin.locator('#nn-demonstration').waitFor({state:'detached',timeout:3000});
+  await waitRecording();
   await page.locator('#ok').click();
   await click('完成');
   await evidence('combined');
@@ -236,52 +247,104 @@ test('isolated extension records only confirmed demonstration segments', {skip:!
   invalid.steps[1].pageRef=2;
   assert.notEqual(analyze(invalid).status,0);
   if(process.env.NN_DEMO_EVIDENCE) writeFileSync(join(process.env.NN_DEMO_EVIDENCE,'combined.json'),combined);
-  const openSearch=async()=>{
-    const child=context.waitForEvent('page',{timeout:4000});
-    await button('Search').click();
-    page=await child;
-    await page.waitForURL('**/results*');
-    await page.bringToFront();
-    await inject();
-    await page.locator('#nn-demonstration').waitFor({timeout:3000});
-  };
-  page=origin;await origin.bringToFront();
+  await page.reload();
+  await page.waitForLoadState('load');
+  assert.equal(await page.locator('#nn-demonstration').count(),0);
+  page=origin;await page.bringToFront();
+  await page.reload();
+  await page.evaluate(()=>{
+    document.body.innerHTML='<form role="search"><input type="text" placeholder="搜索"></form>';
+    document.querySelector('form').onsubmit=e=>{
+      e.preventDefault();
+      window.open('/results','_blank','noopener');
+    };
+  });
   await inject();await click('操作示范');await click('开始示范');
-  await openSearch();
-  const result=page;
-  const other=await context.newPage();
-  await other.goto(origin.url());
-  await other.bringToFront();await inject();
-  await other.getByRole('button',{name:'操作示范'}).waitFor({timeout:3000});
-  assert.equal(await other.locator('#nn-demonstration').count(),0);
-  await other.close();
-  page=result;await result.bringToFront();
-  await click('关闭');
-  await result.goto(new URL('/unrelated',origin.url()).href);
-  await inject();
-  await result.getByRole('button',{name:'操作示范'}).waitFor({timeout:3000});
-  assert.equal(await result.locator('#nn-demonstration').count(),0);
-  await result.close();
-  page=origin;await origin.bringToFront();
-  await click('撤销上一步');
-  await click('继续示范');
-  await openSearch();
-  const stale=page;
-  page=origin;await origin.bringToFront();
-  await click('撤销上一步');
-  page=stale;await stale.bringToFront();
+  await page.locator('input').click();
+  await page.keyboard.type('PRIVATE');
+  const next=context.waitForEvent('page',{timeout:4000});
+  await page.keyboard.press('Enter');
+  page=await next;
+  await page.waitForURL('**/results*');
+  await page.bringToFront();
+  await origin.close();
+  await page.reload();
+  await page.locator('#nn-demonstration').waitFor({timeout:3000});
+  await evidence('restored');
   await click('在此页继续示范');
-  await click('关闭');
-  await stale.close();
-  page=origin;await origin.bringToFront();
-  await click('继续示范');
-  await openSearch();
-  await click('在此页继续示范');
-  await page.locator('#wrong').click();
-  await click('撤销上一步');
+  await waitRecording();
+  await page.locator('#ok').click();
+  await click('完成');
+  await evidence('enter-combined');
+  assert.match(await panelText(),/4 步.*按回车.*页1.*点击.*页2/s);
   await click('取消');await click('放弃并删除');
-  assert.equal(await origin.locator('#nn-demonstration').count(),0);
-  await library.reload();
-  await library.getByText('导出 JSON').waitFor({timeout:4000});
-  assert.equal(await library.locator('article').count(),1);
+  await page.locator('input').evaluate(el=>el.type='text');
+  await inject();await click('操作示范');await click('开始示范');
+  await page.locator('input').click();
+  await evidence('bind');
+  await click('确认是搜索框');
+  await page.locator('input').click();
+  await page.keyboard.type('PRIVATE');
+  await click('暂停');
+  const detached=await context.newPage();
+  await detached.goto(page.url());
+  await detached.bringToFront();page=detached;
+  await page.locator('#nn-demonstration').waitFor({timeout:3000});
+  assert.match(await panelText(),/已暂停/);
+  await click('在此页继续示范');await waitRecording();
+  await click('撤销上一步');
+  await page.reload();
+  await page.locator('#nn-demonstration').waitFor({timeout:3000});
+  assert.match(await panelText(),/1 步/);
+  await click('在此页继续示范');await waitRecording();
+  await click('取消');await click('放弃并删除');
+  await page.reload();
+  await inject();await click('操作示范');await click('开始示范');
+  await page.locator('input').click();
+  const original=page;
+  const firstWindow=await worker.evaluate(async()=> (await chrome.windows.getLastFocused()).id);
+  const secondPage=context.waitForEvent('page',{timeout:4000});
+  const secondWindow=await worker.evaluate(async url=>(await chrome.windows.create({url,focused:false})).id,page.url());
+  const target=await secondPage;
+  await target.locator('#nn-demonstration').waitFor({timeout:4000});
+  testWindow=firstWindow;
+  await click('撤销上一步');
+  testWindow=secondWindow;page=target;
+  await click('在此页继续示范');
+  const deadline=Date.now()+4000;
+  while((await panelText()).includes('正在接续示范') && Date.now()<deadline){}
+  assert.match(await panelText(),/已暂停.*0 步/);
+  await click('在此页继续示范');await waitRecording();
+  await original.locator('#nn-demonstration').waitFor({state:'detached',timeout:4000});
+  await page.locator('input').click();
+  await page.keyboard.type('PRIVATE');
+  await click('完成');await click('标记错误');
+  const url=page.url();
+  const readDraft=sw=>sw.evaluate(()=>new Promise((resolve,reject)=>{
+    const open=indexedDB.open('nnanything-demonstrations');
+    open.onsuccess=()=>{
+      const db=open.result;
+      const read=db.transaction('draft').objectStore('draft').get('current');
+      read.onsuccess=()=>{db.close();resolve(read.result);};
+      read.onerror=()=>reject(read.error);
+    };
+    open.onerror=()=>reject(open.error);
+  }));
+  const until=Date.now()+4000;
+  let saved;
+  do{saved=await readDraft(worker);}while(!saved?.draft.steps[0]?.markedError && Date.now()<until);
+  assert.equal(saved.draft.steps[0].markedError,true);
+  assert.equal(saved.draft.state,'review');
+  assert.doesNotMatch(JSON.stringify(saved),/PRIVATE|SECRET|127\.0\.0\.1/);
+  await context.close();
+  // Relaunch with the actual production manifest, with no fixture host grant.
+  cpSync('artifacts/chrome-extension/manifest.json',join(ext,'manifest.json'));
+  const restarted=await launch();
+  t.after(async()=>restarted.close());
+  page=restarted.pages()[0];
+  await page.goto(url);
+  await page.locator('#nn-demonstration').waitFor({timeout:5000});
+  await evidence('restart');
+  const sw=restarted.serviceWorkers()[0]??await restarted.waitForEvent('serviceworker',{timeout:5000});
+  assert.deepEqual(await readDraft(sw),saved);
 });

@@ -2,7 +2,12 @@
   "manifest_version": 3,
   "options_page": "library.html",
   "name": "NNAnything DOM Inspector",
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "content_scripts": [{
+    "matches": ["http://*/*", "https://*/*"],
+    "js": ["demo-wake.js"],
+    "run_at": "document_idle"
+  }],
   "description": "Local Chrome/Chromium DOM classifier inspector, focus scoping, and capture tool",
   "permissions": [
     "activeTab",

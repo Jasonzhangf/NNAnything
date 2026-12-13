@@ -22,9 +22,16 @@ export function stepTitle(s:Step){
   return labels[s.op]+(s.op==="MOUSE_CLICK_AT"?" · "+kinds[s.kind]:"")+" #"+s.targetRef;
 }
 
-type Draft={id:string;task:Demonstration["task"];pageRef:number;segment:number;sequence:number;elapsed:number;steps:Step[]};
+export type Draft={id:string;task:Demonstration["task"];pageRef:number;segment:number;sequence:number;elapsed:number;steps:Step[];state:Stored};
+type Offer={id:string;epoch:number;revision:number;state:Stored;count:number};
+const draftState={recording:"示范中",paused:"已暂停",review:"待核对",discard:"待确认放弃"};
+function offerText(offer:Offer){
+  return `本地草稿 · ${draftState[offer.state]} · ${offer.count} 步。${guidance.offered}`;
+}
 const controls = {
+  binding:["确认是搜索框","返回草稿","取消"],
   offered:["在此页继续示范","关闭"],
+  failed:["关闭"],
   receiving:[],
   ready:["开始示范","查看已保存示范","关闭"],
   recording:["暂停","撤销上一步","完成","取消"],
@@ -36,16 +43,21 @@ const controls = {
 } as const;
 type Phase=keyof typeof controls;
 type Control=typeof controls[Phase][number];
+const persistent={recording:"recording",binding:"paused",paused:"paused",review:"review",discard:"discard"} as const;
+type Stored=typeof persistent[keyof typeof persistent];
 const titles:Record<Phase,string>={
-  offered:"继续刚才的示范？",receiving:"正在接续示范",
+  binding:"已暂停，这是搜索框吗？",failed:"草稿未同步",
+  offered:"有未完成的示范",receiving:"正在接续示范",
   ready:"教浏览器完成一项任务", recording:"示范中", paused:"已暂停", review:"任务完成了吗？",
   discard:"放弃这次示范？",saving:"正在保存",saved:"已保存到此浏览器",
 };
 const guidance:Record<Phase,string>={
-  ready:"点「开始示范」后照常操作。搜索打开新标签时，保留原页，在新页点扩展图标「续」。结束时点「完成」。不保存输入原文，刷新录制页会丢弃草稿。",
-  offered:"此页由录制中的页面打开。继续后，原页停止录制，之前的步骤保留。关闭则保留原页草稿。",
-  receiving:"请保留两个页面，直到显示「示范中」。",
-  recording:"搜索打开新标签页时，请保留本页，在新页点击扩展图标继续。误点可撤销。",
+  binding:"此文本框没有搜索标记。仅在确认用于公开搜索时继续，再点击原框并重新输入。此前的输入未记录。",
+  failed:"已停止记录，请关闭提示并点击扩展重新核对本地草稿。",
+  ready:"开始后每步保存到本地，不保存输入原文。新标签页会提示接续。结束时点「完成」。",
+  offered:"确认后才在本页记录。关闭提示会保留本地草稿。",
+  receiving:"正在读取本地草稿，请稍候。",
+  recording:"操作逐步保存到本地。换页后请在新页确认接续。误点可撤销。",
   paused:"暂停期间不记录。请自行恢复网页，继续后将另起一段。",
   review:"核对步骤后再确认。可标记错误，或从某一步开始重做。保存仅供本地分析。",
   discard:"删除本次全部草稿，不会撤销已发生的网页操作。",
@@ -72,12 +84,39 @@ const style=`
   li span{flex:1}li button{padding:4px 7px;font-size:12px}strong{color:#b62f24}
 `;
 
+const searchFields=[
+  'input[type=search]', '[role=searchbox]', '[enterkeyhint=search i]',
+  'search input', '[role=search] input', '[role=searchbox] input',
+].join(",");
+function eligibleInput(target:Element):target is HTMLInputElement{
+  return target instanceof HTMLInputElement && ["text","search"].includes(target.type) &&
+    ["","off","on"].includes(target.autocomplete);
+}
 function sensitive(){
   return !!document.querySelector('input[type=password],[autocomplete*="cc-" i],[autocomplete~="one-time-code" i],iframe[src*="captcha" i],[id*="captcha" i],[class*="captcha" i]') ||
     /(?:^|\n)\s*(?:安全验证|验证码|请完成安全验证|访问异常|验证您是否是真人|verify you are human|checking your browser|captcha|too many requests)(?:\s|$)/i.test(document.body?.innerText??"");
 }
 
-export function openDemonstration(disposed:()=>void,ticket?:string){
+declare global {
+  interface Window { __nnDemoActive?: (retire?:boolean)=>void }
+}
+
+export async function checkDemo(){
+  if(window.__nnDemoActive || document.hidden) return !!window.__nnDemoActive;
+  const status=await chrome.runtime.sendMessage<Offer|null|{error:string}>({type:"demo.status"}).catch(()=>({error:"unavailable"}));
+  if(status && !window.__nnDemoActive && !document.hidden){
+    if("error" in status) return false;
+    mountDemo(status);
+  }
+  return !!window.__nnDemoActive;
+}
+
+export function mountDemo(offer?:Offer){
+  if(window.__nnDemoActive) return;
+  window.__nnDemoActive=openDemonstration(()=>{delete window.__nnDemoActive;},offer);
+}
+
+function openDemonstration(disposed:()=>void,offer?:Offer){
   const host=document.createElement("div");
   host.id="nn-demonstration";
   const shadow=host.attachShadow({mode:"closed"});
@@ -92,11 +131,10 @@ export function openDemonstration(disposed:()=>void,ticket?:string){
   let left=false;
   const steps:Step[]=[];
   const refs=new WeakMap<Element,number>();
+  let candidate:HTMLInputElement|undefined,confirmed:HTMLInputElement|undefined;
   let sequence=0;
   let id=Array.from(crypto.getRandomValues(new Uint32Array(4)),x=>x.toString(16).padStart(8,"0")).join("");
-  let revision=0,pageRef=1,claimant:number|undefined;
-  const children=new Map<number,"created"|"loading"|"complete">();
-  let switched=false;
+  let epoch=1,pageRef=1,started=false;
   let task:Demonstration["task"]="unspecified";
   let pending:(()=>void)|undefined;
   let pointer:{target:Element;before:ReturnType<typeof observe>}|undefined;
@@ -108,16 +146,32 @@ export function openDemonstration(disposed:()=>void,ticket?:string){
   });
   monitor.observe(document.documentElement,{childList:true,subtree:true,characterData:true,
     attributes:true,attributeFilter:["type","autocomplete","hidden","aria-hidden"]});
+  const onRetire:chrome.runtime.Listener=(message,sender)=>{
+    if(sender.id===chrome.runtime.id && !sender.tab && message.type==="demo.retired") close();
+    return false;
+  };
+  chrome.runtime.onMessage.addListener(onRetire);
   function close(){
-    chrome.runtime.onMessage.removeListener(onTransfer);
+    if(life.signal.aborted) return;
+    chrome.runtime.onMessage.removeListener(onRetire);
     monitor.disconnect();life.abort();steps.length=0;pending=undefined;lastTarget=undefined;
     host.remove();disposed();
   }
-  function show(next:Phase,message="",allowTransfer=false){
-    switched=allowTransfer;
-    if(!switched){children.clear();revision++;claimant=undefined;}
+  function persist(){
+    if(!(phase in persistent) || !segment || life.signal.aborted) return;
+    const draft:Draft={id,task,pageRef,segment,sequence,elapsed:performance.now()-start,steps,
+      state:persistent[phase as keyof typeof persistent]};
+    const type=started?"demo.write":"demo.start";
+    started=true;
+    void chrome.runtime.sendMessage({type,id,epoch,draft}).then(result=>{
+      if(!result?.ok && !life.signal.aborted) show("failed");
+    }).catch(()=>{if(!life.signal.aborted) show("failed");});
+  }
+  function show(next:Phase,message=""){
+    if(next!=="binding") candidate=undefined;
     pending?.();lastTarget=undefined;pointer=undefined;
     phase=next;notice=message;render();
+    persist();
   }
   function pause(message:string){show("paused",message);}
   function truncate(index:number){
@@ -129,68 +183,52 @@ export function openDemonstration(disposed:()=>void,ticket?:string){
     if(!segment) start=performance.now();
     segment++;show("recording");
   }
-  // A child must be observed while the source is live. Only the first claimant
-  // for this exact draft revision can consume it. No draft is stored on disk.
-  const onTransfer:chrome.runtime.Listener=(message,sender,reply)=>{
-    if(sender.id!==chrome.runtime.id || sender.tab || !host.isConnected ||
-      !(phase==="recording" || (phase==="paused" && switched))) return false;
-    const child=message.child;
-    if(message.type==="demo.child" && ["MOUSE_CLICK_AT","KEY_PRESS_COMBO"].includes(steps.at(-1)?.op??"")){
-      children.set(child,"created");
-    }
-    if(!children.has(child)) return false;
-    // A tab id survives navigation. Only its initial load can receive this draft.
-    if(message.type==="demo.loading"){
-      if(children.get(child)==="created") children.set(child,"loading");
-      else children.delete(child);
-      return false;
-    }
-    if(message.type==="demo.complete") children.set(child,"complete");
-    const current=id+"-"+revision;
-    if(message.type==="demo.complete" || message.type==="demo.offer") reply({ticket:current});
-    else if(message.ticket===current && message.type==="demo.snapshot"){
-      claimant=child;
-      show("paused","新标签页正在接续示范，请保留此页。",true);
-      reply({id,task,pageRef,segment,sequence,elapsed:performance.now()-start,steps} satisfies Draft);
-    }else if(message.ticket===current && message.type==="demo.claim" && switched && claimant===child){
-      close();reply({ok:true});
-    }
-    return false;
-  };
-  chrome.runtime.onMessage.addListener(onTransfer);
   async function receive(){
-    if(document.hidden || sensitive()){show("offered","此页不可录制。请关闭提示，回到原标签页继续。");return;}
+    if(!offer || document.hidden) return;
     show("receiving");
-    const draft=await chrome.runtime.sendMessage<Draft|null>({type:"demo.snapshot",ticket}).catch(()=>null);
-    if(!draft || !host.isConnected || document.hidden || sensitive()){
-      show("offered","未能接续。请回到原页核对草稿。");return;
+    const result=await chrome.runtime.sendMessage<{ok:boolean;draft:Draft;epoch:number;offer?:Offer}>(
+      {type:"demo.claim",id:offer.id,epoch:offer.epoch,revision:offer.revision}).catch(()=>null);
+    if(life.signal.aborted) return;
+    if(result?.offer){
+      offer=result.offer;
+      show("offered","草稿有更新，请重新确认。"+offerText(offer));return;
     }
-    const claimed=await chrome.runtime.sendMessage({type:"demo.claim",ticket}).catch(()=>null);
-    if(!claimed?.ok){show("offered","原草稿已变化或不可用。请回到原页核对。");return;}
+    if(!result?.ok){show("failed","草稿已变更或无法读取，请关闭并重新点击扩展核对。");return;}
+    const draft=result.draft;
+    epoch=result.epoch;started=true;
     id=draft.id;task=draft.task;segment=draft.segment;sequence=draft.sequence;pageRef=draft.pageRef+1;
     start=performance.now()-draft.elapsed;
     for(const step of draft.steps) steps.push(step);
-    if(sensitive() || document.hidden) pause("已接续，页面不可录制，已暂停。");
+    if(draft.state==="review" || draft.state==="discard") show(draft.state);
+    else if(sensitive() || document.hidden) pause("已恢复草稿，页面不可录制，已暂停。");
     else resume();
   }
+  async function finish(type:"demo.save"|"demo.discard"){
+    show("saving",type==="demo.discard"?"正在删除本地草稿。":"");
+    const result=await chrome.runtime.sendMessage({type,id,epoch}).catch(()=>null);
+    if(life.signal.aborted) return;
+    if(!result?.ok){show("failed");return;}
+    if(type==="demo.discard") close();
+    else{steps.length=0;show("saved");}
+  }
   const actions:Record<Control,()=>void>={
+    "确认是搜索框":()=>{
+      if(!candidate?.isConnected || !eligibleInput(candidate) || sensitive()){
+        pause("输入框已变化或页面含敏感内容，请重新核对。");return;
+      }
+      confirmed=candidate;
+      resume();
+    },
     "在此页继续示范":receive,
     "开始示范":resume,"继续示范":resume,"暂停":()=>pause(""),
     "撤销上一步":()=>truncate(steps.length-1),"完成":()=>show("review"),
-    "取消":()=>show("discard"),"放弃并删除":close,"关闭":close,
+    "取消":()=>show("discard"),"放弃并删除":()=>finish("demo.discard"),"关闭":close,
     "返回草稿":()=>pause(""),
     "查看已保存示范":async()=>{
       const ok=await chrome.runtime.sendMessage({type:"demo.library"}).catch(()=>null);
       if(!ok?.ok) show(phase,"无法打开示范库，请检查扩展。");
     },
-    "确认完成并保存":async()=>{
-      show("saving");
-      const demo:Demonstration={schema:"nn-browser.demonstration.v1",actor:"human",origin:"extension",
-        id,task,createdAt:Date.now(),steps,userConfirmed:true,trainingApproved:false,truth:"unknown"};
-      const reply=await chrome.runtime.sendMessage({type:"demo.save",demo}).catch(()=>null);
-      if(!reply?.ok){show("review","保存未确认，请查看示范库核对。");return;}
-      steps.length=0;show("saved");
-    },
+    "确认完成并保存":()=>finish("demo.save"),
   };
   function add<K extends keyof HTMLElementTagNameMap>(parent:HTMLElement,tag:K,text=""){
     const el=document.createElement(tag);el.textContent=text;parent.append(el);return el;
@@ -229,14 +267,14 @@ export function openDemonstration(disposed:()=>void,ticket?:string){
       steps.forEach((s,i)=>{
         const line=add(list,"li");
         add(line,"span",`${i+1}. ${stepTitle(s)} · 页${s.pageRef} / 段${s.segment}`);
-        button(line,s.markedError?"取消标错":"标记错误",()=>{s.markedError=!s.markedError;render();});
+        button(line,s.markedError?"取消标错":"标记错误",()=>{s.markedError=!s.markedError;render();persist();});
         button(line,"从这里重做",()=>truncate(i));
       });
     }
     const nav=add(panel,"nav");
     for(const label of controls[phase]){
       const b=button(nav,label,actions[label]);
-      if(["开始示范","继续示范","确认完成并保存","完成","在此页继续示范"].includes(label)) b.className="primary";
+      if(["开始示范","继续示范","确认完成并保存","完成","在此页继续示范","确认是搜索框"].includes(label)) b.className="primary";
       if(label==="放弃并删除" || label==="取消") b.className="danger";
       if(label==="完成" || label==="撤销上一步") b.disabled=!steps.length;
     }
@@ -251,7 +289,13 @@ export function openDemonstration(disposed:()=>void,ticket?:string){
       pause("组件内部的操作不可确认，已暂停。");return;
     }
     const target=event.target.closest("button,a,input,textarea,select,[contenteditable],[role=button],[role=searchbox]")??event.target;
-    const search=target.matches('input[type=search],[role=searchbox]') && !target.matches('input[type=password]');
+    const search=target instanceof HTMLInputElement
+      ? eligibleInput(target) && (target===confirmed || target.matches(searchFields))
+      : target.matches('[role=searchbox]');
+    if(!search && eligibleInput(target)){
+      candidate=target;
+      show("binding");return;
+    }
     if(!search && target.matches('input:not([type=button],[type=submit]),textarea,[contenteditable]')){
       pause("该输入区域不在示范范围，已暂停。");return;
     }
@@ -264,7 +308,6 @@ export function openDemonstration(disposed:()=>void,ticket?:string){
       event.type==="input" && search?"KEY_TYPE_TEXT":event.type==="change" && target.matches("select")?"SELECT_OPTION":
       event instanceof KeyboardEvent && event.key==="Enter" && search && !event.repeat?"KEY_PRESS_COMBO":undefined;
     if(!op) return;
-    children.clear();revision++;
     pending?.();
     const now=performance.now(), last=steps.at(-1);
     const kind:Kind=op==="WHEEL_SCROLL"?"page":search?"search":target.matches("button,[role=button],input")?"button":
@@ -277,7 +320,8 @@ export function openDemonstration(disposed:()=>void,ticket?:string){
     const step:Step=merge?last:{op,kind,targetRef:refs.get(target)!,pageRef,segment,atMs:Math.floor(now-start),before,after:null,markedError:false};
     lastTarget=target;lastTime=now;
     if(!merge) steps.push(step);
-    const finish=()=>{if(pending===finish){step.after=observe(target);pending=undefined;}};
+    persist();
+    const finish=()=>{if(pending===finish){step.after=observe(target);pending=undefined;persist();}};
     pending=finish;requestAnimationFrame(finish);
     count.textContent=steps.length+" 步";
     panel.querySelectorAll("nav button").forEach(b=>b.removeAttribute("disabled"));
@@ -286,11 +330,9 @@ export function openDemonstration(disposed:()=>void,ticket?:string){
     window.addEventListener(type,capture,{capture:true,passive:true,signal:life.signal});
   }
   document.addEventListener("visibilitychange",()=>{
-    if(document.hidden && phase==="recording"){
-      show("paused","已暂停。若搜索打开新标签页，请在新页点击扩展图标继续。",true);
-    }
+    if(document.hidden && phase!=="saved"){pending?.();close();}
   },{signal:life.signal});
   window.addEventListener("pagehide",close,{signal:life.signal});
-  show(ticket?"offered":"ready");
-  return ()=>{if(phase==="recording") pause("");else if(phase==="ready" || phase==="offered" || phase==="saved") close();};
+  show(offer?"offered":"ready",offer?offerText(offer):"");
+  return (retire=false)=>{if(retire) close();else if(phase==="recording") pause("");else if(phase==="ready" || phase==="offered" || phase==="failed" || phase==="saved") close();};
 }
