@@ -5,6 +5,8 @@ description: NNAnything项目内DOM基础种类与CLI共享命令的训练路由
 
 # NNAnything训练方法
 
+使用问题与纠正建议先按 [样本分析 Skill](../nnanything-sample-analysis/SKILL.md) 定位首次偏离并核对监督资格。问题库和大模型解释不能直接用作训练集。
+
 训练前复用 [STABLE](../../../training/STABLE/README.md) 的已验证方法与反例。每轮训练、回载及独立压力复验后，将新的失效方式、修复方法、适用范围和运行回执更新到该页。
 
 CLI共享命令训练沿[文件系统训练合同](../../../docs/cli-filesystem-training.md)，调用边界沿[参数简化合同](../../../docs/cli-call-contract.md)，公开consumer为`demo:command-training`。命令选择只用一份`cli.command-policy.v1`；当前接入能力、词表、维度及退役状态由领域合同维护。动作行扩展、标签迁移、历史回放和逐命令评价以该领域合同为准；命名补零不保证共享softmax无回归。下文DOM样本、特征、迁移参考及`demo:training`命令不直接套用于CLI。

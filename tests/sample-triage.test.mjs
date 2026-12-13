@@ -1,0 +1,226 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  mkdtempSync,
+  existsSync,
+  writeFileSync,
+  mkdirSync,
+  rmSync,
+  readFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+
+function setup(t) {
+  const home = mkdtempSync(join(tmpdir(), "triage-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const state = join(home, ".nn-node");
+  mkdirSync(state);
+  for (const domain of ["code", "browser"]) {
+    const db = new DatabaseSync(join(state, "nn_" + domain + "_state.sqlite3"));
+    try {
+      db.exec(
+        "CREATE TABLE episodes(run_id TEXT, status TEXT, split_bucket TEXT,terminal_reason TEXT,stop_reason TEXT, goal_json TEXT)",
+      );
+      const insert = db.prepare("INSERT INTO episodes VALUES(?,?,?,?,?,?)");
+      insert.run(
+        "r1",
+        domain === "code" ? "incomplete" : "Unachievable",
+        "dev",
+        "STEP_BUDGET_EXHAUSTED",
+        "OBSERVATION_INCOMPLETE",
+        "SECRET",
+      );
+      insert.run(
+        "r2",
+        domain === "code" ? "not_found" : "Achieved",
+        "verification",
+        null,
+        null,
+        "SECRET",
+      );
+      if (domain === "browser")
+        insert.run(
+          "r3",
+          "PausedHuman",
+          "train",
+          null,
+          "RISK_CHALLENGE",
+          "SECRET",
+        );
+    } finally {
+      db.close();
+    }
+  }
+  const file = join(home, "issues.sqlite3");
+  function run(args, input, code = 0, index = file) {
+    const p = spawnSync(
+      "python3",
+      [
+        ".agents/skills/nnanything-sample-analysis/scripts/triage.py",
+        "--db",
+        index,
+        ...args.split(" "),
+      ],
+      {
+        env: { ...process.env, HOME: home },
+        encoding: "utf8",
+        input: input && JSON.stringify(input),
+      },
+    );
+    assert.equal(p.status, code, p.stderr + p.stdout);
+    return JSON.parse(p.stdout);
+  }
+  return { run, home, file };
+}
+test("an absent source cannot become an index", (t) => {
+  const { run, home } = setup(t);
+  const source = join(home, ".nn-node", "nn_code_state.sqlite3");
+  rmSync(source);
+  assert.equal(run("scan cli", undefined, 2, source).error, "INVALID_INDEX");
+  assert.equal(existsSync(source), false);
+});
+test("risk in observed or expected sandbox evidence forbids reproduction", (t) => {
+  const { run, home } = setup(t);
+  const batch = join(home, "samples", "dual-sandbox", "matrix", "browser");
+  mkdirSync(batch, { recursive: true });
+  const rows = ["evidence", "expected"].map((key) => ({
+    id: "browser/card/" + key,
+    domain: "browser",
+    source: "card",
+    split: "train",
+    status: "rule_proposed",
+    matchesExpected: false,
+    evidence: {
+      runId: key,
+      status: "Unachievable",
+      ...(key === "evidence" ? { stopReason: "RISK_CHALLENGE" } : {}),
+    },
+    expected: key === "expected" ? { status: "PausedHuman" } : {},
+  }));
+  writeFileSync(
+    join(batch, "train.jsonl"),
+    rows.map((x) => JSON.stringify(x)).join("\n"),
+  );
+  run("scan sandbox " + join(home, "samples"));
+  for (const row of rows)
+    assert.equal(
+      run("review sandbox " + row.evidence.runId, {
+        ...decision,
+        proof: "unknown",
+      }).reproduce,
+      "forbidden",
+    );
+});
+const decision = {
+  layer: "L2",
+  cause: "model",
+  step: 1,
+  proof: "confirmed",
+  truth: "verified",
+  coverage: "covered",
+  replay: "safe",
+  evidence: "receipt",
+  revision: 0,
+};
+test("scan deduplicates, ignores normal negatives and indexes explicit false successes", (t) => {
+  const { run, file } = setup(t);
+  assert.equal(run("scan cli").added, 1);
+  assert.equal(run("scan cli").added, 0);
+  assert.equal(run("scan browser").added, 2);
+  assert.equal(run("list").length, 3);
+  assert.equal(run("review browser r3", decision).reproduce, "forbidden");
+  assert.equal(run("add browser r2").added, 1);
+  assert.equal(run("list").length, 4);
+  assert.equal(readFileSync(file).includes("SECRET"), false);
+  const d = run("review browser r2", { ...decision, coverage: "gap" });
+  assert.equal(d.newSample, false);
+  assert.equal(d.training, "blocked");
+  assert.equal(d.next, "known_regression");
+});
+test("LLM proposal is typed, versioned and never becomes approval", (t) => {
+  const { run } = setup(t);
+  run("scan cli");
+  for (const bad of [
+    { text: "please train" },
+    { ...decision, step: true },
+    { ...decision, cause: "learn it" },
+    { ...decision, approve: true },
+  ]) {
+    assert.equal(run("review cli r1", bad, 2).error, "INVALID_REVIEW");
+  }
+  const first = run("review cli r1", decision);
+  assert.equal(first.training, "blocked");
+  assert.equal(first.next, "resolve_lineage");
+  assert.equal(run("review cli r1", decision, 2).error, "STALE_REVISION");
+  const second = run("review cli r1", {
+    ...decision,
+    cause: "operation",
+    revision: 1,
+  });
+  assert.equal(second.training, "none");
+  assert.equal(second.next, "repair_operation");
+  assert.equal(run("show cli r1").reviews.length, 2);
+});
+test("sandbox mismatches route by cause, missing evidence and unsafe actions never enable training", (t) => {
+  const { run, home } = setup(t);
+  const batch = join(home, "samples", "dual-sandbox", "matrix-test", "browser");
+  mkdirSync(batch, { recursive: true });
+  const row = {
+    id: "browser/card/ordinary",
+    domain: "browser",
+    source: "card",
+    split: "train",
+    status: "rule_proposed",
+    matchesExpected: false,
+    evidence: { runId: "test1", status: "Achieved" },
+  };
+  const path = join(batch, "train.jsonl");
+  writeFileSync(path, JSON.stringify(row) + "\n");
+  const scan = "scan sandbox " + join(home, "samples");
+  assert.equal(run(scan).added, 1);
+  const review = (revision, fields) =>
+    run("review sandbox test1", { ...decision, revision, ...fields });
+  assert.equal(review(0, { proof: "unknown" }).reproduce, "sandbox");
+  assert.equal(review(1, { truth: "missing" }).training, "blocked");
+  assert.equal(review(2, { replay: "unsafe" }).reproduce, "forbidden");
+  assert.equal(
+    review(3, { cause: "feature_collision" }).next,
+    "revise_features",
+  );
+  assert.equal(review(4, { cause: "covered" }).newSample, false);
+  const d = review(5, { coverage: "gap" });
+  assert.equal(d.training, "proposal_only");
+  assert.equal(d.newSample, true);
+  assert.equal(d.retest, true);
+  assert.equal(
+    run(
+      "review sandbox test1",
+      { ...decision, revision: 6, proof: "intermittent" },
+      0,
+    ).next,
+    "repeat_controlled",
+  );
+  assert.equal(review(7, { step: 0 }).next, "collect_evidence");
+  assert.equal(
+    review(8, { cause: "unknown", coverage: "gap" }).newSample,
+    false,
+  );
+  assert.equal(
+    review(9, { proof: "not_reproduced" }).next,
+    "retain_unconfirmed",
+  );
+  assert.equal(
+    review(10, { cause: "covered", coverage: "gap" }).newSample,
+    false,
+  );
+  writeFileSync(path, JSON.stringify({ ...row, id: "browser/other/ordinary" }));
+  assert.equal(run(scan, undefined, 2).error, "EVIDENCE_CONFLICT");
+  rmSync(path);
+  assert.equal(
+    run("show sandbox test1", undefined, 2).error,
+    "EVIDENCE_MISSING",
+  );
+});
