@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -164,13 +164,74 @@ test('a wrong line in a sandbox fixture stays a mismatch and produces one analys
   };
   assert.deepEqual(scan().events,[{kind:'ANALYZE_ISSUE',source:'sandbox',runId:bad[0].runId,revision:0}]);
   assert.deepEqual(scan().events,[]);
+  checkReproduction(dir,bad[0].runId);
 });
+
+test('changed sandbox input is rejected before invoking the native command',t=>{
+  const {dir}=workspace(t);
+  const guard=join(dir,'forbid-exec.cjs');
+  writeFileSync(guard,`
+    require('node:child_process').execFile=()=>{throw Error('UNREVIEWED_EXECUTION')};
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const capture={domain:'cli',id:'cli/exported-constant/symbols',split:'train',
+    source:'exported-constant',input:{},expected:{}};
+  const p=spawnSync(process.execPath,['--require',guard,'playground/sandbox/reproduce.mjs'],
+    {encoding:'utf8',input:JSON.stringify(capture)});
+  assert.notEqual(p.status,0);
+  assert.match(p.stderr,/FIXTURE_CHANGED/);
+  assert.doesNotMatch(p.stderr,/UNREVIEWED_EXECUTION/);
+});
+
+function checkReproduction(dir,id) {
+  const call=(op,input,code=0)=>{
+    const result=spawnSync('python3',['.agents/skills/nnanything-sample-analysis/scripts/triage.py',
+      '--db',join(dir,'issues.db'),op,'sandbox',id,...(op==='reproduce'?['--revision','1']:[])],
+      {encoding:'utf8',input:JSON.stringify(input),timeout:60000});
+    assert.equal(result.status,code,result.stderr+result.stdout);
+    return JSON.parse(result.stdout);
+  };
+  assert.equal(call('reproduce',undefined,2).error,'STALE_REVISION');
+  call('review',{revision:0,step:0,layer:'unknown',cause:'unknown',truth:'missing',
+    coverage:'unknown',replay:'safe',proof:'unknown',evidence:'comparison',evidenceRefs:['terminal'],
+    next:'reproduce',reproduce:'sandbox',retest:false,newSample:false,sampleTarget:'none',training:'blocked'});
+  const result=call('reproduce');
+  assert.notEqual(result.runId,id);
+  assert.equal(result.matchesExpected,true);
+  assert.equal(call('reproduce',undefined,2).error,'ALREADY_REPRODUCED');
+  assert.deepEqual(call('show').experiments[0].result,result);
+  assert.equal(call('show').reviews.length,1);
+  if(call('show').domain==='cli'){
+    const original=call('show');
+    const comparison={...original.reviews[0].facts,revision:1,next:'retain_unconfirmed',
+      reproduce:'none',evidenceRefs:['reproduction']};
+    const db=join(dir,'issues.db'), before=join(dir,'before.db');
+    copyFileSync(db,before);
+    assert.equal(call('review',comparison).revision,2);
+    copyFileSync(before,db);
+    const rows=read(original.path);
+    rows[original.line-1].evidence.decisionPath[0].op='RG_CALLSITE';
+    writeFileSync(original.path,rows.map(x=>JSON.stringify(x)).join('\n')+'\n');
+    assert.equal(call('review',comparison,2).error,'EVIDENCE_CONFLICT');
+    assert.equal(call('show').reviews.length,1);
+  }
+}
 for (const domain of ['cli','browser']) {
   test('sample sandbox '+domain,{skip:domain==='browser' && !process.env.NN_TEST_PLAYWRIGHT},t=>{
     const {dir,run}=workspace(t), out=join(dir,domain);
     const p=run(domain,out);
     assert.equal(p.status,0,p.stderr+p.stdout);
     const {evaluation}=JSON.parse(p.stdout);
+    if(domain==='browser') {
+      const sample=read(join(out,'train.jsonl')).find(row=>row.evidence.status==='Achieved');
+      const path=join(dir,'dual-sandbox','controlled','browser');
+      mkdirSync(path,{recursive:true});
+      writeFileSync(join(path,'train.jsonl'),JSON.stringify({...sample,matchesExpected:false}));
+      const registered=spawnSync('python3',['.agents/skills/nnanything-sample-analysis/scripts/triage.py',
+        '--db',join(dir,'issues.db'),'scan','sandbox',dir],{encoding:'utf8'});
+      assert.equal(registered.status,0,registered.stderr+registered.stdout);
+      checkReproduction(dir,sample.evidence.runId);
+    }
     assert.equal(evaluation.contract.mode,'measure_only');
     assert.deepEqual(evaluation,read(join(out,'manifest.json'))[0].evaluation);
     const sources=new Map();

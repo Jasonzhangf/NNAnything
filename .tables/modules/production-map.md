@@ -12,6 +12,8 @@ source_paths:
   - lib/training/layered-samples.ts
   - playground/sandbox/cases.mjs
   - playground/sandbox/generate.mjs
+  - playground/sandbox/reproduce.mjs
+  - .agents/skills/nnanything-sample-analysis/scripts/triage.py
   - playground/sandbox/measurement.mjs
   - playground/sandbox/cli.mjs
   - playground/sandbox/browser.mjs
@@ -133,6 +135,7 @@ source_paths:
 | req_in | package export | nnanything/cli-search | CliSession + typed exact-name request | runCliEntrySearchGoal | lib/cli-search.ts |
 | req_in | package export | nnanything | GoalTask array and shared limits or reviewed LayeredSample partition | check; branch; scheduleGoals; appendSamples; readSamples; inspectSampleCatalog | lib/index.ts; lib/workflow/goal-schedule.ts; lib/training/layered-samples.ts |
 | req_in | sandbox consumer | playground/sandbox/layered.mjs | sample root and independent signed approvals | inventory; publish; read; recover | playground/sandbox/cases.mjs; playground/sandbox/layered.mjs; playground/sandbox/sample-inventory.mjs |
+| req_in | diagnosis | .agents/skills/nnanything-sample-analysis/scripts/triage.py | typed decision and reviewed sandbox revision | evidence, propose, review, reproduce, reassess | playground/sandbox/reproduce.mjs, playground/sandbox/cases.mjs, playground/sandbox/cli.mjs, playground/sandbox/browser.mjs |
 | req_in | package export | nnanything/cli-content-search | CliSession + typed byte needle | runCliContentSearchGoal | package.json; workflows/cli-content-search.graph.json |
 | req_in | package export | nnanything/cli-command-search | CliSession + explicit model package and scopes | runCliCommandSearchGoal | package.json; lib/adapters/cli/command-search-recursive.ts |
 | req_in | package export | nnanything/cli-read | CliSession + exact child source/range | runCliReadCompositionGoal | lib/cli-read.ts |

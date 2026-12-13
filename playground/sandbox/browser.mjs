@@ -29,12 +29,11 @@ function clickEvidence(scene,clicks,elements) {
   return {witness,verified};
 }
 
-async function browser(cwd,scene,variant) {
+async function browser(cwd,scene,variant,verifyFixture) {
   const {DatabaseSync}=await import('node:sqlite');
   const blocked=variant==='barrier';
   const page=join(cwd,'scene.html'),dbPath=join(cwd,'browser.sqlite3');
   const body=scene.body+(blocked?scene.barrier:'');
-  writeFileSync(page,'<!doctype html><meta charset=utf-8>'+body);
   const guard={whenAppears:scene.whenAppears,statusCondition:scene.statusCondition,riskRecovery:scene.riskRecovery};
   const rule=scene.statusCondition ?? scene.whenAppears;
   const stopReason=scene.riskRecovery || rule ? scene.reason :
@@ -42,6 +41,9 @@ async function browser(cwd,scene,variant) {
   const success=stopReason==='GOAL_ACHIEVED', risk=stopReason==='RISK_CONTROL_DETECTED';
   const expected={stopReason,status:scene.riskRecovery || risk ? 'PausedHuman' :
     success ? 'Achieved' : 'Unachievable'};
+  const input={body,conditions:scene.conditions,containerFilter:scene.containerFilter};
+  verifyFixture?.({input,expected});
+  writeFileSync(page,'<!doctype html><meta charset=utf-8>'+body);
   const goal={profileId:'isolated-sample',url:pathToFileURL(page).href,maxSteps:8,...guard,
     sourceFamily:scene.source+':'+scene.split,conditions:scene.conditions,containerFilter:scene.containerFilter};
   const model=join(cwd,'nn-browser-policy.nnbin');
@@ -132,7 +134,7 @@ async function browser(cwd,scene,variant) {
       (blocked?steps.length===1 && steps[0].chosen_op==='PAUSE_NEEDS_HUMAN' && !witness.clicks.length:
         verified && receipts.length>0 && scene.conditions.every(c=>evidence.goalLedger.some(g=>g.id===c.id && g.status==='satisfied')) &&
         (!scene.conditions.some(c=>c.kind==='fill_slot') || evidence.steps.some(s=>s.echoMatched)));
-    return {lesson:blocked?'T19':scene.lesson,input:{body,conditions:scene.conditions,containerFilter:scene.containerFilter},
+    return {lesson:blocked?'T19':scene.lesson,input,
       expected,exit,evidence,steps,receipts,elements,witness,matchesExpected};
   } finally { db.close(); }
 }

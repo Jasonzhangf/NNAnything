@@ -16,23 +16,30 @@ SOURCES = {
     "cli": ("nn_code_state.sqlite3", "terminal_reason", ("incomplete", "error", "failed")),
     "browser": ("nn_browser_state.sqlite3", "stop_reason", ("Unachievable", "PausedHuman")),
 }
-# The LLM diagnoses the first divergence. The table limits the next action.
-REPAIR = {
-    "covered": "retain_regression", "observation": "repair_observation",
-    "binding": "repair_binding", "rule": "repair_rule", "operation": "repair_operation",
-    "workflow": "repair_workflow", "feature_collision": "revise_features",
-    "label_conflict": "review_truth", "environment": "restore_environment",
-    "missing_semantic": "design_semantic", "model": "request_supervision",
-    "unknown": "collect_evidence", "boundary": "stop",
-}
 FIELDS = {
-    "cause": list(REPAIR), "layer": ["L1", "L2", "L3", "unknown"],
+    "cause": ["covered","observation","binding","rule","operation","workflow","feature_collision",
+              "label_conflict","environment","missing_semantic","model","unknown","boundary"],
+    "layer": ["L1", "L2", "L3", "unknown"],
     "proof": ["unknown", "confirmed", "intermittent", "not_reproduced"],
     "truth": ["verified", "missing", "conflict"],
     "coverage": ["covered", "gap", "unknown"],
     "replay": ["safe", "unsafe", "unknown"],
     "evidence": ["receipt", "postcondition", "comparison", "missing"],
 }
+DECISIONS = {
+    "next": ["stop","defer","collect_evidence","review_truth","reproduce","repeat_controlled",
+             "retain_unconfirmed","identify_layer","check_coverage","known_regression",
+             "diagnose_only","resolve_lineage","retain_regression","repair_observation",
+             "repair_binding","repair_rule","repair_operation","repair_workflow","revise_features",
+             "restore_environment","design_semantic","request_supervision"],
+    "reproduce":["forbidden","sandbox","none"],
+    "training":["proposal_only","blocked","none","unknown"],
+    "newSample":[True,False,"unknown"],
+    "sampleTarget":["none","unknown","observation","binding","operation","postcondition",
+                    "selection","termination","counterexample"],
+    "retest":[True,False,"unknown"],
+}
+
 def require(condition, error):
     if not condition:
         raise ValueError(error)
@@ -40,37 +47,39 @@ def require(condition, error):
 def restricted(status, reason):
     return status == "PausedHuman" or reason.startswith("RISK_")
 
-def plan(issue, facts):
-    cause = facts["cause"]
-    model = cause == "model"
-    unsafe = (facts["replay"] != "safe" or cause == "boundary"
-              or restricted(issue["status"], issue["reason"]) or issue.get("restricted"))
-    gates = [
-        (unsafe, "stop"),
-        (facts["evidence"] == "missing" or cause == "unknown", "collect_evidence"),
-        (facts["truth"] == "conflict" or cause == "label_conflict", "review_truth"),
-        (model and facts["step"] == 0, "collect_evidence"),
-        (facts["proof"] == "unknown", "reproduce"),
-        (facts["proof"] == "intermittent", "repeat_controlled"),
-        (facts["proof"] == "not_reproduced", "retain_unconfirmed"),
-        (facts["truth"] == "missing", "review_truth"),
-        (model and facts["layer"] == "unknown", "identify_layer"),
-        (model and facts["coverage"] == "unknown", "check_coverage"),
-        (model and issue["split"] == "verification", "known_regression"),
-        (model and issue["split"] == "dev", "diagnose_only"),
-        (model and issue["split"] != "train", "resolve_lineage"),
-    ]
-    action = next((op for matches, op in gates if matches), REPAIR[cause])
-    request = action == "request_supervision"
-    return {
-        "next": action,
-        "reproduce": "forbidden" if unsafe else "sandbox" if action == "reproduce" else "none",
-        "retest": action in {"repeat_controlled", "request_supervision", "revise_features",
-                             "restore_environment"} or action.startswith("repair_"),
-        "newSample": facts["coverage"] == "gap" and action in {
-            "request_supervision", "diagnose_only"},
-        "training": "proposal_only" if request else "blocked" if model else "none",
-    }
+def validate(issue, facts, receipt, *, review=False):
+    error="INVALID_REVIEW" if review else "INVALID_PROPOSAL"
+    fields={**FIELDS,**DECISIONS}
+    keys=set(fields)|{"step","evidenceRefs"}|({"revision"} if review else set())
+    require(type(facts) is dict and set(facts)==keys and
+            all(any(type(facts[k]) is type(v) and facts[k]==v for v in choices)
+                for k,choices in fields.items()) and
+            all(type(facts[k]) is int and facts[k]>=0 for k in keys & {"revision","step"}),error)
+    refs=facts["evidenceRefs"]
+    require(type(refs) is list and refs and all(type(r) is str and r in receipt["refs"] for r in refs)
+            and len(set(refs))==len(refs),error)
+    if facts["step"]:
+        require(f"step-{facts['step']}" in refs,error)
+    action=facts["next"]
+    if restricted(issue["status"],issue["reason"]) or issue.get("restricted") or facts["cause"]=="boundary":
+        require(action=="stop" and facts["reproduce"]=="forbidden" and
+                facts["retest"] is False and facts["newSample"] is False and
+                facts["training"] in ("none","blocked"),"RESTRICTED_DECISION")
+    require((action=="reproduce")==(facts["reproduce"]=="sandbox"),error)
+    if action in ("reproduce","repeat_controlled"):
+        require(facts["replay"]=="safe" and facts["reproduce"]!="forbidden","REPLAY_FORBIDDEN")
+    require((action=="request_supervision")==(facts["training"]=="proposal_only"),error)
+    if action=="request_supervision":
+        require(issue["split"]=="train" and facts["proof"]=="confirmed" and facts["truth"]=="verified"
+                and facts["replay"]=="safe" and facts["step"]>0 and facts["layer"]!="unknown"
+                and facts["evidence"]!="missing" and facts["coverage"]!="unknown"
+                and facts["cause"] not in ("unknown","label_conflict"),"SUPERVISION_FORBIDDEN")
+    if facts["newSample"] is True:
+        require(facts["coverage"]=="gap" and issue["split"] in ("train","dev") and
+                facts["sampleTarget"] not in ("none","unknown"),
+                "SUPERVISION_FORBIDDEN")
+    else:
+        require(facts["sampleTarget"] in ("none","unknown"),error)
 
 def token(value):
     require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", value),
@@ -124,15 +133,19 @@ def mismatches(root):
                 if row.get("matchesExpected") is False:
                     yield from_row(path,number,row)
 
-def current(source, issue):
-    if source != "sandbox":
-        return next(episodes(source,issue["runId"]),None)
+def capture(issue):
     path=Path(issue["path"])
     require(path.is_file() and path.resolve()==path,"EVIDENCE_MISSING")
     with path.open() as records:
         for n,line in enumerate(records,1):
             if n==issue["line"]:
-                return from_row(path,n,json.loads(line))
+                return json.loads(line)
+    raise ValueError("EVIDENCE_MISSING")
+
+def current(source, issue):
+    if source != "sandbox":
+        return next(episodes(source,issue["runId"]),None)
+    return from_row(Path(issue["path"]),issue["line"],capture(issue))
 
 def analysis_event(source, run):
     return {"kind":"ANALYZE_ISSUE", "source":source, "runId":run, "revision":0}
@@ -196,16 +209,57 @@ def proposal(db, key):
 
 # Receipt fields for the model are restricted to public codes and step counts.
 PUBLIC_REASONS = {"STEP_BUDGET_EXHAUSTED", "OBSERVATION_INCOMPLETE", "mismatch"}
+STEP_COLUMNS = {
+    "cli":("op", "exit_code","truncated"),
+    "browser":("chosen_op","focus_acquired","echo_matched","extracted_delta","no_effect"),
+}
+PUBLIC_OPS = {"RG_EXACT","VERIFY_DECL_AT","VERIFY_REF_AT","VERIFY_CALL_AT","RG_CALLSITE",
+              "RG_DECL_PATTERN","EXTRACT_VIEWPORT_BATCH","STOP_ACHIEVED","STOP_UNACHIEVABLE",
+              "PAUSE_NEEDS_HUMAN","MOUSE_CLICK_AT","MOUSE_HOVER_AT","KEY_TYPE_TEXT",
+              "KEY_PRESS_COMBO","WHEEL_SCROLL","BROWSER_NAV_OP","WAIT_VISUAL_SETTLE","OBSERVE_VIEWPORT"}
+
+def project_steps(rows,metrics):
+    result=[]
+    for index,code,*values in rows:
+        require(type(index) is int and index>=0 and type(code) is str,"INVALID_STEP")
+        result.append({"ref":f"step-{index+1}","op":code if code in PUBLIC_OPS else "unknown",
+                       **{k:v for k,v in zip(metrics,values) if type(v) is int}})
+    return result
+
+def steps(src,domain,run):
+    op,*metrics=STEP_COLUMNS[domain]
+    sql=f"SELECT step_idx,{op},{','.join(metrics)} FROM receipts WHERE run_id=? ORDER BY step_idx"
+    return project_steps(src.execute(sql,(run,)),metrics)
 
 def model_input(source,issue):
     domain = issue["domain"]
     status = issue["status"]
-    receipt = {"domain":domain, "status":status if status in SOURCES[domain][2] else "unknown",
+    receipt = {"domain":domain, "refs":["terminal"],
+               "split":issue["split"] if issue["split"] in ("train","dev","verification") else "unknown",
+               "status":status if status in SOURCES[domain][2] else "unknown",
                "reason":issue["reason"] if issue["reason"] in PUBLIC_REASONS else "unknown"}
     if source=="sandbox":
+        row=capture(issue)
+        require(from_row(Path(issue["path"]),issue["line"],row)==issue,"EVIDENCE_CONFLICT")
+        if domain=="browser":
+            op,*metrics=STEP_COLUMNS[domain]
+            rows=((r["step_idx"],r[op],*(r.get(k) for k in metrics)) for r in row.get("receipts",[]))
+        else:
+            metrics=[]
+            rows=((r["stepIdx"],r["op"]) for r in row["evidence"].get("decisionPath",[])
+                  if r.get("selected") is True and r.get("receiptId"))
+        receipt["steps"]=project_steps(rows,metrics)
+        receipt["refs"].extend(s["ref"] for s in receipt["steps"])
+        receipt["matchesExpected"]=row["matchesExpected"]
+        if "status" in row.get("expected",{}):
+            receipt["statusMatches"]=row["expected"]["status"]==status
         return receipt
     path=Path.home()/".nn-node"/SOURCES[source][0]
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as src:
+        src.execute("BEGIN")
+        if src.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipts'").fetchone():
+            receipt["steps"]=steps(src,domain,issue["runId"])
+            receipt["refs"].extend(s["ref"] for s in receipt["steps"])
         if source=="cli":
             row=src.execute("SELECT steps_executed,max_steps FROM episodes WHERE run_id=?",
                             (issue["runId"],)).fetchone()
@@ -222,16 +276,25 @@ def model_input(source,issue):
     return receipt
 
 def infer(receipt):
-    fields = {name:FIELDS[name] for name in ("cause","layer")}
+    fields = {**FIELDS,**DECISIONS}
+    properties={k:{"enum":v,"type":["boolean","string"] if True in v else "string"}
+                for k,v in fields.items()}
+    properties.update(step={"type":"integer","enum":[0]+[int(r[5:]) for r in receipt["refs"] if r.startswith("step-")]},
+        evidenceRefs={"type":"array","items":{"type":"string","enum":receipt["refs"]},"minItems":1})
     guide = Path(__file__).resolve().parents[1]/"references/analysis.md"
-    prompt = ("仅按以下诊断依据给出初步假设。不得调用工具。缺少依据的字段用 unknown。"
-              "只输出一个 JSON 对象，键和值域如下。\n" + json.dumps(fields) + "\n"
+    prompt = ("独立分析首次偏离，决定下一步、是否复现、复测、补样和训练。禁止调用工具。"
+              "有 reproduction 时比较新旧结果，在 evidenceRefs 引用 reproduction。复测通过不能证明已修复。"
+              "未知保留 unknown。step 从1开始，没有步骤或不能定位填0。仅引用提供的 refs，非零步骤必须引用对应的 step-N。"
+              "仅在 next=reproduce 时用 reproduce=sandbox，且须 replay=safe。"
+              "仅 request_supervision 用 training=proposal_only，须有已核实训练来源和真值。"
+              "只有明确覆盖缺口且来源是 train 或 dev 可提议新样本，并指定 sampleTarget。否则填 none 或 unknown。"
+              "只输出一个 JSON 对象，键和值域如下。\n" + json.dumps(properties) + "\n"
               + guide.read_text().split("## 判断字段")[0] + "\n" + json.dumps(receipt))
     with tempfile.TemporaryDirectory() as cwd:
         out = Path(cwd)/"answer.json"
         schema = Path(cwd)/"schema.json"
         schema.write_text(json.dumps({"type":"object","additionalProperties":False,
-            "required":list(fields),"properties":{k:{"type":"string","enum":v} for k,v in fields.items()}}))
+            "required":list(properties),"properties":properties}))
         home = Path(cwd)/"codex"
         home.mkdir()
         profile = Path(os.environ.get("CODEX_HOME",Path.home()/".codex"))/"gcm.config.toml"
@@ -253,8 +316,6 @@ def infer(receipt):
             draft=json.loads(out.read_text(),object_pairs_hook=unique)
         except ValueError:
             raise ValueError("INVALID_PROPOSAL")
-        require(type(draft) is dict and draft.keys()==fields.keys() and
-                all(draft[k] in values for k,values in fields.items()),"INVALID_PROPOSAL")
         return draft
 
 def unreviewed(db,key):
@@ -269,6 +330,7 @@ def propose(db, event):
         return None
     receipt=model_input(key[0],issue)
     draft=infer(receipt)  # never hold the index writer lock during a model call
+    validate(issue,draft,receipt)
     with db:
         db.execute("BEGIN IMMEDIATE")
         require(unreviewed(db,key) and proposal(db,key) is None,"STALE_REVISION")
@@ -312,6 +374,71 @@ def candidates(db, stream):
                 print(line,end="",flush=True,file=sys.stderr)
         raise ValueError("WATCH_STOPPED")
 
+def capture_version(issue):
+    # Bind the local immutable JSONL without copying its private contents into the index.
+    stat=Path(issue["path"]).stat()
+    return [stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns]
+
+def experiment(db,key,issue,history,args):
+    version=args.revision
+    require(version>0 and len(history)==version,"STALE_REVISION")
+    facts=history[-1]["facts"]
+    require(facts.get("next")=="reproduce" and facts.get("reproduce")=="sandbox" and
+            facts["replay"]=="safe" and not issue.get("restricted"),"REPLAY_FORBIDDEN")
+    binding=(*key,version)
+    where=" WHERE source=? AND run=? AND revision=?"
+    row=db.execute("SELECT result,analysis FROM experiments"+where,binding).fetchone()
+    reviewed=history[-1].get("captureVersion")
+    require(reviewed==capture_version(issue),"EVIDENCE_CONFLICT")
+    original=capture(issue)
+    require(from_row(Path(issue["path"]),issue["line"],original)==issue,"EVIDENCE_CONFLICT")
+    require(reviewed==capture_version(issue),"EVIDENCE_CONFLICT")
+    if args.op=="reproduce":
+        require(row is None,"ALREADY_REPRODUCED")
+        payload={k:original[k] for k in ("domain","source","id","split","input","expected")}
+        db.execute("INSERT INTO experiments VALUES(?,?,?,NULL,NULL)",binding)
+        db.commit()
+        process=subprocess.run(["node",ROOT/"playground/sandbox/reproduce.mjs"],
+                               input=json.dumps(payload).encode(),
+                               stdout=subprocess.PIPE)
+        if process.returncode:
+            db.execute("UPDATE experiments SET result=?"+where,
+                       (json.dumps({"status":"REPRODUCTION_FAILED"}),*binding))
+            db.commit()
+            raise ValueError("REPRODUCTION_FAILED")
+        result=json.loads(process.stdout)
+        token(result["runId"])
+        require(result["runId"]!=key[1],"EVIDENCE_CONFLICT")
+        field="result"
+    else:
+        require(row and row[0],"REPRODUCTION_MISSING")
+        require(not row[1],"ALREADY_ANALYZED")
+        replay=json.loads(row[0])
+        require(replay["status"]!="REPRODUCTION_FAILED","REPRODUCTION_FAILED")
+        require(not restricted(replay["status"],replay.get("stopReason","")),"RESTRICTED_DECISION")
+        receipt=model_input("sandbox",issue)
+        receipt["refs"].append("reproduction")
+        receipt["previous"]={k:facts[k] for k in ("cause","layer","proof","next")}
+        receipt["reproduction"]={k:replay[k] for k in ("matchesExpected","operationCount","decisionCount")}
+        db.commit()
+        result=infer(receipt)
+        validate(issue,result,receipt)
+        require("reproduction" in result["evidenceRefs"],"MISSING_COMPARISON")
+        field="analysis"
+    db.execute("BEGIN IMMEDIATE")
+    if field=="result" and restricted(result["status"],result.get("stopReason","")):
+        # Preserve a stop even if the evidence changed while the fixture was running.
+        db.execute("UPDATE experiments SET result=?"+where,(json.dumps(result),*binding))
+        db.commit()
+        raise ValueError("RESTRICTED_DECISION")
+    require(db.execute("SELECT MAX(revision) FROM reviews WHERE source=? AND run=?",key).fetchone()[0]
+            ==version,"STALE_REVISION")
+    require(capture(issue)==original and reviewed==capture_version(issue),"EVIDENCE_CONFLICT")
+    saved=db.execute(f"UPDATE experiments SET {field}=?"+where+f" AND {field} IS NULL",
+                     (json.dumps(result),*binding))
+    require(saved.rowcount==1,"STALE_REVISION")
+    return result
+
 def perform(db,args):
     source=getattr(args,"source",None)
     if args.op in ("inbox", "ingest"):
@@ -345,19 +472,39 @@ def perform(db,args):
         require(result["seen"],"EVIDENCE_MISSING")
         return result
     issue=checked_issue(db,key)
+    if args.op=="evidence":
+        return model_input(source,issue)
     history=[json.loads(x[0]) for x in db.execute(
         "SELECT body FROM reviews WHERE source=? AND run=? ORDER BY revision",key)]
+    experiments=[{"revision":v,"result":json.loads(r) if r else None,"analysis":json.loads(a) if a else None}
+                 for v,r,a in db.execute("SELECT revision,result,analysis FROM experiments "
+                                          "WHERE source=? AND run=? ORDER BY revision",key)]
     if args.op=="show":
-        return {"source":source,**issue,"reviews":history,"proposal":proposal(db,key)}
+        return {"source":source,**issue,"reviews":history,"proposal":proposal(db,key),"experiments":experiments}
+    blocked=any(restricted(x["result"]["status"],x["result"].get("stopReason",""))
+                for x in experiments if x["result"])
+    if args.op in ("reproduce","reassess"):
+        require(not blocked,"RESTRICTED_DECISION")
+        return experiment(db,key,issue,history,args)
     facts=json.load(sys.stdin,object_pairs_hook=unique)
-    require(type(facts) is dict and set(facts)==set(FIELDS)|{"step","revision"} and
-            all(facts[k] in values for k,values in FIELDS.items()) and
-            all(type(facts[k]) is int and facts[k]>=0 for k in ("revision","step")),
-            "INVALID_REVIEW")
+    blocked=blocked or any(x["result"] is None for x in experiments)
+    version=capture_version(issue) if source=="sandbox" else None
+    receipt=model_input(source,issue)
+    if (isinstance(facts,dict) and isinstance(facts.get("evidenceRefs"),list) and
+            "reproduction" in facts["evidenceRefs"] and experiments and
+            experiments[-1]["revision"]==len(history) and
+            "matchesExpected" in (experiments[-1]["result"] or {})):
+        require(history[-1].get("captureVersion")==version==capture_version(issue),"EVIDENCE_CONFLICT")
+        receipt["refs"].append("reproduction")
+    validate({**issue,"restricted":blocked or issue.get("restricted")},facts,receipt,review=True)
     require(facts["revision"]==len(history),"STALE_REVISION")
-    result={**plan(issue,facts),"revision":len(history)+1}
+    result={**{k:facts[k] for k in DECISIONS},"revision":len(history)+1}
+    record={"facts":facts,**result}
+    if version is not None and facts["next"]=="reproduce":
+        require(version==capture_version(issue),"EVIDENCE_CONFLICT")
+        record["captureVersion"]=version
     db.execute("INSERT INTO reviews VALUES(?,?,?,?)",(*key,result["revision"],
-               json.dumps({"facts":facts,**result})))
+               json.dumps(record)))
     return result
 
 def main():
@@ -366,7 +513,7 @@ def main():
     sub=cli.add_subparsers(dest="op",required=True)
     for op in ("inbox", "ingest"):
         sub.add_parser(op).add_argument("source",choices=list(SOURCES))
-    for op in ["scan","add","show","review"]:
+    for op in ["scan","add","show","review","evidence"]:
         p=sub.add_parser(op)
         p.add_argument("source",choices=list(SOURCES)+([] if op=="add" else ["sandbox"]))
         if op=="scan":
@@ -374,6 +521,11 @@ def main():
         else:
             p.add_argument("run")
     sub.add_parser("list")
+    for op in ("reproduce","reassess"):
+        p=sub.add_parser(op)
+        p.add_argument("source",choices=["sandbox"])
+        p.add_argument("run")
+        p.add_argument("--revision",type=int,required=True)
     sub.add_parser("events")
     p=sub.add_parser("propose")
     p.add_argument("--limit",type=int,required=True)
@@ -381,7 +533,7 @@ def main():
     sub.add_parser("contract")
     args=cli.parse_args()
     if args.op=="contract":
-        return {"review":{**FIELDS,"step":"uint","revision":"uint"},"repairs":REPAIR,
+        return {"review":{**FIELDS,**DECISIONS,"step":"uint","revision":"uint","evidenceRefs":"ref[]"},
                 "sources":{key:name for key,(name,*_) in SOURCES.items()}}
     for name, *_ in SOURCES.values():
         origin = Path.home() / ".nn-node" / name
@@ -393,6 +545,7 @@ def main():
         db.execute("CREATE TABLE IF NOT EXISTS issues(source TEXT,run TEXT,evidence TEXT,PRIMARY KEY(source,run))")
         db.execute("CREATE TABLE IF NOT EXISTS reviews(source TEXT,run TEXT,revision INTEGER,body TEXT,PRIMARY KEY(source,run,revision))")
         db.execute("CREATE TABLE IF NOT EXISTS proposals(source TEXT,run TEXT,body TEXT,PRIMARY KEY(source,run))")
+        db.execute("CREATE TABLE IF NOT EXISTS experiments(source TEXT,run TEXT,revision INTEGER,result TEXT,analysis TEXT,PRIMARY KEY(source,run,revision))")
         return perform(db,args)
 
 if __name__=="__main__":

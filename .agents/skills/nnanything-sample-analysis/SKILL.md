@@ -33,7 +33,7 @@ python3 "$triage" propose --follow --limit 2
 
 第一条只处理当前待办。第二条先补收，再等待新回执，逐条输出 `ISSUE_PROPOSED`。正整数上限由调用方指定。达到上限或按 Ctrl+C 时结束。风控和人工暂停、已初判或已审核记录均跳过，不占上限。
 
-此命令显式使用本机 Codex 的 `gcm.config.toml` 和只读临时工作目录。模型接收诊断依据、枚举合同及允许的终态、步数或启动失败代码。禁止发送运行标识、路径、原文和页面内容。模型仅返回 `cause` 和 `layer` 假设。缺证保留 unknown。每次调用限时 120 秒。调用失败、回复越界、来源证据变化或并发审核时显式退出，不自动重试。
+此命令显式使用本机 Codex 的 `gcm.config.toml` 和只读临时工作目录。用 `python3 "$triage" evidence "$SOURCE" "$RUN_ID"` 查看模型可见的脱敏终态、步骤、数值和证据引用。禁止发送运行标识、路径、原文和页面内容。大模型独立判断原因、下一步、复现、重测、补样目标和训练建议。缺证保留 unknown。每次调用限时 120 秒。调用失败、回复越界、来源证据变化或并发审核时显式退出，不自动重试。
 
 `show` 的 `proposal` 保存首次建议。它不会消除 `events` 待办。仍须按下文查原始回执、独立核实真值并通过 `review` 登记。禁止把提案当作监督、执行指令或训练授权。
 
@@ -65,7 +65,7 @@ python3 "$triage" show "$SOURCE" "$RUN_ID"
 调用 contract 获取当前语法。将判断写成单个严格 JSON 对象，再提交。禁止把用户文字拼成命令。step 从 1 计，0 表示没有可定位步骤。revision 取当前记录的修订号，首次为 0。修订冲突先重新读取，原判断保留。
 
 ```json
-{"revision":0,"layer":"L1","step":1,"cause":"observation","proof":"confirmed","truth":"verified","coverage":"covered","replay":"safe","evidence":"comparison"}
+{"revision":0,"layer":"unknown","step":0,"cause":"unknown","proof":"unknown","truth":"missing","coverage":"unknown","replay":"safe","evidence":"comparison","evidenceRefs":["terminal"],"next":"reproduce","reproduce":"sandbox","retest":false,"newSample":false,"sampleTarget":"none","training":"blocked"}
 ```
 
 ```sh
@@ -73,7 +73,17 @@ python3 "$triage" review "$SOURCE" "$RUN_ID" < "$DECISION_FILE"
 python3 "$triage" show "$SOURCE" "$RUN_ID"
 ```
 
-示例只表示语法。大模型对每条证据独立判断，不批量复制示例。返回 next、reproduce、retest、newSample、training。按返回的建议和实际授权执行，分别报告已做与待做。判断是提案，不能代行外部审核。
+示例只表示语法。大模型对每条证据独立判断，不批量复制示例。程序只校验并原样登记决定。同一 cause 可以对应不同的 next。非零 step 必须在 evidenceRefs 引用实际 step-N。补样提案须提供 sampleTarget 和覆盖缺口。分区未知和验证记录不得直接提议新样本。历史判断保持原状，旧格式不能启动新动作。
+
+### 单次沙箱复现与二次诊断
+
+仅当最新复核明确要求安全沙箱复现时，使用该次 review 返回的 revision。只支持已登记的 CLI 和离线浏览器普通或矩阵用例。命令先核对本地证据文件版本，再从仓库场景表重建操作，在调用前比较输入和预期。禁止重放原始网页或运行采集文本。每个修订最多运行一次。明确失败保留错误记录。中断后结果未知时停止执行并核查原件，禁止自动重试。风控暂停持续约束后续决定。二次诊断必须引用 reproduction。它与首次提案和 review 分开保存。
+
+```sh
+python3 "$triage" reproduce sandbox "$RUN_ID" --revision "$REVISION"
+python3 "$triage" reassess sandbox "$RUN_ID" --revision "$REVISION"
+python3 "$triage" show sandbox "$RUN_ID"
+```
 
 ## 3. 修正、训练与收口
 

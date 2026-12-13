@@ -52,6 +52,10 @@ function setup(t) {
           "RISK_CHALLENGE",
           "SECRET",
         );
+      if (domain === "code")
+        db.exec(
+          "ALTER TABLE episodes ADD steps_executed INTEGER DEFAULT 1; ALTER TABLE episodes ADD max_steps INTEGER DEFAULT 1",
+        );
     } finally {
       db.close();
     }
@@ -90,7 +94,7 @@ test("model proposals stay separate from review and invalid replies remain pendi
     join(home, ".nn-node", "nn_code_state.sqlite3"),
   );
   source.exec(
-    "ALTER TABLE episodes ADD steps_executed INTEGER DEFAULT 1; ALTER TABLE episodes ADD max_steps INTEGER DEFAULT 1",
+    "CREATE TABLE receipts(run_id,step_idx,op,exit_code,truncated,raw_payload); INSERT INTO receipts VALUES('r1',0,'RG_EXACT',0,0,'SECRET')",
   );
   source.close();
   const reply = (value) =>
@@ -105,8 +109,11 @@ test("model proposals stay separate from review and invalid replies remain pendi
     );
   run("scan cli");
   run("scan browser");
+  assert.deepEqual(run("evidence cli r1").steps, [
+    { ref: "step-1", op: "RG_EXACT", exit_code: 0, truncated: 0 },
+  ]);
   const pending = run("events");
-  const draft = { cause: "workflow", layer: "unknown" };
+  const draft = { ...suggestion, cause: "workflow" };
   reply({ ...draft, training: "approved" });
   assert.equal(
     run("propose --limit 1", undefined, 2).error,
@@ -125,7 +132,7 @@ test("model proposals stay separate from review and invalid replies remain pendi
   const calls = readFileSync(join(home, "calls"), "utf8");
   assert.doesNotMatch(calls, /SECRET|runId|RISK_CHALLENGE/);
   assert.equal(calls.split("STEP_BUDGET_EXHAUSTED").length - 1, 2);
-  run("review cli r1", decision);
+  run("review cli r1", { ...decision, evidenceRefs: ["step-1"] });
   assert.deepEqual(run("events"), pending.slice(1));
 });
 test(
@@ -139,7 +146,7 @@ test(
       `#!/usr/bin/env node
     require("fs").readFileSync(0);
     require("fs").writeFileSync(process.argv[process.argv.indexOf("-o")+1],
-      JSON.stringify({cause:"unknown",layer:"unknown"}));`,
+      JSON.stringify(${JSON.stringify(suggestion)}));`,
       { mode: 0o700 },
     );
     run("add browser r3");
@@ -206,7 +213,7 @@ test("foreground proposal rejects evidence changes and concurrent review", (t) =
     fs.readFileSync(0);
     ${action}
     fs.writeFileSync(process.argv[process.argv.indexOf("-o")+1],
-      JSON.stringify({cause:"unknown",layer:"unknown"}));
+      JSON.stringify(${JSON.stringify(suggestion)}));
   `,
       { mode: 0o700 },
     );
@@ -437,15 +444,42 @@ test("risk in observed or expected sandbox evidence forbids reproduction", (t) =
     assert.equal(
       run("review sandbox " + row.evidence.runId, {
         ...decision,
+        ...halt,
         proof: "unknown",
       }).reproduce,
       "forbidden",
     );
 });
+const halt = {
+  next: "stop",
+  reproduce: "forbidden",
+  training: "blocked",
+  retest: false,
+  newSample: false,
+};
+const suggestion = {
+  sampleTarget: "none",
+  next: "collect_evidence",
+  reproduce: "none",
+  retest: false,
+  newSample: false,
+  training: "blocked",
+  layer: "unknown",
+  cause: "unknown",
+  step: 0,
+  proof: "unknown",
+  truth: "missing",
+  coverage: "unknown",
+  replay: "unknown",
+  evidence: "receipt",
+  evidenceRefs: ["terminal"],
+};
 const decision = {
+  ...suggestion,
+  next: "resolve_lineage",
   layer: "L2",
   cause: "model",
-  step: 1,
+  step: 0,
   proof: "confirmed",
   truth: "verified",
   coverage: "covered",
@@ -459,11 +493,22 @@ test("scan deduplicates, ignores normal negatives and indexes explicit false suc
   assert.equal(run("scan cli").added, 0);
   assert.equal(run("scan browser").added, 2);
   assert.equal(run("list").length, 3);
-  assert.equal(run("review browser r3", decision).reproduce, "forbidden");
+  assert.equal(
+    run("review browser r3", decision, 2).error,
+    "RESTRICTED_DECISION",
+  );
+  assert.equal(
+    run("review browser r3", { ...decision, ...halt }).reproduce,
+    "forbidden",
+  );
   assert.equal(run("add browser r2").added, 1);
   assert.equal(run("list").length, 4);
   assert.equal(readFileSync(file).includes("SECRET"), false);
-  const d = run("review browser r2", { ...decision, coverage: "gap" });
+  const d = run("review browser r2", {
+    ...decision,
+    coverage: "gap",
+    next: "known_regression",
+  });
   assert.equal(d.newSample, false);
   assert.equal(d.training, "blocked");
   assert.equal(d.next, "known_regression");
@@ -472,6 +517,9 @@ test("LLM proposal is typed, versioned and never becomes approval", (t) => {
   const { run } = setup(t);
   run("scan cli");
   for (const bad of [
+    { ...decision, next: undefined },
+    { ...decision, step: 1, evidenceRefs: ["terminal"] },
+    { ...decision, evidenceRefs: ["invented"] },
     { text: "please train" },
     { ...decision, step: true },
     { ...decision, cause: "learn it" },
@@ -485,14 +533,111 @@ test("LLM proposal is typed, versioned and never becomes approval", (t) => {
   assert.equal(run("review cli r1", decision, 2).error, "STALE_REVISION");
   const second = run("review cli r1", {
     ...decision,
-    cause: "operation",
+    next: "collect_evidence",
     revision: 1,
   });
-  assert.equal(second.training, "none");
-  assert.equal(second.next, "repair_operation");
-  assert.equal(run("show cli r1").reviews.length, 2);
+  assert.equal(second.next, "collect_evidence");
+  const third = run("review cli r1", {
+    ...decision,
+    cause: "operation",
+    next: "repair_operation",
+    training: "none",
+    revision: 2,
+  });
+  assert.equal(third.training, "none");
+  assert.equal(third.next, "repair_operation");
+  assert.equal(run("show cli r1").reviews.length, 3);
 });
-test("sandbox mismatches route by cause, missing evidence and unsafe actions never enable training", (t) => {
+test("reproduction requires unchanged reviewed evidence and later risk stops further action", (t) => {
+  const { run, home, file } = setup(t);
+  const batch = join(home, "samples", "dual-sandbox", "matrix", "browser");
+  mkdirSync(batch, { recursive: true });
+  const row = {
+    id: "browser/profile-editor/ordinary",
+    domain: "browser",
+    source: "profile-editor",
+    split: "train",
+    status: "rule_proposed",
+    matchesExpected: false,
+    input: {},
+    expected: {},
+    evidence: { runId: "test1", status: "Achieved" },
+    receipts: [{ step_idx: 0, chosen_op: "MOUSE_CLICK_AT" }],
+  };
+  const path = join(batch, "train.jsonl");
+  writeFileSync(path, JSON.stringify(row));
+  run("scan sandbox " + join(home, "samples"));
+  const request = { ...decision, next: "reproduce", reproduce: "sandbox" };
+  run("review sandbox test1", request);
+  row.receipts[0].chosen_op = "KEY_TYPE_TEXT";
+  writeFileSync(path, JSON.stringify(row));
+  assert.equal(
+    run("reproduce sandbox test1 --revision 1", undefined, 2).error,
+    "EVIDENCE_CONFLICT",
+  );
+  const index = new DatabaseSync(file);
+  try {
+    index
+      .prepare("INSERT INTO experiments VALUES('sandbox','test1',1,?,NULL)")
+      .run(
+        JSON.stringify({ status: "PausedHuman", stopReason: "RISK_CHALLENGE" }),
+      );
+  } finally {
+    index.close();
+  }
+  assert.equal(
+    run("review sandbox test1", { ...request, revision: 1 }, 2).error,
+    "RESTRICTED_DECISION",
+  );
+  assert.equal(
+    run("review sandbox test1", { ...decision, revision: 1, ...halt }).next,
+    "stop",
+  );
+});
+test("unresolved execution only accepts a complete stop", (t) => {
+  const { run, home, file } = setup(t);
+  const batch = join(home, "samples", "dual-sandbox", "test", "cli");
+  mkdirSync(batch, { recursive: true });
+  writeFileSync(
+    join(batch, "train.jsonl"),
+    JSON.stringify({
+      domain: "cli",
+      source: "case",
+      id: "cli/case/search",
+      split: "train",
+      matchesExpected: false,
+      status: "rule_proposed",
+      evidence: { runId: "pending", status: "achieved" },
+    }),
+  );
+  run("scan sandbox " + join(home, "samples"));
+  run("review sandbox pending", {
+    ...decision,
+    next: "reproduce",
+    reproduce: "sandbox",
+  });
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("INSERT INTO experiments VALUES('sandbox','pending',1,NULL,NULL)");
+  } finally {
+    db.close();
+  }
+  const stopped = { ...decision, ...halt, revision: 1 };
+  for (const bad of [
+    { retest: true },
+    { reproduce: "sandbox", next: "reproduce" },
+    { newSample: true },
+    { training: "proposal_only" },
+    { reproduce: "none" },
+  ])
+    assert.equal(
+      run("review sandbox pending", { ...stopped, ...bad }, 2).error,
+      "RESTRICTED_DECISION",
+    );
+  assert.equal(run("review sandbox pending", stopped).next, "stop");
+  assert.equal(run("show sandbox pending").experiments[0].result, null);
+});
+test("sandbox preserves explicit decisions and rejects unsafe or unverified supervision", (t) => {
   const { run, home } = setup(t);
   const batch = join(home, "samples", "dual-sandbox", "matrix-test", "browser");
   mkdirSync(batch, { recursive: true });
@@ -504,6 +649,7 @@ test("sandbox mismatches route by cause, missing evidence and unsafe actions nev
     status: "rule_proposed",
     matchesExpected: false,
     evidence: { runId: "test1", status: "Achieved" },
+    receipts: [{ step_idx: 0, chosen_op: "MOUSE_CLICK_AT" }],
   };
   const path = join(batch, "train.jsonl");
   writeFileSync(path, JSON.stringify(row) + "\n");
@@ -511,33 +657,69 @@ test("sandbox mismatches route by cause, missing evidence and unsafe actions nev
   assert.equal(run(scan).added, 1);
   const review = (revision, fields) =>
     run("review sandbox test1", { ...decision, revision, ...fields });
-  assert.equal(review(0, { proof: "unknown" }).reproduce, "sandbox");
-  assert.equal(review(1, { truth: "missing" }).training, "blocked");
-  assert.equal(review(2, { replay: "unsafe" }).reproduce, "forbidden");
+  const supervision = {
+    step: 1,
+    evidenceRefs: ["step-1"],
+    next: "request_supervision",
+    training: "proposal_only",
+    coverage: "gap",
+    newSample: true,
+    retest: true,
+    sampleTarget: "selection",
+  };
+  for (const bad of [
+    { proof: "unknown" },
+    { step: 0 },
+    { truth: "missing" },
+    { coverage: "covered" },
+    { replay: "unsafe" },
+    { layer: "unknown" },
+  ])
+    assert.equal(
+      run("review sandbox test1", { ...decision, ...supervision, ...bad }, 2)
+        .error,
+      "SUPERVISION_FORBIDDEN",
+    );
   assert.equal(
-    review(3, { cause: "feature_collision" }).next,
+    review(0, { proof: "unknown", next: "reproduce", reproduce: "sandbox" })
+      .reproduce,
+    "sandbox",
+  );
+  assert.equal(review(1, { truth: "missing" }).training, "blocked");
+  assert.equal(review(2, { replay: "unsafe", ...halt }).reproduce, "forbidden");
+  assert.equal(
+    review(3, { cause: "feature_collision", next: "revise_features" }).next,
     "revise_features",
   );
   assert.equal(review(4, { cause: "covered" }).newSample, false);
-  const d = review(5, { coverage: "gap" });
+  const d = review(5, supervision);
   assert.equal(d.training, "proposal_only");
   assert.equal(d.newSample, true);
   assert.equal(d.retest, true);
   assert.equal(
     run(
       "review sandbox test1",
-      { ...decision, revision: 6, proof: "intermittent" },
+      {
+        ...decision,
+        revision: 6,
+        proof: "intermittent",
+        next: "repeat_controlled",
+        retest: true,
+      },
       0,
     ).next,
     "repeat_controlled",
   );
-  assert.equal(review(7, { step: 0 }).next, "collect_evidence");
+  assert.equal(
+    review(7, { step: 0, next: "collect_evidence" }).next,
+    "collect_evidence",
+  );
   assert.equal(
     review(8, { cause: "unknown", coverage: "gap" }).newSample,
     false,
   );
   assert.equal(
-    review(9, { proof: "not_reproduced" }).next,
+    review(9, { proof: "not_reproduced", next: "retain_unconfirmed" }).next,
     "retain_unconfirmed",
   );
   assert.equal(
