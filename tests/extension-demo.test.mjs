@@ -49,6 +49,22 @@ test('isolated extension records only confirmed demonstration segments', {skip:!
       chrome.dom.openOrClosedShadowRoot(document.querySelector('#nn-demonstration')).querySelector('section').textContent});
     return entry.result;
   },testWindow);
+  const readDraft=sw=>sw.evaluate(()=>new Promise((resolve,reject)=>{
+    const open=indexedDB.open('nnanything-demonstrations');
+    open.onsuccess=()=>{
+      const db=open.result;
+      const read=db.transaction('draft').objectStore('draft').get('current');
+      read.onsuccess=()=>{db.close();resolve(read.result);};
+      read.onerror=()=>reject(read.error);
+    };
+    open.onerror=()=>reject(open.error);
+  }));
+  const draftWhen=async predicate=>{
+    const end=Date.now()+4000;
+    let row;
+    do{row=await readDraft(worker);if(row && predicate(row.draft)) return row;}while(Date.now()<end);
+    assert.fail('Expected draft state not reached');
+  };
   const waitRecording=async()=>{
     const end=Date.now()+4000;
     while(Date.now()<end) if((await panelText()).includes('● 示范中')) return;
@@ -129,6 +145,108 @@ test('isolated extension records only confirmed demonstration segments', {skip:!
   assert.equal(JSON.parse(analyze(demo).stdout).segments[0].steps[0].review,'reported_error');
   await page.bringToFront();
   await click('关闭');
+  await page.evaluate(()=>{
+    const list=document.createElement('ul');
+    list.id='feed';
+    list.style.cssText='margin:0;padding:0;width:420px';
+    for(let i=0;i<120;i++){
+      const item=document.createElement('li');
+      item.style.height='50px';
+      item.innerHTML='<a href="#secret" onclick="return false"><span>PRIVATE-ROW</span></a>';
+      list.append(item);
+    }
+    document.body.prepend(list);
+  });
+  await inject();await click('操作示范');await click('开始示范');
+  const initial=await draftWhen(d=>!d.steps.length);
+  await page.mouse.move(60,215);
+  for(let i=0;i<32;i++) await page.mouse.wheel(0,25);
+  await page.waitForFunction(()=>window.scrollY===800);
+  const down=await draftWhen(d=>d.steps.at(-1)?.after?.scrollY===800);
+  console.log('32 wheel events',down.draft.steps.length,'steps',down.revision-initial.revision,'draft writes');
+  assert.equal(down.draft.steps.length,1);
+  assert.equal(down.draft.steps[0].before.scrollY,0);
+  assert.equal(down.revision-initial.revision,2);
+  await page.mouse.wheel(0,50);
+  await page.waitForFunction(()=>window.scrollY===850);
+  await page.mouse.wheel(0,-100);
+  await page.waitForFunction(()=>window.scrollY===750);
+  await page.mouse.click(40,210);
+  await click('完成');
+  const reviewed=await draftWhen(d=>d.state==='review');
+  const actions=reviewed.draft.steps;
+  assert.deepEqual(actions.map(s=>s.op),['WHEEL_SCROLL','WHEEL_SCROLL','WHEEL_SCROLL','MOUSE_CLICK_AT']);
+  assert.deepEqual(actions.slice(0,3).map(s=>s.after.scrollY),[800,850,750]);
+  assert.equal(actions[3].kind,'link');
+  assert.equal(actions[3].context.region,'listitem');
+  assert.doesNotMatch(JSON.stringify(actions),/PRIVATE|secret/i);
+  await evidence('scroll-review');
+  await click('确认完成并保存');await click('关闭');
+  await library.reload();
+  const scrollCard=library.locator('article').filter({hasText:'4 步'});
+  const scrollDownload=library.waitForEvent('download');
+  await scrollCard.getByText('导出 JSON').click({timeout:4000});
+  const exported=JSON.parse(readFileSync(await (await scrollDownload).path(),'utf8'));
+  const report=JSON.parse(analyze(exported).stdout);
+  assert.deepEqual(report.segments[0].steps[3].precedingScroll,[0,1,2]);
+  const legacyScroll=structuredClone(exported);
+  for(const step of legacyScroll.steps){delete step.direction;delete step.context;}
+  assert.equal(analyze(legacyScroll).status,0);
+  const mismatch=structuredClone(exported);
+  mismatch.steps[3].context.scrollRef++;
+  assert.deepEqual(JSON.parse(analyze(mismatch).stdout).segments[0].steps[3].precedingScroll,[]);
+  const mistake=structuredClone(exported);
+  mistake.steps[2].markedError=true;
+  assert.deepEqual(JSON.parse(analyze(mistake).stdout).segments[0].steps[3].precedingScroll,[]);
+  const changed=structuredClone(exported);
+  changed.steps[3].segment++;
+  assert.deepEqual(JSON.parse(analyze(changed).stdout).segments[1].steps[0].precedingScroll,[]);
+  changed.steps[3].context.region='PRIVATE';
+  assert.notEqual(analyze(changed).status,0);
+  library.once('dialog',d=>d.accept());
+  await scrollCard.getByText('删除').click();await scrollCard.waitFor({state:'detached'});
+  await page.bringToFront();
+  await page.locator('#feed').evaluate(el=>el.remove());
+  await page.waitForFunction(()=>window.scrollY===0);
+  await page.evaluate(()=>{
+    const outer=document.createElement('div');
+    outer.id='nested';
+    outer.style.cssText='position:fixed;left:0;top:0;width:400px;height:200px;overflow-y:auto';
+    outer.innerHTML='<div id="strip" style="height:100px;overflow-x:auto"><a href="#" onclick="return false" style="display:block;width:1400px;height:60px">item</a></div><div style="height:600px"></div>';
+    document.body.prepend(outer);
+  });
+  await inject();await click('操作示范');await click('开始示范');
+  await page.mouse.move(30,30);
+  await page.mouse.wheel(125,0);
+  await page.waitForFunction(()=>document.querySelector('#strip').scrollLeft===125);
+  await page.mouse.click(40,30);
+  const nested=await draftWhen(d=>d.steps.length===2);
+  assert.equal(nested.draft.steps[0].direction,'right');
+  assert.equal(nested.draft.steps[1].context.scrollRef,nested.draft.steps[0].targetRef);
+  // The same link also belongs to its outer vertical scrolling surface.
+  await page.mouse.wheel(0,10);
+  await page.waitForFunction(()=>document.querySelector('#nested').scrollTop===10);
+  await page.mouse.click(40,30);
+  const vertical=await draftWhen(d=>d.steps.length===4);
+  assert.equal(vertical.draft.steps[2].direction,'down');
+  assert.notEqual(vertical.draft.steps[2].targetRef,nested.draft.steps[0].targetRef);
+  assert.equal(vertical.draft.steps[3].context.scrollRef,vertical.draft.steps[2].targetRef);
+  await page.mouse.wheel(50,0);
+  await page.waitForFunction(()=>document.querySelector('#strip').scrollLeft===175);
+  await click('撤销上一步');
+  await draftWhen(d=>d.state==='paused' && d.steps.length===4);
+  await click('继续示范');
+  await page.mouse.move(30,145);
+  await page.mouse.wheel(0,90);
+  await page.waitForFunction(()=>document.querySelector('#nested').scrollTop===100);
+  await page.reload();
+  await page.locator('#nn-demonstration').waitFor({timeout:3000});
+  assert.match(await panelText(),/5 步/);
+  const resumed=await readDraft(worker);
+  assert.deepEqual(resumed.draft.steps.map(s=>s.direction),['right',undefined,'down',undefined,'down']);
+  assert.equal(resumed.draft.steps[4].targetRef,resumed.draft.steps[2].targetRef);
+  await click('在此页继续示范');await waitRecording();
+  await click('取消');await click('放弃并删除');
   await inject();
   await click('操作示范');
   await click('开始示范');
@@ -320,16 +438,6 @@ test('isolated extension records only confirmed demonstration segments', {skip:!
   await page.keyboard.type('PRIVATE');
   await click('完成');await click('标记错误');
   const url=page.url();
-  const readDraft=sw=>sw.evaluate(()=>new Promise((resolve,reject)=>{
-    const open=indexedDB.open('nnanything-demonstrations');
-    open.onsuccess=()=>{
-      const db=open.result;
-      const read=db.transaction('draft').objectStore('draft').get('current');
-      read.onsuccess=()=>{db.close();resolve(read.result);};
-      read.onerror=()=>reject(read.error);
-    };
-    open.onerror=()=>reject(open.error);
-  }));
   const until=Date.now()+4000;
   let saved;
   do{saved=await readDraft(worker);}while(!saved?.draft.steps[0]?.markedError && Date.now()<until);

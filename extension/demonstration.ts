@@ -6,20 +6,42 @@ const labels = {
 type Op=keyof typeof labels;
 const kinds = {button:"按钮",link:"链接",search:"搜索框",select:"选择框",page:"页面",other:"其他元素"};
 type Kind=keyof typeof kinds;
+const regions={
+  listitem:["li,[role=listitem]","列表项"],article:["article,[role=article]","文章"],
+  row:["tr,[role=row]","表格行"],nav:["nav,[role=navigation]","导航"],
+  dialog:["dialog,[role=dialog]","对话框"],form:["form,[role=form]","表单"],
+} as const;
+type Region=keyof typeof regions;
+const regionTypes=Object.keys(regions) as Region[];
+const regionSelector=regionTypes.map(k=>regions[k][0]).join(",");
+const directions={down:"向下",up:"向上",left:"向左",right:"向右"};
+type Direction=keyof typeof directions;
+const idleMs:Partial<Record<Op,number>>={WHEEL_SCROLL:300,KEY_TYPE_TEXT:800};
+function scrollSurface(element:Element,direction?:Direction){
+  const horizontal=direction==="left" || direction==="right";
+  for(let el:Element|null=element;el && el!==document.scrollingElement;el=el.parentElement){
+    if(horizontal?el.scrollWidth<=el.clientWidth:el.scrollHeight<=el.clientHeight) continue;
+    const style=getComputedStyle(el);
+    if(["auto","scroll","overlay"].includes(horizontal?style.overflowX:style.overflowY)) return el;
+  }
+  return document.scrollingElement??document.documentElement;
+}
 function observe(target:Element) {
   if(!target.isConnected) return null;
   return {focused:document.activeElement===target,
     enabled:!target.matches(":disabled,[aria-disabled=true]"),scrollY:Math.round(window.scrollY)};
 }
 type Step = {op:Op;kind:Kind;targetRef:number;pageRef:number;segment:number;atMs:number;before:ReturnType<typeof observe>;
-  after:ReturnType<typeof observe>;markedError:boolean};
+  after:ReturnType<typeof observe>;markedError:boolean;direction?:Direction;
+  context?:{scrollRef:number;region:Region|null;regionRef:number|null}};
 export type Demonstration = {
   schema:"nn-browser.demonstration.v1";actor:"human";origin:"extension";id:string;
   task:"search"|"browse"|"unspecified";createdAt:number;steps:Step[];
   userConfirmed:true;trainingApproved:false;truth:"unknown";
 };
 export function stepTitle(s:Step){
-  return labels[s.op]+(s.op==="MOUSE_CLICK_AT"?" · "+kinds[s.kind]:"")+" #"+s.targetRef;
+  const area=s.context?.region?" · "+regions[s.context.region][1]+" #"+s.context.regionRef:"";
+  return (s.direction?directions[s.direction]:"")+labels[s.op]+(s.op==="MOUSE_CLICK_AT"?" · "+kinds[s.kind]:"")+" #"+s.targetRef+area;
 }
 
 export type Draft={id:string;task:Demonstration["task"];pageRef:number;segment:number;sequence:number;elapsed:number;steps:Step[];state:Stored};
@@ -135,11 +157,36 @@ function openDemonstration(disposed:()=>void,offer?:Offer){
   let sequence=0;
   let id=Array.from(crypto.getRandomValues(new Uint32Array(4)),x=>x.toString(16).padStart(8,"0")).join("");
   let epoch=1,pageRef=1,started=false;
+  // A passive wheel callback may already see the compositor's new offset.
+  // Keep only the last observed viewport position, never persist scroll events.
+  let viewportY=Math.round(window.scrollY);
+  window.addEventListener("scroll",()=>{viewportY=Math.round(window.scrollY);},{passive:true,signal:life.signal});
   let task:Demonstration["task"]="unspecified";
-  let pending:(()=>void)|undefined;
+  function ref(el:Element){
+    if(!refs.has(el)) refs.set(el,++sequence);
+    return refs.get(el)!;
+  }
+  let pending:{step:Step;target:Element;last:number;timer?:number}|undefined;
+  function settle(nextWheelStart?:number){
+    if(!pending) return;
+    const {step,target,timer}=pending;
+    clearTimeout(timer);
+    pending=undefined;
+    step.after=observe(target);
+    if(step.after && nextWheelStart!==undefined) step.after.scrollY=nextWheelStart;
+    if(step.after) persist();
+  }
+  function scheduleEnd(){
+    const current=pending!;
+    const delay=idleMs[current.step.op];
+    const end=()=>{if(pending===current) settle();};
+    if(delay===undefined) requestAnimationFrame(end);
+    else {
+      clearTimeout(current.timer);
+      current.timer=window.setTimeout(end,delay);
+    }
+  }
   let pointer:{target:Element;before:ReturnType<typeof observe>}|undefined;
-  let lastTarget:Element|undefined;
-  let lastTime=0;
   const monitor=new MutationObserver(()=>{
     if(!host.isConnected) close();
     else if(phase==="recording" && sensitive()) pause("检测到敏感表单或验证提示，已暂停。");
@@ -154,7 +201,8 @@ function openDemonstration(disposed:()=>void,offer?:Offer){
   function close(){
     if(life.signal.aborted) return;
     chrome.runtime.onMessage.removeListener(onRetire);
-    monitor.disconnect();life.abort();steps.length=0;pending=undefined;lastTarget=undefined;
+    clearTimeout(pending?.timer);
+    monitor.disconnect();life.abort();steps.length=0;pending=undefined;
     host.remove();disposed();
   }
   function persist(){
@@ -169,7 +217,7 @@ function openDemonstration(disposed:()=>void,offer?:Offer){
   }
   function show(next:Phase,message=""){
     if(next!=="binding") candidate=undefined;
-    pending?.();lastTarget=undefined;pointer=undefined;
+    settle();pointer=undefined;
     phase=next;notice=message;render();
     persist();
   }
@@ -288,7 +336,14 @@ function openDemonstration(disposed:()=>void,offer?:Offer){
       (!event.target.matches("input,select,textarea,button") && chrome.dom.openOrClosedShadowRoot(event.target))){
       pause("组件内部的操作不可确认，已暂停。");return;
     }
-    const target=event.target.closest("button,a,input,textarea,select,[contenteditable],[role=button],[role=searchbox]")??event.target;
+    let direction:Direction|undefined;
+    if(event instanceof WheelEvent){
+      if(event.ctrlKey || (!event.deltaX && !event.deltaY)) return;
+      direction=Math.abs(event.deltaX)>Math.abs(event.deltaY)
+        ? (event.deltaX>0?"right":"left") : (event.deltaY>0?"down":"up");
+    }
+    const target=direction?scrollSurface(event.target,direction):
+      event.target.closest("button,a,input,textarea,select,[contenteditable],[role=button],[role=link],[role=searchbox]")??event.target;
     const search=target instanceof HTMLInputElement
       ? eligibleInput(target) && (target===confirmed || target.matches(searchFields))
       : target.matches('[role=searchbox]');
@@ -300,7 +355,7 @@ function openDemonstration(disposed:()=>void,offer?:Offer){
       pause("该输入区域不在示范范围，已暂停。");return;
     }
     if(event.type==="pointerdown"){
-      pending?.();
+      settle();
       pointer={target,before:observe(target)};
       return;
     }
@@ -308,21 +363,34 @@ function openDemonstration(disposed:()=>void,offer?:Offer){
       event.type==="input" && search?"KEY_TYPE_TEXT":event.type==="change" && target.matches("select")?"SELECT_OPTION":
       event instanceof KeyboardEvent && event.key==="Enter" && search && !event.repeat?"KEY_PRESS_COMBO":undefined;
     if(!op) return;
-    pending?.();
-    const now=performance.now(), last=steps.at(-1);
+    const now=performance.now();
+    const delay=idleMs[op];
+    if(delay!==undefined && pending && pending.target===target && pending.step.op===op &&
+       pending.step.direction===direction && now-pending.last<delay){
+      pending.last=now;
+      scheduleEnd();
+      return;
+    }
+    settle(direction?viewportY:undefined);
     const kind:Kind=op==="WHEEL_SCROLL"?"page":search?"search":target.matches("button,[role=button],input")?"button":
-      target.matches("a")?"link":target.matches("select")?"select":"other";
-    const merge=last && last.op===op && lastTarget===target && (op==="KEY_TYPE_TEXT" || (op==="WHEEL_SCROLL" && now-lastTime<300));
-    if(!refs.has(target)) refs.set(target,++sequence);
+      target.matches("a,[role=link]")?"link":target.matches("select")?"select":"other";
     const before=event instanceof MouseEvent && event.type==="click" && event.detail>0 && pointer?.target===target
       ? pointer.before : observe(target);
+    if(direction && before) before.scrollY=viewportY;
     pointer=undefined;
-    const step:Step=merge?last:{op,kind,targetRef:refs.get(target)!,pageRef,segment,atMs:Math.floor(now-start),before,after:null,markedError:false};
-    lastTarget=target;lastTime=now;
-    if(!merge) steps.push(step);
+    const step:Step={op,kind,targetRef:ref(target),pageRef,segment,atMs:Math.floor(now-start),before,after:null,markedError:false};
+    if(direction) step.direction=direction;
+    if(op==="MOUSE_CLICK_AT"){
+      const area=target.closest(regionSelector);
+      const region=regionTypes.find(k=>area?.matches(regions[k][0]))??null;
+      const previous=steps.at(-1);
+      const axis=previous?.segment===segment?previous.direction:undefined;
+      step.context={scrollRef:ref(scrollSurface(target,axis)),region,regionRef:area?ref(area):null};
+    }
+    steps.push(step);
     persist();
-    const finish=()=>{if(pending===finish){step.after=observe(target);pending=undefined;persist();}};
-    pending=finish;requestAnimationFrame(finish);
+    pending={step,target,last:now};
+    scheduleEnd();
     count.textContent=steps.length+" 步";
     panel.querySelectorAll("nav button").forEach(b=>b.removeAttribute("disabled"));
   }
@@ -330,9 +398,9 @@ function openDemonstration(disposed:()=>void,offer?:Offer){
     window.addEventListener(type,capture,{capture:true,passive:true,signal:life.signal});
   }
   document.addEventListener("visibilitychange",()=>{
-    if(document.hidden && phase!=="saved"){pending?.();close();}
+    if(document.hidden && phase!=="saved"){settle();close();}
   },{signal:life.signal});
-  window.addEventListener("pagehide",close,{signal:life.signal});
+  window.addEventListener("pagehide",()=>{settle();close();},{signal:life.signal});
   show(offer?"offered":"ready",offer?offerText(offer):"");
   return (retire=false)=>{if(retire) close();else if(phase==="recording") pause("");else if(phase==="ready" || phase==="offered" || phase==="failed" || phase==="saved") close();};
 }

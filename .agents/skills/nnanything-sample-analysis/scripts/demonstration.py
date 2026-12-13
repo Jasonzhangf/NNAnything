@@ -40,9 +40,25 @@ def analyze(demo):
     segments = []
     check(type(demo["steps"][0]) is dict)
     previous = 0
+    scrolls = []
     for index, step in enumerate(demo["steps"]):
+        check(type(step) is dict)
         fields(step, "op kind segment atMs targetRef before after markedError" +
-               (" pageRef" if "pageRef" in demo["steps"][0] else ""))
+               (" pageRef" if "pageRef" in demo["steps"][0] else "") +
+               (" context" if "context" in step else "") +
+               (" direction" if "direction" in step else ""))
+        if "direction" in step:
+            check(step["op"] == "WHEEL_SCROLL" and step["direction"] in ("up", "down", "left", "right"))
+        if "context" in step:
+            check(step["op"] == "MOUSE_CLICK_AT")
+            context = step["context"]
+            fields(context, "scrollRef region regionRef")
+            check(integer(context["scrollRef"], 1))
+            if context["region"] is None:
+                check(context["regionRef"] is None)
+            else:
+                check(context["region"] in ("listitem", "article", "row", "nav", "dialog", "form"))
+                check(integer(context["regionRef"], 1))
         page = step.get("pageRef", 1)
         check(integer(page, 1))
         check(step["op"] in ("MOUSE_CLICK_AT", "KEY_TYPE_TEXT", "KEY_PRESS_COMBO", "WHEEL_SCROLL", "SELECT_OPTION"))
@@ -57,6 +73,7 @@ def analyze(demo):
             check(not segments or segment > segments[-1]["segment"])
             check(not segments or page >= segments[-1]["pageRef"])
             segments.append({"segment": segment, "pageRef": page, "steps": []})
+            scrolls = []
         check(page == segments[-1]["pageRef"])
         review = "reported_error" if step["markedError"] else "unverified"
         if not step["markedError"] and (step["before"] is None or step["after"] is None):
@@ -66,6 +83,19 @@ def analyze(demo):
             "kind": step["kind"], "before": step["before"], "after": step["after"],
             "review": review, "receiptId": None,
         })
+        item = segments[-1]["steps"][-1]
+        if "direction" in step:
+            item["direction"] = step["direction"]
+        if "direction" in step and not step["markedError"]:
+            if scrolls and demo["steps"][scrolls[-1]]["targetRef"] != step["targetRef"]:
+                scrolls = []
+            scrolls.append(index)
+        else:
+            if "context" in step:
+                item["context"] = step["context"]
+                same = scrolls and demo["steps"][scrolls[-1]]["targetRef"] == step["context"]["scrollRef"]
+                item["precedingScroll"] = scrolls if same and not step["markedError"] else []
+            scrolls = []
     return {"schema": "nn-browser.demonstration-review.v1", "actor": "human",
             "taskHint": demo["task"], "segments": segments, "truth": "unknown",
             "trainingApproved": False, "requiresControl": True}
