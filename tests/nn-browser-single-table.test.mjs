@@ -928,6 +928,59 @@ function installOfflineSearchSdk(sb) {
     `,{mode:0o700});
 }
 
+test("web search loads more only on a witnessed button and requires new keys before another click", {
+  skip: !process.env.NN_TEST_PLAYWRIGHT && "requires Playwright and Chrome",
+}, () => {
+  const sb=makeSandbox("load-more");
+  try {
+    installOfflineSearchSdk(sb);
+    const item=n=>`<article><h2><a data-testid="result-title-a" href="https://example.org/${n}">Result ${n}</a></h2></article>`;
+    const button='<button id="more-results" style="text-transform:capitalize">More results</button>';
+    for(const [mode,status,clicks,count] of [
+      ["append","Achieved",2,3],["duplicate","Unachievable",1,1],["risk","PausedHuman",1,1],
+      ["disabled","Unachievable",0,1],["ambiguous","Unachievable",0,1],
+      ["spoof","Unachievable",0,1],["form","Unachievable",0,1],
+      ["wrong-label","Unachievable",0,1],["off","Unachievable",0,1],["hover-risk","PausedHuman",0,1],
+    ]){
+      const goal={profileId:"iso-search",goalKind:"web_search",url:"https://duckduckgo.com/?q=spring",
+        loadMore:mode!=="off",maxSteps:24,conditions:[{id:"items",kind:"extract_items",targetCount:3}]};
+      const control={
+        disabled:button.replace("<button","<button disabled"),ambiguous:button+button,
+        "wrong-label":button.replace("More results","Buy now"),form:"<form>"+button+"</form>",
+        spoof:'<button id="more-results" aria-label="More Results">Buy now</button>',
+      }[mode]??button;
+      const body=`<!doctype html><main>${item(1)}</main>${control}<script>
+        const mode=${JSON.stringify(mode)},btn=document.querySelector("button");
+        const risk=()=>document.body.insertAdjacentHTML("afterbegin","<p>Verify you are human</p>");
+        if(mode==="hover-risk") btn.onmouseenter=risk;
+        let n=1;
+        btn.onclick=()=>setTimeout(()=>{
+          if(mode==="risk") risk();
+          const id=mode==="duplicate"?1:++n;
+          document.querySelector("main").insertAdjacentHTML("beforeend",${JSON.stringify(item(1))}+
+            ${JSON.stringify(item("NUM"))}.replaceAll("NUM",id));
+        },90);
+      </script>`;
+      const p=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
+        "--driver-path",DRIVER_PATH,"--goal",JSON.stringify(goal)],{HOME:sb.dir,PATH:sb.dir+":"+process.env.PATH,
+        NN_BROWSER_BACKEND:"ego-browser",NN_BROWSER_EGO_PROFILES:'{"iso-search":"nn-browser"}',
+        EXPECT_PROFILE:"test",FIXTURE:body});
+      const report=JSON.parse(p.stdout);
+      assert.equal(report.status,status,mode+" "+p.stdout.slice(0,260));
+      const trace=JSON.parse(runNnBrowser(["trace","--db-path",sb.dbPath,"--run-id",report.runId,"--items"]).stdout);
+      const actions=trace.steps.filter(s=>s.op==="MOUSE_CLICK_AT" && s.actuationStatus==="executed");
+      assert.equal(actions.length,clicks,mode);
+      assert.equal(trace.items.length,count,mode);
+      assert.ok(trace.items.every(i=>i.evidenceStatus==="observed"));
+      assert.deepEqual(trace.items.map(i=>i.itemKey),Array.from({length:count},(_,i)=>"https://example.org/"+(i+1)));
+      if(mode==="append"){
+        assert.deepEqual(trace.items.map(i=>JSON.parse(i.fieldsJson).batch),[1,2,3]);
+        assert.ok(actions.every((s,i)=>s.receiptId && s.afterFrameId && trace.items[i].stepIdx<s.stepIdx && s.stepIdx<trace.items[i+1].stepIdx));
+      }
+    }
+  } finally {sb.cleanup();}
+});
+
 test("paged web search follows witnessed same-query cursors and stops at risk", {
   skip: !process.env.NN_TEST_PLAYWRIGHT && "requires Playwright and Chrome",
 }, () => {
@@ -979,8 +1032,8 @@ test("offline web search matches organic title links and rejects other routes", 
   const sb=makeSandbox("web-search");
   try {
     installOfflineSearchSdk(sb);
-    const run=(url,body,profileId="iso-search",condition={})=>{
-      const goal={profileId,url,goalKind:"web_search",conditions:[{id:"results",kind:"extract_items",targetCount:1,...condition}]};
+    const run=(url,body,profileId="iso-search",condition={},options={})=>{
+      const goal={profileId,url,goalKind:"web_search",conditions:[{id:"results",kind:"extract_items",targetCount:1,...condition}],...options};
       const p=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
         "--driver-path",DRIVER_PATH,"--goal",JSON.stringify(goal)],{HOME:sb.dir,PATH:sb.dir+":"+process.env.PATH,
         NN_BROWSER_BACKEND:"ego-browser",NN_BROWSER_EGO_PROFILES:'{"iso-search":"nn-browser","media-default":"Default"}',
@@ -1011,6 +1064,9 @@ test("offline web search matches organic title links and rejects other routes", 
       assert.equal(run(request,html).message,"INVALID_WEB_SEARCH");
     assert.equal(run(google,html,"media-default").message,"INVALID_WEB_SEARCH");
     assert.equal(run(google,html,"iso-search",{required:false}).message,"INVALID_WEB_SEARCH");
+    assert.equal(run(google,html,"iso-search",{},{loadMore:true}).message,"INVALID_WEB_SEARCH");
+    assert.equal(run("https://duckduckgo.com/?q=spring",html,"iso-search",{},
+      {loadMore:true,followNextPage:true}).errorCode,"INVALID_GOAL_SPEC");
     assert.equal(run(google,'<p>Verify you are human</p>'+html).status,"PausedHuman");
     for(const body of ['<script>history.replaceState({},"","/sorry/index")</script>',
       '<script>history.replaceState({},"","/verify")</script><p>Verify you are human</p>']){

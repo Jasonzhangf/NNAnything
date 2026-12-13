@@ -190,6 +190,9 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
   let cursorPos = { x: 64, y: 64 };
   let lastEdge;
   let pageNumber=1, expectedUrl=url, nextWitness;
+  const more=goal?.loadMore===true && space.media?.more;
+  const extracted=new Set();
+  let loadedThrough=0, batch=1;
   let submitted = false;
   const priorLinks = new Set();
   const search = goal.searchResults;
@@ -206,7 +209,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
       }),watchMs);
     }
-    const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber}) => {
+    const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber,batch}) => {
       let challenge=false;
       const checkLocation=()=>{
         if (!media) return;
@@ -401,6 +404,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       const search = goalSpec.searchResults;
       const linkText = new Map();
       const cardText=new Map();
+      const moreText=new Map();
       const foreground = await Promise.all([...blocks.values()].map(async parts => {
         const visible = await Promise.all(parts.map(visibleFragment));
         if (search) parts.forEach((t,i) => {
@@ -408,6 +412,10 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           if (link) linkText.set(t,t.data.trim());
         });
         if(media) parts.forEach((t,i)=>{
+          if(visible[i] && goalSpec.loadMore===true && media.more){
+            const button=t.parentElement.closest(media.more.selector);
+            if(button) moreText.set(button,(moreText.get(button)??"")+t.data);
+          }
           const field=visible[i] && t.parentElement.closest(media.text);
           if(field && !field.closest(media.exclude)) cardText.set(t,media.engine ? t.data : t.data.trim());
         });
@@ -586,6 +594,12 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           }
         }
         let surfaceKind = nextHref ? "next_page" : explicitKind;
+        // CSS capitalization changes innerText but leaves the witnessed text nodes unchanged.
+        if(witnessPt && moreText.has(el) &&
+            moreText.get(el).trim().replace(/\s+/g," ").toLowerCase()===media.more.label.toLowerCase() &&
+            el.innerText.trim().replace(/\s+/g," ")===media.more.label &&
+            label===media.more.label && !el.form && !el.closest("a[href]") && !el.querySelector("a[href]") &&
+            !el.matches(':disabled,[aria-disabled="true"],[aria-busy="true"]')) surfaceKind="load_more";
         if (!surfaceKind) {
           if (itemKey && !search) surfaceKind = "item";
           else if (editable) surfaceKind = "input";
@@ -635,6 +649,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         const itemFieldsJson = itemKey
           ? JSON.stringify({ key: itemKey, label:itemLabel, ...(media ? {query:currentUrl.searchParams.get(media.param)} : search ? {query} : {}),
               ...(media?.engine ? {engine:media.engine,linkKind} : {}),
+              ...(media?.more && goalSpec.loadMore===true ? {batch} : {}),
               ...(media && goalSpec.followNextPage===true ? {page:pageNumber} : {}) })
           : "{}";
 
@@ -819,7 +834,15 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         elements,
       };
     }, {goalSpec: goal, riskSource: riskPrompt.source, statusTo, startUrl:expectedUrl, submitted, query,pageNumber,
-        prior:[...priorLinks],media:space.media});
+        prior:[...priorLinks],media:space.media,batch});
+    if(more){
+      const buttons=snapshot.elements.filter(e=>e.surfaceKind==="load_more");
+      // A rerendered button or duplicate batch cannot authorize another click.
+      if(buttons.length!==1 || (extracted.size===loadedThrough &&
+          !snapshot.elements.some(e=>e.itemKey && !extracted.has(e.itemKey)))){
+        for(const button of buttons) button.surfaceKind="control";
+      }
+    }
     const links=snapshot.elements.filter(e=>e.nextHref);
     nextWitness=links.length===1 ? {key:links[0].elemKey,href:links[0].nextHref,
       items:new Set(snapshot.elements.filter(e=>e.itemKey).map(e=>e.itemKey)),
@@ -851,7 +874,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
     const deadline=Date.now()+(space.media?.engine ? 8000 : 4000);
     let frame=await captureFrame();
     while(!frame.hasCaptchaBarrier && !frame.hasAuthBarrier && !frame.hasPaymentBarrier &&
-          !frame.hasBlockingModal && !frame.elements.some(e=>e.itemKey) && Date.now()<deadline){
+          !frame.hasBlockingModal && !frame.elements.some(e=>e.itemKey && !extracted.has(e.itemKey)) &&
+          !(more && batch>1 && frame.scrollY<frame.maxScrollY-2) && Date.now()<deadline){
       frame=await captureFrame(Math.min(50,Math.max(1,deadline-Date.now())));
     }
     return frame;
@@ -864,7 +888,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       const t0 = Date.now();
       const op = cmd.op;
       const next=op==="BROWSER_NAV_OP" && cmd.navKind==="next";
-      if (space.media && !SEARCH_READ_OPS.has(op) && !next) throw new Error("MEDIA_READ_ONLY");
+      const loadingMore=more && op==="MOUSE_CLICK_AT";
+      if (space.media && !SEARCH_READ_OPS.has(op) && !next && !loadingMore) throw new Error("MEDIA_READ_ONLY");
       const previous=nextWitness;
       const boundEdge = lastEdge;
       const frameNow = await observeInPage();
@@ -872,6 +897,16 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         return {ok:true, actuationStatus:"refused_risk", refusalCode:"RISK_CONTROL_DETECTED",
           frame:frameNow, extractedItems:[], latencyMs:Date.now() - t0};
       }
+      const validMore=frame=>frame.docEpoch===cmd.docEpoch && extracted.size>loadedThrough &&
+        frame.elements.some(e=>e.elemKey===cmd.targetElemKey && e.surfaceKind==="load_more" &&
+          e.exposureState==="exposed" && e.enabled) &&
+        !frame.elements.some(e=>e.itemKey && !extracted.has(e.itemKey)) &&
+        !frame.hasCaptchaBarrier && !frame.hasAuthBarrier && !frame.hasPaymentBarrier &&
+        !frame.hasBlockingModal && !frame.unassessedBlockingGap && !frame.visualLoading &&
+        !frame.inflightMutations && frame.scrollY>=frame.maxScrollY-2;
+      if(loadingMore && (frameNow.frameRev!==cmd.frameRev+1 || !validMore(frameNow)))
+        return {ok:true,actuationStatus:"refused_stale",refusalCode:"LOAD_MORE_WITNESS_LOST",
+          frame:frameNow,extractedItems:[],latencyMs:Date.now()-t0};
       if (next) {
         if (!previous || !nextWitness || previous.key!==cmd.targetElemKey ||
             previous.epoch!==cmd.docEpoch || previous.rev!==cmd.frameRev ||
@@ -899,6 +934,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         const extractedItems = frame.elements
           .filter((e) => e.exposureState === "exposed" && e.surfaceKind === "item" && e.itemKey)
           .map((e) => ({ itemKey: e.itemKey, fieldsJson: e.itemFieldsJson }));
+        if(more) for(const item of extractedItems) extracted.add(item.itemKey);
         return {
           ok: true,
           actuationStatus: "executed",
@@ -968,9 +1004,12 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         }
         cursorPos = targetPt;
         if (op === "MOUSE_CLICK_AT") {
-          if (statusTo) {
+          if (statusTo || loadingMore) {
             const fresh = await observeInPage();
-            const stillValid = [frameNow,fresh].every(frame =>
+            if(loadingMore && fresh.hasCaptchaBarrier)
+              return {ok:true,actuationStatus:"refused_risk",refusalCode:"RISK_CONTROL_DETECTED",
+                frame:fresh,extractedItems:[],latencyMs:Date.now()-t0};
+            const stillValid = loadingMore ? validMore(fresh) : [frameNow,fresh].every(frame =>
               !frame.hasCaptchaBarrier && !frame.hasAuthBarrier && !frame.hasPaymentBarrier &&
               !frame.visibleTexts.includes(goal.conditions[1].expectedValue) &&
               frame.edge?.available && frame.edge.binding === boundEdge?.binding &&
@@ -983,7 +1022,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
               const node = window.__nnViewportState?.keyToWeak.get(key)?.deref();
               return node?.contains(document.elementFromPoint(x,y)) === true;
             }, {...targetPt,key:cmd.targetElemKey});
-            if (!hit) return {ok:true,actuationStatus:"refused_stale",refusalCode:"EDGE_EXPIRED",
+            if (!hit) return {ok:true,actuationStatus:"refused_stale",refusalCode:loadingMore?"LOAD_MORE_WITNESS_LOST":"EDGE_EXPIRED",
               frame:fresh,extractedItems:[],latencyMs:Date.now()-t0};
           }
           const submitting = submit && cmd.expectedLabel===submit.expectedValue &&
@@ -998,9 +1037,14 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           await page.mouse.down();
           await sleepMs(22);
           await page.mouse.up();
+          if(loadingMore){
+            loadedThrough=extracted.size;
+            batch++;
+            awaitingResults=true;
+          }
           if (submitting) submitted=true;
         }
-        await sleepMs(35);
+        if(!loadingMore) await sleepMs(35);
         const afterDomCount = await page.evaluate(() => document.getElementsByTagName("*").length);
         const frame = await observeInPage();
         return {
@@ -1822,6 +1866,7 @@ const SEARCH_ROUTES=new Map([
     link:"#content_left .c-container h3 a[href]",text:"h3 a",exclude:".ec_title,.ad-block,[data-tuiguang]",
     redirect:"/link",redirectParam:"url"}],
   ["https://duckduckgo.com/",{engine:"duckduckgo",param:"q",external:true,
+    more:{selector:"button#more-results",label:"More Results"},
     link:'article h2 a[data-testid="result-title-a"][href]',text:"h2 a",exclude:'[data-testid="ad"],.result--ad',
     destination:{"/l/":"uddg"},renderParam:["ia","web"]}],
   ["https://github.com/search",{engine:"github",param:"q",fixed:{type:"repositories"},
@@ -1858,6 +1903,7 @@ async function egoSpace({profile,url,goal},bindings) {
           !Number.isSafeInteger(condition?.targetCount) || condition.targetCount<1)) ||
         target.username || target.password || target.hash ||
         (goal.followNextPage===true && !route.next) ||
+        (goal.loadMore===true && !route.more) ||
         target.searchParams.size!==1+fixed.length || !target.searchParams.get(route.param)?.trim() ||
         fixed.some(([key,value])=>target.searchParams.get(key)!==value) ||
         goal.conditions?.length!==1 || goal.conditions[0]?.kind!=="extract_items" ||

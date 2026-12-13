@@ -491,7 +491,7 @@ pub fn enumerate_candidates(ctx: &DecisionContext) -> Vec<ActionCandidate> {
         // unless they carry a positive goal match or interactive surface_kind.
         let interactive_surface = matches!(
             el.surface_kind.as_str(),
-            "control" | "input" | "dismiss" | "payment" | "auth"
+            "control" | "input" | "dismiss" | "payment" | "auth" | "load_more"
         ) || el.editable
             || el.role == "button"
             || el.role == "link"
@@ -680,6 +680,14 @@ pub fn enumerate_candidates(ctx: &DecisionContext) -> Vec<ActionCandidate> {
             (false, "container_unresolved", 0.0)
         } else if last_no_effect {
             (false, "prior_click_no_effect", 0.0)
+        } else if el.surface_kind == "load_more" {
+            if pending_extract_needed && scroll_at_bottom && uncollected_exposed_items == 0
+                && !ctx.collected_item_keys.is_empty() && !ctx.frame.has_blocking_modal
+                && !ctx.frame.unassessed_blocking_gap && !visual_loading_or_mutation {
+                (true, "open_load_more", 0.78)
+            } else {
+                (false, "load_more_not_ready", 0.0)
+            }
         } else if el.editable && el.focused && matches_pending_fill {
             (false, "input_already_focused_use_key_type", 0.05)
         } else if el.editable && fill_already_echoed {

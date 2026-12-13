@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-13 [同页加载更多](docs/skills/nn-browser/SKILL.md#同页加载更多)使用独立 Ego 档案 nn-browser 在 DuckDuckGo 英文结果页查 rust programming language。最终 run-1797155651572-68bd152d6679c5110beb27fd 目标 50，按链接去重取得 51 条。四批分别新增 10、13、15、13 条，点击回执 9、18、29 均对应可见可用的 More Results 按钮，零拒绝。逐条核对原查询、批次、步骤、回执和提取后帧。仅 web_search 显式 loadMore:true 可用，复用 MOUSE_CLICK_AT，与链接翻页互斥。未产生新链接时不再点击。已覆盖重复批次、悬停或点击后出现风险、标签与文字不符及 CSS 大小写差异。未验证详情页、其他语言或任意加载按钮，未训练或替换全局运行时。
+
 2026-12-13 [通用搜索连续翻页](docs/skills/nn-browser/SKILL.md#通用网站只读搜索)复用 SEARCH_ROUTES 和现有 BROWSER_NAV_OP。独立 Ego 档案最终每站单次运行，Google 21 条 3 页、Bing 22 条 3 页、英文维基百科 52 条 3 页、GitHub 仓库 50 条 5 页。共 10 次导航与 145 条站内按链接去重的记录，全部回放关联同词、步骤、回执和帧，最终一轮零拒绝。早期 Google 曾因页面变化拒绝过期翻页，Bing 偏移不等于可见条目数，现用可见相邻数字页码与下一页链接交叉核对。维基百科保留原查询编码并接受已声明的 ns0 参数。百度未见可核验的下一页链接，DuckDuckGo 显示加载按钮，两站仍限页内滚动。未验证落地页或全站覆盖，未训练或替换全局运行时。
 
 2026-12-13 [通用网站只读搜索](docs/skills/nn-browser/SKILL.md#通用网站只读搜索)用独立 Ego 档案 nn-browser 和各站私有库执行 web_search。以每站至少 5 个不同链接为本轮目标。最终一轮 Google 5、Bing 5、百度 8、DuckDuckGo 6、GitHub 仓库 5、英文维基百科 9。百度与 GitHub 查 rust，其余查 rust programming language。38 条均由 trace --items 对应到原查询、可见标题片段、提取步骤、回执和后帧，零拒绝。前三站返回引擎跳转引用，未打开落地页，不保证内容唯一。仅验收直接进入结果页与页内滚动，未验收连续翻页、跨语言变体或任意站点泛化。站点匹配由驱动表承担，未训练或安装全局运行时。

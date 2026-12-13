@@ -181,4 +181,18 @@ NN_BROWSER_BACKEND=http-viewport NN_BROWSER_PLAYWRIGHT="$PLAYWRIGHT_PATH" \
 
 页底仅跟随前景中唯一、再次核实、同源同词的下一页链接。Bing 还要求相邻数字页码指向同一偏移量。缺少证据时保留已有结果，不能据此断言全站已读完。遇风险立即停止并交接。
 
+### 同页加载更多
+
+DuckDuckGo 英文结果页可通过 `loadMore:true` 明确允许点击“More Results”。此选项与 `followNextPage:true` 互斥。其他站点不支持此选项。使用上一节的独立档案和执行脚本，将 `goal` 替换为下列内容。
+
+```bash
+goal='{"profileId":"iso-search","goalKind":"web_search","url":"https://duckduckgo.com/?q=rust+programming+language","loadMore":true,"maxSteps":120,"conditions":[{"id":"items","kind":"extract_items","targetCount":50}]}'
+```
+
+引擎先提取当前结果。到页底后，只允许点击唯一、可见、可用且文字匹配的加载按钮。移动鼠标后再次核对目标和风险。未提取到新的去重链接时，不会再次点击。部分结果不足目标时按实际状态报告，不将无新增解释为全站耗尽。
+
+回放时按 `fieldsJson.batch` 分组。首批为 1，后续批次对应 `steps` 中已执行的 `MOUSE_CLICK_AT`。逐项检查提取步骤及回执，只有后续批次出现新增链接才说明加载取得进展。点击回执本身不证明新增结果。
+
+### 搜索结果回放
+
 只读取 `observed` 条目的 `fieldsJson`，核对 `engine`、`query`、可见标题片段 `label` 和去重键 `key`。`linkKind=redirect` 仅表示引擎跳转引用，可能依赖原页面。`direct` 表示直接地址。两类均未验证落地页。开启翻页后按 `page` 分组，在 `trace.json` 中用 `navigation[].receiptId` 对应实际操作，核对 `source`、`href`、`arrived` 的查询词与连续页码或偏移量。回执省略引擎临时参数，维基百科可能追加 `ns0=1`。另查 `refusalCount`，如实报告中途拒绝。

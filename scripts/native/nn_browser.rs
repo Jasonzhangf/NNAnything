@@ -259,6 +259,7 @@ struct ParsedGoalSpec {
     goal_kind: String,
     max_steps: i64,
     follow_next_page: bool,
+    load_more: bool,
     stop_before_pay: bool,
     allow_nav_back: bool,
     submit_on_enter: bool,
@@ -490,6 +491,10 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         .unwrap_or("browser_goal")
         .to_string();
     let follow_next_page = val.field_bool("followNextPage") == Some(true);
+    let load_more = val.field_bool("loadMore") == Some(true);
+    if load_more && (goal_kind != "web_search" || follow_next_page) {
+        return Err("loadMore requires web_search without followNextPage".into());
+    }
     if follow_next_page && profile_id != "media-default" && goal_kind != "web_search" {
         return Err("followNextPage requires a media or web search".into());
     }
@@ -558,6 +563,7 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         goal_kind,
         max_steps,
         follow_next_page,
+        load_more,
         stop_before_pay,
         allow_nav_back,
         submit_on_enter,
@@ -1748,6 +1754,7 @@ fn run_steps(
             frame: before_parsed.frame.clone(),
             elements: before_parsed.elements.iter()
                 .filter(|el| goal.follow_next_page || el.surface_kind != "next_page")
+                .filter(|el| goal.load_more || el.surface_kind != "load_more")
                 .cloned().collect(),
             ledger,
             collected_item_keys,
