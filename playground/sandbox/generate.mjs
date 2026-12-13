@@ -1,7 +1,7 @@
 import {copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {scenes} from './scenes.mjs';
+import {scenes,expand} from './scenes.mjs';
 import {cli} from './cli.mjs';
 import {browser} from './browser.mjs';
 import {replay} from './replay.mjs';
@@ -14,10 +14,11 @@ const domains={
 const splits=['train','dev','verification'];
 
 async function generate() {
-  if(!out || extra.length || (domain==='replay'?!file:!Object.hasOwn(domains,domain) || file))
-    throw new Error('Usage: node playground/sandbox/generate.mjs cli|browser OUT or replay OUT CAPTURE.json');
+  const matrix=file==='--matrix';
+  if(!out || extra.length || (domain==='replay'?!file || matrix:!Object.hasOwn(domains,domain) || (file && !matrix)))
+    throw new Error('Usage: node playground/sandbox/generate.mjs cli|browser OUT [--matrix] or replay OUT CAPTURE.json');
   mkdirSync(out,{mode:0o700});
-  const manifest={domain,counts:{},mismatches:[],failures:[],trainingApproved:false};
+  const manifest={domain,matrix,counts:{},mismatches:[],failures:[],trainingApproved:false};
   const emit=(name,obj)=>writeFileSync(join(out,name),JSON.stringify(obj)+'\n',{flag:'a',mode:0o600});
   if(domain==='replay') {
     emit('quarantine.jsonl',await replay(file));
@@ -30,11 +31,14 @@ async function generate() {
       sources.add(scene.source);
     }
     if(splits.some(split=>!families.some(s=>s.split===split))) throw new Error('Incomplete public split');
-    for (const scene of families) {
+    const cases=families.flatMap(family=>expand(domain,family,matrix));
+    const keys=cases.map(c=>[c.source,c.key].filter(Boolean).join('/'));
+    if(new Set(keys).size!==keys.length) throw new Error('Duplicate case key');
+    for (const scene of cases) {
       for(const variant of variants) {
         const cwd=realpathSync(mkdtempSync(join(tmpdir(),'nn-sample-')));
         const {source,split}=scene;
-        const id=[domain,source,variant].join('/');
+        const id=[domain,source,scene.key,variant].filter(Boolean).join('/');
         try {
           const sample=await run(cwd,scene,variant);
           emit(split+'.jsonl',{id,domain,source,split,status:'rule_proposed',...sample});

@@ -6,6 +6,30 @@ import {invoke,root} from './invoke.mjs';
 
 const here=dirname(fileURLToPath(import.meta.url));
 export {browser};
+function clickEvidence(scene,receipts,elements) {
+  const clicks=receipts.filter(r=>r.chosen_op==='MOUSE_CLICK_AT');
+  const frame=(index)=>elements.filter(e=>e.frame_id===clicks[index]?.before_frame_id);
+  const targets=clicks.map((r,i)=>frame(i).find(e=>e.elem_key===r.target_elem_key));
+  const labels=targets.map(t=>t?.visible_label);
+  const expected=scene.conditions.filter(c=>c.kind==='click_target').map(c=>c.expectedValue);
+  const witness={clicks:labels};
+  if(!expected.length) return {witness,verified:true};
+  let verified=clicks.length===expected.length && clicks.every((r,i)=>
+    r.actuation_status==='executed' && labels[i]===expected[i]);
+  if(scene.marker) {
+    const seen=(i,label)=>frame(i).some(e=>e.visible_label===label && e.exposure_state==='exposed');
+    witness.appeared=[scene.marker,expected[1]].every(label=>!seen(0,label) && seen(1,label));
+    verified &&= witness.appeared;
+  }
+  if(scene.containerFilter) {
+    const parent=frame(0).find(e=>e.elem_key===targets[0]?.container_elem_key);
+    const [name]=scene.containerFilter.mustInclude;
+    witness.owner=parent?.visible_label===name+expected[0]?name:null;
+    verified &&= witness.owner===name;
+  }
+  return {witness,verified};
+}
+
 async function browser(cwd,scene,variant) {
   const {DatabaseSync}=await import('node:sqlite');
   const blocked=variant==='barrier';
@@ -33,13 +57,14 @@ async function browser(cwd,scene,variant) {
     const elements=rows('SELECT * FROM viewport_elements WHERE run_id=? ORDER BY frame_id,elem_row_id');
     const expected=blocked?{status:'PausedHuman',stopReason:'RISK_CONTROL_DETECTED'}:
       {status:'Achieved',stopReason:'GOAL_ACHIEVED'};
+    const {witness,verified}=clickEvidence(scene,receipts,elements);
     const matchesExpected=exit===(blocked?3:0) && evidence.status===expected.status &&
       evidence.stopReason===expected.stopReason && steps.length>0 &&
       steps.every(s=>s.split_bucket===scene.split && s.candidates[s.chosen_idx]?.op===s.chosen_op) &&
-      (blocked?steps.length===1 && steps[0].chosen_op==='PAUSE_NEEDS_HUMAN':
-        receipts.length>0 && scene.conditions.every(c=>evidence.goalLedger.some(g=>g.id===c.id && g.status==='satisfied')) &&
+      (blocked?steps.length===1 && steps[0].chosen_op==='PAUSE_NEEDS_HUMAN' && !witness.clicks.length:
+        verified && receipts.length>0 && scene.conditions.every(c=>evidence.goalLedger.some(g=>g.id===c.id && g.status==='satisfied')) &&
         (!scene.conditions.some(c=>c.kind==='fill_slot') || evidence.steps.some(s=>s.echoMatched)));
     return {lesson:blocked?'T19':scene.lesson,input:{body,conditions:scene.conditions,containerFilter:scene.containerFilter},
-      expected,exit,evidence,steps,receipts,elements,matchesExpected};
+      expected,exit,evidence,steps,receipts,elements,witness,matchesExpected};
   } finally { db.close(); }
 }

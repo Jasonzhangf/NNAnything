@@ -369,7 +369,8 @@ async function openEgoBrowserBackend(profileId, url, goal) {
         for (const pt of pts) {
           const stack = document.elementsFromPoint(pt.x, pt.y);
           const topHit = stack[0];
-          if (topHit && (topHit === el || el.contains(topHit) || topHit.contains(el))) {
+          // A hit on an ancestor alone cannot witness a closed details child.
+          if (el.contains(topHit ?? null)) {
             if (!modalRoot || modalRoot.contains(el) || modalRoot.contains(topHit)) {
               witnessPt = pt;
               break;
@@ -589,7 +590,7 @@ async function openEgoBrowserBackend(profileId, url, goal) {
           const cx = left + (right - left) * 0.5;
           const cy = top + (bottom - top) * 0.5;
           const topHit = document.elementsFromPoint(cx, cy)[0];
-          if (!topHit || !(topHit === el || el.contains(topHit) || topHit.contains(el))) {
+          if (!el.contains(topHit ?? null)) {
             return { fresh: false };
           }
           return { fresh: true, hitX: cx, hitY: cy, domCount: document.getElementsByTagName("*").length };

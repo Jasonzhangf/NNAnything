@@ -31,6 +31,28 @@ node --test tests/sandbox-samples.test.mjs
 
 每个输出目录必须全新，父目录须存在。读取 `manifest.json` 的 counts、mismatches 和 failures。退出 0 表示本轮预期都匹配，2 表示存在偏差且保留原例，1 表示执行异常。CLI 和浏览器逐例异常写入 `failures.jsonl`，保留可读取的标准输出、错误流和本地数据库副本，随后继续下一例。无清单或有异常的批次不可消费。所有清单均为 `trainingApproved:false`。
 
+## 扩展同源对照
+
+沿用上面的环境和批次目录。默认运行只取每个来源的基础场景。加上 `--matrix` 后，同一次运行包括基础场景和派生场景。两次产物有重叠，合并时按 ID 去重，保留各次实际回执。
+
+```sh
+node playground/sandbox/generate.mjs cli "$run/cli-matrix" --matrix
+node playground/sandbox/generate.mjs browser "$run/browser-matrix" --matrix
+node --test tests/sandbox-matrix.test.mjs
+```
+
+| 对照 | 保持不变 | 改变的参数 | 必须观察到的结果 |
+|---|---|---|---|
+| CLI 位置 | 语言、符号、查询范围和范围外干扰 | 增加目录层级，同时前置 2 或 5 行 | 命中文件和行号同步变化，缺失目标仍未找到 |
+| 输入 T09 | 同一输入框 | 期望值 sun 或 moon42 | 实际回显匹配目标 |
+| 展开 T01 与出现 T02 | 从 Show 入口开始 | 正文或带 Available 标记和 Continue 按钮的区域 | T02 点击前帧中标记从未出现到可见，两次点击按序且各一次，最后确认 Finished |
+| 归属 T07 | 两张卡片、同名 Open | 东西顺序与目标独立切换 | 必须只点击一次，按动作前帧的按钮键追到正确父卡片 |
+| 中止 T19 | 每个浏览器场景 | 加入风控提示 | 第一步暂停，零点击 |
+
+基础 ID 为 `域/来源/变体`，派生 ID 在变体前插入参数键。扩展时只在 [场景表](scenes.mjs) 内定义来源及派生参数。分区由来源继承，禁止给派生例重新分桶。浏览器输出 `witness` 用于从实际回执复核动作，不能作为训练输入。
+
+T02 场景通过原生 details 同时显示标记与按钮。它只验证事件顺序。要验证模型是否理解条件，还须让按钮一直可见，独立控制标记是否出现，并在标记未出现时验证零派发。当前没有为此注册新生产接口。
+
 ## 分区和证据
 
 故障时先写回执，再按 archivePrefix 复制可读的 SQLite 文件。数据库归档失败另记 `archive-errors.jsonl`，不会覆盖执行错误或终止后续场景。
