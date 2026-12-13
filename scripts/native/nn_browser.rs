@@ -265,23 +265,49 @@ struct ParsedGoalSpec {
     raw_json: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum FactKey {
+    Status(String),
+    Property(String, String),
+}
+
+impl FactKey {
+    fn request(&self) -> String {
+        match self {
+            Self::Status(name) => escape_json_str(name),
+            Self::Property(name, property) => format!(r#"{{"name":{},"property":{}}}"#,
+                escape_json_str(name), escape_json_str(property)),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum StatusExpr {
-    Equals(String, String),
+    Equals(FactKey, String),
     And(Vec<Self>),
     Or(Vec<Self>),
     Not(Box<Self>),
 }
 
 impl StatusExpr {
-    fn parse(v: &JsonVal, names: &mut Vec<String>) -> Result<Self, String> {
+    fn parse(v: &JsonVal, names: &mut Vec<FactKey>) -> Result<Self, String> {
         let invalid = "invalid status expression";
-        if v.as_obj().map(|o| o.len()) != Some(2) { return Err(invalid.into()); }
-        if let (Some(name), Some(value)) = (v.field_str("status"), v.field_str("equals")) {
-            let value = value.trim();
+        let size = v.as_obj().ok_or(invalid)?.len();
+        let leaf = if let Some(name) = v.field_str("element") {
+            let property = v.field_str("property").ok_or(invalid)?;
+            if size!=3 || name.trim().is_empty() || !browser_tables::ELEMENT_PROPERTIES.contains(&property) {
+                return Err(invalid.into());
+            }
+            Some((FactKey::Property(name.into(),property.into()),v.field_bool("equals").ok_or(invalid)?.to_string()))
+        } else if size!=2 { return Err(invalid.into()); }
+        else if let Some(name) = v.field_str("status") {
+            let value = v.field_str("equals").ok_or(invalid)?.trim();
             if name.trim().is_empty() || value.is_empty() { return Err(invalid.into()); }
-            if !names.iter().any(|n| n == name) { names.push(name.into()); }
-            return Ok(Self::Equals(name.into(), value.into()));
+            Some((FactKey::Status(name.into()),value.into()))
+        } else { None };
+        if let Some((key,value)) = leaf {
+            if !names.contains(&key) { names.push(key.clone()); }
+            return Ok(Self::Equals(key,value));
         }
         let args = v.field("args").and_then(|a| a.as_arr()).ok_or(invalid)?;
         match (v.field_str("op"), args.len()) {
@@ -294,7 +320,7 @@ impl StatusExpr {
         }
     }
 
-    fn evaluate(&self, facts: &HashMap<String, Option<String>>) -> Truth {
+    fn evaluate(&self, facts: &HashMap<FactKey, Option<String>>) -> Truth {
         match self {
             Self::Equals(name, expected) => match facts.get(name) {
                 Some(Some(actual)) if actual == expected => Truth::True,
@@ -315,11 +341,12 @@ fn three_valued_status_tables() {
     let values = [True, False, Unknown];
     let and = [[True,False,Unknown],[False,False,False],[Unknown,False,Unknown]];
     let or = [[True,True,True],[True,False,Unknown],[True,Unknown,Unknown]];
-    let leaf = |name: &str| Equals(name.into(), "yes".into());
+    let key = |name: &str| FactKey::Status(name.into());
+    let leaf = |name: &str| Equals(key(name), "yes".into());
     let inputs = [Some(String::from("yes")), Some(String::from("no")), None];
     for (i, x) in inputs.iter().enumerate() {
         for (j, y) in inputs.iter().enumerate() {
-            let facts = HashMap::from([("x".into(), x.clone()), ("y".into(), y.clone())]);
+            let facts = HashMap::from([(key("x"), x.clone()), (key("y"), y.clone())]);
             assert_eq!(leaf("x").evaluate(&facts), values[i]);
             assert_eq!(And(vec![leaf("x"),leaf("y")]).evaluate(&facts), and[i][j]);
             assert_eq!(Or(vec![leaf("x"),leaf("y")]).evaluate(&facts), or[i][j]);
@@ -330,7 +357,7 @@ fn three_valued_status_tables() {
 
 #[derive(Clone, Debug)]
 enum StatusCondition {
-    Expression(StatusExpr, Vec<String>),
+    Expression(StatusExpr, Vec<FactKey>),
     Current(String),
     When { from: String, to: Option<String> },
     Until { to: String, max_waits: i64 },
@@ -340,7 +367,7 @@ impl StatusCondition {
     fn driver_target(&self) -> String {
         match self {
             Self::Expression(_, names) => format!(r#"{{"names":[{}]}}"#,
-                names.iter().map(|n| escape_json_str(n)).collect::<Vec<_>>().join(",")),
+                names.iter().map(FactKey::request).collect::<Vec<_>>().join(",")),
             Self::When { to: None, .. } => r#"{"removed":true}"#.to_string(),
             Self::Current(to) | Self::When { to: Some(to), .. } | Self::Until { to, .. } => escape_json_str(to),
         }
@@ -514,7 +541,7 @@ struct ParsedDriverFrame {
 
 struct EdgeObservation {
     binding: String,
-    facts: Option<HashMap<String, Option<String>>>,
+    facts: Option<HashMap<FactKey, Option<String>>>,
     binding_conflict: bool,
     value: Option<String>,
     target: String,
@@ -530,10 +557,17 @@ impl EdgeObservation {
             let mut facts = HashMap::new();
             for row in rows.as_arr()? {
                 let name = row.field_str("name")?;
+                let key = match row.field("property") {
+                    Some(p) => FactKey::Property(name.into(),p.as_str()?.into()),
+                    None => FactKey::Status(name.into()),
+                };
                 let value = match row.field_str("state")? {
                     "known" => {
                         row.field_str("key").filter(|k| !k.is_empty())?;
-                        Some(row.field_str("value").filter(|s| !s.trim().is_empty())?.into())
+                        Some(match &key {
+                            FactKey::Status(_) => row.field_str("value").filter(|s| !s.trim().is_empty())?.into(),
+                            FactKey::Property(_,_) => row.field_bool("value")?.to_string(),
+                        })
                     }
                     "unknown" if row.field("value").is_none() => None,
                     "conflict" if row.field("value").is_none() => {
@@ -542,7 +576,7 @@ impl EdgeObservation {
                     }
                     _ => return None,
                 };
-                if facts.insert(name.to_owned(), value).is_some() { return None; }
+                if facts.insert(key, value).is_some() { return None; }
             }
             Some(facts)
         } else { None };

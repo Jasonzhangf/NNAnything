@@ -120,6 +120,17 @@ node --test tests/browser-logic.test.mjs
 
 [场景表](triggers.mjs)固定另一张卡片的干扰状态。逐行检查 `dev.jsonl` 的 `input.statusCondition.expr`、`witness.observations[].edge.facts`、`witness.clicks` 和 `evidence.stopReason`。缺失或冲突不补假。withdrawn 在鼠标移入后改变值，replaced 保留原值并替换节点，两者均应在按下前拒绝。no-proof 只允许一次点击。risk 必须暂停且零点击。
 
+## 同卡元素属性
+
+沿用上面的独立 Chrome 环境和新批次目录。
+
+```sh
+node playground/sandbox/generate.mjs browser "$run/properties" --properties
+node --test tests/browser-properties.test.mjs
+```
+
+[场景表](triggers.mjs)在另一张卡片保留同名控件。核对 dev.jsonl 中的 input.statusCondition.expr、witness.observations[].edge.facts、witness.clicks 和 evidence.stopReason。已知属性的 value 是布尔值。unknown 和 conflict 不提供 value。enabled 同时观测同一节点的两种属性及另一状态节点。conflict 在 OR 另有真分支时仍须零点击。revoked 和 replaced 覆盖移入后改值与同值换节点。
+
 ## 风控解除
 
 沿用 Chrome 沙箱的环境和独立输出目录。

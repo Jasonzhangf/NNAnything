@@ -5,6 +5,8 @@
 // Shared with the physical WAIT_VISUAL_SETTLE gate.
 pub const MAX_CONSECUTIVE_WAITS: i64 = 2;
 
+pub const ELEMENT_PROPERTIES: &[&str] = &["visible", "enabled", "checked", "selected", "expanded"];
+
 pub const RECOVERY_STABLE_MS: u64 = 300;
 pub const RECOVERY_MAX_MS: u64 = 120_000;
 

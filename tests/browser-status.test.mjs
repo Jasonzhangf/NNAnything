@@ -17,6 +17,9 @@ test('invalid or conflicting status conditions fail before opening any database'
     conditions:[{kind:'click_target',expectedValue:'Continue'},{kind:'reach_text',expectedValue:'Finished'}]};
   for(const statusCondition of [{mode:'IF',to:''},{mode:'WHEN',to:'Ready'},
     ...[null,{status:'',equals:'Ready'},{op:'OR',args:[]},{op:'NOT',args:[]},
+      {element:'Option',property:'checked',equals:'false'},
+      {element:' ',property:'enabled',equals:true},{element:'Option',property:'invented',equals:true},
+      {element:'Option',property:'checked',equals:true,extra:1},
       {op:'AND',args:[{status:'load',equals:'Ready'}]},{op:'XOR',args:[]},
       {status:'load',equals:'Ready',extra:true}].map(expr=>({mode:'IF',expr})),
     {mode:'IF',to:'Ready',expr:{status:'load',equals:'Ready'}},

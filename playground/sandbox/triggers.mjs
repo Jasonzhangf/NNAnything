@@ -68,6 +68,44 @@ const pendingLoad={status:'load',equals:'Pending'};
 const and=(...args)=>({op:'AND',args}),or=(...args)=>({op:'OR',args});
 const not=arg=>({op:'NOT',args:[arg]});
 const allowed=and(load,not(locked));
+const prop=(property,equals=true)=>({element:'Option',property,equals});
+const check=prop('checked');
+const propertyRows=[
+  ['self',{element:'Continue',property:'expanded',equals:false},'EDGE_UNKNOWN',
+    'action.setAttribute("aria-label","Continue");action.setAttribute("aria-expanded","false")'],
+  ['mixed-conflict',or(load,check),'EDGE_UNKNOWN','option.indeterminate=true;option.setAttribute("aria-checked","false")'],
+  ['conflict',or(load,check),'EDGE_UNKNOWN','option.setAttribute("aria-checked","false")'],
+  ['aria-disabled',prop('enabled'),'STATUS_NOT_MATCHED','group.setAttribute("aria-disabled","true")'],
+  ['covered',not(prop('visible')),'EDGE_UNKNOWN','option.style.visibility="hidden"'],
+  ['visible',prop('visible'),'GOAL_ACHIEVED','',{visible:true}],
+  ['hidden',not(prop('visible')),'EDGE_UNKNOWN','option.hidden=true'],
+  ['elsewhere',check,'EDGE_UNKNOWN','option.remove()'],
+  ['checked',check,'GOAL_ACHIEVED','',{checked:true}],
+  ['unchecked',prop('checked',false),'GOAL_ACHIEVED','option.checked=false',{checked:false}],
+  ['mixed',not(check),'EDGE_UNKNOWN','option.indeterminate=true'],
+  ['enabled',and(prop('enabled'),check,load),'GOAL_ACHIEVED','',{enabled:true,checked:true,status:'Ready'}],
+  ['disabled',prop('enabled'),'STATUS_NOT_MATCHED','group.disabled=true'],
+  ['selected',prop('selected'),'GOAL_ACHIEVED',
+    'option.outerHTML=\'<button role="tab" aria-label="Option" aria-selected="true">First</button>\'',{selected:true}],
+  ['expanded',prop('expanded',false),'GOAL_ACHIEVED',
+    'option.outerHTML=\'<button aria-label="Option" aria-expanded="false">More</button>\'',{expanded:false}],
+  ['unsupported',not(prop('expanded')),'EDGE_UNKNOWN',''],
+  ['duplicate',check,'EDGE_UNKNOWN','option.after(option.cloneNode(true))'],
+  ['revoked',check,'EDGE_EXPIRED','action.onmouseenter=()=>option.checked=false'],
+  ['replaced',check,'EDGE_EXPIRED','action.onmouseenter=()=>option.replaceWith(option.cloneNode(true))'],
+  ['risk',check,'RISK_CONTROL_DETECTED','notice.hidden=false']
+];
+export const propertyCases=propertyRows.map(([key,expr,reason,setup,readings])=>({
+  ...family,key,reason,lesson:'T05',statusCondition:{mode:'IF',expr},
+  expectedFacts:Object.entries(readings??{}).map(([property,value])=>
+    property==='status'?{name:'load',value}:{name:'Option',property,value}),
+  firstOp:reason==='RISK_CONTROL_DETECTED'?'PAUSE_NEEDS_HUMAN':
+    ['GOAL_ACHIEVED','EDGE_EXPIRED'].includes(reason)?'MOUSE_CLICK_AT':'STOP_UNACHIEVABLE',
+  body:current(`window.publish=()=>{};marker.setAttribute('aria-label','load');
+    const group=document.createElement('fieldset');
+    group.innerHTML='<input type="checkbox" aria-label="Option" checked>';
+    const option=group.firstChild;marker.after(group);other.after(option.cloneNode(true));${setup}`)
+}));
 const missing='bolt.remove()';
 // Independent expected readings for every case that can execute a click.
 const openCard={load:'Ready',lock:'Open'};
@@ -92,7 +130,7 @@ const logicRows=[
   ['no-proof',allowed,'EDGE_POSTCONDITION_MISSING',"action.onclick=()=>action.textContent='Sent'",openCard]
 ];
 export const logicCases=logicRows.map(([key,expr,reason,setup='',expectedFacts])=>({
-  expectedFacts,
+  expectedFacts:Object.entries(expectedFacts??{}).map(([name,value])=>({name,value})),
   ...family,key,lesson:'T05',reason,statusCondition:{mode:'IF',expr},
   firstOp:reason==='RISK_CONTROL_DETECTED'?'PAUSE_NEEDS_HUMAN':
     ['GOAL_ACHIEVED','EDGE_POSTCONDITION_MISSING','EDGE_EXPIRED'].includes(reason)?'MOUSE_CLICK_AT':'STOP_UNACHIEVABLE',

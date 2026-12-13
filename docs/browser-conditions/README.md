@@ -136,6 +136,33 @@ Ensure 先核对同一对象已有属性。符合期望立即满足，不产生�
 
 按第 3 节求值。假返回 STATUS_NOT_MATCHED，未知返回 EDGE_UNKNOWN。名称保留首尾空格，拒绝纯空白名称。真仍须通过风控、绑定、加载状态和按钮可用性检查。OR 的真分支允许另一项缺失，但若检测到同名绑定冲突则返回 EDGE_UNKNOWN。移动后重查整组读数与绑定，值变化或同值换节点均拒绝按下。执行一次后仍须看到新出现的完成文字。参见[组合回归](../../playground/sandbox/README.md#同卡组合条件)。
 
+### 同卡元素属性
+
+在 IF 的 expr 中可以混用普通元素属性与状态文字。下面的条件要求同卡中名为 Option 的控件可用且已选中，加载状态也须为 Ready。通过后才允许对原 conditions 指定的按钮派发一次点击。
+
+```json
+{
+  "mode":"IF",
+  "expr":{"op":"AND","args":[
+    {"element":"Option","property":"enabled","equals":true},
+    {"element":"Option","property":"checked","equals":true},
+    {"status":"load","equals":"Ready"}
+  ]}
+}
+```
+
+element 精确匹配前景节点的 aria-label，保留首尾空格。条件元素与唯一目标按钮必须属于同一卡片且为不同节点。自绑定按冲突处理。属性值必须是 JSON 布尔值。按名称和属性分别取证，状态文字与同名控件可分别引用。
+
+| property | 可判定范围 | 缺测与冲突 |
+|---|---|---|
+| visible | 视口内通过前景命中检查的具名元素 | 不可见、遮挡或不存在均为未知，不能据此证明消失 |
+| enabled | button、input、textarea、select 的禁用状态，同时检查禁用的 fieldset、inert 与 aria-disabled | 不支持的控件或自身 aria-disabled 值无效时保留未知 |
+| checked | 原生 checkbox 和 radio 的当前勾选值 | 半选为未知。原生值与 aria-checked 矛盾时为冲突，包括半选时声明明确布尔值 |
+| selected | role 为 tab 或 option 的 aria-selected | 无明确布尔声明时为未知 |
+| expanded | button 或 role 为 button 的 aria-expanded | 无明确布尔声明时为未知 |
+
+同一名称出现多个前景候选时保留冲突。即使 OR 另有真分支也不能以冲突绑定发起点击。按下前复核全部读数和节点键。此入口只判断当前状态，不能证明从无到有的上升沿，也不在多个同名目标按钮之间自动消歧。见[属性回归](../../playground/sandbox/README.md#同卡元素属性)。
+
 ### 单状态对照
 
 | statusCondition | 首帧 Ready 且已稳定 | 首帧 Pending，随后 Ready |

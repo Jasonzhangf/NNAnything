@@ -89,11 +89,13 @@ async function browser(cwd,scene,variant) {
       const before=observations[0]?.edge;
       const atClick=observations.find(o=>o.frame_id===clicks[0]?.before_frame_id)?.edge;
       const waits=steps.filter(s=>s.chosen_op==='WAIT_VISUAL_SETTLE').length;
+      const matchesFacts=scene.expectedFacts?.length && atClick?.facts?.length===scene.expectedFacts.length &&
+        scene.expectedFacts.every(({name,property,value})=>atClick.facts.some(f=>
+          f.name===name && f.property===property &&
+          (value==='unknown'?f.state==='unknown':f.state==='known' && f.value===value)));
       const matched=before && atClick?.available && !atClick.busy && before.binding===atClick.binding &&
         (!rule.from || (before.busy && before.value===rule.from)) &&
-        (rule.expr ? scene.expectedFacts && atClick.facts?.length===Object.keys(scene.expectedFacts).length &&
-          Object.entries(scene.expectedFacts).every(([name,value])=>atClick.facts.some(f=>
-            f.name===name && (value==='unknown'?f.state==='unknown':f.state==='known' && f.value===value))) &&
+        (rule.expr ? matchesFacts &&
           JSON.stringify(atClick.facts)===JSON.stringify(before.facts) &&
           atClick.target===targets[0]?.elem_key :
           rule.event==='removed'?atClick.removed===true:atClick.value===rule.to);

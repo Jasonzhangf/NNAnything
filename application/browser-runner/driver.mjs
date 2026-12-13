@@ -288,9 +288,11 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
       let activeElemKey = "";
       let activeEditable = false;
 
+      const observeProperties = statusTo?.names?.some(n=>typeof n==="object");
       const allNodes = Array.from(
         document.querySelectorAll(
-          "button, a[href], input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='menuitem'], [data-surface-kind], [data-item-key], article, h1, h2, h3, [role='status']",
+          "button, a[href], input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='menuitem'], [data-surface-kind], [data-item-key], article, h1, h2, h3, [role='status']" +
+          (observeProperties ? ", [aria-label]" : ""),
         ),
       );
 
@@ -575,16 +577,48 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
             ? owner.querySelectorAll('[role~="status" i],[data-role~="status" i],output') : null;
           if (statusTo.names) {
             const readings = [];
-            for (const name of statusTo.names) {
-              const matches = statuses.filter(s =>
+            const ariaBool = (el,attr) => {
+              const raw=el.getAttribute(attr)?.toLowerCase();
+              return raw==="true" ? true : raw==="false" ? false : undefined;
+            };
+            const conflict = Symbol("conflict");
+            const readers = {
+              visible:()=>true,
+              enabled:el=>{
+                if (!el.matches("button,input,textarea,select")) return;
+                if (el.matches(":disabled") || el.closest('[inert],[aria-disabled="true" i]')) return false;
+                if (el.hasAttribute("aria-disabled") && ariaBool(el,"aria-disabled")===undefined) return;
+                return true;
+              },
+              checked:el=>{
+                if (!el.matches('input[type="checkbox"],input[type="radio"]')) return;
+                if (el.indeterminate) {
+                  const raw=el.getAttribute("aria-checked")?.toLowerCase();
+                  return raw===undefined || raw==="mixed" ? undefined : conflict;
+                }
+                if (el.hasAttribute("aria-checked") && ariaBool(el,"aria-checked")!==el.checked) return conflict;
+                return el.checked;
+              },
+              selected:el=>el.matches('[role="tab"],[role="option"]') ? ariaBool(el,"aria-selected") : undefined,
+              expanded:el=>el.matches('button,[role="button"]') ? ariaBool(el,"aria-expanded") : undefined,
+            };
+            const sameCard = elements.filter(e=>e.containerElemKey===target.containerElemKey);
+            for (const request of statusTo.names) {
+              const query = typeof request==="string" ? {name:request} : request;
+              const {name,property} = query;
+              const matches = (property ? sameCard : statuses).filter(s =>
+                (!property || s.exposureState==="exposed") &&
                 st.keyToWeak.get(s.elemKey)?.deref()?.getAttribute("aria-label") === name);
-              if (matches.length !== 1) {
-                readings.push({name,state:matches.length ? "conflict" : "unknown"});
+              if (matches.length !== 1 || (property && matches[0].elemKey===target.elemKey)) {
+                readings.push({...query,state:matches.length ? "conflict" : "unknown"});
                 continue;
               }
               const key = matches[0].elemKey;
-              const value = await paintedValue(matches[0], st.keyToWeak.get(key)?.deref());
-              readings.push(value ? {name,key,state:"known",value} : {name,key,state:"unknown"});
+              const el = st.keyToWeak.get(key)?.deref();
+              const value = property ? el && readers[property](el) : await paintedValue(matches[0], el);
+              if (value===conflict) readings.push({...query,key,state:"conflict"});
+              else if (value===undefined || value==="") readings.push({...query,key,state:"unknown"});
+              else readings.push({...query,key,state:"known",value});
             }
             edge = {...facts,binding:binding(readings.map(r=>r.key)),facts:readings};
           } else if (possibleStatuses?.length === 0 && st.removal && !st.removal.node.isConnected && !statuses.length) {
