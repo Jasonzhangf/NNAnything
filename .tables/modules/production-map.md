@@ -1,8 +1,8 @@
 ---
 module: production-map
 mode: manual
-updated_at: 2026-12-13T11:28:33Z
-verified_commit: cda7eba
+updated_at: 2026-12-13T11:53:03Z
+verified_commit: 0815020
 source_paths:
   - package.json
   - lib/index.ts
@@ -14,6 +14,7 @@ source_paths:
   - playground/sandbox/generate.mjs
   - playground/sandbox/reproduce.mjs
   - .agents/skills/nnanything-sample-analysis/scripts/triage.py
+  - .agents/skills/nnanything-sample-analysis/scripts/draft.py
   - playground/sandbox/measurement.mjs
   - playground/sandbox/cli.mjs
   - playground/sandbox/browser.mjs
@@ -75,6 +76,7 @@ source_paths:
   - scripts/native/browser_schema.rs
   - scripts/native/browser_features.rs
   - scripts/native/browser_flywheel.rs
+  - scripts/native/browser_memory.rs
   - scripts/native/nn_browser.rs
 ---
 # NNAnything production entry map
@@ -132,6 +134,8 @@ source_paths:
 | Direction | Protocol | WireKey | Canonical | TargetOp | Source |
 | --- | --- | --- | --- | --- | --- |
 | req_in | package export | nnanything/recursive-goal | RecursiveGoalRequest | runRecursiveGoal | lib/recursive-goal.ts |
+| req_in | native CLI | nn-browser memory | one episode split and optional explicit rebuild | recall | scripts/native/browser_memory.rs |
+| req_in | local JSON | nn-browser.hypothesis.v1 | complete train group and model-selected condition | draft | .agents/skills/nnanything-sample-analysis/scripts/draft.py |
 | req_in | package export | nnanything/cli-search | CliSession + typed exact-name request | runCliEntrySearchGoal | lib/cli-search.ts |
 | req_in | package export | nnanything | GoalTask array and shared limits or reviewed LayeredSample partition | check; branch; scheduleGoals; appendSamples; readSamples; inspectSampleCatalog | lib/index.ts; lib/workflow/goal-schedule.ts; lib/training/layered-samples.ts |
 | req_in | sandbox consumer | playground/sandbox/layered.mjs | sample root and independent signed approvals | inventory; publish; read; recover | playground/sandbox/cases.mjs; playground/sandbox/layered.mjs; playground/sandbox/sample-inventory.mjs |
