@@ -11,6 +11,7 @@
 | 场景来源与分区 | [scenes.mjs](scenes.mjs) | 同源派生例共用分区 |
 | 批次用例、变体与记录 ID | [cases.mjs](cases.mjs) | 生成与审核共用同一场景集合 |
 | 批次调度、失败归档、清单 | [generate.mjs](generate.mjs) | 先核对全部来源，再执行首例 |
+| 单次执行计量 | [measurement.mjs](measurement.mjs) | 只记录原生回执、决策和耗时，沿用场景判定 |
 | 子进程环境与超时 | [invoke.mjs](invoke.mjs) | 独立 HOME，显式数据库，保留错误流 |
 | CLI 输入及判定 | [cli.mjs](cli.mjs) | 检索范围、声明位置、未找到 |
 | 浏览器目标及判定 | [browser.mjs](browser.mjs) | 真实操作回执、满足条件、风控终止 |
@@ -33,6 +34,30 @@ node --test tests/sandbox-samples.test.mjs
 ```
 
 每个输出目录必须全新，父目录须存在。读取 `manifest.json` 的 counts、mismatches 和 failures。退出 0 表示本轮预期都匹配，2 表示存在偏差且保留原例，1 表示执行异常。CLI 和浏览器逐例异常写入 `failures.jsonl`，保留可读取的标准输出、错误流和本地数据库副本，随后继续下一例。无清单或有异常的批次不可消费。所有清单均为 `trainingApproved:false`。
+
+## 单次执行量化
+
+CLI 和浏览器在执行第一例前按已选场景确定计划数和 `evaluation.contract`。当前只支持 `measure_only`。模型不能更改指标、选择评价方式或比较路径。几何回放没有执行任务，不生成此报告。
+
+| manifest.json 字段 | 口径 |
+|---|---|
+| `evaluation.bySplit` | 分区独立。分母为 planned。pass、mismatch、unknown 三项之和等于 planned。符合预期比例为 pass / planned，不能去掉异常再计算 |
+| `evaluation.runs[].outcome` | 复用 matchesExpected。true 为 pass，false 为 mismatch，执行异常或证据无法判断为 unknown |
+| `status` | 原生终态。预期内的 not_found 或 PausedHuman 可以通过场景检查，业务成功另看 achieved 或 Achieved |
+| `operationCount` | 当前 runId 对应的操作回执条数，包括有回执的失败动作。纯停止无动作回执 |
+| `decisionCount` | CLI 计已选候选行，浏览器计决策步骤，包含终止决策。字面搜索没有策略决策。此项不代表神经网络前向调用次数 |
+| `elapsedMs` | 单调时钟记录单例沙箱调用时长，包含场景准备与浏览器启动关闭，排除报告写盘。异常时记录到异常发生为止 |
+
+按 id 和 split 查原例。异常时计数和未取得的运行标识保留 null，查看 failures.jsonl。量化信息只存入清单，不写入训练样本。按下面的顺序处理已经生成的批次。scan 读取指定样本根下的所有双沙箱批次，使用同一个本机问题库。
+
+```sh
+node -p "JSON.stringify(require('./$run/cli/manifest.json').evaluation.bySplit)"
+triage=.agents/skills/nnanything-sample-analysis/scripts/triage.py
+python3 "$triage" scan sandbox training/samples
+python3 "$triage" events
+```
+
+有 runId 的偏差首次登记会产生 ANALYZE_ISSUE。按[样本分析 Skill](../../.agents/skills/nnanything-sample-analysis/SKILL.md)复核原始证据。没有回执的异常留在失败归档中，不伪造样本或事件。重复扫描不会重复登记。
 
 ## 扩展同源对照
 

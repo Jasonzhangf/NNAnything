@@ -6,8 +6,7 @@ import {invoke,root} from './invoke.mjs';
 
 const here=dirname(fileURLToPath(import.meta.url));
 export {browser};
-function clickEvidence(scene,receipts,elements) {
-  const clicks=receipts.filter(r=>r.chosen_op==='MOUSE_CLICK_AT');
+function clickEvidence(scene,clicks,elements) {
   const frame=(index)=>elements.filter(e=>e.frame_id===clicks[index]?.before_frame_id);
   const targets=clicks.map((r,i)=>frame(i).find(e=>e.elem_key===r.target_elem_key));
   const labels=targets.map(t=>t?.visible_label);
@@ -38,6 +37,11 @@ async function browser(cwd,scene,variant) {
   writeFileSync(page,'<!doctype html><meta charset=utf-8>'+body);
   const guard={whenAppears:scene.whenAppears,statusCondition:scene.statusCondition,riskRecovery:scene.riskRecovery};
   const rule=scene.statusCondition ?? scene.whenAppears;
+  const stopReason=scene.riskRecovery || rule ? scene.reason :
+    blocked ? 'RISK_CONTROL_DETECTED' : 'GOAL_ACHIEVED';
+  const success=stopReason==='GOAL_ACHIEVED', risk=stopReason==='RISK_CONTROL_DETECTED';
+  const expected={stopReason,status:scene.riskRecovery || risk ? 'PausedHuman' :
+    success ? 'Achieved' : 'Unachievable'};
   const goal={profileId:'isolated-sample',url:pathToFileURL(page).href,maxSteps:8,...guard,
     sourceFamily:scene.source+':'+scene.split,conditions:scene.conditions,containerFilter:scene.containerFilter};
   const model=join(cwd,'nn-browser-policy.nnbin');
@@ -52,6 +56,9 @@ async function browser(cwd,scene,variant) {
   } finally { await server.close(); }
   const {exit,evidence}=result;
   if(!evidence.runId) throw new Error(evidence.errorCode || 'Missing browser runId');
+  if(!evidence.status || !evidence.stopReason || evidence.observationFailure ||
+     !Number.isSafeInteger(evidence.framesCount) || evidence.framesCount<1)
+    throw Error('Incomplete browser evidence');
   const db=new DatabaseSync(dbPath,{readOnly:true});
   try {
     const rows=(sql)=>db.prepare(sql).all(evidence.runId);
@@ -59,11 +66,17 @@ async function browser(cwd,scene,variant) {
       .map(({candidates_json,...row})=>({...row,candidates:JSON.parse(candidates_json)}));
     const receipts=rows('SELECT * FROM receipts WHERE run_id=? ORDER BY step_idx');
     const elements=rows('SELECT * FROM viewport_elements WHERE run_id=? ORDER BY frame_id,elem_row_id');
+    const clickReceipts=receipts.filter(r=>r.chosen_op==='MOUSE_CLICK_AT');
+    const executedClicks=clickReceipts.filter(r=>r.actuation_status==='executed');
+    for(const click of executedClicks) {
+      const targets=elements.filter(e=>e.frame_id===click.before_frame_id && e.elem_key===click.target_elem_key);
+      if(targets.length!==1 || typeof targets[0].visible_label!=='string')
+        throw Error('Missing click target evidence');
+    }
     if(scene.riskRecovery) {
       const samples=readFileSync(join(cwd,'observations.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
       const frames=rows('SELECT frame_id,frame_rev,has_captcha_barrier,visual_loading FROM viewport_frames WHERE run_id=? ORDER BY frame_id')
         .map((f,i)=>({...f,witness:samples[i]?.recoveryWitness}));
-      const expected={status:'PausedHuman',stopReason:scene.reason};
       const matchesExpected=exit===3 && evidence.status===expected.status && evidence.stopReason===scene.reason &&
         steps.length===1 && steps[0].chosen_op===scene.firstOp && !receipts.length &&
         frames[0]?.has_captcha_barrier===1 && frames.length>1 &&
@@ -80,10 +93,7 @@ async function browser(cwd,scene,variant) {
         const sample=samples.find(s=>f.doc_epoch===s.docEpoch && f.frame_rev===s.frameRev);
         return {...f,edge:sample?.edge,requests:sample?.requests,relationRequest:sample?.relationRequest};
       });
-      const stopReason=scene.reason;
-      const success=stopReason==='GOAL_ACHIEVED', risk=stopReason==='RISK_CONTROL_DETECTED';
-      const expected={stopReason,status:success?'Achieved':risk?'PausedHuman':'Unachievable'};
-      const clicks=receipts.filter(r=>r.chosen_op==='MOUSE_CLICK_AT' && r.actuation_status==='executed');
+      const clicks=executedClicks;
       const first=elements.filter(e=>e.frame_id===steps[0]?.frame_id);
       const targets=first.filter(e=>e.tag==='button' && e.visible_label===scene.conditions[0].expectedValue &&
         e.exposure_state==='exposed');
@@ -115,9 +125,7 @@ async function browser(cwd,scene,variant) {
       return {lesson:risk?'T19':scene.lesson,input:{body,conditions:scene.conditions,...guard},
         expected,exit,evidence,steps,receipts,elements,witness:{clicks,observations},matchesExpected};
     }
-    const expected=blocked?{status:'PausedHuman',stopReason:'RISK_CONTROL_DETECTED'}:
-      {status:'Achieved',stopReason:'GOAL_ACHIEVED'};
-    const {witness,verified}=clickEvidence(scene,receipts,elements);
+    const {witness,verified}=clickEvidence(scene,clickReceipts,elements);
     const matchesExpected=exit===(blocked?3:0) && evidence.status===expected.status &&
       evidence.stopReason===expected.stopReason && steps.length>0 &&
       steps.every(s=>s.split_bucket===scene.split && s.candidates[s.chosen_idx]?.op===s.chosen_op) &&

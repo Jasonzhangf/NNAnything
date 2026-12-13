@@ -12,6 +12,9 @@ source_paths:
   - lib/training/layered-samples.ts
   - playground/sandbox/cases.mjs
   - playground/sandbox/generate.mjs
+  - playground/sandbox/measurement.mjs
+  - playground/sandbox/cli.mjs
+  - playground/sandbox/browser.mjs
   - playground/sandbox/layered.mjs
   - playground/sandbox/sample-inventory.mjs
   - lib/core/contracts.ts

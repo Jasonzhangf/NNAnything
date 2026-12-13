@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -66,21 +66,137 @@ test('browser timeout preserves failure, releases Chrome and continues',
     assert.ok(Number(failure.driverPid)>1);
     assert.throws(()=>process.kill(Number(failure.driverPid),0),{code:'ESRCH'});
     assert.equal(read(join(out,'manifest.json'))[0].failures.length,1);
+    const {evaluation}=JSON.parse(p.stdout);
+    const lost=evaluation.runs.find(r=>r.id===failure.id);
+    assert.equal(lost.outcome,'unknown');
+    assert.equal(lost.operationCount,null);
+    assert.equal(lost.decisionCount,null);
+    assert.equal(evaluation.bySplit[failure.split].unknown,1);
+    assert.equal(evaluation.bySplit[failure.split].planned,2);
     assert.equal(read(join(out,'verification.jsonl')).length,2);
     const [{pid,profile}]=read(join(dir,'chrome.json'));
     assert.ok(profile && !existsSync(profile));
     assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
   });
+test('executed click with a missing target is unknown, observed wrong label is a mismatch',
+  {skip:!process.env.NN_TEST_PLAYWRIGHT},t=>{
+  const {dir}=workspace(t);
+  const out=join(dir,'browser'), preload=join(dir,'drop-target.cjs');
+  writeFileSync(preload,`
+    const cp=require('node:child_process'), exec=cp.execFile;
+    const {DatabaseSync}=require('node:sqlite');
+    cp.execFile=(file,args,opts,callback)=>exec(file,args,opts,(err,stdout,stderr)=>{
+      if(file.endsWith('/nn-browser') && !err){
+        const db=new DatabaseSync(args[args.indexOf('--db-path')+1]);
+        try {
+          const row=db.prepare("SELECT split_bucket FROM episodes WHERE run_id=?").get(JSON.parse(stdout).runId);
+          const target=" WHERE (frame_id,elem_key) IN (SELECT before_frame_id,target_elem_key FROM receipts WHERE chosen_op='MOUSE_CLICK_AT')";
+          if(row.split_bucket==='dev') db.exec('DELETE FROM viewport_elements'+target);
+          if(row.split_bucket==='verification') db.exec("UPDATE viewport_elements SET visible_label='Other'"+target);
+        } finally {db.close();}
+      }
+      callback(err,stdout,stderr);
+    });
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const p=spawnSync(process.execPath,['--require',preload,script,'browser',out],{encoding:'utf8',timeout:180000});
+  assert.equal(p.status,1,p.stderr+p.stdout);
+  const {evaluation,mismatches}=JSON.parse(p.stdout);
+  assert.deepEqual(evaluation.bySplit.dev,{planned:2,pass:1,mismatch:0,unknown:1});
+  assert.deepEqual(evaluation.bySplit.verification,{planned:2,pass:1,mismatch:1,unknown:0});
+  assert.equal(mismatches.length,1);
+  assert.equal(read(join(out,'dev.jsonl')).length,1);
+  assert.equal(read(join(out,'failures.jsonl'))[0].error,'Missing click target evidence');
+});
+test('missing result evidence stays unknown and cannot create a mismatch',t=>{
+  const {dir}=workspace(t);
+  const out=join(dir,'cli'), preload=join(dir,'omit.cjs');
+  writeFileSync(preload,`
+    const cp=require('node:child_process'), exec=cp.execFile;
+    const omissions=['verifiedMatches','gaps'];
+    cp.execFile=(file,args,opts,callback)=>exec(file,args,opts,(err,stdout,stderr)=>{
+      const result=JSON.parse(stdout);
+      if(omissions.length) delete result[omissions.shift()];
+      callback(err,JSON.stringify(result),stderr);
+    });
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const p=spawnSync(process.execPath,['--require',preload,script,'cli',out],{encoding:'utf8',timeout:30000});
+  assert.equal(p.status,1,p.stderr+p.stdout);
+  const {evaluation,mismatches,failures}=JSON.parse(p.stdout);
+  assert.deepEqual(evaluation.bySplit.train,{planned:3,pass:1,mismatch:0,unknown:2});
+  assert.deepEqual(mismatches,[]);
+  assert.equal(failures.length,2);
+  assert.equal(read(join(out,'train.jsonl')).length,1);
+  assert.ok(read(join(out,'failures.jsonl')).every(f=>f.error==='Incomplete CLI evidence'));
+});
+test('a wrong line in a sandbox fixture stays a mismatch and produces one analysis event',t=>{
+  const {dir}=workspace(t);
+  const batch=join(dir,'dual-sandbox','test');
+  mkdirSync(batch,{recursive:true});
+  const preload=join(dir,'shift.cjs');
+  writeFileSync(preload,`
+    const fs=require('node:fs'), write=fs.writeFileSync;
+    let shifted=false;
+    fs.writeFileSync=(path,data,...args)=>{
+      if(!shifted && String(path).endsWith('/repo/src/index.ts')){
+        shifted=true;
+        data='\\n'+data;
+      }
+      return write(path,data,...args);
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const out=join(batch,'cli');
+  const p=spawnSync(process.execPath,['--require',preload,script,'cli',out],{encoding:'utf8',timeout:30000});
+  assert.equal(p.status,2,p.stderr+p.stdout);
+  const {evaluation,mismatches,trainingApproved}=JSON.parse(p.stdout);
+  assert.equal(trainingApproved,false);
+  assert.deepEqual(evaluation.bySplit.train,{planned:3,pass:2,mismatch:1,unknown:0});
+  const bad=evaluation.runs.filter(r=>r.outcome==='mismatch');
+  assert.deepEqual(bad.map(r=>r.id),mismatches);
+  assert.equal(bad[0].status,'achieved');
+  const scan=()=>{
+    const r=spawnSync('python3',['.agents/skills/nnanything-sample-analysis/scripts/triage.py',
+      '--db',join(dir,'issues.db'),'scan','sandbox',dir],{encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr+r.stdout);
+    return JSON.parse(r.stdout);
+  };
+  assert.deepEqual(scan().events,[{kind:'ANALYZE_ISSUE',source:'sandbox',runId:bad[0].runId,revision:0}]);
+  assert.deepEqual(scan().events,[]);
+});
 for (const domain of ['cli','browser']) {
   test('sample sandbox '+domain,{skip:domain==='browser' && !process.env.NN_TEST_PLAYWRIGHT},t=>{
     const {dir,run}=workspace(t), out=join(dir,domain);
     const p=run(domain,out);
     assert.equal(p.status,0,p.stderr+p.stdout);
+    const {evaluation}=JSON.parse(p.stdout);
+    assert.equal(evaluation.contract.mode,'measure_only');
+    assert.deepEqual(evaluation,read(join(out,'manifest.json'))[0].evaluation);
     const sources=new Map();
     for(const split of ['train','dev','verification']) {
       const rows=read(join(out,split+'.jsonl'));
       assert.ok(rows.length>=2);
+      const summary=evaluation.bySplit[split];
+      assert.deepEqual(summary,{planned:rows.length,pass:rows.length,mismatch:0,unknown:0});
       for(const row of rows) {
+        const metric=evaluation.runs.find(r=>r.id===row.id);
+        assert.equal(metric.runId,row.evidence.runId);
+        assert.equal(metric.split,split);
+        assert.equal(metric.status,row.evidence.status);
+        assert.equal(metric.outcome,'pass');
+        assert.ok(metric.elapsedMs>=0 && Number.isFinite(metric.elapsedMs));
+        if(domain==='browser'){
+          assert.equal(metric.operationCount,row.receipts.length);
+          assert.equal(metric.decisionCount,row.steps.length);
+          if(metric.status==='PausedHuman') assert.equal(metric.operationCount,0);
+        } else if(row.input.command==='search'){
+          assert.equal(metric.operationCount,1);
+          assert.equal(metric.decisionCount,0);
+        } else {
+          assert.equal(metric.operationCount,row.evidence.stepsExecuted);
+          assert.ok(metric.decisionCount>0);
+        }
         assert.equal(row.domain,domain);
         assert.equal(row.split,split);
         assert.equal(row.status,'rule_proposed');
