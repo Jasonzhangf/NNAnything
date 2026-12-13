@@ -165,7 +165,7 @@ NN_BROWSER_BACKEND=http-viewport NN_BROWSER_PLAYWRIGHT="$PLAYWRIGHT_PATH" \
   out=$(mktemp -d)
   echo "$out"
   export NN_BROWSER_BACKEND=ego-browser NN_BROWSER_EGO_PROFILES='{"iso-search":"nn-browser"}'
-  goal='{"profileId":"iso-search","goalKind":"web_search","url":"https://github.com/search?q=rust&type=repositories","maxSteps":80,"conditions":[{"id":"items","kind":"extract_items","targetCount":5}]}'
+  goal='{"profileId":"iso-search","goalKind":"web_search","url":"https://github.com/search?q=rust&type=repositories","followNextPage":true,"maxSteps":120,"conditions":[{"id":"items","kind":"extract_items","targetCount":50}]}'
   rc=0
   dist/bin/nn-browser run --db-path "$out/search.db" --model-path dist/models/nn-browser-policy.nnbin \
     --driver-path "$PWD/application/browser-runner/driver.mjs" --goal "$goal" >"$out/run.json" || rc=$?
@@ -177,4 +177,8 @@ NN_BROWSER_BACKEND=http-viewport NN_BROWSER_PLAYWRIGHT="$PLAYWRIGHT_PATH" \
 )
 ```
 
-只接收一个必需的 `extract_items` 条件。目标数为正整数，按视口批量返回，末批可能超过目标。当前支持页内滚动，不自动翻页。遇风险立即停止并交接，禁止重试补数。只读取 `observed` 条目的 `fieldsJson`，核对 `engine`、`query`、可见标题片段 `label` 和去重键 `key`。`linkKind=redirect` 仅表示引擎跳转引用，可能依赖原页面。`direct` 表示直接地址。两类均未验证落地页。
+只接收一个必需的 `extract_items` 条件。目标数为正整数，按视口批量返回，末批可能超过目标。默认仅在本页滚动。Google、Bing、GitHub 仓库和英文维基百科可显式开启 `followNextPage:true`，上限 480 步。百度和 DuckDuckGo 请省略此字段。禁止拼接下一页地址或跨运行补数。
+
+页底仅跟随前景中唯一、再次核实、同源同词的下一页链接。Bing 还要求相邻数字页码指向同一偏移量。缺少证据时保留已有结果，不能据此断言全站已读完。遇风险立即停止并交接。
+
+只读取 `observed` 条目的 `fieldsJson`，核对 `engine`、`query`、可见标题片段 `label` 和去重键 `key`。`linkKind=redirect` 仅表示引擎跳转引用，可能依赖原页面。`direct` 表示直接地址。两类均未验证落地页。开启翻页后按 `page` 分组，在 `trace.json` 中用 `navigation[].receiptId` 对应实际操作，核对 `source`、`href`、`arrived` 的查询词与连续页码或偏移量。回执省略引擎临时参数，维基百科可能追加 `ns0=1`。另查 `refusalCount`，如实报告中途拒绝。

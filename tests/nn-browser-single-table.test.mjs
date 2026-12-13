@@ -916,9 +916,10 @@ function installOfflineSearchSdk(sb) {
         };
         await page.route("**/*",r=>{
           const url=new URL(r.request().url());
-          const pageNumber=url.searchParams.get("page");
+          const pageNumber=url.searchParams.get("page") || url.searchParams.get("p") ||
+            (["offset","start","first"].some(key=>url.searchParams.has(key)) ? "2" : null);
           return r.fulfill({contentType:"text/html",body:pageNumber ?
-            (pageNumber==="2" && url.searchParams.get("q")==="spring" ? process.env.SECOND : "unexpected") :
+            (pageNumber==="2" && (url.searchParams.get("q")||url.searchParams.get("search"))==="spring" ? process.env.SECOND : "unexpected") :
             process.env.FIXTURE});
         });
         return {page:()=>page,finish:()=>browser.close()};
@@ -926,6 +927,51 @@ function installOfflineSearchSdk(sb) {
       eval("(async()=>{"+process.argv[4]+"})()");
     `,{mode:0o700});
 }
+
+test("paged web search follows witnessed same-query cursors and stops at risk", {
+  skip: !process.env.NN_TEST_PLAYWRIGHT && "requires Playwright and Chrome",
+}, () => {
+  const sb=makeSandbox("web-pages");
+  try {
+    installOfflineSearchSdk(sb);
+    const github="https://github.com/search?q=spring&type=repositories";
+    const repo='<div data-testid="results-list"><h3><a href="/user/first">First</a></h3></div>';
+    const next=href=>'<a rel="next" href="'+href+'">Next</a>';
+    for(const [url,body,links,expected,status="Achieved"] of [
+      [github,repo,next(github+"&p=2"),github+"&p=2"],
+      [github,repo,next(github+"&p=2"),github+"&p=2","PausedHuman"],
+      [github,repo,["&p=3","&p=2&p=2","&p=2&extra=1"].map(p=>next(github+p)).join("")+
+        next("/search?q=other&type=repositories&p=2")+next("/search?q=spring&type=issues&p=2")+
+        next("https://example.org/search?q=spring&type=repositories&p=2"),null,"Unachievable"],
+      ["https://en.wikipedia.org/w/index.php?search=spring&fulltext=1",
+        '<div class="mw-search-results"><div class="mw-search-result-heading"><a href="/wiki/First">First</a></div></div>',
+        next("/w/index.php?title=Special:Search&limit=20&offset=20&profile=default&search=spring"),
+        "https://en.wikipedia.org/w/index.php?title=Special:Search&limit=20&offset=20&profile=default&search=spring"],
+      ["https://www.google.com/search?q=spring",'<div id="search"><a href="https://example.org/first"><h3>First</h3></a></div>',
+        '<a id="pnnext" href="/search?q=spring&start=10&ved=private-marker">Next</a>',"https://www.google.com/search?q=spring&start=10"],
+      ["https://www.bing.com/search?q=spring",'<ol id="b_results"><li class="b_algo"><h2><a href="https://example.org/first">First</a></h2></li></ol>',
+        '<a class="b_widePag" href="/search?q=spring&first=7">2</a><a class="sb_pagN" href="/search?q=spring&FPIG=private-marker&first=7">Next</a>',"https://www.bing.com/search?q=spring&first=7"],
+      ["https://www.bing.com/search?q=spring",'<ol id="b_results"><li class="b_algo"><h2><a href="https://example.org/first">First</a></h2></li></ol>',
+        '<a class="b_widePag" href="/search?q=spring&first=7">2</a><a class="sb_pagN" href="/search?q=spring&first=2">Next</a>',null,"Unachievable"],
+    ]){
+      const goal={profileId:"iso-search",goalKind:"web_search",url,followNextPage:true,
+        conditions:[{id:"items",kind:"extract_items",targetCount:2}]};
+      const run=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
+        "--driver-path",DRIVER_PATH,"--goal",JSON.stringify(goal)],{HOME:sb.dir,PATH:sb.dir+":"+process.env.PATH,
+        NN_BROWSER_BACKEND:"ego-browser",NN_BROWSER_EGO_PROFILES:'{"iso-search":"nn-browser"}',EXPECT_PROFILE:"test",
+        FIXTURE:body+links,SECOND:(status==="PausedHuman"?"<p>Verify you are human</p>":"")+
+          (url.includes("wikipedia")?'<script>history.replaceState({},"",location.href+"&ns0=1")</script>':"")+
+          body.replaceAll("first","second").replaceAll("First","Second")});
+      const report=JSON.parse(run.stdout);
+      assert.equal(report.status,status,run.stdout.slice(0,260));
+      const trace=JSON.parse(runNnBrowser(["trace","--db-path",sb.dbPath,"--run-id",report.runId,"--items"]).stdout);
+      assert.deepEqual(trace.items.map(i=>JSON.parse(i.fieldsJson).page),status==="Achieved"?[1,2]:[1]);
+      const arrived=url.includes("wikipedia")?expected+"&ns0=1":expected;
+      assert.deepEqual((trace.navigation??[]).map(n=>[n.source,n.href,n.arrived]),expected?[[url,expected,arrived]]:[]);
+      assert.ok(!JSON.stringify(trace).includes("private-marker"));
+    }
+  } finally {sb.cleanup();}
+});
 
 test("offline web search matches organic title links and rejects other routes", {
   skip: !process.env.NN_TEST_PLAYWRIGHT && "requires Playwright and Chrome",

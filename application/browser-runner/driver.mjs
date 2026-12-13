@@ -218,7 +218,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         }
         if(media.trailingSlash && location.pathname===start.pathname+"/") start.pathname+="/";
         if(media.renderParam && location.search!==start.search)
-          start.searchParams.append(...media.renderParam);
+          start.search+="&"+new URLSearchParams([media.renderParam]);
         if(location.href!==start.href) throw new Error("MEDIA_SEARCH_LOCATION_CHANGED");
       };
       if(!media?.engine) checkLocation();
@@ -345,6 +345,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       );
 
       const elements = [];
+      const cursor=goalSpec.followNextPage===true && media?.next;
+      const adjacent=[];
       const visibleTexts = [];
       let hasAuthBarrier = false;
       let hasCaptchaBarrier = false;
@@ -519,13 +521,25 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
 
         const explicitKind = media ? "" : el.getAttribute("data-surface-kind") || "";
         let nextHref;
-        if (media?.next && goalSpec.followNextPage===true && witnessPt && el.matches(media.next)
+        const numbered=cursor?.numbered && el.matches(cursor.numbered) && el.innerText.trim()===String(pageNumber+1);
+        if (cursor && witnessPt && (numbered || el.matches(cursor.link))
             && !el.hasAttribute("download") && !el.target && !el.matches('[aria-disabled="true"]')) {
           const link=URL.parse(el.href);
+          const required={...(cursor.fixed??media.fixed),[media.param]:currentUrl.searchParams.get(media.param)};
           if(link && link.origin===currentUrl.origin && link.pathname===currentUrl.pathname &&
-              !link.username && !link.password && !link.hash && link.searchParams.size===2 &&
-              link.searchParams.get(media.param)===currentUrl.searchParams.get(media.param) &&
-              link.searchParams.get("page")===String(pageNumber+1)) nextHref=link.href;
+              !link.username && !link.password && !link.hash &&
+              Object.entries(required).every(([k,v])=>link.searchParams.get(k)===v) &&
+              [...link.searchParams.keys()].every(k=>link.searchParams.getAll(k).length===1 &&
+                (Object.hasOwn(required,k) || k===cursor.param || cursor.transient?.includes(k)))){
+            const value=link.searchParams.get(cursor.param);
+            const current=Number(currentUrl.searchParams.get(cursor.param)??cursor.base);
+            if(cursor.numbered){
+              if(Number.isSafeInteger(Number(value)) && Number(value)>current && String(Number(value))===value){
+                if(numbered) adjacent.push(value);
+                else nextHref=link.href;
+              }
+            } else if(value===String(current+cursor.step)) nextHref=link.href;
+          }
         }
         let itemKey = search || media ? "" : el.getAttribute("data-item-key") || "";
         let itemLabel = label;
@@ -772,6 +786,12 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         }
       }
 
+      if(cursor?.numbered) for(const el of elements){
+        if(el.nextHref && (adjacent.length!==1 || new URL(el.nextHref).searchParams.get(cursor.param)!==adjacent[0])){
+          delete el.nextHref;
+          el.surfaceKind="control";
+        }
+      }
       if(!media?.engine || !hasCaptchaBarrier) checkLocation();
       if(challenge) hasCaptchaBarrier=true;
       return {
@@ -804,7 +824,17 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
     nextWitness=links.length===1 ? {key:links[0].elemKey,href:links[0].nextHref,
       items:new Set(snapshot.elements.filter(e=>e.itemKey).map(e=>e.itemKey)),
       epoch:snapshot.docEpoch,rev:snapshot.frameRev} : undefined;
-    if(nextWitness) snapshot.nextPage={key:nextWitness.key,href:nextWitness.href};
+    // Navigate with the exact witnessed URL. Only stable query and cursor fields leave the driver.
+    const receiptUrl=href=>{
+      const transient=space.media?.next?.transient;
+      if(!transient) return href;
+      const stable=new URL(href);
+      for(const key of transient) stable.searchParams.delete(key);
+      return stable.href;
+    };
+    if(snapshot.pageUrl) snapshot.pageUrl=snapshot.hasCaptchaBarrier && snapshot.pageUrl!==expectedUrl
+      ? new URL(snapshot.pageUrl).origin : receiptUrl(snapshot.pageUrl);
+    if(nextWitness) snapshot.nextPage={key:nextWitness.key,href:receiptUrl(nextWitness.href)};
     for (const link of links) delete link.nextHref;
     for (const key of snapshot.seenBeforeSubmit) priorLinks.add(key);
     delete snapshot.seenBeforeSubmit;
@@ -1781,9 +1811,11 @@ async function openHttpViewportEngine(profileId, url, goal) {
 // ============================================================================
 const SEARCH_ROUTES=new Map([
   ["https://www.google.com/search",{engine:"google",param:"q",external:true,
+    next:{link:"a#pnnext[href]",param:"start",base:0,step:10,transient:["sca_esv","sxsrf","ei","sa","sstk","ved"]},
     link:"#search a[href]:has(h3)",text:"h3",exclude:"#tads,#bottomads,[data-text-ad],[data-ad-slot]",
     destination:{"/goto":"url","/url":"q"},redirect:"/goto",redirectParam:"url",challenge:"/sorry/"}],
   ["https://www.bing.com/search",{engine:"bing",param:"q",external:true,
+    next:{link:"a.sb_pagN[href]",numbered:"a.b_widePag[href]:not(.sb_pagN)",param:"first",base:1,transient:["FPIG","FORM"]},
     link:"#b_results li.b_algo h2 a[href]",text:"h2 a",exclude:".b_ad,.b_adTop,.b_adBottom",
     redirect:"/ck/a",redirectParam:"u"}],
   ["https://www.baidu.com/s",{engine:"baidu",param:"wd",external:true,
@@ -1793,13 +1825,15 @@ const SEARCH_ROUTES=new Map([
     link:'article h2 a[data-testid="result-title-a"][href]',text:"h2 a",exclude:'[data-testid="ad"],.result--ad',
     destination:{"/l/":"uddg"},renderParam:["ia","web"]}],
   ["https://github.com/search",{engine:"github",param:"q",fixed:{type:"repositories"},
+    next:{link:'a[rel~="next"][href]',param:"p",base:1,step:1},
     link:'[data-testid="results-list"] h3 a[href]',text:"h3 a",exclude:"[hidden]",
     origin:"https://github.com",itemPath:"^/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$"}],
   ["https://en.wikipedia.org/w/index.php",{engine:"wikipedia",param:"search",fixed:{fulltext:"1"},renderParam:["ns0","1"],
+    next:{link:'a[rel~="next"][href]',param:"offset",base:0,step:20,fixed:{title:"Special:Search",limit:"20",profile:"default"}},
     link:".mw-search-results .mw-search-result-heading > a[href]",text:".mw-search-result-heading a",
     exclude:".iw-results",origin:"https://en.wikipedia.org",itemPath:"^/wiki/[^:]+$"}],
   ["https://s.weibo.com/weibo",{param:"q",card:'#pl_feedlist_index [action-type="feed_list_item"][mid]',
-    next:".m-page2 .page-list > a.next[href]",
+    next:{link:".m-page2 .page-list > a.next[href]",param:"page",base:1,step:1},
     text:'.txt[node-type="feed_list_content"]',link:".from > a[href]",exclude:".card-comment",
     origin:"https://weibo.com",itemPath:"^/[0-9]+/[a-zA-Z0-9]{7,}$"}],
   ["https://www.xiaohongshu.com/search_result",{param:"keyword",trailingSlash:true,renderParam:["type","51"],card:"section.note-item",

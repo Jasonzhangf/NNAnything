@@ -490,8 +490,8 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         .unwrap_or("browser_goal")
         .to_string();
     let follow_next_page = val.field_bool("followNextPage") == Some(true);
-    if follow_next_page && profile_id != "media-default" {
-        return Err("followNextPage requires a media search".into());
+    if follow_next_page && profile_id != "media-default" && goal_kind != "web_search" {
+        return Err("followNextPage requires a media or web search".into());
     }
     let max_steps = val
         .field_i64("maxSteps")
