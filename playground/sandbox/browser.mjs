@@ -1,4 +1,4 @@
-import {copyFileSync,writeFileSync} from 'node:fs';
+import {copyFileSync,readFileSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {launchFixture} from './offline.mjs';
@@ -36,7 +36,7 @@ async function browser(cwd,scene,variant) {
   const page=join(cwd,'scene.html'),dbPath=join(cwd,'browser.sqlite3');
   const body=scene.body+(blocked?scene.barrier:'');
   writeFileSync(page,'<!doctype html><meta charset=utf-8>'+body);
-  const goal={profileId:'isolated-sample',url:pathToFileURL(page).href,maxSteps:8,
+  const goal={profileId:'isolated-sample',url:pathToFileURL(page).href,maxSteps:8,whenAppears:scene.whenAppears,
     sourceFamily:scene.source+':'+scene.split,conditions:scene.conditions,containerFilter:scene.containerFilter};
   const model=join(cwd,'nn-browser-policy.nnbin');
   copyFileSync(join(root,'dist/models/nn-browser-policy.nnbin'),model);
@@ -45,7 +45,8 @@ async function browser(cwd,scene,variant) {
   try {
     result=await invoke(cwd,'nn-browser',['run','--goal',JSON.stringify(goal),
       '--driver-path',join(here,'driver.mjs'),'--db-path',dbPath,
-      '--model-path',model],{NN_FIXTURE_URL:goal.url,NN_FIXTURE_ENDPOINT:server.wsEndpoint()});
+      '--model-path',model],{NN_FIXTURE_URL:goal.url,NN_FIXTURE_ENDPOINT:server.wsEndpoint(),
+        NN_SAMPLE_PUBLISH:scene.whenAppears?'1':'0'});
   } finally { await server.close(); }
   const {exit,evidence}=result;
   const db=new DatabaseSync(dbPath,{readOnly:true});
@@ -55,6 +56,32 @@ async function browser(cwd,scene,variant) {
       .map(({candidates_json,...row})=>({...row,candidates:JSON.parse(candidates_json)}));
     const receipts=rows('SELECT * FROM receipts WHERE run_id=? ORDER BY step_idx');
     const elements=rows('SELECT * FROM viewport_elements WHERE run_id=? ORDER BY frame_id,elem_row_id');
+    if(scene.whenAppears) {
+      const samples=readFileSync(join(cwd,'observations.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+      const frames=rows('SELECT frame_id,doc_epoch,frame_rev FROM viewport_frames WHERE run_id=? ORDER BY frame_id');
+      const observations=frames.map(f=>({...f,edge:samples.find(s=>
+        f.doc_epoch===s.docEpoch && f.frame_rev===s.frameRev)?.edge}));
+      const stopReason=scene.reason;
+      const success=stopReason==='GOAL_ACHIEVED', risk=stopReason==='RISK_CONTROL_DETECTED';
+      const expected={stopReason,status:success?'Achieved':risk?'PausedHuman':'Unachievable'};
+      const clicks=receipts.filter(r=>r.chosen_op==='MOUSE_CLICK_AT' && r.actuation_status==='executed');
+      const first=elements.filter(e=>e.frame_id===steps[0]?.frame_id);
+      const ready=first.filter(e=>e.visible_label===scene.conditions[0].expectedValue &&
+        e.enabled && e.exposure_state==='exposed');
+      const expectClick=success || stopReason==='EDGE_POSTCONDITION_MISSING';
+      const initial=scene.key==='initial'||scene.key==='fall';
+      const [before,after]=observations.map(o=>o.edge);
+      const matchedEdge=before?.busy && !after?.busy && before.binding===after?.binding &&
+        before.value===scene.whenAppears.from && after.value===scene.whenAppears.to;
+      const matchesExpected=exit===(success?0:3) && evidence.status===expected.status &&
+        evidence.stopReason===stopReason && steps[0]?.chosen_op===(initial?'STOP_UNACHIEVABLE':'WAIT_VISUAL_SETTLE') &&
+        (!expectClick || matchedEdge) &&
+        ready.length===1 && clicks.length===(expectClick?1:0) &&
+        clicks.every(r=>r.target_elem_key===ready[0].elem_key) &&
+        steps.every(s=>s.split_bucket===scene.split && s.candidates[s.chosen_idx]?.op===s.chosen_op);
+      return {lesson:risk?'T19':scene.lesson,input:{body,conditions:scene.conditions,whenAppears:scene.whenAppears},
+        expected,exit,evidence,steps,receipts,elements,witness:{clicks,observations},matchesExpected};
+    }
     const expected=blocked?{status:'PausedHuman',stopReason:'RISK_CONTROL_DETECTED'}:
       {status:'Achieved',stopReason:'GOAL_ACHIEVED'};
     const {witness,verified}=clickEvidence(scene,receipts,elements);

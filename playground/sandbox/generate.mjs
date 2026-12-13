@@ -5,6 +5,7 @@ import {scenes,expand} from './scenes.mjs';
 import {cli} from './cli.mjs';
 import {browser} from './browser.mjs';
 import {replay} from './replay.mjs';
+import {triggers} from './triggers.mjs';
 
 const [domain,out,file,...extra]=process.argv.slice(2);
 const domains={
@@ -15,27 +16,30 @@ const splits=['train','dev','verification'];
 
 async function generate() {
   const matrix=file==='--matrix';
-  if(!out || extra.length || (domain==='replay'?!file || matrix:!Object.hasOwn(domains,domain) || (file && !matrix)))
-    throw new Error('Usage: node playground/sandbox/generate.mjs cli|browser OUT [--matrix] or replay OUT CAPTURE.json');
+  const trigger=domain==='browser' && file==='--triggers';
+  if(!out || extra.length || (domain==='replay'?!file || matrix:!Object.hasOwn(domains,domain) || (file && !matrix && !trigger)))
+    throw new Error('Usage: node playground/sandbox/generate.mjs cli|browser OUT [--matrix] or browser OUT --triggers or replay OUT CAPTURE.json');
   mkdirSync(out,{mode:0o700});
-  const manifest={domain,matrix,counts:{},mismatches:[],failures:[],trainingApproved:false};
+  const manifest={domain,matrix,trigger,counts:{},mismatches:[],failures:[],trainingApproved:false};
   const emit=(name,obj)=>writeFileSync(join(out,name),JSON.stringify(obj)+'\n',{flag:'a',mode:0o600});
   if(domain==='replay') {
     emit('quarantine.jsonl',await replay(file));
     manifest.counts.quarantine=1;
   } else {
-    const sources=new Set();
     const {run,variants,sources:families}=domains[domain];
-    for (const scene of families) {
-      if(sources.has(scene.source) || !splits.includes(scene.split)) throw new Error('Invalid or repeated source');
-      sources.add(scene.source);
+    const cases=trigger?triggers:families.flatMap(family=>expand(domain,family,matrix));
+    const required=trigger?['dev']:splits;
+    const owners=new Map();
+    for(const {source,split} of cases) {
+      if(!source || !required.includes(split) || (owners.has(source) && owners.get(source)!==split))
+        throw new Error('Invalid source or cross-split derivation');
+      owners.set(source,split);
     }
-    if(splits.some(split=>!families.some(s=>s.split===split))) throw new Error('Incomplete public split');
-    const cases=families.flatMap(family=>expand(domain,family,matrix));
+    if(required.some(split=>!cases.some(s=>s.split===split))) throw new Error('Incomplete public split');
     const keys=cases.map(c=>[c.source,c.key].filter(Boolean).join('/'));
     if(new Set(keys).size!==keys.length) throw new Error('Duplicate case key');
     for (const scene of cases) {
-      for(const variant of variants) {
+      for(const variant of trigger?['ordinary']:variants) {
         const cwd=realpathSync(mkdtempSync(join(tmpdir(),'nn-sample-')));
         const {source,split}=scene;
         const id=[domain,source,scene.key,variant].filter(Boolean).join('/');

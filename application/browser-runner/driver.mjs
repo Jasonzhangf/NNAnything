@@ -170,9 +170,10 @@ async function openEgoBrowserBackend(profileId, url, goal) {
   }
   await page.goto(url, { waitUntil: "domcontentloaded" });
   let cursorPos = { x: 64, y: 64 };
+  let lastEdge;
 
   const observeInPage = async () => {
-    return page.evaluate(async ({goalSpec, riskSource}) => {
+    const snapshot = await page.evaluate(async ({goalSpec, riskSource}) => {
       const prompt = new RegExp(riskSource, "i");
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 800;
@@ -506,8 +507,33 @@ async function openEgoBrowserBackend(profileId, url, goal) {
       const visualLoading = Boolean(
         document.querySelector("[aria-busy='true'], [data-loading='true'], .spinner, .loading"),
       );
+      // A status must be painted, not merely named by aria-label or a hidden child.
+      let edge = null;
+      if (goalSpec?.whenAppears && !unassessedRegions.length && !hasBlockingModal) {
+        const targets = elements.filter(e => e.tag === "button" &&
+          e.visibleLabel === goalSpec.conditions[0].expectedValue);
+        const target = targets.length === 1 ? targets[0] : null;
+        if (target?.containerElemKey) {
+          const statuses = elements.filter(e => e.role === "status" &&
+            e.containerElemKey === target.containerElemKey);
+          const status = statuses.length === 1 ? statuses[0] : null;
+          const node = status && st.keyToWeak.get(status.elemKey)?.deref();
+          if (status?.exposureState === "exposed" && node?.childNodes.length === 1 &&
+              node.firstChild.nodeType === Node.TEXT_NODE && await visibleFragment(node.firstChild)) {
+            const owner = st.keyToWeak.get(target.containerElemKey)?.deref();
+            edge = {
+              binding: JSON.stringify([performance.timeOrigin,st.docEpoch,vw,vh,scrollX,scrollY,
+                target.containerElemKey,status.elemKey,target.elemKey]),
+              target:target.elemKey, value:node.firstChild.data.trim(),
+              busy:owner?.getAttribute("aria-busy") === "true",
+              available:target.enabled && target.exposureState === "exposed"
+            };
+          }
+        }
+      }
 
       return {
+        edge,
         docEpoch: st.docEpoch,
         frameRev: st.frameRev,
         vw,
@@ -529,6 +555,8 @@ async function openEgoBrowserBackend(profileId, url, goal) {
         elements,
       };
     }, {goalSpec: goal, riskSource: riskPrompt.source});
+    lastEdge = snapshot.edge;
+    return snapshot;
   };
 
   return {
@@ -537,6 +565,7 @@ async function openEgoBrowserBackend(profileId, url, goal) {
     async actuate(cmd) {
       const t0 = Date.now();
       const op = cmd.op;
+      const boundEdge = lastEdge;
       const frameNow = await observeInPage();
       if (frameNow.hasCaptchaBarrier) {
         return {ok:true, actuationStatus:"refused_risk", refusalCode:"RISK_CONTROL_DETECTED",
@@ -616,6 +645,21 @@ async function openEgoBrowserBackend(profileId, url, goal) {
         }
         cursorPos = targetPt;
         if (op === "MOUSE_CLICK_AT") {
+          if (goal.whenAppears) {
+            const fresh = await observeInPage();
+            const stillValid = [frameNow,fresh].every(frame =>
+              !frame.hasCaptchaBarrier && !frame.hasAuthBarrier && !frame.hasPaymentBarrier &&
+              !frame.visibleTexts.includes(goal.conditions[1].expectedValue) &&
+              frame.edge?.available && frame.edge.binding === boundEdge?.binding &&
+              frame.edge.target === cmd.targetElemKey && frame.edge.value === goal.whenAppears.to.trim() &&
+              !frame.edge.busy);
+            const hit = stillValid && await page.evaluate(({x,y,key}) => {
+              const node = window.__nnViewportState?.keyToWeak.get(key)?.deref();
+              return node?.contains(document.elementFromPoint(x,y)) === true;
+            }, {...targetPt,key:cmd.targetElemKey});
+            if (!hit) return {ok:true,actuationStatus:"refused_stale",refusalCode:"EDGE_EXPIRED",
+              frame:fresh,extractedItems:[],latencyMs:Date.now()-t0};
+          }
           await page.mouse.down();
           await sleepMs(22);
           await page.mouse.up();

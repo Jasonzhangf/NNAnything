@@ -277,6 +277,33 @@ pub fn quantize_feature_hash(features: &[f64; BROWSER_FEATURE_DIM]) -> String {
     sha256_hex(buf.as_bytes())
 }
 
+// A condition can only narrow physical operations. Preserve mandatory terminal gates.
+pub fn restrict_rise(candidates: &mut [ActionCandidate], decision: crate::browser_tables::RiseDecision, target: &str) {
+    use crate::browser_tables::RiseDecision;
+    if candidates.iter().any(|c| c.gate_allowed && matches!(c.op, BrowserOp::PauseNeedsHuman | BrowserOp::StopAchieved)) {
+        return;
+    }
+    let (op, reason) = decision.rule();
+    let eligible = |c: &ActionCandidate| c.op == op && c.gate_allowed &&
+        (op != BrowserOp::MouseClickAt || c.target_elem_key == target);
+    let (allowed, reason) = if op.is_terminal() || candidates.iter().any(eligible) {
+        (op, reason)
+    } else {
+        RiseDecision::Blocked.rule()
+    };
+    for c in candidates {
+        let open = c.op == allowed && (allowed.is_terminal() || eligible(c));
+        if open || c.gate_allowed {
+            c.gate_reason = reason.to_string();
+            c.gate_allowed = open;
+            set_slot(&mut c.features, Slot::PhysicalSoundnessGateOpen, bool_f64(open));
+            if !open || allowed.is_terminal() {
+                set_slot(&mut c.features, Slot::ActionCausalUtilityPrior, if open { 0.97 } else { 0.0 });
+            }
+        }
+    }
+}
+
 pub fn enumerate_candidates(ctx: &DecisionContext) -> Vec<ActionCandidate> {
     let vw = ctx.frame.vw.max(1.0);
     let vh = ctx.frame.vh.max(1.0);

@@ -51,7 +51,32 @@ node --test tests/sandbox-matrix.test.mjs
 
 基础 ID 为 `域/来源/变体`，派生 ID 在变体前插入参数键。扩展时只在 [场景表](scenes.mjs) 内定义来源及派生参数。分区由来源继承，禁止给派生例重新分桶。浏览器输出 `witness` 用于从实际回执复核动作，不能作为训练输入。
 
-T02 场景通过原生 details 同时显示标记与按钮。它只验证事件顺序。要验证模型是否理解条件，还须让按钮一直可见，独立控制标记是否出现，并在标记未出现时验证零派发。当前没有为此注册新生产接口。
+基础矩阵的 T02 通过原生 details 同时显示标记与按钮，只验证事件顺序。独立触发对照见下节。
+
+## 独立条件触发
+
+使用同一版本的原生引擎和仓库驱动。旧引擎会忽略新增字段并可能提前点击。以下命令只在仓库本地构建，须先按上文准备模型、Chrome 和 Playwright。
+
+```sh
+rustc --edition 2021 -O scripts/native/nn_browser.rs -o dist/bin/nn-browser
+node playground/sandbox/generate.mjs browser "$run/triggers" --triggers
+node --test tests/browser-rise.test.mjs
+```
+
+[触发表](triggers.mjs)固定首帧可见且启用的 Continue。采样驱动在取得首帧后通知夹具完成一次加载，保留真实快照，条件判断和派发在原生引擎内完成。所有变体同源，只写 dev.jsonl。检查实际 receipts 的 actuation_status。动作入选后被拒绝不计为点击。
+
+| 变化 | 允许的结果 |
+|---|---|
+| 同卡 Pending 变为 Ready，点击后出现 Finished | 只点一次，后验达成 |
+| 首帧已经就绪（含随后回落的夹具） | EDGE_NOT_OBSERVED，首帧直接结束，不等待或点击 |
+| 没变化或仅另一张卡片就绪 | EDGE_NOT_OBSERVED，零点击 |
+| 状态缺失或节点替换 | EDGE_UNKNOWN，观测不完整 |
+| 按钮被盖住、鼠标移动时状态撤回 | EDGE_TARGET_UNAVAILABLE 或 EDGE_EXPIRED，零点击 |
+| 风控出现 | RISK_CONTROL_DETECTED，暂停 |
+| 成功文字提前出现 | EDGE_PROOF_PREEXISTING，零点击 |
+| 点击后仍缺成功文字 | EDGE_POSTCONDITION_MISSING，不重试 |
+
+精确范围与限制见[条件合同](../../docs/browser-conditions/README.md#单次状态变化的运行范围)。这组数据不进入自动训练。
 
 ## 分区和证据
 

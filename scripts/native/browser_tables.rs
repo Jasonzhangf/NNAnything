@@ -2,6 +2,26 @@
 // All domain objects, relations, state transitions, decision tables, resource lifecycles,
 // and runtime config keys live in this file and are audited via table_tool.py.
 
+// One busy-to-settled observation pair. A consumed event cannot be rearmed.
+#[derive(Clone, Copy)]
+pub enum RiseDecision { Wait, Click, Unknown, Unchanged, Blocked, Expired, Preexisting, NoProof }
+
+impl RiseDecision {
+    pub fn rule(self) -> (BrowserOp, &'static str) {
+        use BrowserOp::*;
+        match self {
+            Self::Wait => (WaitVisualSettle, "EDGE_WAIT"),
+            Self::Click => (MouseClickAt, "EDGE_CONFIRMED"),
+            Self::Unknown => (StopUnachievable, "EDGE_UNKNOWN"),
+            Self::Unchanged => (StopUnachievable, "EDGE_NOT_OBSERVED"),
+            Self::Blocked => (StopUnachievable, "EDGE_TARGET_UNAVAILABLE"),
+            Self::Expired => (StopUnachievable, "EDGE_EXPIRED"),
+            Self::Preexisting => (StopUnachievable, "EDGE_PROOF_PREEXISTING"),
+            Self::NoProof => (StopUnachievable, "EDGE_POSTCONDITION_MISSING"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BrowserOp {
     ObserveViewport,

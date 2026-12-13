@@ -250,6 +250,7 @@ impl Drop for BrowserDriverGuard {
 
 #[derive(Clone, Debug)]
 struct ParsedGoalSpec {
+    rise: Option<(String,String)>,
     profile_id: String,
     url: String,
     source_family: String,
@@ -337,7 +338,18 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         return Err("BrowserGoalSpec requires at least one entry in 'conditions'".to_string());
     }
 
+    let rise = if let Some(edge) = val.field("whenAppears") {
+        let from = edge.field_str("from").unwrap_or("").trim();
+        let to = edge.field_str("to").unwrap_or("").trim();
+        if from.is_empty() || to.is_empty() || from == to || conditions.len() != 2 ||
+            conditions[0].cond_kind != "click_target" || conditions[1].cond_kind != "reach_text" ||
+            conditions.iter().any(|c| !c.required || c.target_count != 1 || c.expected_value.trim().is_empty()) {
+            return Err("whenAppears requires distinct from/to and required click_target then reach_text".into());
+        }
+        Some((from.to_string(),to.to_string()))
+    } else { None };
     Ok(ParsedGoalSpec {
+        rise,
         profile_id,
         url,
         source_family,
@@ -353,9 +365,47 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
 }
 
 struct ParsedDriverFrame {
+    edge: Option<EdgeObservation>,
     frame: FrameSnapshot,
     elements: Vec<ElementSnapshot>,
     visible_texts: Vec<String>,
+}
+
+struct EdgeObservation {
+    binding: String,
+    value: String,
+    target: String,
+    busy: bool,
+    available: bool,
+}
+
+impl EdgeObservation {
+    fn parse(v: &JsonVal) -> Option<Self> {
+        Some(Self {
+            binding: v.field_str("binding").filter(|s| !s.is_empty())?.into(),
+            value: v.field_str("value").filter(|s| !s.is_empty())?.into(),
+            target: v.field_str("target").filter(|s| !s.is_empty())?.into(),
+            busy: v.field_bool("busy")?,
+            available: v.field_bool("available")?,
+        })
+    }
+}
+
+fn rise_decision(rule: &(String,String), first: Option<&EdgeObservation>, current: Option<&EdgeObservation>,
+                 step: i64, expired: bool) -> browser_tables::RiseDecision {
+    use browser_tables::RiseDecision::*;
+    if expired { return Expired; }
+    if step >= 2 { return NoProof; }
+    let Some(now) = current else { return Unknown };
+    if step == 0 {
+        if now.value == rule.1 { return Unchanged; }
+        return if now.busy && now.value == rule.0 { Wait } else { Unknown };
+    }
+    let Some(before) = first else { return Unknown };
+    if before.binding != now.binding || now.busy { return Unknown; }
+    if before.value != rule.0 || now.value != rule.1 { return Unchanged; }
+    if !now.available { return Blocked; }
+    Click
 }
 
 fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> {
@@ -469,6 +519,7 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
     }
 
     Ok(ParsedDriverFrame {
+        edge: frame_val.field("edge").and_then(EdgeObservation::parse),
         frame: FrameSnapshot {
             doc_epoch,
             frame_rev,
@@ -1254,6 +1305,8 @@ fn run_steps(
     let mut refusal_count = 0i64;
     let mut consecutive_waits = 0i64;
     let mut cached_after_frame: Option<(i64, ParsedDriverFrame)> = None;
+    let mut first_edge = None;
+    let mut expired = false;
 
     loop {
         let incomplete = |reason: &str, step, refusals| {
@@ -1314,7 +1367,18 @@ fn run_steps(
             history_by_elem,
             global_no_effect_ops,
         };
-        let candidates = enumerate_candidates(&ctx);
+        let mut candidates = enumerate_candidates(&ctx);
+        if let Some(rule) = &goal.rise {
+            let edge = before_parsed.edge.as_ref();
+            let decision = if step_idx < 2 && ctx.ledger.iter().any(|c|
+                c.cond_kind == "reach_text" && c.status == "satisfied") {
+                browser_tables::RiseDecision::Preexisting
+            } else {
+                rise_decision(rule, first_edge.as_ref(), edge, step_idx, expired)
+            };
+            browser_features::restrict_rise(&mut candidates, decision, edge.map_or("", |e| e.target.as_str()));
+            if step_idx == 0 { first_edge = before_parsed.edge; }
+        }
 
         let chosen_idx = rank_allowed(bound_model, &candidates).unwrap_or_else(|| {
             candidates
@@ -1330,7 +1394,7 @@ fn run_steps(
                 run_id, step_idx, frame_id, source_family, split_bucket, is_anchor,
                 bound_model_digest, chosen_idx, chosen_op, chosen_elem_key,
                 candidates_json, gold_idx, label_status, label_reason
-            ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, -1, 'unlabeled', '')",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, -1, ?11, '')",
             &[
                 SqlParam::Text(run_id.to_string()),
                 SqlParam::Int(step_idx),
@@ -1342,6 +1406,7 @@ fn run_steps(
                 SqlParam::Text(chosen.op.as_str().to_string()),
                 SqlParam::Text(chosen.target_elem_key.clone()),
                 SqlParam::Text(candidates_json),
+                SqlParam::Text(if goal.rise.is_some() { "rule_proposed" } else { "unlabeled" }.into()),
             ],
         )?;
 
@@ -1362,7 +1427,7 @@ fn run_steps(
                 step_idx + 1,
                 refusal_count,
                 consecutive_waits,
-                obs_complete,
+                obs_complete && stop_reason != "EDGE_UNKNOWN",
             )?;
             return Ok(chosen.op == BrowserOp::StopAchieved);
         }
@@ -1407,6 +1472,7 @@ fn run_steps(
             return incomplete("OBSERVATION_INCOMPLETE", step_idx + 1, refusal_count + 1);
         };
         let refusal_code = act_resp.field_str("refusalCode").unwrap_or("").to_string();
+        expired = refusal_code == "EDGE_EXPIRED";
         let dom_added_count = act_resp.field_i64("domAddedCount").unwrap_or(0);
         let latency_ms = act_resp.field_i64("latencyMs").unwrap_or(0);
 
