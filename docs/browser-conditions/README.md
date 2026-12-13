@@ -96,7 +96,27 @@ Ensure 先核对同一对象已有属性。符合期望立即满足，不产生�
 }
 ```
 
-只接受上述顺序、必需且各一次的两个条件。监视范围内须有唯一同名 button 和其容器内唯一 role=status 单文本节点。状态文字去除首尾空格后精确匹配。按同一文档、视口、滚动位置和元素键核对绑定。
+只接受上述顺序、必需且各一次的两个条件。监视范围内须有唯一同名 button。单状态模式要求其容器内唯一 role=status 单文本节点。状态文字去除首尾空格后精确匹配。按同一文档、视口、滚动位置和元素键核对绑定。
+
+### 同卡当前状态组合
+
+保留上面的 conditions，把 statusCondition 换成下列对象。它要求加载状态为 Ready，且锁状态有明确读数并且不等于 Locked。
+
+```json
+{
+  "mode":"IF",
+  "expr":{"op":"AND","args":[
+    {"status":"load","equals":"Ready"},
+    {"op":"NOT","args":[{"status":"lock","equals":"Locked"}]}
+  ]}
+}
+```
+
+叶子按同卡片前景 role=status 的 aria-label 精确绑定名称，只比较实际显示的单文本节点。相同名称只采一次。缺失、隐藏、无法读值时为 unknown，多个前景匹配为 conflict。两者均按未知求值。AND 和 OR 至少需要两项，NOT 只接受一项，允许嵌套。expr 仅用于 IF，不能同时传 to。
+
+按第 3 节求值。假返回 STATUS_NOT_MATCHED，未知返回 EDGE_UNKNOWN。名称保留首尾空格，拒绝纯空白名称。真仍须通过风控、绑定、加载状态和按钮可用性检查。OR 的真分支允许另一项缺失，但若检测到同名绑定冲突则返回 EDGE_UNKNOWN。移动后重查整组读数与绑定，值变化或同值换节点均拒绝按下。执行一次后仍须看到新出现的完成文字。参见[组合回归](../../playground/sandbox/README.md#同卡组合条件)。
+
+### 单状态对照
 
 | statusCondition | 首帧 Ready 且已稳定 | 首帧 Pending，随后 Ready |
 |---|---|---|

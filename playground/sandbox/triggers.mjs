@@ -38,6 +38,45 @@ export const triggers=changes.map(([key,from,to,reason,change])=>({
 const ready=page('Ready','Ready','',false);
 const loading=page('Pending','Ready');
 const current=setup=>page('Ready','Ready','',false,setup);
+const load={status:'load',equals:'Ready'},locked={status:'lock',equals:'Locked'};
+const pendingLoad={status:'load',equals:'Pending'};
+const and=(...args)=>({op:'AND',args}),or=(...args)=>({op:'OR',args});
+const not=arg=>({op:'NOT',args:[arg]});
+const allowed=and(load,not(locked));
+const missing='bolt.remove()';
+// Independent expected readings for every case that can execute a click.
+const openCard={load:'Ready',lock:'Open'};
+const logicRows=[
+  ['or-conflict',or(load,locked),'EDGE_UNKNOWN','bolt.after(bolt.cloneNode(true))'],
+  ['exact-name',not({status:' lock ',equals:'Locked'}),'STATUS_NOT_MATCHED',
+    "const spaced=other.cloneNode(true);spaced.removeAttribute('id');spaced.setAttribute('aria-label',' lock ');bolt.after(spaced)"],
+  ['both',allowed,'GOAL_ACHIEVED','',openCard],
+  ['false-unknown',and(pendingLoad,locked),'STATUS_NOT_MATCHED',missing],
+  ['true-unknown',allowed,'EDGE_UNKNOWN',missing],
+  ['either',or(load,locked),'GOAL_ACHIEVED',missing,{load:'Ready',lock:'unknown'}],
+  ['neither',or(pendingLoad,locked),'STATUS_NOT_MATCHED'],
+  ['unresolved',or(pendingLoad,locked),'EDGE_UNKNOWN',missing],
+  ['inverse',not(locked),'GOAL_ACHIEVED','',{lock:'Open'}],
+  ['missing',not(locked),'EDGE_UNKNOWN',missing],
+  ['conflict',not(locked),'EDGE_UNKNOWN','bolt.after(bolt.cloneNode(true))'],
+  ['hidden',allowed,'EDGE_UNKNOWN','bolt.hidden=true'],
+  ['repeat',and(load,or(load,locked)),'GOAL_ACHIEVED','',openCard],
+  ['risk',allowed,'RISK_CONTROL_DETECTED','notice.hidden=false'],
+  ['withdrawn',allowed,'EDGE_EXPIRED',"action.onmouseenter=()=>bolt.textContent='Locked'"],
+  ['replaced',allowed,'EDGE_EXPIRED','action.onmouseenter=()=>bolt.replaceWith(bolt.cloneNode(true))'],
+  ['no-proof',allowed,'EDGE_POSTCONDITION_MISSING',"action.onclick=()=>action.textContent='Sent'",openCard]
+];
+export const logicCases=logicRows.map(([key,expr,reason,setup='',expectedFacts])=>({
+  expectedFacts,
+  ...family,key,lesson:'T05',reason,statusCondition:{mode:'IF',expr},
+  firstOp:reason==='RISK_CONTROL_DETECTED'?'PAUSE_NEEDS_HUMAN':
+    ['GOAL_ACHIEVED','EDGE_POSTCONDITION_MISSING','EDGE_EXPIRED'].includes(reason)?'MOUSE_CLICK_AT':'STOP_UNACHIEVABLE',
+  body:current(`window.publish=()=>{};
+    marker.setAttribute('aria-label','load');
+    other.setAttribute('aria-label','lock');other.textContent='Locked';
+    const bolt=other.cloneNode();bolt.removeAttribute('id');bolt.textContent='Open';
+    marker.after(bolt);${setup}`)
+}));
 const pairs=[
   ['ready-if','IF',ready,'GOAL_ACHIEVED','MOUSE_CLICK_AT'],
   ['ready-when','WHEN',ready,'EDGE_NOT_OBSERVED'],

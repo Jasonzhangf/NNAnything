@@ -109,6 +109,17 @@ later 和 short 复用同一页面，首帧后夹具发布 Working，在第一�
 
 `input` 是复现实例，`expected` 来自场景，`exit/evidence` 来自进程，`matchesExpected` 表示二者是否一致。`status:rule_proposed` 不代表 gold。来源、分区、预期和事后回执不可作为学生输入。临时库运行后清理，回执中的路径和 runId 仅供关联本次记录。这里隔离数据和浏览器上下文，不能用它执行不受信任的程序。浏览器场景代码须经审查。
 
+## 同卡组合条件
+
+沿用上面的 Chrome 环境，输出到新目录。
+
+```sh
+node playground/sandbox/generate.mjs browser "$run/logic" --logic
+node --test tests/browser-logic.test.mjs
+```
+
+[场景表](triggers.mjs)固定另一张卡片的干扰状态。逐行检查 `dev.jsonl` 的 `input.statusCondition.expr`、`witness.observations[].edge.facts`、`witness.clicks` 和 `evidence.stopReason`。缺失或冲突不补假。withdrawn 在鼠标移入后改变值，replaced 保留原值并替换节点，两者均应在按下前拒绝。no-proof 只允许一次点击。risk 必须暂停且零点击。
+
 ## 已采集页面的离线回放
 
 ```sh

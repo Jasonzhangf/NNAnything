@@ -5,7 +5,7 @@ import {scenes,expand} from './scenes.mjs';
 import {cli} from './cli.mjs';
 import {browser} from './browser.mjs';
 import {replay} from './replay.mjs';
-import {triggers,statusCases,waitCases} from './triggers.mjs';
+import {triggers,statusCases,waitCases,logicCases} from './triggers.mjs';
 
 const [domain,out,file,...extra]=process.argv.slice(2);
 const domains={
@@ -17,10 +17,10 @@ const splits=['train','dev','verification'];
 async function generate() {
   const matrix=file==='--matrix';
   const suites={'--triggers':{cases:triggers,variant:'ordinary'},'--status':{cases:statusCases,variant:'status'},
-    '--wait':{cases:waitCases,variant:'wait'}};
+    '--wait':{cases:waitCases,variant:'wait'},'--logic':{cases:logicCases,variant:'logic'}};
   const trigger=domain==='browser' && Object.hasOwn(suites,file);
   if(!out || extra.length || (domain==='replay'?!file || matrix:!Object.hasOwn(domains,domain) || (file && !matrix && !trigger)))
-    throw new Error('Usage: node playground/sandbox/generate.mjs cli|browser OUT [--matrix] or browser OUT --triggers|--status|--wait or replay OUT CAPTURE.json');
+    throw new Error('Usage: node playground/sandbox/generate.mjs cli|browser OUT [--matrix] or browser OUT --triggers|--status|--wait|--logic or replay OUT CAPTURE.json');
   mkdirSync(out,{mode:0o700});
   const manifest={domain,matrix,trigger,counts:{},mismatches:[],failures:[],trainingApproved:false};
   const emit=(name,obj)=>writeFileSync(join(out,name),JSON.stringify(obj)+'\n',{flag:'a',mode:0o600});

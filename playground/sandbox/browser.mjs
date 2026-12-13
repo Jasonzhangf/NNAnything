@@ -77,7 +77,12 @@ async function browser(cwd,scene,variant) {
       const waits=steps.filter(s=>s.chosen_op==='WAIT_VISUAL_SETTLE').length;
       const matched=before && atClick?.available && !atClick.busy && before.binding===atClick.binding &&
         (!rule.from || (before.busy && before.value===rule.from)) &&
-        (rule.event==='removed'?atClick.removed===true:atClick.value===rule.to);
+        (rule.expr ? scene.expectedFacts && atClick.facts?.length===Object.keys(scene.expectedFacts).length &&
+          Object.entries(scene.expectedFacts).every(([name,value])=>atClick.facts.some(f=>
+            f.name===name && (value==='unknown'?f.state==='unknown':f.state==='known' && f.value===value))) &&
+          JSON.stringify(atClick.facts)===JSON.stringify(before.facts) &&
+          atClick.target===targets[0]?.elem_key :
+          rule.event==='removed'?atClick.removed===true:atClick.value===rule.to);
       const matchesExpected=exit===(success?0:3) && evidence.status===expected.status &&
         evidence.stopReason===stopReason && steps[0]?.chosen_op===scene.firstOp &&
         (scene.waits===undefined || waits===scene.waits) &&

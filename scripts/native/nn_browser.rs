@@ -33,7 +33,7 @@ use browser_flywheel::{
 use browser_schema::{BrowserDb, SqlParam};
 use browser_tables::{
     validate_isolated_profile_id, BrowserOp, BROWSER_CONFIG, BROWSER_OBJECTS,
-    DEFAULT_MAX_STEPS,
+    DEFAULT_MAX_STEPS, Truth,
 };
 use json::{escape_json_str, parse_json, JsonVal};
 use nnbin::{forward_mlp64, load_nnbin};
@@ -265,7 +265,71 @@ struct ParsedGoalSpec {
 }
 
 #[derive(Clone, Debug)]
+enum StatusExpr {
+    Equals(String, String),
+    And(Vec<Self>),
+    Or(Vec<Self>),
+    Not(Box<Self>),
+}
+
+impl StatusExpr {
+    fn parse(v: &JsonVal, names: &mut Vec<String>) -> Result<Self, String> {
+        let invalid = "invalid status expression";
+        if v.as_obj().map(|o| o.len()) != Some(2) { return Err(invalid.into()); }
+        if let (Some(name), Some(value)) = (v.field_str("status"), v.field_str("equals")) {
+            let value = value.trim();
+            if name.trim().is_empty() || value.is_empty() { return Err(invalid.into()); }
+            if !names.iter().any(|n| n == name) { names.push(name.into()); }
+            return Ok(Self::Equals(name.into(), value.into()));
+        }
+        let args = v.field("args").and_then(|a| a.as_arr()).ok_or(invalid)?;
+        match (v.field_str("op"), args.len()) {
+            (Some("NOT"), 1) => Ok(Self::Not(Box::new(Self::parse(&args[0], names)?))),
+            (Some(op @ ("AND" | "OR")), 2..) => {
+                let children = args.iter().map(|x| Self::parse(x, names)).collect::<Result<_,_>>()?;
+                Ok(if op == "AND" { Self::And(children) } else { Self::Or(children) })
+            }
+            _ => Err(invalid.into()),
+        }
+    }
+
+    fn evaluate(&self, facts: &HashMap<String, Option<String>>) -> Truth {
+        match self {
+            Self::Equals(name, expected) => match facts.get(name) {
+                Some(Some(actual)) if actual == expected => Truth::True,
+                Some(Some(_)) => Truth::False,
+                _ => Truth::Unknown,
+            },
+            Self::And(args) => args.iter().map(|a| a.evaluate(facts)).min().unwrap(),
+            Self::Or(args) => args.iter().map(|a| a.evaluate(facts)).max().unwrap(),
+            Self::Not(arg) => arg.evaluate(facts).invert(),
+        }
+    }
+}
+
+#[test]
+fn three_valued_status_tables() {
+    use StatusExpr::*;
+    use Truth::*;
+    let values = [True, False, Unknown];
+    let and = [[True,False,Unknown],[False,False,False],[Unknown,False,Unknown]];
+    let or = [[True,True,True],[True,False,Unknown],[True,Unknown,Unknown]];
+    let leaf = |name: &str| Equals(name.into(), "yes".into());
+    let inputs = [Some(String::from("yes")), Some(String::from("no")), None];
+    for (i, x) in inputs.iter().enumerate() {
+        for (j, y) in inputs.iter().enumerate() {
+            let facts = HashMap::from([("x".into(), x.clone()), ("y".into(), y.clone())]);
+            assert_eq!(leaf("x").evaluate(&facts), values[i]);
+            assert_eq!(And(vec![leaf("x"),leaf("y")]).evaluate(&facts), and[i][j]);
+            assert_eq!(Or(vec![leaf("x"),leaf("y")]).evaluate(&facts), or[i][j]);
+            assert_eq!(Not(Box::new(leaf("x"))).evaluate(&facts), [False,True,Unknown][i]);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 enum StatusCondition {
+    Expression(StatusExpr, Vec<String>),
     Current(String),
     When { from: String, to: Option<String> },
     Until { to: String, max_waits: i64 },
@@ -274,6 +338,8 @@ enum StatusCondition {
 impl StatusCondition {
     fn driver_target(&self) -> String {
         match self {
+            Self::Expression(_, names) => format!(r#"{{"names":[{}]}}"#,
+                names.iter().map(|n| escape_json_str(n)).collect::<Vec<_>>().join(",")),
             Self::When { to: None, .. } => r#"{"removed":true}"#.to_string(),
             Self::Current(to) | Self::When { to: Some(to), .. } | Self::Until { to, .. } => escape_json_str(to),
         }
@@ -297,6 +363,10 @@ impl StatusCondition {
             .ok_or_else(|| format!("missing status condition {}", key));
         let allowed = |keys: &[&str]| fields.keys().all(|k| keys.contains(&k.as_str()));
         let rule = match mode {
+            "IF" if spec.field("expr").is_some() && allowed(&["mode","expr"]) => {
+                let mut names = Vec::new();
+                Self::Expression(StatusExpr::parse(spec.field("expr").unwrap(), &mut names)?, names)
+            }
             "IF" if allowed(&["mode","to"]) => Self::Current(text("to")?),
             "WHEN" if allowed(&["mode","from","to"]) => {
                 let (from,to) = (text("from")?,text("to")?);
@@ -416,7 +486,8 @@ struct ParsedDriverFrame {
 
 struct EdgeObservation {
     binding: String,
-    // An absent value is valid only with explicit removal evidence.
+    facts: Option<HashMap<String, Option<String>>>,
+    binding_conflict: bool,
     value: Option<String>,
     target: String,
     busy: bool,
@@ -425,13 +496,37 @@ struct EdgeObservation {
 
 impl EdgeObservation {
     fn parse(v: &JsonVal) -> Option<Self> {
+        let mut binding_conflict = false;
+        let facts = if let Some(rows) = v.field("facts") {
+            if v.field("removed").is_some() || v.field("value").is_some() { return None; }
+            let mut facts = HashMap::new();
+            for row in rows.as_arr()? {
+                let name = row.field_str("name")?;
+                let value = match row.field_str("state")? {
+                    "known" => {
+                        row.field_str("key").filter(|k| !k.is_empty())?;
+                        Some(row.field_str("value").filter(|s| !s.trim().is_empty())?.into())
+                    }
+                    "unknown" if row.field("value").is_none() => None,
+                    "conflict" if row.field("value").is_none() => {
+                        binding_conflict = true;
+                        None
+                    }
+                    _ => return None,
+                };
+                if facts.insert(name.to_owned(), value).is_some() { return None; }
+            }
+            Some(facts)
+        } else { None };
         Some(Self {
             binding: v.field_str("binding").filter(|s| !s.is_empty())?.into(),
             value: match (v.field_bool("removed"), v.field_str("value")) {
+                (None, None) if facts.is_some() => None,
                 (Some(true), None) => None,
                 (None | Some(false), Some(s)) if !s.is_empty() => Some(s.into()),
                 _ => return None,
             },
+            facts, binding_conflict,
             target: v.field_str("target").filter(|s| !s.is_empty())?.into(),
             busy: v.field_bool("busy")?,
             available: v.field_bool("available")?,
@@ -446,8 +541,19 @@ fn status_decision(rule: &StatusCondition, first: Option<&EdgeObservation>, curr
     if attempted { return NoProof; }
     if proof_seen { return Preexisting; }
     let Some(now) = current else { return Unknown };
+    if now.facts.is_some() != matches!(rule, StatusCondition::Expression(..)) { return Unknown; }
     if waits > 0 && first.map(|e| &e.binding) != Some(&now.binding) { return Unknown; }
     match rule {
+        StatusCondition::Expression(expr, names) => {
+            let Some(facts) = &now.facts else { return Unknown };
+            if facts.len() != names.len() || names.iter().any(|n| !facts.contains_key(n)) { return Unknown; }
+            match expr.evaluate(facts) {
+                Truth::False => return Mismatch,
+                Truth::Unknown => return Unknown,
+                Truth::True if now.busy || now.binding_conflict => return Unknown,
+                Truth::True => {}
+            }
+        }
         StatusCondition::When { from, to } => {
             if waits == 0 {
                 if now.value == *to { return Unchanged; }

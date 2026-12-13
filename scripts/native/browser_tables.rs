@@ -5,6 +5,20 @@
 // Shared with the physical WAIT_VISUAL_SETTLE gate.
 pub const MAX_CONSECUTIVE_WAITS: i64 = 2;
 
+// Strong Kleene order. AND takes the minimum, OR the maximum.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Truth { False, Unknown, True }
+
+impl Truth {
+    pub fn invert(self) -> Self {
+        match self {
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+            Self::True => Self::False,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum StatusDecision { Wait, Click, Unknown, Unchanged, Mismatch, Blocked, Expired, Preexisting, NoProof, Limit, NoSource }
 

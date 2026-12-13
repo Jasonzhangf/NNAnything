@@ -16,6 +16,10 @@ test('invalid or conflicting status conditions fail before opening any database'
   const base={url:'file:///unused',profileId:'isolated-status',
     conditions:[{kind:'click_target',expectedValue:'Continue'},{kind:'reach_text',expectedValue:'Finished'}]};
   for(const statusCondition of [{mode:'IF',to:''},{mode:'WHEN',to:'Ready'},
+    ...[null,{status:'',equals:'Ready'},{op:'OR',args:[]},{op:'NOT',args:[]},
+      {op:'AND',args:[{status:'load',equals:'Ready'}]},{op:'XOR',args:[]},
+      {status:'load',equals:'Ready',extra:true}].map(expr=>({mode:'IF',expr})),
+    {mode:'IF',to:'Ready',expr:{status:'load',equals:'Ready'}},
     {mode:'IF',from:'Pending',to:'Ready'},{mode:'WHILE',to:'Ready'},null,
     {mode:'IF',to:'Ready',unexpected:true},{mode:'WHEN',from:'Ready',to:'Ready'},
     {mode:'UNTIL',to:'Ready'},{mode:'UNTIL',to:'Ready',maxWaits:0},
