@@ -675,6 +675,16 @@ test("offline Chrome distinguishes painted notices from covered noninteractive t
       assert.equal(result.status, covered ? 0 : 3, result.stderr);
       assert.equal(JSON.parse(result.stdout).stopReason, covered ? "GOAL_ACHIEVED" : "RISK_CONTROL_DETECTED");
     }
+    for (const [style, visible] of [["",true],["display:none",false],["top:3000px",false],["top:150px",false]]) {
+      writeFileSync(page, '<p style="position:absolute;' + style + '">Opened</p>' +
+        '<div style="position:fixed;inset:100px 0 0;background:white"></div>');
+      const goal = {profileId:"iso-plain-text",url:pathToFileURL(page).href,maxSteps:1,
+        conditions:[{id:"proof",kind:"reach_text",expectedValue:"Opened"}]};
+      const result = runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
+        "--goal",JSON.stringify(goal)], {NODE_OPTIONS:'--require="' + preload + '"'});
+      assert.equal(result.status, visible ? 0 : 3, result.stderr);
+      assert.equal(JSON.parse(result.stdout).goalLedger[0].status, visible ? "satisfied" : "pending");
+    }
   } finally { sb.cleanup(); }
 });
 

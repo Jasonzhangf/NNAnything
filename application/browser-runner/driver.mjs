@@ -328,11 +328,21 @@ async function openEgoBrowserBackend(profileId, url, goal) {
       }
       // Resolve all foreground witnesses before combining text. Hidden siblings
       // must neither complete a prompt nor mask a visible one.
-      hasCaptchaBarrier = (await Promise.all([...blocks.values()].map(async parts => {
+      const requestedText = (goalSpec?.conditions ?? [])
+        .filter(c => c.kind === "reach_text" && typeof c.expectedValue === "string" && c.expectedValue)
+        .map(c => c.expectedValue.toLowerCase());
+      const foreground = await Promise.all([...blocks.values()].map(async parts => {
         const visible = await Promise.all(parts.map(visibleFragment));
-        const text = parts.filter((_, i) => visible[i]).map(t => t.data.trim());
-        return text.some(s => prompt.test(s)) || prompt.test(text.join(""));
-      }))).some(Boolean);
+        return parts.filter((_, i) => visible[i]).map(t => t.data.trim());
+      }));
+      hasCaptchaBarrier = foreground.some(text => text.some(s => prompt.test(s)) || prompt.test(text.join("")));
+      // A goal may name plain text with no interactive ancestor. Keep only
+      // witnessed matching fragments and never create new action candidates.
+      if (requestedText.length) {
+        for (const block of foreground) for (const value of block) {
+          if (requestedText.some(needle => value.toLowerCase().includes(needle))) visibleTexts.push(value);
+        }
+      }
 
       for (const el of allNodes) {
         const op = effOpacity(el);

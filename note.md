@@ -1,5 +1,9 @@
 # 当前任务
 
+## CLI 与浏览器本地采样沙箱
+
+[入口与数据说明](playground/sandbox/README.md)和[公开回归](tests/sandbox-samples.test.mjs)。真实 nn-code 生成声明、字面查询和未命中对照。nn-browser 在离线 Chrome 下生成输入、展开、卡片选择和风控停止轨迹。首轮详情展开有点击回执但正文未进入 reach_text，驱动现复用前景文字见证，原例和隐藏、遮挡、屏外对照通过。小红书与知乎历史采集包仅做离线几何回读，保留负坐标，最大误差低于 0.016 CSS px。公开分区不计独立泛化，未拟合、未采用。
+
 ## 浏览器条件语义设计与合成监督提案
 
 [设计](docs/browser-conditions/README.md)连接[目标、关系、控制和课程表](docs/browser-conditions/tables/README.md)及[分区样例](playground/browser/conditions/README.md)。T01–T20 沿用讨论中的课程编号。执行 `node --test tests/browser-condition-contract.test.mjs` 检查提案合同。当前无新增训练或上线，真实来源采集、64 维可辨性及实验审计仍待完成。

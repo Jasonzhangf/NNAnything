@@ -1,5 +1,7 @@
 # 本地训练数据与权重资产 (training/)
 
+[CLI 与浏览器采样沙箱](../playground/sandbox/README.md)生成本地 `training/samples/dual-sandbox/run-*/`。按域读取 train、dev、verification 和清单。历史采集的几何回放只进 quarantine。
+
 浏览器条件语义见[研究设计](../docs/browser-conditions/README.md)和[合成样本与导出说明](../playground/browser/conditions/README.md)。本地提案副本位于 `training/samples/browser-conditions/v1/`。公开 verification 不作为独立验收集。
 
 本目录为 NNAnything 本地训练样本数据、评估报告与权重资产的根目录。
