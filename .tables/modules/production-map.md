@@ -1,8 +1,8 @@
 ---
 module: production-map
 mode: manual
-updated_at: 2026-12-13T14:02:24Z
-verified_commit: 232f765
+updated_at: 2026-12-13T15:07:24Z
+verified_commit: 1b45e1d
 source_paths:
   - package.json
   - lib/index.ts
@@ -69,6 +69,8 @@ source_paths:
   - application/cli-runner/install-global.mjs
   - application/cli-runner/cpp-call-sites.mjs
   - application/browser-runner/driver.mjs
+  - application/browser-runner/collect.mjs
+  - application/browser-runner/search-routes.mjs
   - application/browser-runner/install-global.mjs
   - scripts/native/nn_code.rs
   - scripts/native/ast_verify.rs
@@ -144,6 +146,7 @@ source_paths:
 | ui | local demonstration recovery | demo.status, demo.claim | one unfinished draft per extension profile | checkDemo, updateDraft | extension/demo-wake.ts, extension/demonstration.ts, extension/background.ts, extension/demo-store.ts |
 | req_in | package export | nnanything/recursive-goal | RecursiveGoalRequest | runRecursiveGoal | lib/recursive-goal.ts |
 | req_in | native CLI | nn-browser memory | one episode split and optional explicit rebuild | recall | scripts/native/browser_memory.rs |
+| req_in | stdin JSON | collect | goal, source, query, count | compile via AppSDK Table Engine v1, optional nn-browser run | application/browser-runner/collect.mjs, application/browser-runner/search-routes.mjs |
 | req_in | local JSON | nn-browser.hypothesis.v1 | complete train group and model-selected condition | draft | .agents/skills/nnanything-sample-analysis/scripts/draft.py |
 | req_in | package export | nnanything/cli-search | CliSession + typed exact-name request | runCliEntrySearchGoal | lib/cli-search.ts |
 | req_in | package export | nnanything | GoalTask array and shared limits or reviewed LayeredSample partition | check; branch; scheduleGoals; appendSamples; readSamples; inspectSampleCatalog | lib/index.ts; lib/workflow/goal-schedule.ts; lib/training/layered-samples.ts |
