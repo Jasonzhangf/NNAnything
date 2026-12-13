@@ -24,7 +24,7 @@ Filter是有明确输入输出的处理单元，不限于布尔筛选。Node是F
 
 ### 条件与等待
 
-本节是通用调度设计。现有递归执行、续接和副作用账本沿[递归目标模块](recursive-goal-module.md)维护。已有局部等待不代表跨任务调度已经实现。各任务分别保存目标、观测版本、待满足依赖与续接点。共用同一套算子与模型，父子任务共享根预算和授权边界。单次执行图保持无环，事件触发新一轮判断。
+通用库通过 `nnanything` 导出以下接口。[可运行示例](../tests/goal-schedule.test.mjs)覆盖条件、递归任务与事件交错。现有递归执行、续接和副作用账本沿[递归目标模块](recursive-goal-module.md)维护。单次执行图保持无环，事件触发新一轮判断。
 
 ```mermaid
 stateDiagram-v2
@@ -41,7 +41,7 @@ stateDiagram-v2
 
 | 算子 | 输入 | 输出及责任 |
 |---|---|---|
-| CHECK | 谓词或决策单元、当前版本事实、证据引用 | 产生[混合条件](design.md#117-混合条件与事件驱动的并发推理设计尚未接入通用运行时)。支持单项以及 AND、OR、NOT |
+| CHECK | 谓词或决策单元、当前版本事实、证据引用 | 产生[混合条件](design.md#117-混合条件与事件驱动的并发推理)。支持单项以及 AND、OR、NOT |
 | BRANCH | 条件结果、显式分支表 | 1 进入 then，0 进入 else。缺测、冲突或过期只能按已声明路径补证、等待或停止 |
 | WAIT | 依赖键、所需条件、生产者、当前版本、截止时间、续接点 | 已满足就继续。可继续变化才登记等待，释放执行位。缺少生产者或截止条件时显式返回原因 |
 | WAKE | 已关联事件、任务及等待代次、事实版本 | 仅把匹配且仍等待的任务移回就绪队列，重新观察和 CHECK。重复或旧代次消息不能重复派发 |
@@ -53,6 +53,28 @@ BRANCH 与 WAIT 对 0 的处理不同。当前复选框未选中时，前者可�
 同一资源上的冲突操作串行派发。等待外部条件时不占用执行位，也不跨等待持有可释放的写锁。再次取得资源后复核版本、权限、绑定及动作账本。已发出且效果未知的动作先只读对账。不能因等待结束就重复执行。独立任务仍须遵守共同的资源和风险限制。
 
 首轮黑盒验收应使用可控事件源。任务 A 等待页面结果时，独立任务 B 能完成。任务 C 依赖两者达成，在仅 B 达成时保持等待。A 的事件在订阅前到达、重复投递或随后撤回时，分别验证不丢失、单次派发和重新阻塞。再覆盖超时、取消、生产者失败、同一标签页写入互斥和未知副作用续接。验收依据为公开入口的执行顺序、分支值、等待原因、证据版本与实际动作回执。
+
+#### 库调用
+
+```js
+import {check, branch, scheduleGoals, recursiveStep} from 'nnanything'
+
+// fixed 和 model 来自同一决策时刻。模型保留 prediction 和判定后的 value。
+const route = branch(check('AND', [fixed, model]), {
+  then: 'accept', else: 'reject', unknown: 'observe'
+})
+const results = await scheduleGoals([
+  {id: 'A', wait: {source, deadline}, resource: 'page', run: observeGoal},
+  {id: 'B', run: recursiveStep(request, dependencies)},
+  {id: 'C', after: {op: 'AND', ids: ['A','B']}, run: verifyGoal}
+], {slots: 1, budget: 20, effects: []})
+```
+
+- `readBit` 和 `branch` 可直接消费单项。决策单元负责将原始预测按已审规则判成二值或报告缺测。调度器只信任领域评价器返回的目标证据。动作发送成功不能填写为目标已验证。
+- `source` 提供唯一 key、同步 read 和 subscribe。每次事实变化都递增版本，订阅返回撤销函数。生产者失败用 failed 信号通知。deadline 是 Unix 毫秒。到期后只有带有效 observedAt 且在截止前已满足的最新证据可放行。
+- 每次派发、唤醒后的重新派发和递归内部每次状态转换各消耗一单位共享 `budget`。递归仍受原请求限额约束。资源名由调用者统一绑定，互斥范围是同一次 scheduleGoals。执行者须遵守 signal 和 effects，提供有界回调。guard 在取得资源后复核绑定。递归入口对根授权与领域授权取交集。
+- 任务完成及副作用对账只接受领域评价器基于实际观测提供的 fixed 结果。model 与 combined 用于选择分支，单独返回不能放行后继任务。对账完成只解除资源阻挡，返回 effect_reconciled，依赖该目标的任务仍不能执行。
+- 一个阶段结束可返回 `{kind:'continue',wait,resume}`。resume 只执行后续阶段。已发送且效果未知时返回 `{kind:'uncertain',receipt}`，用 reconcile 在空授权下只读核对。无法确认时保留回执并阻止同资源后续写入。未实现跨进程恢复或站点自动接管。
 
 ## 2. 正式执行Workflow
 

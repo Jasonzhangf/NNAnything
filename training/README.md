@@ -16,6 +16,37 @@
 | [`results/`](results/README.md) | 拟合、校准、新旧逐例比较报告 | 本地评估与比较 JSON 报告，**仅引用权重 profile**，不重复存储权重 |
 | [`weights/`](weights/README.md) | 真实参数与权重 profile **唯一存放处** | 训练产出的结构化参数文件，供运行时通过 `profileId` 显式加载 |
 
+### 分层样本
+
+新分层接口的所有批次共用一个本机根目录 `training/samples/layered/v1/`。首次成功发布创建批次。每个批次只生成有样本的分区。目录示意如下。
+
+```text
+training/samples/layered/v1/
+  batch-0000000000/
+    inventory.json
+    browser/L1/train/samples.jsonl
+    browser/L2/verification/samples.jsonl
+    cli/L3/dev/samples.jsonl
+```
+
+| 维度 | 约定 |
+|---|---|
+| domain | cli、browser、vision 共享一个来源索引范围 |
+| layer | L1 基础观测，L2 单项或固定语义，L3 组合目标。可独立使用任一层，无需补齐上层。层号表示语义层次，与网络层数无关 |
+| split | train 用于拟合，dev 用于开发，verification 仅限独立评价，regression 仅作已知回归。未审记录留在原始采集目录或 quarantine |
+| 来源 | source 为跨域稳定的关联组标识，id 全库唯一，parents 为已登记的直接父样本列表。原始样本填空数组。按来源先分区，再按父先子后写入。跨层派生继承用途 |
+| 审核 | review 指向审核证据，只有 train 允许且必须设置 trainingApproved 为 true。verification 还须提供 independentReview。审核人保证来源归组、独立性与证据真实性 |
+| 正文 | input 只含决策前可见输入，target 单独存放。领域数据门禁继续负责具体特征、监督与标签泄漏检查 |
+
+从 `nnanything` 导入 `appendSamples(root, rows, lookup)` 和 `readSamples(root, {domain,layer,split}, lookup)`，见[公开读写测试](../tests/layered-samples.test.mjs)。调用者从独立审核源注入两项依据。
+
+- `lookup.published` 按批次和批内顺序提供所有已发布样本的审核元数据，不含 input 和 target。新库从空数组开始。追加成功后调用方按返回批次号登记已审元数据，再开放下一次读写。中途失败或遗漏时，全库拒绝读写，须由审核方核对发布记录后恢复。
+- `lookup.sample(id, partition)` 返回指定分区已审核的完整记录，撤销或未审核时返回 undefined。严禁从待验文件生成审核依据。读写前逐项核对全库来源清单，只有目标分区核对正文。空分区显式失败。
+
+写入串行，完整批次一次改名发布，写入冲突后需要重新校验。异常退出遗留的 `.publishing` 需核实写入者和数据后处理。不要另开根目录绕过来源检查。
+
+仅新增批次使用此接口。现存 dual-sandbox 开发提案、公开验证题及旧权重均不自动导入。测试临时数据只验证存取行为，不能充当训练成果或独立验收证据。
+
 ## 2. 隔离与安全底线
 
 1. **全量 Git 忽略**：本目录下的所有样本文件、评估结果与权重参数默认受 `.gitignore` 保护，严禁提交到远端 Git 仓库。仅各子目录的 `README.md` 入版本库维护规范。

@@ -137,6 +137,7 @@ const OUTCOME_EVENT_TYPE = "recursive-goal.outcome";
 const RESULT_EVENT_TYPE = "recursive-goal.result";
 
 interface NormalizedDependencies<G, S, B, E, F, R, C> {
+  readonly sharedBudget: RecursiveGoalDependencies<G,S,B,E,F,R,C>["sharedBudget"];
   readonly adapter: RecursiveGoalAdapter<G, S, B, E, F, R, C>;
   readonly enabledSkills: readonly EnabledSkill[];
   readonly skillsById: ReadonlyMap<string, EnabledSkill>;
@@ -4710,6 +4711,14 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
       });
       return false;
     }
+    const shared = this.deps.sharedBudget;
+    if (shared && !shared.take()) {
+      this.stopBudget(frame, stage, {
+        dimension: "maxTransitions", limit: shared.limit,
+        used: shared.limit, attempted: shared.limit + 1,
+      });
+      return false;
+    }
     this.transitionsUsed += 1;
     return true;
   }
@@ -6136,6 +6145,7 @@ function normalizeDependencies<G, S, B, E, F, R, C>(
     comparators: deps.comparators,
     grantedEffects,
     planning: deps.planning ?? null,
+    sharedBudget: deps.sharedBudget,
     signal,
   };
 }

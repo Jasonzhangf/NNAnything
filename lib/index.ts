@@ -5,3 +5,7 @@ export * from "./workflow/compiler.js";
 export * from "./workflow/loader.js";
 export * from "./workflow/runner.js";
 export * from "./nodes/common.js";
+
+export * from "./core/conditions.js";
+export * from "./workflow/goal-schedule.js";
+export * from "./training/layered-samples.js";

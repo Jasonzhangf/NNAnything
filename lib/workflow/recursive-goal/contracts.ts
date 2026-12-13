@@ -521,6 +521,7 @@ export interface RecursiveGoalAdapter<G, S, B, E, F, R, C> {
 }
 
 export interface RecursiveGoalDependencies<G, S, B, E, F, R, C> {
+  readonly sharedBudget?: {readonly limit:number; take:()=>boolean};
   readonly trace?: RecursiveGoalTraceOptions<G, S, B, E, F, R, C>;
   readonly adapter: RecursiveGoalAdapter<G, S, B, E, F, R, C>;
   readonly enabledSkills: readonly EnabledSkill[];
