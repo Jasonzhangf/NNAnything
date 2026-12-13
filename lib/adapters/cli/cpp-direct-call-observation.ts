@@ -1,5 +1,5 @@
 import {
-  cppAnchorByte, cppSourceSpan, isCppSourceIdentifier, type CppAstNode, type CppDeclarationInventory,
+  cppAnchorByte, cppSourceSpan, isCppSourceIdentifier, observeCppBytes, type CppAstNode, type CppDeclarationInventory,
   type CppFunctionObservation, type CppSourceSpan,
 } from "./cpp-retained-observation.js";
 
@@ -101,6 +101,65 @@ export function observeCppDirectCall({ ast, bytes, inventory }: RetainedSource, 
         ? null : "CPP_CALL_TARGET_PROPOSAL_UNVERIFIED";
     },
   };
+}
+
+type CppCallBatchRequest = {
+  source: string;
+  symbol: string;
+  sites: Position[];
+  anchor: { line: number | null; column: number | null; foreign: boolean };
+};
+
+function observesAddressUse(bytes: Buffer, ast: CppAstNode, position: Position) {
+  const offset = cppAnchorByte(bytes, position);
+  if (offset === null) return false;
+  function visit(node: CppAstNode): boolean {
+    if (node.kind === "UnaryOperator" && node.opcode === "&") {
+      const leaf = node.inner?.[0];
+      const span = leaf && cppSourceSpan(bytes, leaf.range?.begin, leaf.range?.end);
+      if (leaf?.kind === "DeclRefExpr" && leaf.referencedDecl?.kind === "FunctionDecl" && span?.startByte === offset) {
+        return true;
+      }
+    }
+    return node.inner?.some(visit) ?? false;
+  }
+  return visit(ast);
+}
+
+export async function observeCppCallSites({ source, symbol, sites, anchor }: CppCallBatchRequest) {
+  const bytes = Buffer.from(source, "utf8");
+  const observed = await observeCppBytes(bytes, "direct-call");
+  const compiler = observed.compiler;
+  const context = observed.status === "observed" && compiler?.target && compiler.version ? {
+    contract: "nnanything.nn-code.cpp.calls.v1", executable: compiler.executable, compilerVersion: compiler.version,
+    arguments: compiler.arguments, target: compiler.target,
+  } : null;
+  const result = sites.map(site => {
+    const gap = (code: string) => ({ ...site, state: "blocking_gap", kind: "cpp_call_unverified", code });
+    if (observed.status !== "observed") return gap(observed.reason);
+    if (!context) return gap("CPP_COMPILER_CONTEXT_UNOBSERVED");
+    if (anchor.foreign) return gap("CPP_CALL_FOREIGN_ANCHOR_UNVERIFIED");
+    const definitions = observed.inventory.candidates.filter(item => item.name === symbol && item.hasBody && !item.owner.length);
+    const selected = anchor.line === null ? definitions : definitions.filter(item =>
+      item.nameSpan.startLine === anchor.line && (anchor.column === null || item.nameSpan.startColumn === anchor.column));
+    if (anchor.line !== null && selected.length !== 1) return gap("CPP_CALL_DECLARATION_ANCHOR_UNVERIFIED");
+    const tokenIsDeclaration = observed.inventory.candidates.some(item => item.name === symbol
+      && item.nameSpan.startLine === site.line && item.nameSpan.startColumn === site.column);
+    if (tokenIsDeclaration || observesAddressUse(bytes, observed.ast, site)) {
+      return { ...site, state: "verified_non_match", kind: tokenIsDeclaration ? "callee_declaration_anchor" : "non_call_reference" };
+    }
+    const call = observeCppDirectCall({ ...observed, bytes }, site, "site");
+    if (call.reason || !call.callee || call.callee.name !== symbol || call.callee.token.startColumn !== site.column) {
+      return gap(call.reason ?? "CPP_CALL_SITE_UNVERIFIED");
+    }
+    const candidate = selected.length === 1 ? selected[0] : undefined;
+    if (!candidate || !call.verify) return gap("CPP_CALL_TARGET_UNVERIFIED");
+    const error = call.verify(candidate);
+    if (error) return gap(error);
+    return { ...site, state: "verified_match", kind: "call_edge", caller: call.callee.caller.name,
+      span: call.callee.token, callerSpan: call.callee.caller.nameSpan, declarationSpan: candidate.nameSpan };
+  });
+  return { context, sites: result };
 }
 
 const inspectedBodyNodes = new Set([

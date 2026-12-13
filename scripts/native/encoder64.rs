@@ -117,6 +117,10 @@ pub enum Lang {
 }
 
 impl Lang {
+    pub fn cpp_call_conflicts(self, file_lang: Self) -> bool {
+        file_lang != Self::ConfigOrOther && (self == Self::Cpp) != (file_lang == Self::Cpp)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Lang::Ts => "ts",

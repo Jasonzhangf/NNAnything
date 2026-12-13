@@ -213,8 +213,9 @@ function compilerProcess(argv: string[], bytes: Buffer, cwd: string, env: NodeJS
   });
 }
 
-async function observeCppBytes(bytes: Buffer, scope: ObservationScope) {
+export async function observeCppBytes(bytes: Buffer, scope: ObservationScope) {
   const reject = (reason: string) => ({ status: "incomplete" as const, reason, compiler: null });
+  if (bytes.length > sourceLimit) return reject("CPP_SOURCE_BYTE_LIMIT");
   let source: string;
   try {
     source = utf8.decode(bytes);
@@ -243,7 +244,9 @@ async function observeCppBytes(bytes: Buffer, scope: ObservationScope) {
     const version = await execute(versionCommand!, versionArguments, { cwd: scratch, env, timeout: timeLimit, maxBuffer: 8192 });
     const argv = invoke(compilerArguments);
     const result = await compilerProcess(argv, bytes, scratch, env);
-    const compiler = { argv, version: version.stdout.split("\n")[0], exit: result.exit, signal: result.signal,
+    const versionLines = version.stdout.split("\n");
+    const target = versionLines.find(line => line.startsWith("Target: "))?.slice("Target: ".length);
+    const compiler = { argv, executable, arguments: compilerArguments, target, version: versionLines[0], exit: result.exit, signal: result.signal,
       stdoutBytes: result.stdout.length, stderr: result.stderr };
     if (result.error || result.exit !== 0 || result.signal !== null) {
       return { status: "incomplete" as const, reason: result.error ?? "CPP_COMPILER_REJECTED_SOURCE", compiler };

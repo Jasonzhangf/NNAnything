@@ -23,6 +23,7 @@
 
 | 现象 | 可复用处理方式 | 证据位置 |
 | --- | --- | --- |
+| C++ 普通直接调用被词法核验写成声明 | 用当前模型选择的同一批位点调用受限 Clang。核对调用者、同一 AST 内的目标声明与坐标。用声明锚点、仅取地址、多文件范围、默认下一跳与源码变化验证拒绝和保留边。回放使用同一核验器并比较实际工具链，拒绝把同一个未决重载当成训练监督。 | [公开 CLI 黑盒](../../tests/nn-code-single-table-flywheel.test.mjs) · [修前回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-136-cpp-direct-red.tap) |
 | C++ 物理续行能把真实调用拼成一个标识符，RG 却零命中 | 用独立 Clang 确认绑定，并用普通无命中源码校准对照。对 RG 实际记录的同一份文件版本做覆盖预检。零命中时也要保留缺口和位点回执，禁止给该证据写训练标签。用公开 CLI 测 LF 和 CRLF，并对照 trace 和飞轮。 | [公开 CLI 黑盒](../../tests/nn-code-single-table-flywheel.test.mjs) · [Clang 与旧 CLI 对照](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-134-cpp-zero-hit-red.json) |
 | 后台能重放 rg，但无法读取 Git 来源分区 | 从运行中的守护进程确认工具查找环境，再用只提供 rg 的启动环境重放真实 Git 夹具。守护启动沿原查找顺序补齐系统目录。以周期回执核对来源标签可写入、无来源错误，以及当前权重未被替换。 | [公开 CLI 黑盒](../../tests/nn-code-single-table-flywheel.test.mjs) · [修前回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-135-tool-path-red.tap) |
 | 值流按名称找到局部位点，却把没有绑定锚点当作不存在 | 用同一源码和权重比较有锚点、无锚点和名称不存在三组。已识别的候选读写位点缺少绑定身份时返回逐位点未决。加入真实声明锚点后核对完整位点及回执。对没有词法命中的对照仍可报告未找到。 | [公开 CLI 黑盒](../../tests/nn-code-single-table-flywheel.test.mjs) · [修前回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-134-local-flow-red.tap) |

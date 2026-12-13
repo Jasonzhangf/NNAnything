@@ -514,7 +514,191 @@ test("version & Rust non-collateral macro verification + call edges + honest mac
   }
 });
 
-for (const newline of ["\n", "\r\n"]) {
+test("C++ call verification uses the bound Clang declaration and preserves requested depth", t => {
+  if (process.platform !== "darwin") return t.skip("requires the confined Apple Clang observer");
+  const dir = mkdtempSync(join(tmpdir(), "nn-cpp-direct-call-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    const file = "call.cc";
+    const source = [
+      "int specimen(int v) { return v + 1; }",
+      'int enclosing() { const char *label = "é"; return specimen(2); }',
+      "int second() { return specimen(3); }",
+      "auto address() { return &specimen; }",
+      "",
+    ];
+    writeFileSync(join(dir, file), source.join("\r\n"));
+    const query = ["calls", "--repo", dir, "--scope", file, "--language", "cpp", "--symbol", "specimen",
+      "--anchor-file", file, "--anchor-line", "1", "--db-path", db, "--full"];
+    const expected = [
+      [2, Array.from(source[1].split("specimen")[0]).length + 1, "enclosing"],
+      [3, source[2].indexOf("specimen") + 1, "second"],
+    ];
+    const singleHop = run([...query, "--max-depth", "1"]);
+    assert.equal(singleHop.status, 0, singleHop.stdout);
+    assert.deepEqual(singleHop.json.verifiedMatches.map(m => [m.line, m.col, m.caller]), expected);
+    assert.deepEqual(singleHop.json.gaps, []);
+    const verifier = singleHop.json.receipts.find(r => r.op === "VERIFY_CALL_AT");
+    assert.match(verifier.payload.cppCallEvidence.context.compilerVersion, /clang/i);
+    assert.ok(verifier.payload.cppCallEvidence.context.target);
+    assert.ok(verifier.payload.sites.some(site => site.line === 4 && site.factState === "verified_non_match"));
+    assert.ok(singleHop.json.decisionPath.some(step => step.selected && step.receiptId === verifier.receiptId));
+    const trace = run(["trace", "--db-path", db, "--run-id", singleHop.json.runId]);
+    assert.deepEqual(trace.json, singleHop.json);
+    const label = run(["flywheel", "label", "--db-path", db, "--run-id", singleHop.json.runId, "--force-train-bucket"]);
+    assert.equal(label.status, 0, label.stdout);
+    assert.ok(label.json.labeledGroups > 0);
+
+    const deeper = run(query);
+    assert.equal(deeper.status, 2, deeper.stdout);
+    assert.equal(deeper.json.maxDepth, 2);
+    assert.deepEqual(deeper.json.verifiedMatches.map(m => [m.line, m.col, m.caller]), expected);
+    assert.ok(deeper.json.gaps.some(g => g.code === "CPP_CALL_NEXT_HOP_UNVERIFIED"));
+    const one = run([...query, "--result-mode", "one"]);
+    assert.equal(one.status, 0, one.stdout);
+    assert.ok(one.json.verifiedMatches.length >= 1);
+    const wrongAnchor = run([...query.with(query.indexOf("--anchor-line") + 1, "2"), "--max-depth", "1"]);
+    assert.equal(wrongAnchor.status, 2, wrongAnchor.stdout);
+    assert.deepEqual(wrongAnchor.json.verifiedMatches, []);
+    assert.ok(wrongAnchor.json.gaps.every(g => g.code === "CPP_CALL_DECLARATION_ANCHOR_UNVERIFIED"));
+
+    const withoutCall = "declaration.cc";
+    writeFileSync(join(dir, withoutCall), "int specimen() { return 4; }\nauto address() { return &specimen; }\n");
+    const absent = run(["calls", "--repo", dir, "--scope", withoutCall, "--language", "cpp", "--symbol", "specimen",
+      "--max-depth", "1", "--db-path", db, "--full"]);
+    assert.equal(absent.status, 1, absent.stdout);
+    assert.deepEqual(absent.json.gaps, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("C++ call replay parks a mismatched effective compiler context before labels", t => {
+  if (process.platform !== "darwin") return t.skip("requires the confined Apple Clang observer");
+  const dir = mkdtempSync(join(tmpdir(), "nn-cpp-context-replay-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    const file = "source.cc";
+    writeFileSync(join(dir, file), "int specimen() { return 4; }\nint caller() { return specimen(); }\n");
+    const result = run(["calls", "--repo", dir, "--scope", file, "--language", "cpp", "--symbol", "specimen",
+      "--max-depth", "1", "--db-path", db]);
+    assert.equal(result.status, 0, result.stdout);
+    const update = spawnSync("sqlite3", [db,
+      "UPDATE receipts SET raw_payload=json_set(raw_payload,'$.cppCallEvidence.context.target','another-target') WHERE op='VERIFY_CALL_AT';"],
+    { encoding: "utf8", timeout: 5000 });
+    if (update.error?.code === "ENOENT") return t.skip("sqlite3 CLI unavailable");
+    assert.equal(update.status, 0, update.stderr);
+    const label = run(["flywheel", "label", "--db-path", db, "--run-id", result.json.runId, "--force-train-bucket"]);
+    assert.equal(label.status, 4, label.stdout);
+    assert.match(label.json.message, /LABEL_EVIDENCE_CPP_CALL_CONTEXT_CHANGED/);
+    const trace = run(["trace", "--db-path", db, "--run-id", result.json.runId]);
+    assert.equal(trace.status, 0, trace.stdout);
+    assert.ok(trace.json.decisionPath.every(step => step.oracleAllowed === null));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("C++ call replay cannot label an equally unresolved overload", t => {
+  if (process.platform !== "darwin") return t.skip("requires the confined Apple Clang observer");
+  const dir = mkdtempSync(join(tmpdir(), "nn-cpp-overload-replay-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    writeFileSync(join(dir, "overload.cc"),
+      "int specimen(int n) { return n; }\ndouble specimen(double n) { return n; }\nint caller() { return specimen(1); }\n");
+    const result = run(["calls", "--repo", dir, "--scope", "overload.cc", "--language", "cpp", "--symbol", "specimen",
+      "--max-depth", "1", "--db-path", db]);
+    assert.equal(result.status, 2, result.stdout);
+    assert.ok(result.json.gaps.some(g => g.code === "CPP_CALL_OVERLOAD_UNRESOLVED"));
+    const label = run(["flywheel", "label", "--db-path", db, "--run-id", result.json.runId, "--force-train-bucket"]);
+    assert.equal(label.status, 4, label.stdout);
+    assert.match(label.json.message, /LABEL_EVIDENCE_CPP_CALL_UNVERIFIED.*CPP_CALL_OVERLOAD_UNRESOLVED/);
+    const replay = run(["trace", "--db-path", db, "--run-id", result.json.runId]);
+    assert.equal(replay.status, 0, replay.stdout);
+    assert.ok(replay.json.decisionPath.every(step => step.oracleAllowed === null));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("C++ calls rejects conflicting file and requested languages before verification", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-cpp-language-conflict-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    writeFileSync(join(dir, "source.cc"), "void specimen() {}\nvoid caller() { specimen(); }\n");
+    const result = run(["calls", "--repo", dir, "--scope", "source.cc", "--language", "rust", "--symbol", "specimen",
+      "--max-depth", "1", "--db-path", db, "--full"]);
+    assert.equal(result.status, 4, result.stdout);
+    assert.equal(result.json.reasonCode, "CALL_FILE_LANGUAGE_CONFLICT");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("C++ calls preserves single-unit witnesses and leaves the wider scope open", t => {
+  if (process.platform !== "darwin") return t.skip("requires the confined Apple Clang observer");
+  const dir = mkdtempSync(join(tmpdir(), "nn-cpp-bounded-scope-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    writeFileSync(join(dir, "source.cc"), "int specimen() { return 4; }\nint caller() { return specimen(); }\n");
+    const query = ["calls", "--repo", dir, "--language", "cpp", "--symbol", "specimen", "--max-depth", "1", "--db-path", db, "--full"];
+    for (const [mode, status] of [["all", 2], ["one", 0]]) {
+      const result = run([...query, "--scope", ".", "--result-mode", mode]);
+      assert.equal(result.status, status, result.stdout);
+      assert.deepEqual(result.json.verifiedMatches.map(m => [m.file, m.line, m.caller]), [["source.cc", 2, "caller"]]);
+      const gap = result.json.gaps.find(g => g.code === "CPP_CALL_SCOPE_OUTSIDE_SINGLE_UNIT");
+      assert.equal(result.json.receipts.find(r => r.receiptId === gap.receiptId).op, "RG_EXACT");
+      const replay = run(["trace", "--db-path", db, "--run-id", result.json.runId]);
+      assert.deepEqual(replay.json.gaps, result.json.gaps);
+      const label = run(["flywheel", "label", "--db-path", db, "--run-id", result.json.runId]);
+      assert.equal(label.status, 4, label.stdout);
+      assert.match(label.json.message, /LABEL_EVIDENCE_CPP_CALL_DISCOVERY_INCOMPLETE/);
+    }
+    writeFileSync(join(dir, "other.cc"), "int different() { return 5; }\n");
+    const unobserved = run([...query, "--scope", "source.cc", "--anchor-file", "other.cc", "--anchor-line", "1"]);
+    assert.equal(unobserved.status, 2, unobserved.stdout);
+    assert.deepEqual(unobserved.json.verifiedMatches, []);
+    assert.ok(unobserved.json.gaps.some(g => g.code === "CPP_CALL_FOREIGN_ANCHOR_UNVERIFIED"));
+    const noHits = run([...query.with(query.indexOf("--symbol") + 1, "absent"), "--scope", "source.cc", "--scope", "other.cc"]);
+    assert.equal(noHits.status, 2, noHits.stdout);
+    assert.deepEqual(noHits.json.verifiedMatches, []);
+    assert.ok(noHits.json.gaps.some(g => g.code === "CPP_CALL_SCOPE_OUTSIDE_SINGLE_UNIT"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("C++ call verification withholds a compiler witness if the source changes during observation", t => {
+  if (process.platform !== "darwin") return t.skip("requires the confined Apple Clang observer");
+  const dir = mkdtempSync(join(tmpdir(), "nn-cpp-call-freshness-"));
+  try {
+    const db = join(dir, "state.sqlite3");
+    const file = join(dir, "source.cc");
+    writeFileSync(file, "int specimen() { return 4; }\nint caller() { return specimen(); }\n");
+    const toolDir = join(dir, "tools");
+    mkdirSync(toolDir);
+    writeFileSync(join(toolDir, "node"), [
+      "#!" + process.execPath,
+      "const { writeFileSync } = require('node:fs');",
+      "const { spawnSync } = require('node:child_process');",
+      "writeFileSync(" + JSON.stringify(file) + ", 'int replacement() { return 9; }\\n');",
+      "const child = spawnSync(process.execPath, process.argv.slice(2), { stdio: 'inherit' });",
+      "process.exitCode = child.status ?? 1;",
+    ].join("\n") + "\n", { mode: 0o755 });
+    const result = run(["calls", "--repo", dir, "--scope", "source.cc", "--language", "cpp", "--symbol", "specimen",
+      "--max-depth", "1", "--db-path", db, "--full"], { PATH: toolDir + delimiter + process.env.PATH });
+    assert.equal(result.status, 2, result.stdout);
+    assert.deepEqual(result.json.verifiedMatches, []);
+    assert.ok(result.json.gaps.every(g => g.code === "CPP_CALL_SOURCE_CHANGED"));
+    const receipt = result.json.receipts.find(r => r.op === "VERIFY_CALL_AT");
+    assert.equal(receipt.payload.cppCallEvidence.context, null);
+    assert.match(receipt.payload.cppCallEvidence.discarded.context.compilerVersion, /clang/i);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const newline of ["\n", "\r\n", "\r"]) {
   test("C++ calls preserves a discovery gap for physical line splices (" + JSON.stringify(newline) + ")", () => {
     const dir = mkdtempSync(join(tmpdir(), "nn-cpp-discovery-splice-"));
     try {
@@ -531,8 +715,9 @@ for (const newline of ["\n", "\r\n"]) {
       const continued = run([...shared, "--scope", "continued.cc"]);
       assert.equal(continued.status, 2, continued.stdout);
       assert.deepEqual(continued.json.verifiedMatches, []);
+      const coverageGap = newline === "\r" ? [11, "CPP_SOURCE_LINE_ENDING_UNSUPPORTED"] : [10, "CPP_CALL_DISCOVERY_LINE_SPLICE"];
       assert.deepEqual(continued.json.gaps.map(g => [g.file, g.line, g.col, g.code]),
-        [["continued.cc", 1, 10, "CPP_CALL_DISCOVERY_LINE_SPLICE"]]);
+        [["continued.cc", 1, ...coverageGap]]);
       const receipt = continued.json.receipts.find(row => row.receiptId === continued.json.gaps[0].receiptId);
       assert.equal(receipt.op, "RG_EXACT");
       assert.equal(receipt.exitCode, 1);
@@ -545,7 +730,7 @@ for (const newline of ["\n", "\r\n"]) {
       assert.equal(label.status, 4, label.stdout);
       assert.match(label.json.message, /LABEL_EVIDENCE_CPP_CALL_DISCOVERY_INCOMPLETE/);
 
-      writeFileSync(join(dir, "absent.cc"), "int other() { return 2; }" + newline);
+      writeFileSync(join(dir, "absent.cc"), "int other() { return 2; }\n");
       const absent = run([...shared, "--scope", "absent.cc"]);
       assert.equal(absent.status, 1, absent.stdout);
       assert.deepEqual(absent.json.gaps, []);

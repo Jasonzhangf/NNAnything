@@ -2,6 +2,7 @@
 // READ_SLICE, VERIFY_DECL_AT, VERIFY_REF_AT, VERIFY_CALL_AT) writing immutable receipts into SQLite.
 
 use crate::ast_verify::{verify_prepared_site_ast, PreparedSiteAst};
+use crate::cpp_call_verify::verify_cpp_call_batch;
 use crate::encoder64::{AtomicOp, CandidateTargetFeatures, Lang, QueryKind};
 use crate::json::{escape_json_str, parse_json, JsonVal};
 use crate::sha256::sha256_hex;
@@ -204,6 +205,28 @@ fn cpp_call_splice_site(bytes: &[u8]) -> Option<(usize, usize)> {
             let col = String::from_utf8_lossy(&body[..end]).chars().count() + 1;
             Some((index + 1, col))
         })
+}
+
+fn cpp_call_source_gap(bytes: &[u8]) -> Option<(usize, usize, &'static str)> {
+    if let Some((line, col)) = cpp_call_splice_site(bytes) {
+        return Some((line, col, CPP_CALL_DISCOVERY_LINE_SPLICE));
+    }
+    let Ok(source) = std::str::from_utf8(bytes) else {
+        return Some((1, 1, "CPP_CALL_DISCOVERY_ENCODING_UNVERIFIED"));
+    };
+    if let Some((offset, _)) = source.as_bytes().iter().enumerate()
+        .find(|(i, b)| **b == b'\r' && source.as_bytes().get(i + 1) != Some(&b'\n'))
+    {
+        let prefix = &source[..offset];
+        let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+        let col = prefix.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+        return Some((line, col, "CPP_SOURCE_LINE_ENDING_UNSUPPORTED"));
+    }
+    const BOUNDARIES: &[&str] = &["#", "%:", "??=", "\\u", "\\U", "_Pragma", "__pragma", "import ", "module "];
+    source.lines().enumerate().find_map(|(index, line)| {
+        let offset = BOUNDARIES.iter().filter_map(|boundary| line.find(boundary)).min()?;
+        Some((index + 1, line[..offset].chars().count() + 1, "CPP_CALL_DISCOVERY_PREPROCESSING_UNVERIFIED"))
+    })
 }
 
 fn inspect_rg_scope(
@@ -526,13 +549,13 @@ pub fn execute_atomic_operator(
             // from the bytes we version. All four patterns require the literal
             // symbol. Let rg handle word boundaries, regexes and encoded input.
             let cpp_calls = ep.lang == Lang::Cpp && ep.query_kind == QueryKind::Calls;
-            let mut splice_sites = BTreeMap::new();
+            let mut cpp_source_gaps = BTreeMap::new();
             let after = inspect_rg_scope(&ep.repo_root, scope, ep.lang, |file, bytes| {
                 // C++ removes physical line splices before recognizing identifiers.
                 // Record the coverage boundary even when rg found no candidate.
                 if cpp_calls {
-                    if let Some(site) = cpp_call_splice_site(bytes) {
-                        splice_sites.insert(file.to_owned(), site);
+                    if let Some(site) = cpp_call_source_gap(bytes) {
+                        cpp_source_gaps.insert(file.to_owned(), site);
                     }
                 }
                 if checked.contains(file)
@@ -559,11 +582,17 @@ pub fn execute_atomic_operator(
                     )
                 })
                 .collect();
+            let outside_single_unit = cpp_calls && (ep.authorized_scopes.len() != 1 || ep.repo_root.join(scope).is_dir()
+                || ep.anchor_file.as_deref().is_some_and(|anchor| anchor != scope));
+            let scope_gap = (1, 1, "CPP_CALL_SCOPE_OUTSIDE_SINGLE_UNIT");
+            let cpp_gaps = cpp_source_gaps.iter().map(|(file, gap)| (file.as_str(), gap))
+                .chain(outside_single_unit.then_some((scope, &scope_gap)));
             let scope_gaps = cpp_calls.then(|| format!(",\"scopeGaps\":[{}]",
-                splice_sites.iter().map(|(file, (line, col))| format!(
+                cpp_gaps.clone().map(|(file, (line, col, code))| format!(
                     "{{\"file\":{},\"line\":{line},\"col\":{col},\"version\":{},\"code\":{}}}",
-                    escape_json_str(file), escape_json_str(&file_versions[file]),
-                    escape_json_str(CPP_CALL_DISCOVERY_LINE_SPLICE)
+                    escape_json_str(file), file_versions.get(file).map(|version| escape_json_str(version))
+                        .unwrap_or_else(|| "null".to_owned()),
+                    escape_json_str(code)
                 )).collect::<Vec<_>>().join(",")
             )).unwrap_or_default();
             let payload = format!(
@@ -605,8 +634,8 @@ pub fn execute_atomic_operator(
                     .bind_text(3, sym)?
                     .exec_done()?;
 
-                for (file, (line, col)) in &splice_sites {
-                    let site_key = format!("{file}:{line}:{col}:cpp_call_discovery");
+                for (file, (line, col, code)) in cpp_gaps {
+                    let site_key = format!("{file}:{line}:{col}:{code}");
                     let stmt = db.prepare(
                         "INSERT INTO site_facts (run_id, site_key, rel_path, line, col, fact_state, entity_kind, gap_code, hop_depth, receipt_id)
                          VALUES (?1, ?2, ?3, ?4, ?5, 'blocking_gap', 'cpp_call_discovery', ?6, ?7, ?8)
@@ -617,13 +646,13 @@ pub fn execute_atomic_operator(
                         .bind_text(3, file)?
                         .bind_i64(4, *line as i64)?
                         .bind_i64(5, *col as i64)?
-                        .bind_text(6, CPP_CALL_DISCOVERY_LINE_SPLICE)?
+                        .bind_text(6, code)?
                         .bind_i64(7, hop)?
                         .bind_text(8, &receipt_id)?
                         .exec_done()?;
                 }
                 for h in &hits {
-                    if splice_sites.contains_key(&h.rel_path) {
+                    if cpp_source_gaps.contains_key(&h.rel_path) {
                         continue;
                     }
                     let site_key = format!("{}:{}:{}:hit", h.rel_path, h.line, h.col);
@@ -754,6 +783,9 @@ pub fn execute_atomic_operator(
                 let dl = Lang::detect_from_path(rel_path);
                 if dl == Lang::ConfigOrOther { ep.lang } else { dl }
             };
+            if ep.query_kind == QueryKind::Calls && ep.lang.cpp_call_conflicts(file_lang) {
+                return Err(format!("CALL_FILE_LANGUAGE_CONFLICT: {rel_path}"));
+            }
 
             let active_sym = {
                 let st = db.prepare(
@@ -813,20 +845,34 @@ pub fn execute_atomic_operator(
             if !sites.contains(&(line, col)) {
                 return Err(format!("VERIFY_SOURCE_VERSION_UNRESOLVED: {rel_path}:{line}:{col}"));
             }
-            let prepared = PreparedSiteAst::new(&text, file_lang);
             let anchor_line = ep.anchor_line.filter(|_| active_sym == ep.target_symbol);
-            let imported = ep.anchor_file.as_deref().filter(|a| *a != rel_path && anchor_line.is_some()
-                && ep.query_kind != QueryKind::Symbols && matches!(file_lang, Lang::Ts | Lang::Js)
-                && prepared.imports_from(&ep.repo_root, rel_path, file_lang, &active_sym, a))
-                .map(|a| record_file_blob(db, &ep.repo_id, &ep.repo_root, a)).transpose()?;
-            let anchor_ast = imported.as_ref().map(|(_, src)| PreparedSiteAst::new(src, file_lang));
-            let analyses: Vec<_> = sites.iter().map(|&(site_line, site_col)| {
-                (site_line, site_col, verify_prepared_site_ast(
-                    &ep.repo_root, rel_path, &prepared, file_lang, ep.query_kind, op,
-                    &active_sym, site_line, site_col, ep.anchor_file.as_deref(), anchor_line,
-                    ep.anchor_col, anchor_ast.as_ref(),
-                ))
-            }).collect();
+            let cpp_call = ep.lang == Lang::Cpp && ep.query_kind == QueryKind::Calls;
+            let (analyses, anchor_version, cpp_evidence) = if cpp_call {
+                let foreign_anchor = ep.anchor_file.as_deref().is_some_and(|file| file != rel_path);
+                let mut batch = verify_cpp_call_batch(&text, &active_sym, &sites, anchor_line, ep.anchor_col, foreign_anchor);
+                let still_current = verify_confined_rel_path(&ep.repo_root, rel_path).ok()
+                    .and_then(|path| fs::read(path).ok())
+                    .is_some_and(|bytes| bytes == text.as_bytes());
+                if !still_current {
+                    batch.invalidate(&active_sym, "CPP_CALL_SOURCE_CHANGED");
+                }
+                (batch.sites, None, Some(batch.evidence))
+            } else {
+                let prepared = PreparedSiteAst::new(&text, file_lang);
+                let imported = ep.anchor_file.as_deref().filter(|a| *a != rel_path && anchor_line.is_some()
+                    && ep.query_kind != QueryKind::Symbols && matches!(file_lang, Lang::Ts | Lang::Js)
+                    && prepared.imports_from(&ep.repo_root, rel_path, file_lang, &active_sym, a))
+                    .map(|a| record_file_blob(db, &ep.repo_id, &ep.repo_root, a)).transpose()?;
+                let anchor_ast = imported.as_ref().map(|(_, src)| PreparedSiteAst::new(src, file_lang));
+                let results = sites.iter().map(|&(site_line, site_col)| {
+                    (site_line, site_col, verify_prepared_site_ast(
+                        &ep.repo_root, rel_path, &prepared, file_lang, ep.query_kind, op,
+                        &active_sym, site_line, site_col, ep.anchor_file.as_deref(), anchor_line,
+                        ep.anchor_col, anchor_ast.as_ref(),
+                    ))
+                }).collect();
+                (results, imported.map(|(version, _)| version), None)
+            };
             let analysis = &analyses.iter().find(|(l, c, _)| *l == line && *c == col).unwrap().2;
 
             let payload = format!(
@@ -851,8 +897,9 @@ pub fn execute_atomic_operator(
                 a.unrelated_macro_lines.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
                 escape_json_str(&source_receipts[&(*l, *c)]),
             )).collect();
-            let anchor_version = imported.as_ref().map(|(version, _)| format!(",\"anchorVersion\":{}", escape_json_str(version))).unwrap_or_default();
-            let payload = format!("{}{anchor_version},\"parseCount\":1,\"sites\":[{}]}}", payload.trim_end_matches('}'), site_payloads.join(","));
+            let anchor_version = anchor_version.map(|version| format!(",\"anchorVersion\":{}", escape_json_str(&version))).unwrap_or_default();
+            let cpp_evidence = cpp_evidence.map(|value| format!(",\"cppCallEvidence\":{value}")).unwrap_or_default();
+            let payload = format!("{}{anchor_version}{cpp_evidence},\"parseCount\":1,\"sites\":[{}]}}", payload.trim_end_matches('}'), site_payloads.join(","));
 
             db.with_tx(|| {
                 let ins_r = db.prepare(
@@ -945,6 +992,17 @@ pub fn execute_atomic_operator(
                     && analysis.fact_state == "verified_match"
                     && (hop + 1) < ep.max_depth
                 {
+                    if cpp_call {
+                        let key = format!("{rel_path}:{line}:{col}:cpp_call_next_hop");
+                        let stmt = db.prepare(
+                            "INSERT INTO site_facts (run_id, site_key, rel_path, line, col, fact_state, entity_kind, gap_code, hop_depth, receipt_id)
+                             VALUES (?1, ?2, ?3, ?4, ?5, 'blocking_gap', 'cpp_call_depth', 'CPP_CALL_NEXT_HOP_UNVERIFIED', ?6, ?7)
+                             ON CONFLICT(run_id, site_key) DO NOTHING",
+                        )?;
+                        stmt.bind_text(1, &ep.run_id)?.bind_text(2, &key)?.bind_text(3, rel_path)?
+                            .bind_i64(4, *line as i64)?.bind_i64(5, *col as i64)?
+                            .bind_i64(6, (hop + 1) as i64)?.bind_text(7, &receipt_id)?.exec_done()?;
+                    }
                     if let Some(ref next_caller) = analysis.linked_symbol {
                         let already = {
                             let chk = db.prepare(

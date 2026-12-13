@@ -40,6 +40,12 @@ description: 唯一 SQLite 表驱动、64 维两层 MLP 模型多步调用 rg �
 nn-code value-flow --repo "$REPO" --scope src/entry.mjs --language js --symbol amount --direction sink --anchor-file src/entry.mjs --anchor-line 12
 ```
 
+核验同一 C++ 翻译单元内的直接调用时，使用一个源文件和 `--max-depth 1`。此入口在 macOS 通过受限 Clang 核对声明身份。目录、跨翻译单元或更深调用若无法闭合，结果保留已核实边及具体缺口。下例查询单文件反向调用。
+
+```sh
+nn-code calls --repo "$REPO" --scope src/engine.cc --language cpp --symbol perform --max-depth 1
+```
+
 直接改用 `rg` 或直接读文件（不要调 `nn-code` 模型子命令试错）的 3 类场景：
 1. 尚不知道目标符号名，需要先浏览目录或列出某文件的全部未知标识符。
 2. 需要复杂正则表达式或跨行文本匹配。

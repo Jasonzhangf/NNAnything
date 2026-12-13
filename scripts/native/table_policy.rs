@@ -1,7 +1,7 @@
 // Single-Table Candidate Enumerator & Hard Soundness Closure Gate.
 // Queries ONLY the 5 SQLite tables; zero heuristic bypasses.
 
-use crate::encoder64::{AtomicOp, CandidateTargetFeatures, QueryKind, TableGlobalStats};
+use crate::encoder64::{AtomicOp, CandidateTargetFeatures, Lang, QueryKind, TableGlobalStats};
 use crate::json::{escape_json_str, parse_json};
 use crate::rg_exec::{verify_confined_rel_path, CandidateAction, EpisodeMeta};
 use crate::sqlite::{Db, SQLITE_ROW};
@@ -64,13 +64,18 @@ pub fn query_table_global_stats(db: &Db, ep: &EpisodeMeta) -> Result<TableGlobal
     let verified_matches = *counts.get("verified_match").unwrap_or(&0);
     let verified_non_matches = *counts.get("verified_non_match").unwrap_or(&0);
     let pending_dep_hops = *counts.get("pending_dep_hop").unwrap_or(&0);
-    let blocking_gaps = *counts.get("blocking_gap").unwrap_or(&0);
+    let recorded_gaps = *counts.get("blocking_gap").unwrap_or(&0);
+    // A compiler-proven C++ witness satisfies a one-result query. The gaps are
+    // still returned from SQLite for the parts the request did not verify.
+    let cpp_one_witness = ep.lang == Lang::Cpp && ep.query_kind == QueryKind::Calls
+        && !ep.result_mode_all && verified_matches > 0;
+    let blocking_gaps = if cpp_one_witness { 0 } else { recorded_gaps };
     let unrelated_gaps = *counts.get("unrelated_gap").unwrap_or(&0);
     let total_rg_hits = unverified_hits
         + slice_observed_hits
         + verified_matches
         + verified_non_matches
-        + blocking_gaps;
+        + recorded_gaps;
 
     let anchor_verified = if let Some(ref af) = ep.anchor_file {
         let st = db.prepare(

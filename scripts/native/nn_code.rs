@@ -3,6 +3,7 @@
 // Zero Node/Python/Shell bypasses. Every state transition, tool receipt, training vector, and 2-hour self-evolution cycle lives in one SQLite database.
 
 mod ast_verify;
+mod cpp_call_verify;
 mod encoder64;
 mod flywheel;
 mod json;
@@ -1464,6 +1465,13 @@ fn main() -> ExitCode {
         }
         other => return reject_json("INVALID_QUERY_KIND", &format!("unsupported --kind: {other}")),
     };
+    if query_kind == QueryKind::Calls {
+        let explicit_files = norm_scopes.iter().map(String::as_str).filter(|path| repo_canon.join(path).is_file())
+            .chain(norm_anchor_file.as_deref());
+        if let Some(path) = explicit_files.into_iter().find(|path| lang.cpp_call_conflicts(Lang::detect_from_path(path))) {
+            return reject_json("CALL_FILE_LANGUAGE_CONFLICT", &format!("{} cannot verify C++ calls with this file language: {path}", lang.as_str()));
+        }
+    }
 
     let model = match load_nnbin(&model_path) {
         Ok(m) => m,

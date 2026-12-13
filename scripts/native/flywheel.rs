@@ -5,11 +5,12 @@
 // 4. Periodic 2-hour (7200s) self-evolution daemon, non-overlapping flock tick, and SQLite cycle audit log
 
 use crate::ast_verify::{verify_site_ast, PreparedSiteAst};
+use crate::cpp_call_verify::verify_cpp_call_batch;
 use crate::encoder64::{
     blob_to_features, encode_candidate_64, AtomicOp, CandidateTargetFeatures, Feature, Lang, QueryKind,
     TableGlobalStats,
 };
-use crate::json::{escape_json_str, parse_json};
+use crate::json::{escape_json_str, parse_json, parse_object_fields};
 use crate::nnbin::{
     create_xavier_model, evaluate_groups, forward_mlp64, load_nnbin, save_nnbin_atomic,
     save_unified_package_json_atomic, train_group_loss_inherited, Model, TrainCandidate,
@@ -662,7 +663,7 @@ fn label_receipted_episode(
 ) -> Result<LabelOutcome, String> {
     let mut episodes_to_label = Vec::new();
     {
-        let st = db.prepare("SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, anchor_file, anchor_line, anchor_col
+        let st = db.prepare("SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, anchor_file, anchor_line, anchor_col, max_depth
              FROM episodes WHERE run_id = ?1")?;
         st.bind_text(1, run_id)?;
         while st.step()? == SQLITE_ROW {
@@ -678,6 +679,7 @@ fn label_receipted_episode(
                 st.col_opt_text(8),
                 st.col_opt_i64(9).map(|v| v as usize),
                 st.col_opt_i64(10).map(|v| v as usize),
+                st.col_i64(11),
             ));
         }
     }
@@ -685,27 +687,30 @@ fn label_receipted_episode(
     let mut labeled_episodes = 0usize;
     let mut labeled_groups = 0usize;
 
-    for (run_id, repo_id, repo_root_s, qk_s, sym, lang_s, scopes_json, mode_s, anchor_f, anchor_l, anchor_c) in &episodes_to_label {
+    for (run_id, repo_id, repo_root_s, qk_s, sym, lang_s, scopes_json, mode_s, anchor_f, anchor_l, anchor_c, max_depth) in &episodes_to_label {
         let repo_root = PathBuf::from(repo_root_s);
         if !repo_root.is_dir() {
             return Err(format!("LABEL_EVIDENCE_SEARCH_FAILED run={run_id}: repository missing"));
         }
 
         let lang = Lang::from_alias(lang_s).ok_or_else(|| format!("LABEL_EVIDENCE_LANGUAGE_INVALID run={run_id}"))?;
+        let cpp_calls = lang == Lang::Cpp && qk_s == QueryKind::Calls.as_str();
         // Original discovery coverage and versions are authoritative for this run.
         // Keep the exact checked bytes in memory; the verifier never re-reads source.
         let mut versions = BTreeMap::<String, String>::new();
         let mut discoveries = BTreeMap::new();
         let mut coverage = BTreeMap::new();
+        let mut cpp_batches = BTreeMap::new();
         {
             let st = db.prepare(
-                "SELECT op, target_arg, file_blake3, truncated, exit_code, raw_payload FROM receipts WHERE run_id = ?1 ORDER BY step_idx",
+                "SELECT op, target_arg, file_blake3, truncated, exit_code, raw_payload, receipt_id FROM receipts WHERE run_id = ?1 ORDER BY step_idx",
             )?;
             st.bind_text(1, run_id)?;
             while st.step()? == SQLITE_ROW {
                 let op = st.col_text(0);
                 let arg = parse_json(&st.col_text(1)).map_err(|_| format!("LABEL_EVIDENCE_INVALID_RECEIPT run={run_id}"))?;
-                let payload = parse_json(&st.col_text(5)).map_err(|_| format!("LABEL_EVIDENCE_INVALID_RECEIPT run={run_id}"))?;
+                let raw_payload = st.col_text(5);
+                let payload = parse_json(&raw_payload).map_err(|_| format!("LABEL_EVIDENCE_INVALID_RECEIPT run={run_id}"))?;
                 let mut observed = Vec::new();
                 if let Some(version) = payload.field_str("anchorVersion") {
                     let file = anchor_f.as_ref().ok_or_else(|| format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id}"))?;
@@ -716,7 +721,7 @@ fn label_receipted_episode(
                     observed.push((file.to_string(), version));
                 }
                 if op.starts_with("RG_") && op != "RG_CONFIG" {
-                    if lang == Lang::Cpp && qk_s == QueryKind::Calls.as_str() {
+                    if cpp_calls {
                         let gaps = payload.field("scopeGaps").and_then(|value| value.as_arr())
                             .ok_or_else(|| format!("LABEL_EVIDENCE_CPP_CALL_DISCOVERY_MISSING run={run_id}"))?;
                         if !gaps.is_empty() {
@@ -772,12 +777,28 @@ fn label_receipted_episode(
                         }
                     }
                 }
+                if cpp_calls && op == AtomicOp::VerifyCallAt.as_str() {
+                    let fields = parse_object_fields(&raw_payload)
+                        .map_err(|_| format!("LABEL_EVIDENCE_INVALID_RECEIPT run={run_id}"))?;
+                    let incomplete = || format!("LABEL_EVIDENCE_CPP_CALL_BATCH_MISSING run={run_id}");
+                    let (wire, facts) = fields.get("cppCallEvidence").ok_or_else(incomplete)?;
+                    let file = arg.field_str("file").ok_or_else(incomplete)?;
+                    let selected = db.prepare("SELECT 1 FROM decision_steps WHERE run_id=?1 AND receipt_id=?2 AND is_selected=1 AND op='VERIFY_CALL_AT'")?;
+                    selected.bind_text(1, run_id)?.bind_text(2, &st.col_text(6))?;
+                    if selected.step()? != SQLITE_ROW || facts.field("context").and_then(|value| value.as_obj()).is_none()
+                        || cpp_batches.insert(file.to_owned(), (*wire).to_owned()).is_some() {
+                        return Err(incomplete());
+                    }
+                }
                 for (file, version) in observed {
                     if let Some(prior) = versions.insert(file.clone(), version.clone()) {
                         if prior != version { return Err(format!("LABEL_EVIDENCE_VERSION_CONFLICT run={run_id} file={file}")); }
                     }
                 }
             }
+        }
+        if cpp_calls && *max_depth != 1 {
+            return Err(format!("LABEL_EVIDENCE_CPP_CALL_DEPTH_UNVERIFIED run={run_id}"));
         }
         let mut sources = BTreeMap::new();
         for (file, version) in &versions {
@@ -836,6 +857,31 @@ fn label_receipted_episode(
             if &actual != expected {
                 return Err(format!("LABEL_EVIDENCE_SCOPE_CHANGED run={run_id} scope={sc}"));
             }
+            if cpp_calls {
+                let mut by_file = BTreeMap::<String, Vec<(usize, usize)>>::new();
+                for hit in &hits {
+                    by_file.entry(hit.rel_path.clone()).or_default().push((hit.line, hit.col));
+                }
+                for (file, mut sites) in by_file {
+                    sites.sort_unstable();
+                    let original = cpp_batches.get(&file)
+                        .ok_or_else(|| format!("LABEL_EVIDENCE_CPP_CALL_BATCH_MISSING run={run_id} file={file}"))?;
+                    let source = sources.get(&file)
+                        .ok_or_else(|| format!("LABEL_EVIDENCE_VERSION_MISSING run={run_id} file={file}"))?;
+                    let foreign = anchor_f.as_deref().is_some_and(|anchor| anchor != file);
+                    let replay = verify_cpp_call_batch(source, &cur_sym, &sites, *anchor_l, *anchor_c, foreign);
+                    if &replay.evidence != original {
+                        return Err(format!("LABEL_EVIDENCE_CPP_CALL_CONTEXT_CHANGED run={run_id} file={file}"));
+                    }
+                    for (line, col, site) in replay.sites {
+                        if let Some(code) = site.gap_code {
+                            return Err(format!("LABEL_EVIDENCE_CPP_CALL_UNVERIFIED run={run_id} file={file}:{line}:{col} {code}"));
+                        }
+                        oracle_verified_matches += usize::from(site.fact_state == "verified_match");
+                    }
+                }
+                continue;
+            }
             // The live verifier skips a dependency hop when discovery already
             // found this symbol in that file. Reuse only exact, replayed hits.
             verified_files.extend(hits.iter().map(|h| (h.rel_path.clone(), cur_sym.clone())));
@@ -849,6 +895,9 @@ fn label_receipted_episode(
                     let dl = Lang::detect_from_path(&h.rel_path);
                     if dl == Lang::ConfigOrOther { lang } else { dl }
                 };
+                if qk == QueryKind::Calls && lang.cpp_call_conflicts(fl) {
+                    return Err(format!("LABEL_EVIDENCE_CALL_FILE_LANGUAGE_CONFLICT run={run_id} file={}", h.rel_path));
+                }
                 let ans = verify_site_ast(
                     &repo_root,
                     &h.rel_path,
@@ -957,7 +1006,10 @@ fn label_receipted_episode(
                     (c.1 == "RG_EXACT" || c.1 == "RG_IMPORT_EXPORT" || c.1 == "RG_CALLSITE")
                         && c.4[Feature::MatchesPendingDep.slot()] > 0.5
                 });
-                let has_verify_op = cands.iter().any(|c| c.1.starts_with("VERIFY_"));
+                let is_verify = |op: &str| {
+                    if cpp_calls { op == AtomicOp::VerifyCallAt.as_str() } else { op.starts_with("VERIFY_") }
+                };
+                let has_verify_op = cands.iter().any(|c| is_verify(&c.1));
 
                 for (c_idx, op_s, _targ, gate_ref, feat) in cands {
                     let allowed = if gate_ref.is_some() {
@@ -969,7 +1021,7 @@ fn label_receipted_episode(
                     } else if rg_trunc && has_rg_decl {
                         op_s == "RG_DECL_PATTERN"
                     } else if has_verify_op && has_unverified {
-                        op_s.starts_with("VERIFY_")
+                        is_verify(op_s)
                     } else if has_pending_hops && has_hop_rg {
                         (op_s == "RG_EXACT" || op_s == "RG_IMPORT_EXPORT" || op_s == "RG_CALLSITE")
                             && feat[Feature::MatchesPendingDep.slot()] > 0.5
@@ -982,7 +1034,7 @@ fn label_receipted_episode(
                             op_s == "STOP_NOT_FOUND"
                         }
                     } else {
-                        op_s.starts_with("RG_") && op_s != "RG_CONFIG" || op_s.starts_with("VERIFY_")
+                        op_s.starts_with("RG_") && op_s != "RG_CONFIG" || is_verify(op_s)
                     };
 
                     let up = db.prepare(
