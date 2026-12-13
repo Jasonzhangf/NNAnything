@@ -75,6 +75,36 @@ function setup(t) {
   }
   return { run, home, file };
 }
+test("inbox joins current replay failures to episodes without duplicating reviews", (t) => {
+  const { run, home, file } = setup(t);
+  const db = new DatabaseSync(join(home, ".nn-node", "nn_code_state.sqlite3"));
+  try {
+    assert.equal(run("inbox cli", undefined, 2).error, "OperationalError");
+    db.exec(`CREATE TABLE flywheel_replay_failures(run_id TEXT PRIMARY KEY,status TEXT,error TEXT);
+             INSERT INTO flywheel_replay_failures VALUES
+             ('r1','pending_evidence','SECRET'),('r2','pending_evidence','SECRET')`);
+    const first = run("inbox cli");
+    assert.equal(first.added, 2);
+    assert.equal(first.items.filter((x) => x.pendingEvidence).length, 2);
+    assert.equal(JSON.stringify(first).includes("SECRET"), false);
+    run("review cli r1", decision);
+    db.exec("DELETE FROM flywheel_replay_failures");
+    const next = run("inbox cli");
+    assert.equal(next.added, 0);
+    assert.equal(next.items.length, 1);
+    assert.equal(next.items[0].pendingEvidence, false);
+    assert.equal(next.items[0].latest.next, "resolve_lineage");
+    assert.equal(run("list").length, 2);
+    assert.equal(readFileSync(file).includes("SECRET"), false);
+    assert.equal(run("inbox browser").items.length, 2);
+    db.exec(
+      "INSERT INTO flywheel_replay_failures VALUES('lost','pending_evidence','SECRET')",
+    );
+    assert.equal(run("inbox cli", undefined, 2).error, "EVIDENCE_MISSING");
+  } finally {
+    db.close();
+  }
+});
 test("an absent source cannot become an index", (t) => {
   const { run, home } = setup(t);
   const source = join(home, ".nn-node", "nn_code_state.sqlite3");

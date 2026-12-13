@@ -73,13 +73,18 @@ def token(value):
             "INVALID_IDENTIFIER")
     return value
 
-def episodes(domain, run=None):
+def episodes(domain, run=None, pending=None):
     name, reason, states = SOURCES[domain]
     path = Path.home() / ".nn-node" / name
     split = "split_bucket" if domain == "browser" else "'unknown'"
     sql = f"SELECT run_id,status,{reason},{split} FROM episodes WHERE "
     sql += "run_id=?" if run else "status IN (" + ",".join("?" for _ in states) + ")"
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as src:
+        if domain == "cli" and pending is not None:
+            src.execute("BEGIN")
+            failures = "SELECT run_id FROM flywheel_replay_failures WHERE status='pending_evidence'"
+            pending.update(token(row[0]) for row in src.execute(failures))
+            sql += f" OR run_id IN ({failures})"
         for key,status,why,bucket in src.execute(sql, (run,) if run else states):
             yield {"domain":domain,"runId":token(key),"status":token(status),
                    "reason":token(why) if why else "unknown","split":token(bucket)}
@@ -139,12 +144,28 @@ def register(db,source,rows):
             added+=1
     return {"seen":total,"added":added}
 
+def inbox(db, source):
+    pending = set()
+    rows = list(episodes(source, pending=pending))
+    require(pending.issubset(row["runId"] for row in rows), "EVIDENCE_MISSING")
+    result = register(db, source, rows)
+    items = []
+    for row in rows:
+        latest = db.execute(
+            "SELECT body FROM reviews WHERE source=? AND run=? ORDER BY revision DESC LIMIT 1",
+            (source, row["runId"])).fetchone()
+        items.append({**row, "pendingEvidence":row["runId"] in pending,
+                      "latest":json.loads(latest[0]) if latest else None})
+    return {**result, "items":items}
+
 def unique(pairs):
     require(len(dict(pairs))==len(pairs),"INVALID_REVIEW")
     return dict(pairs)
 
 def perform(db,args):
     source=getattr(args,"source",None)
+    if args.op=="inbox":
+        return inbox(db,source)
     if args.op=="scan":
         require((source=="sandbox")==bool(args.samples),"INVALID_SOURCE")
         return register(db,source,mismatches(args.samples) if args.samples else episodes(source))
@@ -181,6 +202,7 @@ def main():
     cli=argparse.ArgumentParser(allow_abbrev=False)
     cli.add_argument("--db",type=Path,default=ROOT/"training/results/sample-triage/issues.sqlite3")
     sub=cli.add_subparsers(dest="op",required=True)
+    sub.add_parser("inbox").add_argument("source",choices=list(SOURCES))
     for op in ["scan","add","show","review"]:
         p=sub.add_parser(op)
         p.add_argument("source",choices=list(SOURCES)+([] if op=="add" else ["sandbox"]))
