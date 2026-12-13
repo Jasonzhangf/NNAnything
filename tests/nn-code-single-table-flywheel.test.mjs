@@ -1,9 +1,9 @@
 import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -11,12 +11,12 @@ const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const BIN = process.env.NN_CODE_TEST_BIN ?? join(ROOT, "dist", "bin", process.platform === "win32" ? "nn-code.exe" : "nn-code");
 const MODEL = join(ROOT, "dist", "models", "nn-code-policy.nnbin");
 
-function run(args) {
+function run(args, environment = {}) {
   const res = spawnSync(BIN, args, {
     cwd: ROOT,
     encoding: "utf8",
     timeout: 25_000,
-    env: { ...process.env, NN_CODE_NO_AUTO_DAEMON: "1" },
+    env: { ...process.env, ...environment, NN_CODE_NO_AUTO_DAEMON: "1" },
   });
   assert.ifError(res.error);
   const out = res.stdout.trim();
@@ -226,6 +226,40 @@ for (const withFresh of [false, true]) {
     }
   });
 }
+
+test("periodic daemon can label a Git source when the launching PATH only provides rg", async t => {
+  if (process.platform === "win32" || !existsSync("/usr/bin/git")) return t.skip("requires Unix system Git");
+  const rg = process.env.PATH?.split(delimiter).map(dir => join(dir, "rg")).find(existsSync);
+  assert.ok(rg, "rg must be available to run the public query");
+  const dir = mkdtempSync(join(tmpdir(), "nn-flywheel-tool-path-"));
+  const db = join(dir, "state.sqlite3");
+  const wheel = (...args) => run(["flywheel", ...args, "--db-path", db]);
+  try {
+    const init = spawnSync("/usr/bin/git", ["init", "-q", dir], { encoding: "utf8" });
+    assert.equal(init.status, 0, init.stderr);
+    const launcherPath = join(dir, "opt", "homebrew", "bin");
+    mkdirSync(launcherPath, { recursive: true });
+    symlinkSync(resolve(rg), join(launcherPath, "rg"));
+    writeFileSync(join(dir, "source.ts"), "export function candidate() {}\n");
+    const result = run(["symbols", "--repo", dir, "--scope", "source.ts", "--language", "ts",
+      "--symbol", "candidate", "--model", MODEL, "--max-steps", "1", "--db-path", db]);
+    assert.equal(result.status, 2, result.stdout);
+    const started = run(["flywheel", "daemon", "start", "--db-path", db, "--base-model", MODEL,
+      "--interval-sec", "7200"], { PATH: launcherPath });
+    assert.equal(started.status, 0, started.stdout);
+    const deadline = Date.now() + 10000;
+    let cycle;
+    while (!(cycle = wheel("history").json.cycles[0]) && Date.now() < deadline) await delay(100);
+    assert.equal(cycle?.triggerMode, "periodic_daemon");
+    assert.deepEqual(cycle.errors, []);
+    assert.equal(cycle.labeledEpisodes, 1);
+    assert.equal(cycle.promoted, false);
+    assert.equal(wheel("status").json.replayFailures.length, 0);
+  } finally {
+    assert.equal(wheel("daemon", "stop").status, 0);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("RG-only replay rejects changed bytes and persists recovery evidence without labels", () => {
   const dir = mkdtempSync(join(tmpdir(), "nn-label-rg-version-"));

@@ -1681,13 +1681,6 @@ pub fn daemon_start(
     }
 
     let exe = env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;
-    let cur_path = env::var("PATH").unwrap_or_default();
-    let enriched_path = if cur_path.contains("/opt/homebrew/bin") {
-        cur_path
-    } else {
-        format!("/opt/homebrew/bin:/usr/local/bin:{cur_path}")
-    };
-
     let mut cmd = Command::new(&exe);
     cmd.args([
         "flywheel",
@@ -1701,7 +1694,6 @@ pub fn daemon_start(
         &eff_interval.to_string(),
     ])
     .env("NN_CODE_NO_AUTO_DAEMON", "1")
-    .env("PATH", enriched_path)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
@@ -1709,6 +1701,19 @@ pub fn daemon_start(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // A tool host can launch nn-code with a PATH that finds rg but not Git.
+        // Keep its search order and add the standard directories for replay.
+        let inherited_path = env::var_os("PATH").unwrap_or_default();
+        let mut paths: Vec<_> = env::split_paths(&inherited_path)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        for directory in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            let directory = Path::new(directory);
+            if !paths.iter().any(|path| path == directory) {
+                paths.push(directory.to_path_buf());
+            }
+        }
+        cmd.env("PATH", env::join_paths(paths).map_err(|e| format!("resolve flywheel daemon PATH: {e}"))?);
         cmd.process_group(0);
     }
 
