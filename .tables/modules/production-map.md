@@ -1,8 +1,8 @@
 ---
 module: production-map
 mode: manual
-updated_at: 2026-12-13T06:57:40Z
-verified_commit: b6ba924
+updated_at: 2026-12-13T07:27:18Z
+verified_commit: a92085f
 source_paths:
   - package.json
   - lib/index.ts
