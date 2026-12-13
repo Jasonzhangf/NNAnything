@@ -410,6 +410,11 @@ CREATE TABLE IF NOT EXISTS viewport_frames (
 CREATE INDEX IF NOT EXISTS idx_viewport_frames_run_step
     ON viewport_frames(run_id, step_idx);
 
+CREATE TABLE IF NOT EXISTS recovery_witnesses (
+    frame_id INTEGER PRIMARY KEY REFERENCES viewport_frames(frame_id) ON DELETE CASCADE,
+    witness_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS viewport_elements (
     elem_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     frame_id INTEGER NOT NULL,

@@ -38,6 +38,31 @@ export const triggers=changes.map(([key,from,to,reason,change])=>({
 const ready=page('Ready','Ready','',false);
 const loading=page('Pending','Ready');
 const current=setup=>page('Ready','Ready','',false,setup);
+// The fixture publishes page changes independently of any browser action.
+const recoveryRows=[
+  ['multi-split','notice.hidden=true;marker.textContent="Workspace"','RISK_CONTROL_UNCONFIRMED',
+    'marker.innerHTML="<span>Work</span><span>space</span>".repeat(2)'],
+  ['visibility-change','notice.hidden=true;marker.textContent="Workspace";window.advance=()=>setInterval(()=>document.dispatchEvent(new Event("visibilitychange")),180)','RISK_CONTROL_UNCONFIRMED'],
+  ['split','notice.hidden=true;marker.textContent="Workspace"','RISK_CONTROL_UNCONFIRMED',
+    'marker.innerHTML="<span>Work</span><span>space</span>"'],
+  ['unstable','notice.hidden=true;marker.textContent="Workspace";window.advance=()=>setInterval(()=>{notice.hidden=false;notice.hidden=true},180)','RISK_CONTROL_UNCONFIRMED'],
+  ['checking','notice.hidden=true;marker.textContent="Workspace"','RISK_CONTROL_CLEARED','notice.textContent="Checking your browser..."'],
+  ['duplicate','notice.hidden=true;marker.textContent="Workspace";other.textContent="Workspace"','RISK_CONTROL_UNCONFIRMED'],
+  ['success-only','notice.textContent="验证成功"','RISK_CONTROL_UNCONFIRMED'],
+  ['automatic','notice.hidden=true;marker.textContent="Workspace"','RISK_CONTROL_CLEARED'],
+  ['later','window.advance=()=>{notice.hidden=true;marker.textContent="Workspace"}','RISK_CONTROL_CLEARED'],
+  ['persistent','marker.textContent="Workspace"','RISK_CONTROL_DETECTED'],
+  ['blank','notice.hidden=true','RISK_CONTROL_UNCONFIRMED'],
+  ['hidden','notice.hidden=true;marker.hidden=true;marker.textContent="Workspace"','RISK_CONTROL_UNCONFIRMED'],
+  ['preexisting','notice.hidden=true','RISK_CONTROL_UNCONFIRMED','marker.textContent="Workspace"'],
+  ['returned','notice.hidden=true;marker.textContent="Workspace";window.advance=()=>notice.hidden=false','RISK_CONTROL_DETECTED'],
+  ['busy','notice.hidden=true;marker.textContent="Workspace";markerScope.setAttribute("aria-busy","true")','RISK_CONTROL_UNCONFIRMED']
+];
+export const recoveryCases=recoveryRows.map(([key,change,reason,setup=''])=>({
+  ...family,key,reason,lesson:'T19',firstOp:'PAUSE_NEEDS_HUMAN',
+  riskRecovery:{anchor:'Workspace',timeoutMs:1500},
+  body:current(`notice.hidden=false;${setup};window.publish=()=>{${change}}`)
+}));
 const load={status:'load',equals:'Ready'},locked={status:'lock',equals:'Locked'};
 const pendingLoad={status:'load',equals:'Pending'};
 const and=(...args)=>({op:'AND',args}),or=(...args)=>({op:'OR',args});

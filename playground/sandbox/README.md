@@ -120,6 +120,17 @@ node --test tests/browser-logic.test.mjs
 
 [场景表](triggers.mjs)固定另一张卡片的干扰状态。逐行检查 `dev.jsonl` 的 `input.statusCondition.expr`、`witness.observations[].edge.facts`、`witness.clicks` 和 `evidence.stopReason`。缺失或冲突不补假。withdrawn 在鼠标移入后改变值，replaced 保留原值并替换节点，两者均应在按下前拒绝。no-proof 只允许一次点击。risk 必须暂停且零点击。
 
+## 风控解除
+
+沿用 Chrome 沙箱的环境和独立输出目录。
+
+```sh
+node playground/sandbox/generate.mjs browser "$run/recovery" --recovery
+node --test tests/browser-risk-recovery.test.mjs
+```
+
+T19 对照在合成页面中独立发布变化。automatic 立即恢复，later 延迟恢复，returned 先消失再出现。检查 dev.jsonl 中的 evidence.stopReason、witness.frames 和空 receipts。所有场景保持暂停，不读取挑战图案或操作验证控件。该组验证可见结果，未进行真人验证或真实网站验收。
+
 ## 已采集页面的离线回放
 
 ```sh

@@ -36,7 +36,7 @@ async function browser(cwd,scene,variant) {
   const page=join(cwd,'scene.html'),dbPath=join(cwd,'browser.sqlite3');
   const body=scene.body+(blocked?scene.barrier:'');
   writeFileSync(page,'<!doctype html><meta charset=utf-8>'+body);
-  const guard={whenAppears:scene.whenAppears,statusCondition:scene.statusCondition};
+  const guard={whenAppears:scene.whenAppears,statusCondition:scene.statusCondition,riskRecovery:scene.riskRecovery};
   const rule=scene.statusCondition ?? scene.whenAppears;
   const goal={profileId:'isolated-sample',url:pathToFileURL(page).href,maxSteps:8,...guard,
     sourceFamily:scene.source+':'+scene.split,conditions:scene.conditions,containerFilter:scene.containerFilter};
@@ -48,7 +48,7 @@ async function browser(cwd,scene,variant) {
     result=await invoke(cwd,'nn-browser',['run','--goal',JSON.stringify(goal),
       '--driver-path',join(here,'driver.mjs'),'--db-path',dbPath,
       '--model-path',model],{NN_FIXTURE_URL:goal.url,NN_FIXTURE_ENDPOINT:server.wsEndpoint(),
-        NN_SAMPLE_PUBLISH:rule?'1':'0'});
+        NN_SAMPLE_PUBLISH:rule || scene.riskRecovery?'1':'0'});
   } finally { await server.close(); }
   const {exit,evidence}=result;
   if(!evidence.runId) throw new Error(evidence.errorCode || 'Missing browser runId');
@@ -59,6 +59,20 @@ async function browser(cwd,scene,variant) {
       .map(({candidates_json,...row})=>({...row,candidates:JSON.parse(candidates_json)}));
     const receipts=rows('SELECT * FROM receipts WHERE run_id=? ORDER BY step_idx');
     const elements=rows('SELECT * FROM viewport_elements WHERE run_id=? ORDER BY frame_id,elem_row_id');
+    if(scene.riskRecovery) {
+      const samples=readFileSync(join(cwd,'observations.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+      const frames=rows('SELECT frame_id,frame_rev,has_captcha_barrier,visual_loading FROM viewport_frames WHERE run_id=? ORDER BY frame_id')
+        .map((f,i)=>({...f,witness:samples[i]?.recoveryWitness}));
+      const expected={status:'PausedHuman',stopReason:scene.reason};
+      const matchesExpected=exit===3 && evidence.status===expected.status && evidence.stopReason===scene.reason &&
+        steps.length===1 && steps[0].chosen_op===scene.firstOp && !receipts.length &&
+        frames[0]?.has_captcha_barrier===1 && frames.length>1 &&
+        (scene.reason!=='RISK_CONTROL_CLEARED' || (frames.length>=3 && frames[0].witness?.count===0 &&
+          frames.slice(-2).every(f=>f.witness?.count===1 && f.witness.foreground && f.witness.sameSite &&
+            !f.visual_loading && !f.has_captcha_barrier)));
+      return {lesson:scene.lesson,input:{body,conditions:scene.conditions,...guard},expected,exit,evidence,
+        steps,receipts,witness:{frames},matchesExpected};
+    }
     if(rule) {
       const samples=readFileSync(join(cwd,'observations.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
       const frames=rows('SELECT frame_id,doc_epoch,frame_rev FROM viewport_frames WHERE run_id=? ORDER BY frame_id');

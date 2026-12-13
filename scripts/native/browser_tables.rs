@@ -5,6 +5,22 @@
 // Shared with the physical WAIT_VISUAL_SETTLE gate.
 pub const MAX_CONSECUTIVE_WAITS: i64 = 2;
 
+pub const RECOVERY_STABLE_MS: u64 = 300;
+pub const RECOVERY_MAX_MS: u64 = 120_000;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum RiskObservation { Active, Unconfirmed, Cleared }
+
+impl RiskObservation {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Active => "RISK_CONTROL_DETECTED",
+            Self::Unconfirmed => "RISK_CONTROL_UNCONFIRMED",
+            Self::Cleared => "RISK_CONTROL_CLEARED",
+        }
+    }
+}
+
 // Strong Kleene order. AND takes the minimum, OR the maximum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Truth { False, Unknown, True }

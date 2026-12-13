@@ -33,7 +33,7 @@ use browser_flywheel::{
 use browser_schema::{BrowserDb, SqlParam};
 use browser_tables::{
     validate_isolated_profile_id, BrowserOp, BROWSER_CONFIG, BROWSER_OBJECTS,
-    DEFAULT_MAX_STEPS, Truth,
+    DEFAULT_MAX_STEPS, Truth, RiskObservation, RECOVERY_STABLE_MS, RECOVERY_MAX_MS,
 };
 use json::{escape_json_str, parse_json, JsonVal};
 use nnbin::{forward_mlp64, load_nnbin};
@@ -250,6 +250,7 @@ impl Drop for BrowserDriverGuard {
 
 #[derive(Clone, Debug)]
 struct ParsedGoalSpec {
+    recovery_ms: Option<u64>,
     status_condition: Option<StatusCondition>,
     profile_id: String,
     url: String,
@@ -461,7 +462,17 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         return Err("BrowserGoalSpec requires at least one entry in 'conditions'".to_string());
     }
 
+    let recovery_ms = if let Some(spec) = val.field("riskRecovery") {
+        if spec.as_obj().map(|o| o.len()) != Some(2) ||
+            spec.field_str("anchor").map_or(true, |s| s.trim().is_empty()) {
+            return Err("riskRecovery requires anchor and timeoutMs".into());
+        }
+        Some(spec.field_f64("timeoutMs").filter(|n| n.fract()==0.0 &&
+            *n >= 1000.0 && *n <= RECOVERY_MAX_MS as f64)
+            .ok_or("invalid riskRecovery timeoutMs")? as u64)
+    } else { None };
     Ok(ParsedGoalSpec {
+        recovery_ms,
         status_condition: StatusCondition::parse(&val, &conditions)?,
         profile_id,
         url,
@@ -477,7 +488,24 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
     })
 }
 
+struct RecoveryWitness {
+    doc: String,
+    count: i64,
+    same_site: bool,
+    foreground: bool,
+    revision: i64,
+    observed_ms: i64,
+}
+
+impl RecoveryWitness {
+    fn json(&self) -> String {
+        format!(r#"{{"documentId":{},"count":{},"sameSite":{},"foreground":{},"revision":{},"observedMs":{}}}"#,
+            escape_json_str(&self.doc),self.count,self.same_site,self.foreground,self.revision,self.observed_ms)
+    }
+}
+
 struct ParsedDriverFrame {
+    recovery: Option<RecoveryWitness>,
     edge: Option<EdgeObservation>,
     frame: FrameSnapshot,
     elements: Vec<ElementSnapshot>,
@@ -689,6 +717,11 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
     }
 
     Ok(ParsedDriverFrame {
+        recovery: frame_val.field("recoveryWitness").and_then(|v| Some(RecoveryWitness {
+            doc:v.field_str("documentId")?.to_owned(), count:v.field_i64("count")?,
+            same_site:v.field_bool("sameSite")?, foreground:v.field_bool("foreground")?,
+            revision:v.field_i64("revision")?, observed_ms:v.field_i64("observedMs")?,
+        })),
         edge: frame_val.field("edge").and_then(EdgeObservation::parse),
         frame: FrameSnapshot {
             doc_epoch,
@@ -757,6 +790,10 @@ fn persist_frame_and_elements(
         ],
     )?;
 
+    if let Some(witness) = &parsed.recovery {
+        db.execute_one("INSERT INTO recovery_witnesses(frame_id,witness_json) VALUES (?1,?2)",
+            &[SqlParam::Int(frame_id),SqlParam::Text(witness.json())])?;
+    }
     for el in &parsed.elements {
         db.execute_one(
             "INSERT INTO viewport_elements (
@@ -1141,15 +1178,19 @@ fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result
     // adjacent frames, or expose page text and input values in this summary.
     let frames = db.query(
         "SELECT frame_id, step_idx, doc_epoch, frame_rev, vw, vh, scroll_x, scroll_y,
-                unassessed_count, unassessed_blocking_gap
-         FROM viewport_frames WHERE run_id = ?1 ORDER BY step_idx, frame_id",
+                unassessed_count, unassessed_blocking_gap, has_captcha_barrier,
+                COALESCE(witness_json,'null'), has_auth_barrier, has_payment_barrier,
+                has_blocking_modal, visual_loading, inflight_mutations
+         FROM viewport_frames LEFT JOIN recovery_witnesses USING(frame_id)
+         WHERE run_id = ?1 ORDER BY step_idx, frame_id",
         &[SqlParam::Text(run_id.to_string())],
     )?;
     let frame_json: Vec<_> = frames.iter().map(|f| format!(
-        r#"{{"frameId":{},"stepIdx":{},"docEpoch":{},"frameRev":{},"vw":{},"vh":{},"scrollX":{},"scrollY":{},"unassessedCount":{},"unassessedBlockingGap":{}}}"#,
+        r#"{{"frameId":{},"stepIdx":{},"docEpoch":{},"frameRev":{},"vw":{},"vh":{},"scrollX":{},"scrollY":{},"unassessedCount":{},"unassessedBlockingGap":{},"hasCaptchaBarrier":{},"recoveryWitness":{},"hasAuthBarrier":{},"hasPaymentBarrier":{},"hasBlockingModal":{},"visualLoading":{},"inflightMutations":{}}}"#,
         f[0].as_i64(), f[1].as_i64(), f[2].as_i64(), f[3].as_i64(),
         f[4].as_f64(), f[5].as_f64(), f[6].as_f64(), f[7].as_f64(),
-        f[8].as_i64(), f[9].as_i64() != 0,
+        f[8].as_i64(), f[9].as_i64() != 0, f[10].as_i64() != 0, f[11].as_str(),
+        f[12].as_i64()!=0, f[13].as_i64()!=0, f[14].as_i64()!=0, f[15].as_i64()!=0, f[16].as_i64(),
     )).collect();
 
     Ok(format!(
@@ -1464,6 +1505,48 @@ fn cmd_run(args: &[String]) -> i32 {
     if achieved { EXIT_OK } else { EXIT_UNACHIEVABLE_OR_PAUSED }
 }
 
+// The pause remains terminal. Only OBSERVE is legal here, even after clearance.
+fn observe_risk_release(db: &BrowserDb, run_id: &str, step: i64, driver: &mut BrowserDriverGuard,
+                        initial: &Option<RecoveryWitness>, timeout_ms: u64) -> Result<RiskObservation, String> {
+    use std::time::Instant;
+    use RiskObservation::*;
+    let Some(first) = initial else { return Ok(Unconfirmed) };
+    let anchor_was_absent = first.same_site && first.foreground && first.count==0;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut stable: Option<(RecoveryWitness, i64, Instant)> = None;
+    let mut result = Active;
+    let mut watch_ms = 0;
+    while Instant::now() < deadline {
+        let request = format!(r#"{{"cmd":"OBSERVE","watchMs":{}}}"#,watch_ms);
+        let response = match driver.request(&request) {
+            Ok(v) if v.field_bool("ok")==Some(true) => v,
+            _ => return Ok(Unconfirmed),
+        };
+        let Some(next) = response.field("frame").and_then(|v| parse_driver_frame(v).ok())
+            else { return Ok(Unconfirmed) };
+        persist_frame_and_elements(db,run_id,step,&next)?;
+        let f = &next.frame;
+        result = if f.has_captcha_barrier { Active } else { Unconfirmed };
+        let clear = anchor_was_absent && !f.has_captcha_barrier && !f.has_auth_barrier && !f.has_payment_barrier &&
+            !f.has_blocking_modal && !f.visual_loading && f.inflight_mutations==0 &&
+            !f.unassessed_blocking_gap && f.unassessed_count==0;
+        if let Some(w) = next.recovery.filter(|w| clear && w.count==1 && w.same_site && w.foreground) {
+            match &stable {
+                Some((prior,rev,since)) if prior.doc==w.doc && prior.revision==w.revision && f.frame_rev>*rev => {
+                    if w.observed_ms.saturating_sub(prior.observed_ms)>=RECOVERY_STABLE_MS as i64 &&
+                        since.elapsed()>=Duration::from_millis(RECOVERY_STABLE_MS) && Instant::now()<=deadline {
+                        return Ok(Cleared);
+                    }
+                }
+                _ => stable=Some((w,f.frame_rev,Instant::now())),
+            }
+        } else { stable=None; }
+        watch_ms = RECOVERY_STABLE_MS.min(deadline.saturating_duration_since(Instant::now()).as_millis() as u64);
+        if watch_ms==0 { break; }
+    }
+    Ok(result)
+}
+
 fn run_steps(
     db: &BrowserDb,
     run_id: &str,
@@ -1574,7 +1657,10 @@ fn run_steps(
                 SqlParam::Text(chosen.op.as_str().to_string()),
                 SqlParam::Text(chosen.target_elem_key.clone()),
                 SqlParam::Text(candidates_json),
-                SqlParam::Text(if goal.status_condition.is_some() { "rule_proposed" } else { "unlabeled" }.into()),
+                SqlParam::Text(if goal.status_condition.is_some() ||
+                    (goal.recovery_ms.is_some() && before_parsed.frame.has_captcha_barrier) {
+                    "rule_proposed"
+                } else { "unlabeled" }.into()),
             ],
         )?;
 
@@ -1582,8 +1668,13 @@ fn run_steps(
         if chosen.op.is_terminal() {
             let (term_state, stop_reason) = match chosen.op {
                 BrowserOp::StopAchieved => ("Achieved", "GOAL_ACHIEVED"),
-                BrowserOp::PauseNeedsHuman if before_parsed.frame.has_captcha_barrier =>
-                    ("PausedHuman", "RISK_CONTROL_DETECTED"),
+                BrowserOp::PauseNeedsHuman if before_parsed.frame.has_captcha_barrier => {
+                    let risk = match goal.recovery_ms {
+                        Some(ms) => observe_risk_release(db,run_id,step_idx,driver,&before_parsed.recovery,ms)?,
+                        None => RiskObservation::Active,
+                    };
+                    ("PausedHuman",risk.reason())
+                }
                 BrowserOp::PauseNeedsHuman => ("PausedHuman", "HUMAN_HANDOFF_REQUIRED"),
                 _ => ("Unachievable", chosen.gate_reason.as_str()),
             };

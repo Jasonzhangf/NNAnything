@@ -10,7 +10,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 // Standalone foreground prompts only. Never inspect the challenge image.
-const riskPrompt = /^(?:请(?:先)?(?:拖动滑块完成拼图|完成安全验证|进行身份验证)|访问异常|账号异常|网络环境存在风险|(?:请求|操作|访问)(?:过于频繁|频繁|频次过高|次数过多)|安全验证|验证码|captcha|verify (?:you are )?human|too many requests)(?:[，,。！!：:\s]|$)/i;
+const riskPrompt = /^(?:请(?:先)?(?:拖动滑块完成拼图|完成安全验证|进行身份验证)|访问异常|账号异常|网络环境存在风险|(?:请求|操作|访问)(?:过于频繁|频繁|频次过高|次数过多)|正在(?:进行安全验证|检查您的浏览器|验证您是否是真人)|checking your browser|verifying you are human|安全验证|验证码|captcha|verify (?:you are )?human|too many requests)(?:[，,。！!：:.…\s]|$)/i;
 
 const FORBIDDEN_PROFILES = new Set([
   "default",
@@ -172,8 +172,17 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
   let cursorPos = { x: 64, y: 64 };
   let lastEdge;
 
-  const observeInPage = async () => {
-    const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo}) => {
+  const observeInPage = async (watchMs = 0) => {
+    if (watchMs) {
+      // Wake on a page change or the next bounded stability check. No input events.
+      await page.evaluate(ms=>new Promise(resolve=>{
+        const done=()=>{ observer.disconnect(); clearTimeout(timer); resolve(); };
+        const observer=new MutationObserver(done);
+        const timer=setTimeout(done,ms);
+        observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
+      }),watchMs);
+    }
+    const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo, startUrl}) => {
       const prompt = new RegExp(riskSource, "i");
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 800;
@@ -195,8 +204,11 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
           nodeToKey: new WeakMap(),
           keyToWeak: new Map(),
           inflightMutations: 0,
+          revision: 0,
         };
+        document.addEventListener("visibilitychange",()=>{ window.__nnViewportState.revision++; });
         const mo = new MutationObserver((list) => {
+          window.__nnViewportState.revision++;
           window.__nnViewportState.inflightMutations += list.length;
           clearTimeout(window.__nnViewportState.moTimer);
           window.__nnViewportState.moTimer = setTimeout(() => {
@@ -207,6 +219,7 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
           childList: true,
           subtree: true,
           attributes: true,
+          characterData: true,
         });
       }
       const st = window.__nnViewportState;
@@ -337,6 +350,31 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
         return parts.filter((_, i) => visible[i]).map(t => t.data.trim());
       }));
       hasCaptchaBarrier = foreground.some(text => text.some(s => prompt.test(s)) || prompt.test(text.join("")));
+      const recovery = goalSpec?.riskRecovery;
+      let recoveryWitness;
+      if (recovery) {
+        const start = new URL(startUrl);
+        const sameSite = start.origin === "null" ? location.href === start.href :
+          location.origin === start.origin;
+        const anchor = recovery.anchor.trim();
+        // Count each occurrence bounded by text nodes, including repeated
+        // adjacent inline groups. Do not match a substring of a larger node.
+        let count = 0;
+        for (const parts of foreground) {
+          for (let i=0;i<parts.length;i++) {
+            let offset=0;
+            for (let j=i;j<parts.length;j++) {
+              if (anchor[offset]===" ") offset++;
+              if (!anchor.startsWith(parts[j],offset)) break;
+              offset+=parts[j].length;
+              if (offset===anchor.length) { count++; break; }
+            }
+          }
+        }
+        recoveryWitness = {sameSite,count,documentId:String(performance.timeOrigin),
+          foreground:document.visibilityState==="visible",revision:st.revision,
+          observedMs:Math.floor(performance.now())};
+      }
       // A goal may name plain text with no interactive ancestor. Keep only
       // witnessed matching fragments and never create new action candidates.
       if (requestedText.length) {
@@ -560,7 +598,7 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
       }
 
       return {
-        edge,
+        edge,recoveryWitness,
         docEpoch: st.docEpoch,
         frameRev: st.frameRev,
         vw,
@@ -581,7 +619,7 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
         visibleTexts,
         elements,
       };
-    }, {goalSpec: goal, riskSource: riskPrompt.source, statusTo});
+    }, {goalSpec: goal, riskSource: riskPrompt.source, statusTo, startUrl:url});
     lastEdge = snapshot.edge;
     return snapshot;
   };
@@ -1600,7 +1638,7 @@ async function runDriverLoop() {
 
       if (msg.cmd === "OBSERVE") {
         try {
-          const frame = await activeSession.observe();
+          const frame = await activeSession.observe(msg.watchMs);
           writeJsonLine({ ok: true, frame });
         } catch (err) {
           writeJsonLine({
