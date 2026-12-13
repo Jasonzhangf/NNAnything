@@ -118,6 +118,34 @@ Ensure 先核对同一对象已有属性。符合期望立即满足，不产生�
 
 只接受上述顺序、必需且各一次的两个条件。监视范围内须有唯一同名 button。单状态模式要求其容器内唯一 role=status 单文本节点。状态文字去除首尾空格后精确匹配。按同一文档、视口、滚动位置和元素键核对绑定。
 
+### 单次按钮触发与相对时间
+
+以下是一个独立的 BrowserGoalSpec 字段片段。它等待指定卡片中的按钮从禁用转为可用，最早在首帧后 280 毫秒按下。执行器只点击一次，并在首帧后 3000 毫秒内核对同卡反馈。
+
+```json
+{
+  "statusCondition": {"mode":"WHEN","event":"enabled","anchor":"Selected","afterMs":280,"timeoutMs":3000},
+  "conditions": [
+    {"kind":"click_target","expectedValue":"Continue"},
+    {"kind":"reach_text","expectedValue":"Finished"}
+  ]
+}
+```
+
+| event | 首帧要求 | 触发要求 |
+| --- | --- | --- |
+| appeared | 卡内没有 button，隐藏按钮也会阻止认定缺席 | 出现唯一匹配且可用的按钮 |
+| enabled | 唯一匹配按钮处于禁用状态 | 同一节点变为可用 |
+| timer | 唯一匹配按钮已经可用 | 到达 afterMs 时重新核对同一按钮 |
+
+时间从驱动取得首帧起按单调时钟计算。毫秒数须为整数，必填的 timeoutMs 不超过 30000。要求 0 ≤ afterMs < timeoutMs。timer 必填正数 afterMs，其他事件省略时为 0。页面变更或时间边界唤醒观察。移动完成后再次核对目标和期限。窗口包含等待、操作和结果取证。它不保证在指定毫秒准时按下。
+
+锚点匹配视口内完整可见的唯一 article，其 aria-label 与可见文本均须匹配 anchor。当前仅支持卡内唯一、单文本节点的原生 button。只接受原文档原卡片的可见结果。禁止与外部容器过滤、搜索结果采集或关闭支付前停止混用。遇到风控等屏障沿原有规则停止。
+
+首帧不符返回 EDGE_NOT_OBSERVED，缺证或绑定不明返回 EDGE_UNKNOWN，动作前失效可返回 EDGE_EXPIRED，已有结果返回 EDGE_PROOF_PREEXISTING。点击后未见结果返回 EDGE_POSTCONDITION_MISSING。超时或成功证据迟到返回 TRIGGER_TIMEOUT。检查步骤回执区分是否已经点击，禁止据超时自动重按。
+
+触发基线见 [browser_tables.rs](../../scripts/native/browser_tables.rs)，操作节奏见 [driver.mjs](../../application/browser-runner/driver.mjs) 的 TIMING。配置好沙箱的 NN_TEST_PLAYWRIGHT 后用 `NN_TIMING_SEED=711 node --test tests/browser-trigger-time.test.mjs` 复现。种子只改变本地页面事件的延迟。真实站点动作不注入随机等待。此能力不需要训练或改写页面搜索适配。
+
 ### 同卡当前状态组合
 
 保留上面的 conditions，把 statusCondition 换成下列对象。它要求加载状态为 Ready，且锁状态有明确读数并且不等于 Locked。

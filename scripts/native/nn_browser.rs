@@ -22,7 +22,7 @@ use std::thread;
 use std::time::Duration;
 
 use browser_features::{
-    detect_feature_collisions, enumerate_candidates, ActionCandidate, DecisionContext,
+    detect_feature_collisions, candidates_with_timer, ActionCandidate, DecisionContext,
     ElementSnapshot, FrameSnapshot, LedgerCondition, TargetAttemptHistory,
     BROWSER_FEATURE_SLOT_NAMES, NN_BROWSER_POLICY_ENCODER_VERSION,
 };
@@ -394,6 +394,7 @@ impl RelationRequest {
 
 #[derive(Clone, Debug)]
 enum StatusCondition {
+    Trigger { baseline: &'static str, anchor: String, after: u64, timeout: u64 },
     Expression(StatusExpr, Vec<FactKey>, Option<RelationRequest>),
     Current(String),
     When { from: String, to: Option<String> },
@@ -403,6 +404,9 @@ enum StatusCondition {
 impl StatusCondition {
     fn driver_target(&self) -> String {
         match self {
+            Self::Trigger { baseline, anchor, after, timeout } => format!(
+                r#"{{"baseline":"{}","anchor":{},"afterMs":{},"timeoutMs":{}}}"#,
+                baseline,escape_json_str(anchor),after,timeout),
             Self::Expression(_, names, relation) => {
                 let scope=relation.as_ref().map(|r|format!(r#","relation":{}"#,
                     r.row.message(Some(&r.anchor)))).unwrap_or_default();
@@ -443,6 +447,20 @@ impl StatusCondition {
                 Self::Expression(StatusExpr::parse(spec.field("expr").unwrap(), &mut names)?, names,relation)
             }
             "IF" if allowed(&["mode","to"]) => Self::Current(text("to")?),
+            "WHEN" if fields.contains_key("mode") && allowed(&["mode","event","anchor","afterMs","timeoutMs"]) => {
+                let baseline=browser_tables::TRIGGER_BASELINES.iter()
+                    .find(|(event,_)|Some(*event)==spec.field_str("event"))
+                    .ok_or("unknown trigger event")?.1;
+                let duration=|key| spec.field_f64(key).filter(|n|n.fract()==0.0 && *n>=0.0 &&
+                    *n<=browser_tables::MAX_TRIGGER_MS as f64).map(|n|n as u64).ok_or("invalid trigger duration");
+                let timeout=duration("timeoutMs")?;
+                let after=if fields.contains_key("afterMs") {duration("afterMs")?} else {0};
+                if after>=timeout || (baseline=="enabled" && after==0) || goal.field("containerFilter").is_some()
+                    || goal.field("searchResults").is_some() || goal.field_bool("stopBeforePay")==Some(false) {
+                    return Err("invalid trigger window or competing target".into());
+                }
+                Self::Trigger {baseline,anchor:text("anchor")?,after,timeout}
+            }
             "WHEN" if allowed(&["mode","from","to"]) => {
                 let (from,to) = (text("from")?,text("to")?);
                 if from == to { return Err("WHEN requires distinct from and to".into()); }
@@ -598,6 +616,7 @@ struct ParsedDriverFrame {
 }
 
 struct EdgeObservation {
+    elapsed_ms: Option<u64>,
     relation: Option<RelationRequest>,
     binding: String,
     facts: Option<HashMap<FactKey, Option<String>>>,
@@ -663,6 +682,7 @@ impl EdgeObservation {
             Some(facts)
         } else { None };
         Some(Self {
+            elapsed_ms:v.field_i64("elapsedMs").and_then(|n|u64::try_from(n).ok()),
             binding: v.field_str("binding").filter(|s| !s.is_empty())?.into(),
             value: match (v.field_bool("removed"), v.field_str("value")) {
                 (None, None) if facts.is_some() => None,
@@ -689,6 +709,14 @@ fn status_decision(rule: &StatusCondition, first: Option<&EdgeObservation>, curr
     if now.facts.is_some() != matches!(rule, StatusCondition::Expression(..)) { return Unknown; }
     if waits > 0 && first.map(|e| &e.binding) != Some(&now.binding) { return Unknown; }
     match rule {
+        StatusCondition::Trigger {baseline,after,timeout,..} => {
+            let Some(elapsed)=now.elapsed_ms else {return Unknown};
+            if elapsed>=*timeout {return Timeout;}
+            if waits==0 {
+                return if now.value.as_deref()==Some(*baseline) {Wait} else {Unchanged};
+            }
+            if elapsed<*after || now.value.as_deref()!=Some("enabled") || now.busy {return Unknown;}
+        }
         StatusCondition::Expression(expr, names, relation) => {
             if &now.relation!=relation { return Unknown; }
             let Some(facts) = &now.facts else { return Unknown };
@@ -724,7 +752,7 @@ fn status_decision(rule: &StatusCondition, first: Option<&EdgeObservation>, curr
     Click
 }
 
-fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> {
+fn parse_driver_frame(frame_val: &JsonVal, scoped_proof: bool) -> Result<ParsedDriverFrame, String> {
     let doc_epoch = frame_val.field_i64("docEpoch").unwrap_or(1);
     let frame_rev = frame_val.field_i64("frameRev").unwrap_or(1);
     let dimension = |key| frame_val.field_f64(key).filter(|v| v.is_finite() && *v > 0.0)
@@ -797,7 +825,7 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
                 continue;
             }
             let visible_label = ev.field_str("visibleLabel").unwrap_or("").to_string();
-            if !visible_label.trim().is_empty() && ev.field_str("exposureState") == Some("exposed")
+            if !scoped_proof && !visible_label.trim().is_empty() && ev.field_str("exposureState") == Some("exposed")
             {
                 visible_texts.push(visible_label.clone());
             }
@@ -1657,7 +1685,7 @@ fn observe_risk_release(db: &BrowserDb, run_id: &str, step: i64, driver: &mut Br
             Ok(v) if v.field_bool("ok")==Some(true) => v,
             _ => return Ok(Unconfirmed),
         };
-        let Some(next) = response.field("frame").and_then(|v| parse_driver_frame(v).ok())
+        let Some(next) = response.field("frame").and_then(|v| parse_driver_frame(v,false).ok())
             else { return Ok(Unconfirmed) };
         persist_frame_and_elements(db,run_id,step,&next)?;
         let f = &next.frame;
@@ -1697,6 +1725,8 @@ fn run_steps(
     let mut first_edge = None;
     let mut attempted = false;
     let mut expired = false;
+    let mut timed_out = false;
+    let trigger=matches!(goal.status_condition,Some(StatusCondition::Trigger{..}));
 
     loop {
         let incomplete = |phase: &str, code: &str, step, refusals| {
@@ -1718,7 +1748,7 @@ fn run_steps(
                 }
                 Err(_) => return incomplete("OBSERVE","DRIVER_IO_ERROR", step_idx, refusal_count),
             };
-            let Some(parsed) = obs_resp.field("frame").and_then(|v| parse_driver_frame(v).ok()) else {
+            let Some(parsed) = obs_resp.field("frame").and_then(|v| parse_driver_frame(v,trigger).ok()) else {
                 return incomplete("FRAME_PARSE","INVALID_FRAME", step_idx, refusal_count);
             };
             let fid = persist_frame_and_elements(db, run_id, step_idx, &parsed)?;
@@ -1761,7 +1791,7 @@ fn run_steps(
             history_by_elem,
             global_no_effect_ops,
         };
-        let mut candidates = enumerate_candidates(&ctx);
+        let mut candidates = candidates_with_timer(&ctx,trigger && step_idx==0);
         if let Some(rule) = &goal.status_condition {
             let edge = before_parsed.edge.as_ref().filter(|e| {
                 if e.relation.is_none() { return true; }
@@ -1772,7 +1802,9 @@ fn run_steps(
                 buttons.next().is_some_and(|el|el.elem_key==e.target) && buttons.next().is_none()
             });
             let proof_seen = ctx.ledger.iter().any(|c| c.cond_kind == "reach_text" && c.status == "satisfied");
-            let decision = status_decision(rule, first_edge.as_ref(), edge, consecutive_waits, attempted, expired, proof_seen);
+            let decision = if timed_out {browser_tables::StatusDecision::Timeout} else {
+                status_decision(rule, first_edge.as_ref(), edge, consecutive_waits, attempted, expired, proof_seen)
+            };
             browser_features::restrict_status(&mut candidates, decision, edge.map_or("", |e| e.target.as_str()));
             if step_idx == 0 { first_edge = before_parsed.edge; }
         }
@@ -1832,7 +1864,7 @@ fn run_steps(
                 step_idx + 1,
                 refusal_count,
                 consecutive_waits,
-                obs_complete && !matches!(stop_reason, "EDGE_UNKNOWN" | "WAIT_LIMIT_REACHED" | "WAIT_SOURCE_MISSING"),
+                obs_complete && !matches!(stop_reason, "EDGE_UNKNOWN" | "WAIT_LIMIT_REACHED" | "WAIT_SOURCE_MISSING" | "TRIGGER_TIMEOUT"),
             )?;
             return Ok(chosen.op == BrowserOp::StopAchieved);
         }
@@ -1874,12 +1906,14 @@ fn run_steps(
         let Some(act_status) = act_resp.field_str("actuationStatus").filter(|s| !s.is_empty()) else {
             return incomplete("ACT","MISSING_ACTUATION_STATUS", step_idx + 1, refusal_count + 1);
         };
-        let Some(after_parsed) = act_resp.field("frame").and_then(|v| parse_driver_frame(v).ok()) else {
+        let Some(after_parsed) = act_resp.field("frame").and_then(|v| parse_driver_frame(v,trigger).ok()) else {
             return incomplete("AFTER_FRAME_PARSE","INVALID_FRAME", step_idx + 1, refusal_count + 1);
         };
         let refusal_code = act_resp.field_str("refusalCode").unwrap_or("").to_string();
         attempted |= chosen.op == BrowserOp::MouseClickAt;
         expired = refusal_code == "EDGE_EXPIRED";
+        timed_out = refusal_code == "TRIGGER_TIMEOUT"
+            || (trigger && act_resp.field_bool("triggerTimedOut") == Some(true));
         let dom_added_count = act_resp.field_i64("domAddedCount").unwrap_or(0);
         let latency_ms = act_resp.field_i64("latencyMs").unwrap_or(0);
 

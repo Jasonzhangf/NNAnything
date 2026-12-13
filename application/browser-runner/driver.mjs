@@ -85,6 +85,17 @@ function sampleBezierTrajectory(from, to, steps = 8) {
   return points;
 }
 
+// Physical cadence in ms. State transitions require a new observation.
+const TIMING=Object.freeze({
+  MOUSE_CLICK_AT:{move:10,hold:22,after:35},
+  MOUSE_HOVER_AT:{move:10,after:35},
+  KEY_TYPE_TEXT:{character:16,after:25},
+  KEY_PRESS_COMBO:{after:30},
+  WHEEL_SCROLL:{pulse:16,after:30},
+  WAIT_VISUAL_SETTLE:{limit:360,check:45},
+  SEARCH:{web:8000,media:4000,check:50},
+});
+
 function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -189,6 +200,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
   }
   let cursorPos = { x: 64, y: 64 };
   let lastEdge;
+  const trigger=statusTo?.baseline ? statusTo : null;
+  let started, revision, proofOwner;
   let pageNumber=1, expectedUrl=url, nextWitness;
   const more=goal?.loadMore===true && space.media?.more;
   const extracted=new Set();
@@ -202,12 +215,13 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
   const captureFrame = async (watchMs = 0) => {
     if (watchMs) {
       // Wake on a page change or the next bounded stability check. No input events.
-      await page.evaluate(ms=>new Promise(resolve=>{
+      await page.evaluate(({ms,revision})=>new Promise(resolve=>{
+        if(revision!==undefined && window.__nnViewportState?.revision!==revision) return resolve();
         const done=()=>{ observer.disconnect(); clearTimeout(timer); resolve(); };
         const observer=new MutationObserver(done);
         const timer=setTimeout(done,ms);
         observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
-      }),watchMs);
+      }),{ms:watchMs,revision});
     }
     const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber,batch}) => {
       let challenge=false;
@@ -274,6 +288,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         });
       }
       const st = window.__nnViewportState;
+      const observedRevision=st.revision;
       st.frameRev += 1;
 
       const keyFor = (el) => {
@@ -403,10 +418,18 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         .map(c => c.expectedValue.toLowerCase());
       const search = goalSpec.searchResults;
       const linkText = new Map();
+      const triggerText=new Map();
       const cardText=new Map();
       const moreText=new Map();
       const foreground = await Promise.all([...blocks.values()].map(async parts => {
         const visible = await Promise.all(parts.map(visibleFragment));
+        if(statusTo?.baseline) parts.forEach((t,i)=>{
+          if(!visible[i]) return;
+          const article=t.parentElement.closest("article");
+          if(!article) return;
+          if(!triggerText.has(article)) triggerText.set(article,[]);
+          triggerText.get(article).push(t.data.trim());
+        });
         if (search) parts.forEach((t,i) => {
           const link = visible[i] && t.parentElement.closest("main a[href]");
           if (link) linkText.set(t,t.data.trim());
@@ -703,7 +726,34 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       );
       // A status must be painted, not merely named by aria-label or a hidden child.
       let edge = null;
-      if (statusTo && !unassessedRegions.length && !hasBlockingModal) {
+      let observedOwner=null;
+      if(statusTo?.baseline) visibleTexts.length=0;
+      if (statusTo?.baseline && !unassessedRegions.length && !hasBlockingModal) {
+        // Missing is observable only inside a unique, fully in-view card.
+        // Non-visible descendants can veto absence but never prove a target.
+        const owners=elements.filter(e=>e.tag==="article" && e.exposureState==="exposed" &&
+          st.keyToWeak.get(e.elemKey)?.deref()?.getAttribute("aria-label")===statusTo.anchor);
+        const key=owners.length===1 && owners[0].elemKey;
+        const owner=key && st.keyToWeak.get(key)?.deref();
+        const box=owner && owner.getBoundingClientRect();
+        if(box && box.left>=0 && box.top>=0 && box.right<=vw && box.bottom<=vh &&
+            triggerText.get(owner)?.includes(statusTo.anchor)){
+          observedOwner=JSON.stringify([performance.timeOrigin,st.docEpoch,key]);
+          visibleTexts.push(...triggerText.get(owner));
+          const nodes=owner.querySelectorAll("button");
+          const node=nodes.length===1 && nodes[0];
+          const target=node && elements.find(e=>e.elemKey===keyFor(node) && e.containerElemKey===key &&
+            e.exposureState==="exposed" && e.visibleLabel===goalSpec.conditions[0].expectedValue);
+          if(!nodes.length || (target && node.childNodes.length===1 && node.firstChild.nodeType===3 &&
+              node.firstChild.data.trim()===target.visibleLabel && await visibleFragment(node.firstChild))){
+            const available=!!target && !node.matches(":disabled") && !node.closest('[inert],[aria-disabled="true" i]');
+            edge={target:target?.elemKey || key,available,busy:owner.getAttribute("aria-busy")==="true",
+              binding:JSON.stringify([performance.timeOrigin,st.docEpoch,vw,vh,scrollX,scrollY,key,
+                statusTo.baseline==="absent" ? null : target?.elemKey]),
+              value:!node?"absent":available?"enabled":"disabled"};
+          }
+        }
+      } else if (statusTo && !unassessedRegions.length && !hasBlockingModal) {
         const targets = elements.filter(e => e.tag === "button" &&
           e.visibleLabel === goalSpec.conditions[0].expectedValue);
         const relations = {
@@ -811,7 +861,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       if(challenge) hasCaptchaBarrier=true;
       return {
         pageUrl:media && goalSpec.followNextPage===true ? location.href : undefined,
-        edge,recoveryWitness,
+        edge,recoveryWitness,observedRevision,
         docEpoch: st.docEpoch,
         frameRev: st.frameRev,
         vw,
@@ -829,12 +879,22 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         inflightMutations: st.inflightMutations || 0,
         unassessedBlockingGap,
         unassessedRegions,
+        proofOwner:observedOwner,
         visibleTexts,
         seenBeforeSubmit,
         elements,
       };
     }, {goalSpec: goal, riskSource: riskPrompt.source, statusTo, startUrl:expectedUrl, submitted, query,pageNumber,
         prior:[...priorLinks],media:space.media,batch});
+    if(trigger){
+      started??=performance.now();
+      proofOwner??=snapshot.proofOwner;
+      if(snapshot.proofOwner!==proofOwner) snapshot.visibleTexts=[];
+      revision=snapshot.observedRevision;
+      if(snapshot.edge) snapshot.edge.elapsedMs=Math.floor(performance.now()-started);
+    }
+    delete snapshot.proofOwner;
+    delete snapshot.observedRevision;
     if(more){
       const buttons=snapshot.elements.filter(e=>e.surfaceKind==="load_more");
       // A rerendered button or duplicate batch cannot authorize another click.
@@ -871,22 +931,27 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
     awaitingResults=false;
     // Reuse the full foreground check while the result list renders. A barrier
     // seen before the first item is terminal even if it disappears later.
-    const deadline=Date.now()+(space.media?.engine ? 8000 : 4000);
+    const deadline=Date.now()+(space.media?.engine ? TIMING.SEARCH.web : TIMING.SEARCH.media);
     let frame=await captureFrame();
     while(!frame.hasCaptchaBarrier && !frame.hasAuthBarrier && !frame.hasPaymentBarrier &&
           !frame.hasBlockingModal && !frame.elements.some(e=>e.itemKey && !extracted.has(e.itemKey)) &&
           !(more && batch>1 && frame.scrollY<frame.maxScrollY-2) && Date.now()<deadline){
-      frame=await captureFrame(Math.min(50,Math.max(1,deadline-Date.now())));
+      frame=await captureFrame(Math.min(TIMING.SEARCH.check,Math.max(1,deadline-Date.now())));
     }
     return frame;
   };
 
+  const hasProof=frame=>frame.visibleTexts.some(text=>
+    text.toLowerCase().includes(goal.conditions[1].expectedValue.toLowerCase()));
+  const interrupted=frame=>frame.hasAuthBarrier || frame.hasPaymentBarrier || frame.hasCaptchaBarrier ||
+    frame.hasBlockingModal || frame.unassessedBlockingGap;
   return {
     mode: spaceFn===isolatedChrome ? "chrome" : "ego-browser",
     observe: observeInPage,
     async actuate(cmd) {
       const t0 = Date.now();
       const op = cmd.op;
+      const timing=TIMING[op];
       const next=op==="BROWSER_NAV_OP" && cmd.navKind==="next";
       const loadingMore=more && op==="MOUSE_CLICK_AT";
       if (space.media && !SEARCH_READ_OPS.has(op) && !next && !loadingMore) throw new Error("MEDIA_READ_ONLY");
@@ -1000,7 +1065,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         const targetPt = { x: liveCheck.hitX, y: liveCheck.hitY };
         for (const pt of sampleBezierTrajectory(cursorPos, targetPt, 7)) {
           await page.mouse.move(pt.x, pt.y);
-          await sleepMs(10);
+          await sleepMs(timing.move);
         }
         cursorPos = targetPt;
         if (op === "MOUSE_CLICK_AT") {
@@ -1011,10 +1076,10 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
                 frame:fresh,extractedItems:[],latencyMs:Date.now()-t0};
             const stillValid = loadingMore ? validMore(fresh) : [frameNow,fresh].every(frame =>
               !frame.hasCaptchaBarrier && !frame.hasAuthBarrier && !frame.hasPaymentBarrier &&
-              !frame.visibleTexts.includes(goal.conditions[1].expectedValue) &&
+              !hasProof(frame) &&
               frame.edge?.available && frame.edge.binding === boundEdge?.binding &&
               frame.edge.target === cmd.targetElemKey &&
-              (statusTo.names ? Array.isArray(frame.edge.facts) &&
+              (trigger ? frame.edge.value==="enabled" : statusTo.names ? Array.isArray(frame.edge.facts) &&
                 JSON.stringify(frame.edge.facts) === JSON.stringify(boundEdge.facts) :
                 statusTo.removed === true ? frame.edge.removed === true : frame.edge.value === statusTo) &&
               !frame.edge.busy);
@@ -1022,7 +1087,11 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
               const node = window.__nnViewportState?.keyToWeak.get(key)?.deref();
               return node?.contains(document.elementFromPoint(x,y)) === true;
             }, {...targetPt,key:cmd.targetElemKey});
-            if (!hit) return {ok:true,actuationStatus:"refused_stale",refusalCode:loadingMore?"LOAD_MORE_WITNESS_LOST":"EDGE_EXPIRED",
+            if(trigger && performance.now()-started>=trigger.timeoutMs)
+              return {ok:true,actuationStatus:"refused_stale",refusalCode:"TRIGGER_TIMEOUT",
+                frame:fresh,extractedItems:[],latencyMs:Date.now()-t0};
+            if (!hit)
+              return {ok:true,actuationStatus:"refused_stale",refusalCode:loadingMore?"LOAD_MORE_WITNESS_LOST":"EDGE_EXPIRED",
               frame:fresh,extractedItems:[],latencyMs:Date.now()-t0};
           }
           const submitting = submit && cmd.expectedLabel===submit.expectedValue &&
@@ -1035,7 +1104,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
             });
           }
           await page.mouse.down();
-          await sleepMs(22);
+          await sleepMs(timing.hold);
           await page.mouse.up();
           if(loadingMore){
             loadedThrough=extracted.size;
@@ -1044,10 +1113,21 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           }
           if (submitting) submitted=true;
         }
-        if(!loadingMore) await sleepMs(35);
+        if(!loadingMore && !trigger) await sleepMs(timing.after);
         const afterDomCount = await page.evaluate(() => document.getElementsByTagName("*").length);
-        const frame = await observeInPage();
+        let frame = await observeInPage();
+        if(trigger){
+          while(!interrupted(frame) && !hasProof(frame)){
+            const remaining=trigger.timeoutMs-(performance.now()-started);
+            if(remaining<=0) break;
+            frame=await captureFrame(Math.ceil(remaining));
+          }
+        }
+        // Keep the physical click receipt. A late observation cannot satisfy the goal.
+        const triggerTimedOut=!!trigger && hasProof(frame) && performance.now()-started>=trigger.timeoutMs;
+        if(triggerTimedOut) frame.visibleTexts=[];
         return {
+          triggerTimedOut,
           ok: true,
           actuationStatus: "executed",
           refusalCode: "",
@@ -1079,9 +1159,9 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         }
         for (const ch of String(cmd.textPayload || "")) {
           await page.keyboard.type(ch);
-          await sleepMs(16);
+          await sleepMs(timing.character);
         }
-        await sleepMs(25);
+        await sleepMs(timing.after);
         const frame = await observeInPage();
         return {
           ok: true,
@@ -1096,7 +1176,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
 
       if (op === "KEY_PRESS_COMBO") {
         await page.keyboard.press(cmd.comboPayload || "Escape");
-        await sleepMs(30);
+        await sleepMs(timing.after);
         const frame = await observeInPage();
         return {
           ok: true,
@@ -1115,9 +1195,9 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         const pulseDy = totalDy / pulses;
         for (let p = 0; p < pulses; p += 1) {
           await page.mouse.wheel(0, pulseDy);
-          await sleepMs(16);
+          await sleepMs(timing.pulse);
         }
-        await sleepMs(30);
+        await sleepMs(timing.after);
         const frame = await observeInPage();
         return {
           ok: true,
@@ -1130,8 +1210,21 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         };
       }
 
+      if (op === "WAIT_VISUAL_SETTLE" && trigger) {
+        let frame=frameNow;
+        while(frame.edge && frame.edge.binding===boundEdge?.binding && !interrupted(frame) && !hasProof(frame)){
+          const elapsed=frame.edge.elapsedMs;
+          if(elapsed>=trigger.timeoutMs) break;
+          if(elapsed>=trigger.afterMs && frame.edge.available && !frame.edge.busy) break;
+          const wake=elapsed<trigger.afterMs ? trigger.afterMs : trigger.timeoutMs;
+          frame=await captureFrame(Math.max(1,Math.ceil(wake-elapsed)));
+        }
+        return {ok:true,actuationStatus:"executed",refusalCode:"",domAddedCount:0,
+          latencyMs:Date.now()-t0,extractedItems:[],frame};
+      }
+
       if (op === "WAIT_VISUAL_SETTLE") {
-        const deadline = Date.now() + 360;
+        const deadline = Date.now() + timing.limit;
         while (Date.now() < deadline) {
           const settled = await page.evaluate(() => {
             const loading = Boolean(
@@ -1141,7 +1234,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
             return !loading && mut === 0;
           });
           if (settled) break;
-          await sleepMs(45);
+          await sleepMs(timing.check);
         }
         const frame = await observeInPage();
         return {

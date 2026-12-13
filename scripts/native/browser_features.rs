@@ -305,6 +305,10 @@ pub fn restrict_status(candidates: &mut [ActionCandidate], decision: crate::brow
 }
 
 pub fn enumerate_candidates(ctx: &DecisionContext) -> Vec<ActionCandidate> {
+    candidates_with_timer(ctx,false)
+}
+
+pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCandidate> {
     let vw = ctx.frame.vw.max(1.0);
     let vh = ctx.frame.vh.max(1.0);
 
@@ -868,7 +872,7 @@ pub fn enumerate_candidates(ctx: &DecisionContext) -> Vec<ActionCandidate> {
         let gate_ok = !breaker_by_refusal
             && !all_required_satisfied
             && !has_human_barrier
-            && visual_loading_or_mutation
+            && (visual_loading_or_mutation || armed)
             && !wait_cap_reached;
         let utility = if gate_ok { 0.88 } else { 0.0 };
         set_slot(&mut f, Slot::PhysicalSoundnessGateOpen, bool_f64(gate_ok));

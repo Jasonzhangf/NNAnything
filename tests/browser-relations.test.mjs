@@ -53,7 +53,7 @@ test('the engine rejects an echoed Beta request bound to the Alpha card before A
       const m=JSON.parse(line);
       if(m.cmd==='OPEN') relation=m.statusTo.relation;
       if(m.cmd==='ACTUATE') writeFileSync(${JSON.stringify(dispatched)},'unexpected');
-      const frame={frameRev:1,elements:[item('a','one','h2','Alpha'),item('b','two','h2','Beta'),
+      const frame={frameRev:1,vw:960,vh:640,elements:[item('a','one','h2','Alpha'),item('b','two','h2','Beta'),
         item('button','one','button','Continue'),item('check','one','input','Option')],
         edge:{binding:'wrong',busy:false,available:true,target:'button',
           relation:{...relation,anchorKey:'a',ownerKey:'one'},

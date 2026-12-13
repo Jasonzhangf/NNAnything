@@ -5,6 +5,12 @@
 // Shared with the physical WAIT_VISUAL_SETTLE gate.
 pub const MAX_CONSECUTIVE_WAITS: i64 = 2;
 
+// WHEN event -> required first observation. No implicit time budget.
+pub const TRIGGER_BASELINES: &[(&str,&str)] = &[
+    ("appeared","absent"), ("enabled","disabled"), ("timer","enabled"),
+];
+pub const MAX_TRIGGER_MS: u64 = 30_000;
+
 // Only protocol codes may enter persistent diagnostics, never driver text or URLs.
 pub const DRIVER_ERROR_CODES: &[&str] = &[
     "BAD_JSON", "INVALID_PROFILE_IDENTIFIER", "OPEN_FAILED", "SESSION_OPEN_ERROR",
@@ -72,13 +78,14 @@ impl Truth {
 }
 
 #[derive(Clone, Copy)]
-pub enum StatusDecision { Wait, Click, Unknown, Unchanged, Mismatch, Blocked, Expired, Preexisting, NoProof, Limit, NoSource }
+pub enum StatusDecision { Wait, Click, Unknown, Unchanged, Mismatch, Blocked, Expired, Preexisting, NoProof, Limit, NoSource, Timeout }
 
 impl StatusDecision {
     pub fn rule(self) -> (BrowserOp, &'static str) {
         use BrowserOp::*;
         match self {
             Self::Wait => (WaitVisualSettle, "EDGE_WAIT"),
+            Self::Timeout => (StopUnachievable, "TRIGGER_TIMEOUT"),
             Self::Limit => (StopUnachievable, "WAIT_LIMIT_REACHED"),
             Self::NoSource => (StopUnachievable, "WAIT_SOURCE_MISSING"),
             Self::Click => (MouseClickAt, "EDGE_CONFIRMED"),
