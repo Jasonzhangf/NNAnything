@@ -5,7 +5,7 @@ import {scenes,expand} from './scenes.mjs';
 import {cli} from './cli.mjs';
 import {browser} from './browser.mjs';
 import {replay} from './replay.mjs';
-import {triggers} from './triggers.mjs';
+import {triggers,statusCases} from './triggers.mjs';
 
 const [domain,out,file,...extra]=process.argv.slice(2);
 const domains={
@@ -16,9 +16,10 @@ const splits=['train','dev','verification'];
 
 async function generate() {
   const matrix=file==='--matrix';
-  const trigger=domain==='browser' && file==='--triggers';
+  const suites={'--triggers':triggers,'--status':statusCases};
+  const trigger=domain==='browser' && Object.hasOwn(suites,file);
   if(!out || extra.length || (domain==='replay'?!file || matrix:!Object.hasOwn(domains,domain) || (file && !matrix && !trigger)))
-    throw new Error('Usage: node playground/sandbox/generate.mjs cli|browser OUT [--matrix] or browser OUT --triggers or replay OUT CAPTURE.json');
+    throw new Error('Usage: node playground/sandbox/generate.mjs cli|browser OUT [--matrix] or browser OUT --triggers|--status or replay OUT CAPTURE.json');
   mkdirSync(out,{mode:0o700});
   const manifest={domain,matrix,trigger,counts:{},mismatches:[],failures:[],trainingApproved:false};
   const emit=(name,obj)=>writeFileSync(join(out,name),JSON.stringify(obj)+'\n',{flag:'a',mode:0o600});
@@ -27,7 +28,7 @@ async function generate() {
     manifest.counts.quarantine=1;
   } else {
     const {run,variants,sources:families}=domains[domain];
-    const cases=trigger?triggers:families.flatMap(family=>expand(domain,family,matrix));
+    const cases=trigger?suites[file]:families.flatMap(family=>expand(domain,family,matrix));
     const required=trigger?['dev']:splits;
     const owners=new Map();
     for(const {source,split} of cases) {
@@ -39,7 +40,7 @@ async function generate() {
     const keys=cases.map(c=>[c.source,c.key].filter(Boolean).join('/'));
     if(new Set(keys).size!==keys.length) throw new Error('Duplicate case key');
     for (const scene of cases) {
-      for(const variant of trigger?['ordinary']:variants) {
+      for(const variant of trigger?[file==='--status'?'status':'ordinary']:variants) {
         const cwd=realpathSync(mkdtempSync(join(tmpdir(),'nn-sample-')));
         const {source,split}=scene;
         const id=[domain,source,scene.key,variant].filter(Boolean).join('/');

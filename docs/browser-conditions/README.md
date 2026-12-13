@@ -84,11 +84,11 @@ Ensure 先核对同一对象已有属性。符合期望立即满足，不产生�
 
 ## 单次状态变化的运行范围
 
-[原生引擎](../../scripts/native/nn_browser.rs)已支持 T02 的受限形式。只在配套的新版原生引擎和真实视口驱动上使用。旧引擎可能忽略未知字段。先用[本地对照](../../playground/sandbox/README.md#独立条件触发)核对版本与行为。下面是 BrowserGoalSpec 的字段片段，运行时仍需隔离 profileId 和目标 URL。
+[原生引擎](../../scripts/native/nn_browser.rs)支持 T05 当前状态和 T02 单次状态变化。只在配套的新版原生引擎和真实视口驱动上使用。旧引擎可能忽略未知字段。先用[本地对照](../../playground/sandbox/README.md#独立条件触发)核对版本与行为。下面是 BrowserGoalSpec 的字段片段，运行时仍需隔离 profileId 和目标 URL。
 
 ```json
 {
-  "whenAppears": {"from": "Pending", "to": "Ready"},
+  "statusCondition": {"mode": "IF", "to": "Ready"},
   "conditions": [
     {"id":"continue","kind":"click_target","expectedValue":"Continue"},
     {"id":"proof","kind":"reach_text","expectedValue":"Finished"}
@@ -96,10 +96,17 @@ Ensure 先核对同一对象已有属性。符合期望立即满足，不产生�
 }
 ```
 
-只接受上述顺序、必需且各一次的两个条件。监视范围内须有唯一同名 button、其容器内唯一 role=status 单文本节点，以及容器 aria-busy 从 true 解除的观测机会。按同一文档、视口、滚动位置和元素键比较。状态文字去除首尾空格后精确匹配。目标固定可点也不能提前操作。
+只接受上述顺序、必需且各一次的两个条件。监视范围内须有唯一同名 button 和其容器内唯一 role=status 单文本节点。状态文字去除首尾空格后精确匹配。按同一文档、视口、滚动位置和元素键核对绑定。
+
+| statusCondition | 首帧 Ready 且已稳定 | 首帧 Pending，随后 Ready |
+|---|---|---|
+| `{"mode":"IF","to":"Ready"}` | 允许点击一次 | 直接返回 STATUS_NOT_MATCHED，不等下一帧 |
+| `{"mode":"WHEN","from":"Pending","to":"Ready"}` | 直接返回 EDGE_NOT_OBSERVED | 容器 aria-busy 先为 true 再解除，且状态和绑定复核通过时允许点击一次 |
+
+IF 匹配时如容器仍在加载，结果为 EDGE_UNKNOWN。两个模式都不接受空值。IF 禁止 from，WHEN 要求 from 和 to 不同。原有 `whenAppears: {"from":"Pending","to":"Ready"}` 在入口归一为 WHEN。两个字段同时存在、模式不支持或条件包含未定义字段时，返回 INVALID_GOAL_SPEC。
 
 ```text
-第一帧绑定 → 一次 WAIT_VISUAL_SETTLE → 同一绑定的状态变化
+第一帧绑定 → IF 核对当前值，或 WHEN 等待一次并核对同一绑定的前后状态
   → 收窄原生合法候选 → 移动后复核 → 最多一次点击 → 核对后验并停止
 ```
 

@@ -2,11 +2,11 @@
 // All domain objects, relations, state transitions, decision tables, resource lifecycles,
 // and runtime config keys live in this file and are audited via table_tool.py.
 
-// One busy-to-settled observation pair. A consumed event cannot be rearmed.
+// IF consumes the current observation, WHEN a busy-to-settled pair.
 #[derive(Clone, Copy)]
-pub enum RiseDecision { Wait, Click, Unknown, Unchanged, Blocked, Expired, Preexisting, NoProof }
+pub enum StatusDecision { Wait, Click, Unknown, Unchanged, Mismatch, Blocked, Expired, Preexisting, NoProof }
 
-impl RiseDecision {
+impl StatusDecision {
     pub fn rule(self) -> (BrowserOp, &'static str) {
         use BrowserOp::*;
         match self {
@@ -14,6 +14,7 @@ impl RiseDecision {
             Self::Click => (MouseClickAt, "EDGE_CONFIRMED"),
             Self::Unknown => (StopUnachievable, "EDGE_UNKNOWN"),
             Self::Unchanged => (StopUnachievable, "EDGE_NOT_OBSERVED"),
+            Self::Mismatch => (StopUnachievable, "STATUS_NOT_MATCHED"),
             Self::Blocked => (StopUnachievable, "EDGE_TARGET_UNAVAILABLE"),
             Self::Expired => (StopUnachievable, "EDGE_EXPIRED"),
             Self::Preexisting => (StopUnachievable, "EDGE_PROOF_PREEXISTING"),

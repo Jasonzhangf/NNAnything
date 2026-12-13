@@ -60,7 +60,8 @@ node --test tests/sandbox-matrix.test.mjs
 ```sh
 rustc --edition 2021 -O scripts/native/nn_browser.rs -o dist/bin/nn-browser
 node playground/sandbox/generate.mjs browser "$run/triggers" --triggers
-node --test tests/browser-rise.test.mjs
+node playground/sandbox/generate.mjs browser "$run/status" --status
+node --test tests/browser-rise.test.mjs tests/browser-status.test.mjs
 ```
 
 [触发表](triggers.mjs)固定首帧可见且启用的 Continue。采样驱动在取得首帧后通知夹具完成一次加载，保留真实快照，条件判断和派发在原生引擎内完成。所有变体同源，只写 dev.jsonl。检查实际 receipts 的 actuation_status。动作入选后被拒绝不计为点击。
@@ -77,6 +78,10 @@ node --test tests/browser-rise.test.mjs
 | 点击后仍缺成功文字 | EDGE_POSTCONDITION_MISSING，不重试 |
 
 精确范围与限制见[条件合同](../../docs/browser-conditions/README.md#单次状态变化的运行范围)。这组数据不进入自动训练。
+
+### 同页切换 IF 与 WHEN
+
+`--status` 在同一来源下生成配对的开发样本，ID 以 `/status` 结尾。检查 ready-if 和 ready-when 的页面正文与目标一致，前者直接点击，后者零派发。对 loading-if 和 loading-when 则应看到前者首帧结束，后者在确认变化后点击。保留按钮禁用、状态歧义、隐藏、其他卡片命中、风控、移入撤回和缺少后验等对照。不要单用最终状态评估，须检查首帧、实际点击回执和后验。
 
 ## 分区和证据
 

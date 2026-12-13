@@ -278,8 +278,8 @@ pub fn quantize_feature_hash(features: &[f64; BROWSER_FEATURE_DIM]) -> String {
 }
 
 // A condition can only narrow physical operations. Preserve mandatory terminal gates.
-pub fn restrict_rise(candidates: &mut [ActionCandidate], decision: crate::browser_tables::RiseDecision, target: &str) {
-    use crate::browser_tables::RiseDecision;
+pub fn restrict_status(candidates: &mut [ActionCandidate], decision: crate::browser_tables::StatusDecision, target: &str) {
+    use crate::browser_tables::StatusDecision;
     if candidates.iter().any(|c| c.gate_allowed && matches!(c.op, BrowserOp::PauseNeedsHuman | BrowserOp::StopAchieved)) {
         return;
     }
@@ -289,7 +289,7 @@ pub fn restrict_rise(candidates: &mut [ActionCandidate], decision: crate::browse
     let (allowed, reason) = if op.is_terminal() || candidates.iter().any(eligible) {
         (op, reason)
     } else {
-        RiseDecision::Blocked.rule()
+        StatusDecision::Blocked.rule()
     };
     for c in candidates {
         let open = c.op == allowed && (allowed.is_terminal() || eligible(c));

@@ -250,7 +250,7 @@ impl Drop for BrowserDriverGuard {
 
 #[derive(Clone, Debug)]
 struct ParsedGoalSpec {
-    rise: Option<(String,String)>,
+    status_condition: Option<StatusCondition>,
     profile_id: String,
     url: String,
     source_family: String,
@@ -262,6 +262,43 @@ struct ParsedGoalSpec {
     submit_on_enter: bool,
     conditions: Vec<LedgerCondition>,
     raw_json: String,
+}
+
+#[derive(Clone, Debug)]
+struct StatusCondition {
+    // Only a transition requires an earlier value and one wait.
+    from: Option<String>,
+    to: String,
+}
+
+impl StatusCondition {
+    fn parse(goal: &JsonVal, conditions: &[LedgerCondition]) -> Result<Option<Self>, String> {
+        let (spec, mode) = match (goal.field("statusCondition"), goal.field("whenAppears")) {
+            (None, None) => return Ok(None),
+            (Some(_), Some(_)) => return Err("duplicate status condition".into()),
+            (Some(v), None) => (v, v.field_str("mode").unwrap_or("")),
+            (None, Some(v)) if v.field("mode").is_none() => (v, "WHEN"),
+            _ => return Err("whenAppears only accepts from and to".into()),
+        };
+        let fields = spec.as_obj().ok_or("status condition must be an object")?;
+        let to = spec.field_str("to").unwrap_or("").trim();
+        if fields.keys().any(|k| !matches!(k.as_str(), "mode" | "from" | "to")) ||
+            to.is_empty() || conditions.len() != 2 ||
+            conditions[0].cond_kind != "click_target" || conditions[1].cond_kind != "reach_text" ||
+            conditions.iter().any(|c| !c.required || c.target_count != 1 || c.expected_value.trim().is_empty()) {
+            return Err("status condition requires to and required click_target then reach_text".into());
+        }
+        let from = match mode {
+            "IF" if !fields.contains_key("from") => None,
+            "WHEN" => {
+                let value = spec.field_str("from").unwrap_or("").trim();
+                if value.is_empty() || value == to { return Err("WHEN requires distinct from and to".into()); }
+                Some(value.to_owned())
+            }
+            _ => return Err("expected IF with to or WHEN with from and to".into()),
+        };
+        Ok(Some(Self { from, to: to.to_owned() }))
+    }
 }
 
 fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
@@ -338,18 +375,8 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         return Err("BrowserGoalSpec requires at least one entry in 'conditions'".to_string());
     }
 
-    let rise = if let Some(edge) = val.field("whenAppears") {
-        let from = edge.field_str("from").unwrap_or("").trim();
-        let to = edge.field_str("to").unwrap_or("").trim();
-        if from.is_empty() || to.is_empty() || from == to || conditions.len() != 2 ||
-            conditions[0].cond_kind != "click_target" || conditions[1].cond_kind != "reach_text" ||
-            conditions.iter().any(|c| !c.required || c.target_count != 1 || c.expected_value.trim().is_empty()) {
-            return Err("whenAppears requires distinct from/to and required click_target then reach_text".into());
-        }
-        Some((from.to_string(),to.to_string()))
-    } else { None };
     Ok(ParsedGoalSpec {
-        rise,
+        status_condition: StatusCondition::parse(&val, &conditions)?,
         profile_id,
         url,
         source_family,
@@ -391,19 +418,25 @@ impl EdgeObservation {
     }
 }
 
-fn rise_decision(rule: &(String,String), first: Option<&EdgeObservation>, current: Option<&EdgeObservation>,
-                 step: i64, expired: bool) -> browser_tables::RiseDecision {
-    use browser_tables::RiseDecision::*;
+fn status_decision(rule: &StatusCondition, first: Option<&EdgeObservation>, current: Option<&EdgeObservation>,
+                   step: i64, expired: bool, proof_seen: bool) -> browser_tables::StatusDecision {
+    use browser_tables::StatusDecision::*;
     if expired { return Expired; }
-    if step >= 2 { return NoProof; }
+    if step > i64::from(rule.from.is_some()) { return NoProof; }
+    if proof_seen { return Preexisting; }
     let Some(now) = current else { return Unknown };
-    if step == 0 {
-        if now.value == rule.1 { return Unchanged; }
-        return if now.busy && now.value == rule.0 { Wait } else { Unknown };
+    if let Some(from) = &rule.from {
+        if step == 0 {
+            if now.value == rule.to { return Unchanged; }
+            return if now.busy && &now.value == from { Wait } else { Unknown };
+        }
+        let Some(before) = first else { return Unknown };
+        if before.binding != now.binding || now.busy { return Unknown; }
+        if &before.value != from || now.value != rule.to { return Unchanged; }
+    } else {
+        if now.value != rule.to { return Mismatch; }
+        if now.busy { return Unknown; }
     }
-    let Some(before) = first else { return Unknown };
-    if before.binding != now.binding || now.busy { return Unknown; }
-    if before.value != rule.0 || now.value != rule.1 { return Unchanged; }
     if !now.available { return Blocked; }
     Click
 }
@@ -1200,10 +1233,11 @@ fn cmd_run(args: &[String]) -> i32 {
     };
 
     let open_req = format!(
-        "{{\"cmd\":\"OPEN\",\"runId\":{},\"profileId\":{},\"url\":{},\"goal\":{}}}",
+        "{{\"cmd\":\"OPEN\",\"runId\":{},\"profileId\":{},\"url\":{},\"statusTo\":{},\"goal\":{}}}",
         escape_json_str(&run_id),
         escape_json_str(&verified_profile),
         escape_json_str(&goal.url),
+        goal.status_condition.as_ref().map_or_else(|| "null".to_string(), |rule| escape_json_str(&rule.to)),
         goal.raw_json
     );
     match driver.request(&open_req) {
@@ -1368,15 +1402,11 @@ fn run_steps(
             global_no_effect_ops,
         };
         let mut candidates = enumerate_candidates(&ctx);
-        if let Some(rule) = &goal.rise {
+        if let Some(rule) = &goal.status_condition {
             let edge = before_parsed.edge.as_ref();
-            let decision = if step_idx < 2 && ctx.ledger.iter().any(|c|
-                c.cond_kind == "reach_text" && c.status == "satisfied") {
-                browser_tables::RiseDecision::Preexisting
-            } else {
-                rise_decision(rule, first_edge.as_ref(), edge, step_idx, expired)
-            };
-            browser_features::restrict_rise(&mut candidates, decision, edge.map_or("", |e| e.target.as_str()));
+            let proof_seen = ctx.ledger.iter().any(|c| c.cond_kind == "reach_text" && c.status == "satisfied");
+            let decision = status_decision(rule, first_edge.as_ref(), edge, step_idx, expired, proof_seen);
+            browser_features::restrict_status(&mut candidates, decision, edge.map_or("", |e| e.target.as_str()));
             if step_idx == 0 { first_edge = before_parsed.edge; }
         }
 
@@ -1406,7 +1436,7 @@ fn run_steps(
                 SqlParam::Text(chosen.op.as_str().to_string()),
                 SqlParam::Text(chosen.target_elem_key.clone()),
                 SqlParam::Text(candidates_json),
-                SqlParam::Text(if goal.rise.is_some() { "rule_proposed" } else { "unlabeled" }.into()),
+                SqlParam::Text(if goal.status_condition.is_some() { "rule_proposed" } else { "unlabeled" }.into()),
             ],
         )?;
 

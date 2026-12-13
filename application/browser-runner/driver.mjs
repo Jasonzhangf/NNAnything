@@ -154,7 +154,7 @@ function classifyContainerMatch(containerText, goal) {
 // ============================================================================
 // Mode A: Live Browser Session via ego-browser taskSpace (Playwright Page API)
 // ============================================================================
-async function openEgoBrowserBackend(profileId, url, goal) {
+async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
   const spaceFn = globalThis.taskSpace;
   if (typeof spaceFn !== "function") {
     return null;
@@ -173,7 +173,7 @@ async function openEgoBrowserBackend(profileId, url, goal) {
   let lastEdge;
 
   const observeInPage = async () => {
-    const snapshot = await page.evaluate(async ({goalSpec, riskSource}) => {
+    const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo}) => {
       const prompt = new RegExp(riskSource, "i");
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 800;
@@ -509,7 +509,7 @@ async function openEgoBrowserBackend(profileId, url, goal) {
       );
       // A status must be painted, not merely named by aria-label or a hidden child.
       let edge = null;
-      if (goalSpec?.whenAppears && !unassessedRegions.length && !hasBlockingModal) {
+      if (statusTo && !unassessedRegions.length && !hasBlockingModal) {
         const targets = elements.filter(e => e.tag === "button" &&
           e.visibleLabel === goalSpec.conditions[0].expectedValue);
         const target = targets.length === 1 ? targets[0] : null;
@@ -554,7 +554,7 @@ async function openEgoBrowserBackend(profileId, url, goal) {
         visibleTexts,
         elements,
       };
-    }, {goalSpec: goal, riskSource: riskPrompt.source});
+    }, {goalSpec: goal, riskSource: riskPrompt.source, statusTo});
     lastEdge = snapshot.edge;
     return snapshot;
   };
@@ -645,13 +645,13 @@ async function openEgoBrowserBackend(profileId, url, goal) {
         }
         cursorPos = targetPt;
         if (op === "MOUSE_CLICK_AT") {
-          if (goal.whenAppears) {
+          if (statusTo) {
             const fresh = await observeInPage();
             const stillValid = [frameNow,fresh].every(frame =>
               !frame.hasCaptchaBarrier && !frame.hasAuthBarrier && !frame.hasPaymentBarrier &&
               !frame.visibleTexts.includes(goal.conditions[1].expectedValue) &&
               frame.edge?.available && frame.edge.binding === boundEdge?.binding &&
-              frame.edge.target === cmd.targetElemKey && frame.edge.value === goal.whenAppears.to.trim() &&
+              frame.edge.target === cmd.targetElemKey && frame.edge.value === statusTo &&
               !frame.edge.busy);
             const hit = stillValid && await page.evaluate(({x,y,key}) => {
               const node = window.__nnViewportState?.keyToWeak.get(key)?.deref();
@@ -1536,8 +1536,11 @@ async function runDriverLoop() {
           break;
         }
         try {
+          if (Object.hasOwn(msg.goal ?? {}, "statusCondition") && !msg.statusTo)
+            throw new Error("STATUS_CONDITION_ENGINE_REQUIRED");
           if (typeof globalThis.taskSpace === "function") {
-            activeSession = await openEgoBrowserBackend(gate.profileId, msg.url, msg.goal);
+            const statusTo = msg.statusTo ?? msg.goal?.whenAppears?.to?.trim();
+            activeSession = await openEgoBrowserBackend(gate.profileId, msg.url, msg.goal, statusTo);
           } else if (hasEgoBrowserCli() && process.env.NN_BROWSER_BACKEND === "ego-browser") {
             throw new Error(
               "Invoke via ego-browser nodejs runtime or unset NN_BROWSER_BACKEND=ego-browser",
