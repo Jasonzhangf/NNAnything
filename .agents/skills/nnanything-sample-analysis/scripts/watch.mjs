@@ -2,9 +2,11 @@
 import { watch, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 const options = process.argv.slice(2);
+const notifyIndex = options.length === 3 && options[2] === "--notify-index";
+if (notifyIndex) options.pop();
 if (options.length && (options.length !== 2 || options[0] !== "--db"))
   throw new Error("usage: node watch.mjs [--db PATH]");
 
@@ -86,6 +88,27 @@ function notify(source) {
       for (const source of dirty) ingest(source);
       dirty.clear();
     }, 50);
+}
+// Other triage processes can commit add/scan without touching a native DB.
+if (notifyIndex) {
+  const index = options[1];
+  const names = new Set([
+    basename(index),
+    basename(index) + "-journal",
+    basename(index) + "-wal",
+  ]);
+  let pending;
+  const changed = () => {
+    if (!pending)
+      pending = setTimeout(() => {
+        pending = undefined;
+        emit({ kind: "INDEX_CHANGED" });
+      }, 50);
+  };
+  watch(index, changed);
+  watch(dirname(index), (_, file) => {
+    if (!file || names.has(file)) changed();
+  });
 }
 watch(directory, (_, file) => {
   if (!file) for (const [source] of sources) notify(source);

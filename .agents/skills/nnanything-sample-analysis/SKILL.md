@@ -19,7 +19,23 @@ node .agents/skills/nnanything-sample-analysis/scripts/watch.mjs
 
 进程先监听目录及数据库文件，再补收已提交记录。`READY.unavailable` 列出启动时不可用的来源。后续读取失败输出 `SOURCE_ERROR`，新的文件事件可触发补收，恢复后输出 `SOURCE_RECOVERED`。另一来源独立处理。没有定时轮询。文件通知可能丢失，退出或中断后重启补扫仍保留的记录，用 `events` 恢复已入库但没有首次判断的事件。Ctrl+C 结束收件。
 
-只把 `ANALYZE_ISSUE` 交给大模型按下文复核。前台命令只输出本地 JSONL，不自动调用模型。对已报告成功的漏查仍需显式 `add`。沙箱预期与实际的差异沿用 `scan sandbox`。
+单独启动 watch 只输出本地 JSONL。对已报告成功的漏查仍需显式 `add`。沙箱预期与实际的差异沿用 `scan sandbox`。
+
+### 可选的模型初判
+
+需要大模型自动初判时，直接运行以下任一命令。`--follow` 自带前台收件，不需要另开 watch。
+
+```sh
+triage=.agents/skills/nnanything-sample-analysis/scripts/triage.py
+python3 "$triage" propose --limit 2
+python3 "$triage" propose --follow --limit 2
+```
+
+第一条只处理当前待办。第二条先补收，再等待新回执，逐条输出 `ISSUE_PROPOSED`。正整数上限由调用方指定。达到上限或按 Ctrl+C 时结束。风控和人工暂停、已初判或已审核记录均跳过，不占上限。
+
+此命令显式使用本机 Codex 的 `gcm.config.toml` 和只读临时工作目录。模型接收诊断依据、枚举合同及允许的终态、步数或启动失败代码。禁止发送运行标识、路径、原文和页面内容。模型仅返回 `cause` 和 `layer` 假设。缺证保留 unknown。每次调用限时 120 秒。调用失败、回复越界、来源证据变化或并发审核时显式退出，不自动重试。
+
+`show` 的 `proposal` 保存首次建议。它不会消除 `events` 待办。仍须按下文查原始回执、独立核实真值并通过 `review` 登记。禁止把提案当作监督、执行指令或训练授权。
 
 每次诊断先对目标域运行 inbox。它按需读取已落盘的运行终态和 CLI 飞轮待补证事件。遇到有 runId 的具体问题立即用 add，包含系统报告成功但用户指出目标未达成的情况。无常驻轮询。状态库不存在时保留错误，禁止新建空源替代。
 

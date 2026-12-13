@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-12 [样本初判](.agents/skills/nnanything-sample-analysis/SKILL.md#可选的模型初判)支持按上限处理积压和前台持续收件。隔离 HOME 下由真实 nn-code 和 nn-browser 产生步数耗尽和驱动缺失，GCM 分别建议 workflow、environment，层级均保留 unknown。提案独立于 review，风控暂停不调用模型。仅验证工程流程，不作为语义准确率或训练成绩。
+
 2026-12-12 [使用问题前台收件](.agents/skills/nnanything-sample-analysis/SKILL.md#1-使用时登记)已在隔离 HOME 接通。真实 nn-code 步数耗尽和 nn-browser 驱动缺失均自动入库，事件 runId 与 trace 一致。工程故障不计训练覆盖。进程退出后需重启补收，尚无常驻服务或自动模型调用。
 
 2026-12-12 [双沙箱单次量化](playground/sandbox/README.md#单次执行量化)接入原 manifest。分区统计以计划数为分母，执行异常保留未知。CLI 基础回归 6 次命中、3 次预期未命中，离线浏览器 3 次达成、3 次按预期暂停。错行对照通过真实命令复现了返回成功但场景不符，问题库首次登记产生一次事件。未启用多路径优化、扩样或训练。
