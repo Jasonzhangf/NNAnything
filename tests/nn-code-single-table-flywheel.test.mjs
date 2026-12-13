@@ -555,6 +555,43 @@ for (const { language, file, lines, declarationCol, readCol } of localValueFlowC
   });
 }
 
+for (const { language, file, lines, declarationCol, readCol } of localValueFlowCases
+  .filter(row => ["ts", "js", "rust", "swift"].includes(row.language))) {
+  test(`${language} value-flow reports unbound local positions until the declaration is anchored`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "nn-value-flow-local-anchor-"));
+    try {
+      const db = join(dir, "state.sqlite3");
+      writeFileSync(join(dir, file), lines.join("\n") + "\n");
+      const scope = ["--repo", dir, "--scope", file, "--language", language, "--db-path", db, "--full"];
+      const position = m => [m.line, m.col];
+      for (const [direction, expected] of [
+        ["origin", [[2, declarationCol], [3, 3], [4, 3]]],
+        ["sink", [[4, 3], [5, readCol]]],
+      ]) {
+        const args = ["value-flow", ...scope, "--symbol", "amount", "--direction", direction];
+        const unbound = run(args);
+        assert.equal(unbound.status, 2, unbound.stdout);
+        assert.deepEqual(unbound.json.verifiedMatches, []);
+        assert.deepEqual(unbound.json.gaps.map(g => [...position(g), g.code]),
+          expected.map(site => [...site, "VALUE_FLOW_LOCAL_ANCHOR_REQUIRED"]));
+        const replay = run(["trace", "--db-path", db, "--run-id", unbound.json.runId]);
+        assert.equal(replay.status, 0, replay.stdout);
+        assert.deepEqual(replay.json.gaps, unbound.json.gaps);
+
+        const anchored = run([...args, "--anchor-file", file, "--anchor-line", "2"]);
+        assert.equal(anchored.status, 0, anchored.stdout);
+        assert.deepEqual(anchored.json.verifiedMatches.map(position), expected);
+        assert.deepEqual(anchored.json.gaps, []);
+      }
+      const absent = run(["value-flow", ...scope, "--symbol", "absent", "--direction", "sink"]);
+      assert.equal(absent.status, 1, absent.stdout);
+      assert.deepEqual(absent.json.gaps, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("a candidate that learns to stop on an unresolved call still queues that evidence", () => {
   const dir = mkdtempSync(join(tmpdir(), "nn-unknown-call-"));
   try {

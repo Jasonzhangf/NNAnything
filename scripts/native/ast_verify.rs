@@ -188,6 +188,12 @@ const LOCAL_BINDING_RULES: &[BindingRule] = &[
         escalation: Some("TSJS_LEXICAL_BINDING_UNRESOLVED") },
 ];
 
+// @table:decisions object=ValueFlowLocalBinding module=ast_verify
+const VALUE_FLOW_LOCAL_BINDING_RULES: &[BindingRule] = &[
+    BindingRule { fact: false, op: "blocking_gap", state: "local_anchor_unresolved",
+        escalation: Some("VALUE_FLOW_LOCAL_ANCHOR_REQUIRED") },
+];
+
 enum ModuleBinding { Local, Imported, Unknown }
 
 struct NamedImport {
@@ -900,10 +906,6 @@ pub fn verify_prepared_site_ast(
             && fn_blk.params_and_locals.contains(target_symbol)
             && !anchor_is_inside_same_fn
     });
-    if (block_shadow || function_shadow) && !is_member_site && !matches!(prev1, Some(TokKind::DoubleColon)) {
-        return binding_result(LOCAL_BINDING_RULES, true, unrelated_macros);
-    }
-
     let is_call_expr = !is_top_or_type_decl
         && (matches!(next1, Some(TokKind::Punct('(')))
             || (matches!(next1, Some(TokKind::DoubleColon)) && matches!(next2, Some(TokKind::Punct('<')))));
@@ -919,12 +921,22 @@ pub fn verify_prepared_site_ast(
     let is_pure_decl = (prev_is_decl_kw || is_swift_enum_case) && !is_call_expr;
     let is_read_site = !is_pure_decl && !is_plain_assignment;
 
+    let is_value_flow_site = match query_kind {
+        QueryKind::ValueFlowOrigin => is_write_site,
+        QueryKind::ValueFlowSink => is_read_site,
+        _ => false,
+    };
+    if (block_shadow || function_shadow) && !is_member_site && !matches!(prev1, Some(TokKind::DoubleColon)) {
+        if is_value_flow_site && anchor_file.zip(anchor_line).is_none() {
+            return binding_result(VALUE_FLOW_LOCAL_BINDING_RULES, false, unrelated_macros);
+        }
+        return binding_result(LOCAL_BINDING_RULES, true, unrelated_macros);
+    }
+
     if let Some(anchor) = anchor_file.filter(|a| *a != rel_path && anchor_line.is_some()) {
         let relevant = match query_kind {
             QueryKind::Calls => is_call_expr,
-            QueryKind::ValueFlowOrigin => is_write_site,
-            QueryKind::ValueFlowSink => is_read_site,
-            QueryKind::Symbols => false,
+            _ => is_value_flow_site,
         };
         if relevant && matches!(lang, Lang::Ts | Lang::Js) {
             let binding = module_binding(prepared, repo_root, rel_path, lang, target_symbol, anchor);

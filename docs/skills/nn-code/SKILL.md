@@ -34,6 +34,12 @@ description: 唯一 SQLite 表驱动、64 维两层 MLP 模型多步调用 rg �
 | 查询已记录位点中来源文件版本仍匹配的事实，检查返回的覆盖范围与缺口 | `nn-code table query --repo "$REPO" [--file "$REL_FILE"] [--symbol "$SYM"]` |
 | 按 `runId` 完整回放每步模型打分与原始工具回执 | `nn-code trace --run-id "$RUN_ID"` |
 
+查函数内的局部变量时，传声明所在的文件和行号。若返回 `VALUE_FLOW_LOCAL_ANCHOR_REQUIRED`，按 `gaps[]` 核对相应声明，再传锚点复查。多个同名绑定需要分别核验。例：
+
+```sh
+nn-code value-flow --repo "$REPO" --scope src/entry.mjs --language js --symbol amount --direction sink --anchor-file src/entry.mjs --anchor-line 12
+```
+
 直接改用 `rg` 或直接读文件（不要调 `nn-code` 模型子命令试错）的 3 类场景：
 1. 尚不知道目标符号名，需要先浏览目录或列出某文件的全部未知标识符。
 2. 需要复杂正则表达式或跨行文本匹配。
