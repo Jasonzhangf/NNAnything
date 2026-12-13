@@ -47,6 +47,32 @@ training/samples/layered/v1/
 
 仅新增批次使用此接口。现存 dual-sandbox 开发提案、公开验证题及旧权重均不自动导入。测试临时数据只验证存取行为，不能充当训练成果或独立验收证据。
 
+#### 沙箱盘点与外部审核
+
+[沙箱命令](../playground/sandbox/layered.mjs)复用上述接口。仓库根目录完成 TypeScript 编译后执行。SAMPLES 指向本机样本根，REVIEWS 指向独立审核方维护的受信目录。两者不能相互包含。
+
+```sh
+node playground/sandbox/layered.mjs inventory training/samples
+node playground/sandbox/layered.mjs inventory "$SAMPLES" "$REVIEWS"
+node playground/sandbox/layered.mjs publish "$SAMPLES" "$REVIEWS" cli-reviewed.json
+node playground/sandbox/layered.mjs read "$SAMPLES" "$REVIEWS" cli L2 train
+```
+
+| 输出 | 如何解释 |
+|---|---|
+| files、summary | 文件和字节清单，统计 JSONL 对象及 JSON 的 rows、samples 数组。包含历史副本、提案、证据和评估投影。未解包 ZIP，不将行数视作有效样本数 |
+| proposals、unique | 保留沙箱路径、行号、状态、观测回执引用。按域、来源和 ID 去重统计场景。相同场景多次执行的成败均保留 |
+| issues | 清单中的解析、来源冲突等问题。层级无依据时保留 unclassified |
+| published、catalog | 核对外部发布清单后的元数据。已发布不保证各文件当前可训练，必须再通过目标分区 read 和领域数据门 |
+
+审核方按分区提供独立 JSON 文件，每个文件是非空数组。每项的 batch 为相对 dual-sandbox 的运行目录，例如 `run-ABC/cli`。raw 为审核时保留的原始提案全行，sample 为审核通过的分层记录。此入口只接收沙箱直接产出的记录，parents 为空，id、source、domain、input 和 target 分别对应原始 id、source、domain、input 和 expected。review 指向独立审核证据。脚本校验回执与审核文件的一致性，审核身份与权限由调用方管理。禁止用采集结果自行生成审批。公开验证题只能经审核进入 regression。真实独立验证走独立来源和上文的库接口。
+
+审核方使用 Ed25519 对审核文件原始字节签名，二进制签名与文件同目录，例如 `cli-reviewed.json.sig`。受信运行账户的 `~/.nn-node/sample-review.pem` 存放独立审核方提供的 SPKI 公钥。采集方不得控制运行账户、审核目录或公钥。生产密钥与签名均不由本工具生成。完整批次按[场景表](../playground/sandbox/cases.mjs)重建预期 ID，拒绝缺失分区和残缺批次。旧条件批次若没有 suite 标识，需用原生成器的新入口重新采集，不能自行猜测归属。
+
+每个审核文件仅发布一次。保留原文件，已发布的批次元数据按顺序记录在审核目录的 published.json。发现 .pending 时停止读写。审核方先确认无活动发布者。样本已完整落盘且只有登记改名失败时，运行 `node playground/sandbox/layered.mjs recover "$SAMPLES" "$REVIEWS" cli-reviewed.json`。该命令复验签名、待登记清单、原始回执、目录与目标正文，全部一致才完成登记。未发布、部分写入或内容冲突须保留原件并单独处理。读取分区时重新核对审核文件，缺失或正文变化显式失败。
+
+工程验证见[分层沙箱回归](../tests/sandbox-layered.test.mjs)。测试使用隔离的审核文件，覆盖真实 CLI、离线 Chrome、跨分区拒收和中断发布。未接入拟合或模型采用。
+
 ## 2. 隔离与安全底线
 
 1. **全量 Git 忽略**：本目录下的所有样本文件、评估结果与权重参数默认受 `.gitignore` 保护，严禁提交到远端 Git 仓库。仅各子目录的 `README.md` 入版本库维护规范。

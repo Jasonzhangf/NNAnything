@@ -164,6 +164,11 @@ export interface ApprovedSampleLookup {
   readonly published: readonly (readonly Origin[])[];
   sample(id: string, partition: SamplePartition): LayeredSample | undefined;
 }
+/** Metadata-only audit. No student inputs or labels are opened. */
+export async function inspectSampleCatalog(root:string,lookup:ApprovedSampleLookup){
+  await catalog(root,lookup);
+  return lookup.published.flat();
+}
 function confirm(rows: LayeredSample[], lookup: ApprovedSampleLookup) {
   for (const row of rows) {
     const { id, domain, layer, split } = row;

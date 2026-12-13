@@ -1,26 +1,17 @@
 import {copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {scenes,expand} from './scenes.mjs';
+import {casesFor,caseId,suites} from './cases.mjs';
 import {cli} from './cli.mjs';
 import {browser} from './browser.mjs';
 import {replay} from './replay.mjs';
-import {triggers,statusCases,waitCases,logicCases,recoveryCases,propertyCases,relationCases} from './triggers.mjs';
 
 const [domain,out,file,...extra]=process.argv.slice(2);
-const domains={
-  cli:{run:cli,variants:['symbols','search','absent'],sources:scenes.cli},
-  browser:{run:browser,variants:['ordinary','barrier'],sources:scenes.browser}
-};
+const domains={cli,browser};
 const splits=['train','dev','verification'];
 
 async function generate() {
   const matrix=file==='--matrix';
-  const suites={'--triggers':{cases:triggers,variant:'ordinary'},'--status':{cases:statusCases,variant:'status'},
-    '--recovery':{cases:recoveryCases,variant:'recovery'},
-    '--properties':{cases:propertyCases,variant:'properties'},
-    '--relations':{cases:relationCases,variant:'relations'},
-    '--wait':{cases:waitCases,variant:'wait'},'--logic':{cases:logicCases,variant:'logic'}};
   const trigger=domain==='browser' && Object.hasOwn(suites,file);
   if(!out || extra.length || (domain==='replay'?!file || matrix:!Object.hasOwn(domains,domain) || (file && !matrix && !trigger)))
     throw new Error('Usage: node playground/sandbox/generate.mjs cli|browser OUT [--matrix] or browser OUT '+Object.keys(suites).join('|')+' or replay OUT CAPTURE.json');
@@ -31,8 +22,9 @@ async function generate() {
     emit('quarantine.jsonl',await replay(file));
     manifest.counts.quarantine=1;
   } else {
-    const {run,variants,sources:families}=domains[domain];
-    const cases=trigger?suites[file].cases:families.flatMap(family=>expand(domain,family,matrix));
+    const run=domains[domain];
+    if(trigger)manifest.suite=file;
+    const {cases,variants}=casesFor(domain,matrix,manifest.suite);
     const required=trigger?['dev']:splits;
     const owners=new Map();
     for(const {source,split} of cases) {
@@ -44,10 +36,10 @@ async function generate() {
     const keys=cases.map(c=>[c.source,c.key].filter(Boolean).join('/'));
     if(new Set(keys).size!==keys.length) throw new Error('Duplicate case key');
     for (const scene of cases) {
-      for(const variant of trigger?[suites[file].variant]:variants) {
+      for(const variant of variants) {
         const cwd=realpathSync(mkdtempSync(join(tmpdir(),'nn-sample-')));
         const {source,split}=scene;
-        const id=[domain,source,scene.key,variant].filter(Boolean).join('/');
+        const id=caseId(domain,scene,variant);
         try {
           const sample=await run(cwd,scene,variant);
           emit(split+'.jsonl',{id,domain,source,split,status:'rule_proposed',...sample});
