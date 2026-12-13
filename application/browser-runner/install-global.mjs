@@ -155,6 +155,7 @@ async function main() {
 
   const driverSrc = join(REPO_ROOT, "application", "browser-runner", "driver.mjs");
   const driverDest = join(shareDriverDir, "driver.mjs");
+  await copyFile(join(REPO_ROOT,"application","browser-runner","search-routes.mjs"),join(shareDriverDir,"search-routes.mjs"));
   await copyFile(driverSrc, driverDest);
   await chmod(driverDest, 0o755);
 

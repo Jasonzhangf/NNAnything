@@ -1,0 +1,36 @@
+// Entry URL, viewport binding, and the collection plan for that route.
+const web={profileId:"iso-search",goalKind:"web_search",maxSteps:200};
+const paged={...web,followNextPage:true,maxSteps:480};
+const media={profileId:"media-default",maxSteps:200};
+export const searchRoutes=[
+  ["https://www.google.com/search",{engine:"google",param:"q",external:true,
+    next:{link:"a#pnnext[href]",param:"start",base:0,step:10,transient:["sca_esv","sxsrf","ei","sa","sstk","ved"]},
+    link:"#search a[href]:has(h3)",text:"h3",exclude:"#tads,#bottomads,[data-text-ad],[data-ad-slot]",
+    destination:{"/goto":"url","/url":"q"},redirect:"/goto",redirectParam:"url",challenge:"/sorry/"},paged],
+  ["https://www.bing.com/search",{engine:"bing",param:"q",external:true,
+    next:{link:"a.sb_pagN[href]",numbered:"a.b_widePag[href]:not(.sb_pagN)",param:"first",base:1,transient:["FPIG","FORM"]},
+    link:"#b_results li.b_algo h2 a[href]",text:"h2 a",exclude:".b_ad,.b_adTop,.b_adBottom",
+    redirect:"/ck/a",redirectParam:"u"},paged],
+  ["https://www.baidu.com/s",{engine:"baidu",param:"wd",external:true,
+    link:"#content_left .c-container h3 a[href]",text:"h3 a",exclude:".ec_title,.ad-block,[data-tuiguang]",
+    redirect:"/link",redirectParam:"url"},web],
+  ["https://duckduckgo.com/",{engine:"duckduckgo",param:"q",external:true,
+    more:{selector:"button#more-results",label:"More Results"},
+    link:'article h2 a[data-testid="result-title-a"][href]',text:"h2 a",exclude:'[data-testid="ad"],.result--ad',
+    destination:{"/l/":"uddg"},renderParam:["ia","web"]},{...web,loadMore:true}],
+  ["https://github.com/search",{engine:"github",param:"q",fixed:{type:"repositories"},
+    next:{link:'a[rel~="next"][href]',param:"p",base:1,step:1},
+    link:'[data-testid="results-list"] h3 a[href]',text:"h3 a",exclude:"[hidden]",
+    origin:"https://github.com",itemPath:"^/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$"},paged],
+  ["https://en.wikipedia.org/w/index.php",{engine:"wikipedia",param:"search",fixed:{fulltext:"1"},renderParam:["ns0","1"],
+    next:{link:'a[rel~="next"][href]',param:"offset",base:0,step:20,fixed:{title:"Special:Search",limit:"20",profile:"default"}},
+    link:".mw-search-results .mw-search-result-heading > a[href]",text:".mw-search-result-heading a",
+    exclude:".iw-results",origin:"https://en.wikipedia.org",itemPath:"^/wiki/[^:]+$"},paged],
+  ["https://s.weibo.com/weibo",{source:"weibo",object:"post",readOnlyDomain:"weibo.com",param:"q",card:'#pl_feedlist_index [action-type="feed_list_item"][mid]',
+    next:{link:".m-page2 .page-list > a.next[href]",param:"page",base:1,step:1},
+    text:'.txt[node-type="feed_list_content"]',link:".from > a[href]",exclude:".card-comment",
+    origin:"https://weibo.com",itemPath:"^/[0-9]+/[a-zA-Z0-9]{7,}$"},{...media,followNextPage:true,maxSteps:480}],
+  ["https://www.xiaohongshu.com/search_result",{source:"xiaohongshu",object:"note",readOnlyDomain:"xiaohongshu.com",param:"keyword",trailingSlash:true,renderParam:["type","51"],card:"section.note-item",
+    text:".title",link:"a.cover[href]",exclude:"[hidden]",origin:"https://www.xiaohongshu.com",
+    itemPath:"^/search_result/[a-f0-9]{24}$"},media],
+];

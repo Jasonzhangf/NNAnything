@@ -264,6 +264,10 @@ test("browser installer preserves an already installed nn-code table audit", () 
       "--skip-build", "--no-skill", "--bin-dir", binDir, "--nn-node-home", stateDir,
     ], { encoding: "utf8", env: { ...process.env, NN_BROWSER_USER_HOME: sb.dir } });
     assert.equal(install.status, 0, install.stderr || install.stdout);
+    const driver = spawnSync(process.execPath, [join(stateDir, "share", "nn-browser", "driver.mjs")],
+      { input: '{"cmd":"CLOSE"}\n', encoding: "utf8" });
+    assert.equal(driver.status, 0, driver.stderr);
+    assert.equal(JSON.parse(driver.stdout).ok, true);
     const after = audit();
     assert.equal(after.status, 0, after.stderr || after.stdout);
     assert.equal(JSON.parse(after.stdout).results[0].classification, "facade_only");

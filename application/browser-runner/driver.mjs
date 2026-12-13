@@ -1962,38 +1962,8 @@ async function openHttpViewportEngine(profileId, url, goal) {
 // ============================================================================
 // Main Line-Delimited JSON Stdio Loop with Single Outer try/finally Cleanup
 // ============================================================================
-const SEARCH_ROUTES=new Map([
-  ["https://www.google.com/search",{engine:"google",param:"q",external:true,
-    next:{link:"a#pnnext[href]",param:"start",base:0,step:10,transient:["sca_esv","sxsrf","ei","sa","sstk","ved"]},
-    link:"#search a[href]:has(h3)",text:"h3",exclude:"#tads,#bottomads,[data-text-ad],[data-ad-slot]",
-    destination:{"/goto":"url","/url":"q"},redirect:"/goto",redirectParam:"url",challenge:"/sorry/"}],
-  ["https://www.bing.com/search",{engine:"bing",param:"q",external:true,
-    next:{link:"a.sb_pagN[href]",numbered:"a.b_widePag[href]:not(.sb_pagN)",param:"first",base:1,transient:["FPIG","FORM"]},
-    link:"#b_results li.b_algo h2 a[href]",text:"h2 a",exclude:".b_ad,.b_adTop,.b_adBottom",
-    redirect:"/ck/a",redirectParam:"u"}],
-  ["https://www.baidu.com/s",{engine:"baidu",param:"wd",external:true,
-    link:"#content_left .c-container h3 a[href]",text:"h3 a",exclude:".ec_title,.ad-block,[data-tuiguang]",
-    redirect:"/link",redirectParam:"url"}],
-  ["https://duckduckgo.com/",{engine:"duckduckgo",param:"q",external:true,
-    more:{selector:"button#more-results",label:"More Results"},
-    link:'article h2 a[data-testid="result-title-a"][href]',text:"h2 a",exclude:'[data-testid="ad"],.result--ad',
-    destination:{"/l/":"uddg"},renderParam:["ia","web"]}],
-  ["https://github.com/search",{engine:"github",param:"q",fixed:{type:"repositories"},
-    next:{link:'a[rel~="next"][href]',param:"p",base:1,step:1},
-    link:'[data-testid="results-list"] h3 a[href]',text:"h3 a",exclude:"[hidden]",
-    origin:"https://github.com",itemPath:"^/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$"}],
-  ["https://en.wikipedia.org/w/index.php",{engine:"wikipedia",param:"search",fixed:{fulltext:"1"},renderParam:["ns0","1"],
-    next:{link:'a[rel~="next"][href]',param:"offset",base:0,step:20,fixed:{title:"Special:Search",limit:"20",profile:"default"}},
-    link:".mw-search-results .mw-search-result-heading > a[href]",text:".mw-search-result-heading a",
-    exclude:".iw-results",origin:"https://en.wikipedia.org",itemPath:"^/wiki/[^:]+$"}],
-  ["https://s.weibo.com/weibo",{param:"q",card:'#pl_feedlist_index [action-type="feed_list_item"][mid]',
-    next:{link:".m-page2 .page-list > a.next[href]",param:"page",base:1,step:1},
-    text:'.txt[node-type="feed_list_content"]',link:".from > a[href]",exclude:".card-comment",
-    origin:"https://weibo.com",itemPath:"^/[0-9]+/[a-zA-Z0-9]{7,}$"}],
-  ["https://www.xiaohongshu.com/search_result",{param:"keyword",trailingSlash:true,renderParam:["type","51"],card:"section.note-item",
-    text:".title",link:"a.cover[href]",exclude:"[hidden]",origin:"https://www.xiaohongshu.com",
-    itemPath:"^/search_result/[a-f0-9]{24}$"}],
-]);
+import {searchRoutes} from "./search-routes.mjs";
+const SEARCH_ROUTES=new Map(searchRoutes);
 const SEARCH_READ_OPS=new Set(["OBSERVE_VIEWPORT","EXTRACT_VIEWPORT_BATCH","WHEEL_SCROLL","WAIT_VISUAL_SETTLE"]);
 const isWebSearch=goal=>(goal?.goalKind ?? goal?.goal_kind)==="web_search";
 

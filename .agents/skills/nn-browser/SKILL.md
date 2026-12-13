@@ -63,6 +63,26 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 ## 5. 单次采集与风控中止
 
+### 大模型发起搜索示范
+
+在仓库根目录使用 Node 22 和已安装的 `~/.cargo/bin/appsdk-table-engine` v1（appsdk-table-engine，routecodex 修订 `ae45194cbfd7a55b6878e9078e9730a4e0630902`）。大模型将需求转成一个结构化目标。先预览计划，确认范围后执行，交给人审阅结果与停止原因。无需录制人工点击。
+
+```sh
+request='{"goal":"collect","source":"github","query":"rust","count":5}'
+printf '%s' "$request" | node application/browser-runner/collect.mjs
+# 以下命令仅用于已构建的仓库和独立 Ego 档案
+out=$(mktemp -d)
+printf '%s' "$request" | NN_BROWSER_BACKEND=ego-browser NN_BROWSER_EGO_PROFILES='{"iso-search":"nn-browser"}' \
+  node application/browser-runner/collect.mjs --run --db-path "$out/search.db"
+# 使用上述输出的 runId 设置 RUN_ID
+dist/bin/nn-browser trace --db-path "$out/search.db" --run-id "${RUN_ID:?}" --items
+```
+
+- 预览只输出 BrowserGoalSpec。执行要求私有库路径，原样返回原生回执和退出码。审阅同一运行的去重条目、查询词、回执、后帧与风险状态。未达标须报告实际数量。示范不自动变成训练样本。
+- `source` 支持 google、bing、baidu、duckduckgo、github、wikipedia、weibo、xiaohongshu。预览中 `followNextPage` 允许同词翻页，`loadMore` 允许同页加载。仅在授权包含这些动作时执行。媒体站沿下节的单独授权与绑定，不使用上面的测试档案。
+- 普通表单用 `source:"page"`，预览和执行都加 `--page <模板文件>`。按 nn-page-search 的 `assets/search-links.json` 配置页面锚点，保留独立档案。仅替换查询词和目标数。微博、小红书及其子域不能用作普通表单入口。
+- `count` 是正整数目标。可选 `object` 为微博 post、小红书 note、其他 result。`fields` 只声明最低需求，限 key、label、query，不裁剪回执，不支持作者、时间或全文。`constraints` 中 deduplicate 和 stopOnRisk 固定开启，传 false 被拒绝。
+
 ### 已授权的真实媒体搜索
 
 使用同一版本的仓库原生入口和驱动。起始地址只接受一个非空查询参数，目标只接受一个 `extract_items` 条件。按任务替换搜索词并做 URL 编码。每站使用独立的私有数据库，不提交页面记录。只允许读取、滚动、等待及显式授权的同词下一页导航。遇到风控立即暂停，禁止重试或切换档案。不得用于沙箱、登录、点击或发布。
@@ -149,7 +169,7 @@ NN_BROWSER_BACKEND=http-viewport NN_BROWSER_PLAYWRIGHT="$PLAYWRIGHT_PATH" \
 
 ## 通用网站只读搜索
 
-在仓库根目录用已构建的 CLI 和当前驱动。独立 Ego 档案名必须为 `nn-browser`。按下表对查询词做 URL 编码，只替换 Q。直接打开结果页，不点击结果，不操作登录或挑战。匹配规则由 `application/browser-runner/driver.mjs` 的 `SEARCH_ROUTES` 维护。
+在仓库根目录用已构建的 CLI 和当前驱动。独立 Ego 档案名必须为 `nn-browser`。按下表对查询词做 URL 编码，只替换 Q。直接打开结果页，不点击结果，不操作登录或挑战。匹配规则由 `application/browser-runner/search-routes.mjs` 的 `searchRoutes` 维护。
 
 | 范围 | 起始 URL |
 | --- | --- |
