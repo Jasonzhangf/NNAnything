@@ -1,0 +1,1 @@
+{"profileId":"iso-search","url":"https://example.invalid/","maxSteps":12,"conditions":[{"id":"query","kind":"fill_slot","slotName":"q","expectedValue":"旧值"},{"id":"submit","kind":"click_target","expectedValue":"Search"},{"id":"proof","kind":"reach_text","expectedValue":"submitted:旧值"}]}
