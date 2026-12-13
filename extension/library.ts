@@ -16,7 +16,7 @@ async function load(){
     const list=document.createElement("ol");
     for(const step of row.steps){
       const li=document.createElement("li");
-      li.textContent="第"+step.segment+"段 · "+stepTitle(step)+(step.markedError?" · 已标错":"");
+      li.textContent="页"+(step.pageRef??1)+" / 段"+step.segment+" · "+stepTitle(step)+(step.markedError?" · 已标错":"");
       list.append(li);
     }
     details.append(summary,list);

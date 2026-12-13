@@ -38,9 +38,13 @@ def analyze(demo):
     check(type(demo["id"]) is str and re.fullmatch("[0-9a-f]{32}", demo["id"]))
     check(integer(demo["createdAt"], 1) and type(demo["steps"]) is list and demo["steps"])
     segments = []
+    check(type(demo["steps"][0]) is dict)
     previous = 0
     for index, step in enumerate(demo["steps"]):
-        fields(step, "op kind segment atMs targetRef before after markedError")
+        fields(step, "op kind segment atMs targetRef before after markedError" +
+               (" pageRef" if "pageRef" in demo["steps"][0] else ""))
+        page = step.get("pageRef", 1)
+        check(integer(page, 1))
         check(step["op"] in ("MOUSE_CLICK_AT", "KEY_TYPE_TEXT", "KEY_PRESS_COMBO", "WHEEL_SCROLL", "SELECT_OPTION"))
         check(step["kind"] in ("button", "link", "search", "select", "page", "other"))
         check(integer(step["targetRef"], 1) and integer(step["atMs"], previous))
@@ -51,7 +55,9 @@ def analyze(demo):
         state(step["after"])
         if not segments or segment != segments[-1]["segment"]:
             check(not segments or segment > segments[-1]["segment"])
-            segments.append({"segment": segment, "steps": []})
+            check(not segments or page >= segments[-1]["pageRef"])
+            segments.append({"segment": segment, "pageRef": page, "steps": []})
+        check(page == segments[-1]["pageRef"])
         review = "reported_error" if step["markedError"] else "unverified"
         if not step["markedError"] and (step["before"] is None or step["after"] is None):
             review = "missing_observation"

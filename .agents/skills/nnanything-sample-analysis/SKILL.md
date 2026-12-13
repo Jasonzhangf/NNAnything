@@ -11,6 +11,8 @@ description: 回顾 NNAnything 浏览器运行记忆、比较重复任务或整�
 
 ## 运行记忆与高级语义候选
 
+按 segment 分段，按 pageRef 区分接续前后的页面。旧版无 pageRef 的示范按第 1 页读取。换页后的首步不能作为上一页末步的后态，接续也不能证明搜索成功。
+
 人工示范从扩展的本地示范库导出。使用 `python3 .agents/skills/nnanything-sample-analysis/scripts/demonstration.py < demo.json` 在本地检查字段并分段读取。只把输出当作待核实证据。任务提示和 human 标识来自示范模式，不能证明操作者身份或任务成功。逐段核对 before、op、after。不同段不可直接拼接，targetRef 仅在同一示范内有效。reported_error 单列复核，检查后续恢复动作。missing_observation 保留未知。SELECT_OPTION 仅是观察事件。不要把示范当作 nn-browser 执行回执，禁止直接喂给 draft.py 或训练器。由大模型整理结构化目标候选、条件和缺失对照，沿原有沙箱流程核验。
 
 回顾同一目标时先读[浏览器运行记忆](references/browser-memory.md)。使用 `dist/bin/nn-browser memory --split train`，由大模型比较所有成功、失败、暂停和缺证记录，选定一个可证伪的前置条件或动作假设。用 [draft.py](scripts/draft.py) 回查引用并输出结构化待审候选。若遇到反例，保留反例并按下节诊断。禁止只挑支持假设的记录。重复次数不产生监督资格。禁止把开发或验证轨迹用于拟合、选样或构造候选。
