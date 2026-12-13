@@ -191,6 +191,7 @@ impl BrowserOp {
 
 pub const CIRCUIT_BREAKER_MAX_REFUSALS: i64 = 4;
 pub const DEFAULT_MAX_STEPS: i64 = 48;
+pub const MAX_PAGED_SEARCH_STEPS: i64 = 480;
 
 // Goal effects and possible semantic links. Links do not authorize or order actions.
 // Training coverage comes only from the matching curriculum rows in behavior-report.

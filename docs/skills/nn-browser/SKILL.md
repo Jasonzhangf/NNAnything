@@ -11,7 +11,7 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 | --- | --- | --- |
 | 执行结构化网页目标（输入、关弹窗、跨卡片点击、多屏批量提取） | `/Users/fanzhang/.local/bin/nn-browser run --goal "$GOAL_JSON_OR_FILE"` | 自动加载模型与状态表，返回完整 JSON 回执 |
 | 按 `runId` 回放目标账本、每步算子与物理增量回执 | `/Users/fanzhang/.local/bin/nn-browser trace --run-id "$RUN_ID"` | 核对 `focusAcquired`、`echoMatched`、`scrollDelta`、`extractedItemsCount` |
-| 查看全局唯一 SQLite 九张子表与当前生效模型摘要 | `/Users/fanzhang/.local/bin/nn-browser table status` | 检查 `episodes`、`decision_steps`、`flywheel_cycles`、`conflict_records` |
+| 查看 SQLite 状态与当前生效模型摘要 | `/Users/fanzhang/.local/bin/nn-browser table status` | 检查 `episodes`、`decision_steps`、`flywheel_cycles`、`conflict_records` |
 | 校验 64 维纯视口特征零碰撞与零站点字符串泄漏 | `/Users/fanzhang/.local/bin/nn-browser verify-features` | 退出码 `0` 为零碰撞，退出码 `2` 为检测到冲突并已落表 |
 | 查看 2 小时周期自进化飞轮状态、历史与冲突记录 | `/Users/fanzhang/.local/bin/nn-browser flywheel <status\|history\|conflicts>` | 普通业务执行无需手工触发重训 |
 
@@ -63,10 +63,12 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 ### 已授权的真实媒体搜索
 
-只用仓库配套驱动。实际微博搜索使用 `https://s.weibo.com/weibo?q=春天`，小红书使用 `https://www.xiaohongshu.com/search_result?keyword=春天`。按任务替换搜索词并做 URL 编码。仅接受一个非空查询参数和单个 `extract_items` 条件。只允许读取、滚动和等待。跳转后停止，风控交接人类。不得用于沙箱、登录、点击或发布。每站使用独立的本机数据库，不提交页面记录。
+使用同一版本的仓库原生入口和驱动。起始地址只接受一个非空查询参数，目标只接受一个 `extract_items` 条件。按任务替换搜索词并做 URL 编码。每站使用独立的私有数据库，不提交页面记录。只允许读取、滚动、等待及显式授权的同词下一页导航。遇到风控立即暂停，禁止重试或切换档案。不得用于沙箱、登录、点击或发布。
+
+微博按需设置 `followNextPage:true`，步数上限为 480。页面耗尽后，仅跟随前景中唯一且再次核实的同源、同路径、同词、连续页码链接。不得手工拼接后续 URL。关闭翻页时步数上限仍为 200。小红书滚动加载，使用 `https://www.xiaohongshu.com/search_result?keyword=%E6%98%A5%E5%A4%A9`，去掉 `followNextPage` 并设置 `maxSteps:200`。
 
 ```sh
-GOAL='{"profileId":"media-default","url":"https://s.weibo.com/weibo?q=%E6%98%A5%E5%A4%A9","maxSteps":200,"conditions":[{"id":"items","kind":"extract_items","targetCount":200}]}'
+GOAL='{"profileId":"media-default","url":"https://s.weibo.com/weibo?q=%E6%98%A5%E5%A4%A9","followNextPage":true,"maxSteps":480,"conditions":[{"id":"items","kind":"extract_items","targetCount":200}]}'
 NN_BROWSER_EGO_PROFILES='{"media-default":"Default"}' NN_BROWSER_BACKEND=ego-browser \
   dist/bin/nn-browser run --db-path "${TASK_DB:?}" --model-path dist/models/nn-browser-policy.nnbin \
   --driver-path "$PWD/application/browser-runner/driver.mjs" --goal "$GOAL"
@@ -78,7 +80,7 @@ NN_BROWSER_EGO_PROFILES='{"media-default":"Default"}' NN_BROWSER_BACKEND=ego-bro
 dist/bin/nn-browser trace --db-path "${TASK_DB:?}" --run-id "${RUN_ID:?}" --items
 ```
 
-按同一 run 的 `itemKey` 去重。逐条核对 `evidenceStatus=observed`、查询词、提取步骤、回执与可见后帧。最后一批可能使数量超过目标。未满 200 条、存在拒绝或缺少证据时保留原始结果，禁止合并多次运行补足数量。
+按同一 run 的 `itemKey` 去重。逐条核对 `evidenceStatus=observed`、查询词、提取步骤、回执与可见后帧。微博翻页时，按 `receiptId` 将每个已执行的 `BROWSER_NAV_OP` 与 `navigation` 逐一匹配，检查 `targetElemKey`、`source`、`href` 和 `arrived`。来源应与上一页衔接，实际到达地址须等于见证链接，条目 `page` 须与后帧 `docEpoch` 相符。最后一批可能使数量超过目标。未满 200 条、存在拒绝或缺少证据时保留原始结果，禁止合并多次运行补足数量。
 
 ### 普通链接搜索
 

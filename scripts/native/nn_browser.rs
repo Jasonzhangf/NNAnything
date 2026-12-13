@@ -258,6 +258,7 @@ struct ParsedGoalSpec {
     split_bucket: String,
     goal_kind: String,
     max_steps: i64,
+    follow_next_page: bool,
     stop_before_pay: bool,
     allow_nav_back: bool,
     submit_on_enter: bool,
@@ -488,11 +489,15 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         .or_else(|| val.field_str("goal_kind"))
         .unwrap_or("browser_goal")
         .to_string();
+    let follow_next_page = val.field_bool("followNextPage") == Some(true);
+    if follow_next_page && profile_id != "media-default" {
+        return Err("followNextPage requires a media search".into());
+    }
     let max_steps = val
         .field_i64("maxSteps")
         .or_else(|| val.field_i64("max_steps"))
         .unwrap_or(DEFAULT_MAX_STEPS)
-        .clamp(1, 200);
+        .clamp(1, if follow_next_page { browser_tables::MAX_PAGED_SEARCH_STEPS } else { 200 });
     let stop_before_pay = val.field_bool("stopBeforePay").unwrap_or(true);
     let allow_nav_back = val.field_bool("allowNavBack").unwrap_or(false);
     let submit_on_enter = val.field_bool("submitOnEnter").unwrap_or(false);
@@ -552,6 +557,7 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         split_bucket,
         goal_kind,
         max_steps,
+        follow_next_page,
         stop_before_pay,
         allow_nav_back,
         submit_on_enter,
@@ -577,6 +583,7 @@ impl RecoveryWitness {
 }
 
 struct ParsedDriverFrame {
+    navigation: Option<(String, String, String)>,
     recovery: Option<RecoveryWitness>,
     edge: Option<EdgeObservation>,
     frame: FrameSnapshot,
@@ -825,6 +832,11 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
     }
 
     Ok(ParsedDriverFrame {
+        navigation: frame_val.field_str("pageUrl").map(|url| {
+            let next = frame_val.field("nextPage");
+            (url.to_owned(), next.and_then(|v| v.field_str("key")).unwrap_or("").to_owned(),
+             next.and_then(|v| v.field_str("href")).unwrap_or("").to_owned())
+        }),
         recovery: frame_val.field("recoveryWitness").and_then(|v| Some(RecoveryWitness {
             doc:v.field_str("documentId")?.to_owned(), count:v.field_i64("count")?,
             same_site:v.field_bool("sameSite")?, foreground:v.field_bool("foreground")?,
@@ -898,6 +910,11 @@ fn persist_frame_and_elements(
         ],
     )?;
 
+    if let Some((url, key, href)) = &parsed.navigation {
+        db.execute_one("INSERT INTO navigation_witnesses(frame_id,page_url,next_key,next_href)
+            VALUES (?1,?2,?3,?4)", &[SqlParam::Int(frame_id),SqlParam::Text(url.clone()),
+                SqlParam::Text(key.clone()),SqlParam::Text(href.clone())])?;
+    }
     if let Some(witness) = &parsed.recovery {
         db.execute_one("INSERT INTO recovery_witnesses(frame_id,witness_json) VALUES (?1,?2)",
             &[SqlParam::Int(frame_id),SqlParam::Text(witness.json())])?;
@@ -1305,7 +1322,25 @@ fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result
             };
             rows.push(format!(r#"{{"itemKey":{},"stepIdx":{},{}}}"#, escape_json_str(item[1].as_str()), idx, evidence));
         }
+        let nav = db.query(
+            "SELECT r.receipt_id, pre.page_url, pre.next_href, post.page_url, pre.next_key
+             FROM receipts r
+             JOIN navigation_witnesses pre ON pre.frame_id=r.before_frame_id
+             JOIN navigation_witnesses post ON post.frame_id=r.after_frame_id
+             JOIN viewport_elements e ON e.frame_id=pre.frame_id AND e.elem_key=pre.next_key
+             WHERE r.run_id=?1 AND r.chosen_op='BROWSER_NAV_OP' AND r.actuation_status='executed'
+               AND r.target_elem_key=pre.next_key AND e.surface_kind='next_page'
+               AND e.exposure_state='exposed' AND e.enabled=1 ORDER BY r.step_idx",
+            &[SqlParam::Text(run_id.to_string())],
+        )?;
+        let navigation: Vec<_> = nav.iter().map(|r| format!(
+            r#"{{"receiptId":{},"source":{},"href":{},"arrived":{},"targetElemKey":{}}}"#,
+            r[0].as_i64(), escape_json_str(r[1].as_str()), escape_json_str(r[2].as_str()),
+            escape_json_str(r[3].as_str()), escape_json_str(r[4].as_str()))).collect();
         item_suffix = format!(r#","items":[{}]"#, rows.join(","));
+        if !navigation.is_empty() {
+            item_suffix.push_str(&format!(r#","navigation":[{}]"#, navigation.join(",")));
+        }
     }
     // Project observations once per run. Never infer a missing receipt from
     // adjacent frames, or expose page text and input values in this summary.
@@ -1711,7 +1746,9 @@ fn run_steps(
             allow_nav_back: goal.allow_nav_back,
             submit_on_enter: goal.submit_on_enter,
             frame: before_parsed.frame.clone(),
-            elements: before_parsed.elements.clone(),
+            elements: before_parsed.elements.iter()
+                .filter(|el| goal.follow_next_page || el.surface_kind != "next_page")
+                .cloned().collect(),
             ledger,
             collected_item_keys,
             history_by_elem,

@@ -940,16 +940,22 @@ pub fn enumerate_candidates(ctx: &DecisionContext) -> Vec<ActionCandidate> {
         });
     }
 
-    // 7. Global candidate: BROWSER_NAV_OP (back navigation when explicitly allowed & dead-end reached)
+    // 7. Navigation only after all useful actions on this viewport are exhausted.
     {
         let mut f = [0.0; BROWSER_FEATURE_DIM];
         f[BrowserOp::BrowserNavOp.index()] = 1.0;
         stamp_frame_slots(&mut f, breaker_by_refusal);
         let prior_nav_no_effect = ctx.global_no_effect_ops.contains("BROWSER_NAV_OP");
+        let mut links = ctx.elements.iter().filter(|el| el.surface_kind == "next_page"
+            && el.exposure_state == "exposed" && el.enabled && el.tag == "a");
+        let next = links.next().filter(|_| links.next().is_none() && pending_extract_needed
+            && scroll_at_bottom && uncollected_exposed_items == 0
+            && !ctx.frame.has_blocking_modal && !ctx.frame.unassessed_blocking_gap
+            && !visual_loading_or_mutation);
         let gate_ok = !breaker_by_refusal
             && !all_required_satisfied
             && !has_human_barrier
-            && ctx.allow_nav_back
+            && (next.is_some() || ctx.allow_nav_back)
             && !any_non_terminal_open
             && !prior_nav_no_effect;
         let utility = if gate_ok { 0.78 } else { 0.0 };
@@ -960,19 +966,19 @@ pub fn enumerate_candidates(ctx: &DecisionContext) -> Vec<ActionCandidate> {
         }
         candidates.push(ActionCandidate {
             op: BrowserOp::BrowserNavOp,
-            target_elem_key: String::new(),
+            target_elem_key: next.map(|el| el.elem_key.clone()).unwrap_or_default(),
             hit_x: 0.0,
             hit_y: 0.0,
             text_payload: String::new(),
             combo_payload: String::new(),
             scroll_dy: 0.0,
-            nav_kind: "back".to_string(),
+            nav_kind: if next.is_some() { "next" } else { "back" }.to_string(),
             expected_tag: String::new(),
             expected_role: String::new(),
             expected_label: String::new(),
             gate_allowed: gate_ok,
             gate_reason: if gate_ok {
-                "open_nav_back".to_string()
+                if next.is_some() { "open_nav_next" } else { "open_nav_back" }.to_string()
             } else {
                 "nav_op_disabled_or_unneeded".to_string()
             },

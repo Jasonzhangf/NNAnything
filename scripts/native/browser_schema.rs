@@ -421,6 +421,13 @@ CREATE TABLE IF NOT EXISTS recovery_witnesses (
     witness_json TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS navigation_witnesses (
+    frame_id INTEGER PRIMARY KEY REFERENCES viewport_frames(frame_id) ON DELETE CASCADE,
+    page_url TEXT NOT NULL,
+    next_key TEXT NOT NULL,
+    next_href TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS viewport_elements (
     elem_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     frame_id INTEGER NOT NULL,

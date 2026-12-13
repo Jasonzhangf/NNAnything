@@ -189,6 +189,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
   }
   let cursorPos = { x: 64, y: 64 };
   let lastEdge;
+  let pageNumber=1, expectedUrl=url, nextWitness;
   let submitted = false;
   const priorLinks = new Set();
   const search = goal.searchResults;
@@ -205,7 +206,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
       }),watchMs);
     }
-    const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo, startUrl, submitted, query, prior,media}) => {
+    const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber}) => {
       const checkLocation=()=>{
         if (!media) return;
         const start=new URL(startUrl);
@@ -233,7 +234,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
 
       if (!window.__nnViewportState) {
         window.__nnViewportState = {
-          docEpoch: 1,
+          docEpoch: pageNumber,
           frameRev: 0,
           nextId: 1,
           nodeToKey: new WeakMap(),
@@ -503,6 +504,15 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         }
 
         const explicitKind = media ? "" : el.getAttribute("data-surface-kind") || "";
+        let nextHref;
+        if (media?.next && goalSpec.followNextPage===true && witnessPt && el.matches(media.next)
+            && !el.hasAttribute("download") && !el.target && !el.matches('[aria-disabled="true"]')) {
+          const link=URL.parse(el.href);
+          if(link && link.origin===currentUrl.origin && link.pathname===currentUrl.pathname &&
+              !link.username && !link.password && !link.hash && link.searchParams.size===2 &&
+              link.searchParams.get(media.param)===currentUrl.searchParams.get(media.param) &&
+              link.searchParams.get("page")===String(pageNumber+1)) nextHref=link.href;
+        }
         let itemKey = search || media ? "" : el.getAttribute("data-item-key") || "";
         let itemLabel = label;
         if (media && !hasCaptchaBarrier && witnessPt && el.matches(media.link) && !el.closest(media.exclude)) {
@@ -533,7 +543,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
             else if (onResults && !link.search && itemLabel && !oldLinks.has(key)) itemKey = key;
           }
         }
-        let surfaceKind = explicitKind;
+        let surfaceKind = nextHref ? "next_page" : explicitKind;
         if (!surfaceKind) {
           if (itemKey && !search) surfaceKind = "item";
           else if (editable) surfaceKind = "input";
@@ -581,7 +591,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         const targetSlotName = el.getAttribute("data-slot") || el.getAttribute("name") || "";
         const currentValue = editable ? String(el.value ?? el.textContent ?? "") : "";
         const itemFieldsJson = itemKey
-          ? JSON.stringify({ key: itemKey, label:itemLabel, ...(media ? {query:currentUrl.searchParams.get(media.param)} : search ? {query} : {}) })
+          ? JSON.stringify({ key: itemKey, label:itemLabel, ...(media ? {query:currentUrl.searchParams.get(media.param)} : search ? {query} : {}),
+              ...(media && goalSpec.followNextPage===true ? {page:pageNumber} : {}) })
           : "{}";
 
         let goalMatchScore = 0;
@@ -599,6 +610,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         }
 
         elements.push({
+          nextHref,
           elemKey,
           containerElemKey,
           containerMatchState,
@@ -731,7 +743,9 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         }
       }
 
+      checkLocation();
       return {
+        pageUrl:media && goalSpec.followNextPage===true ? location.href : undefined,
         edge,recoveryWitness,
         docEpoch: st.docEpoch,
         frameRev: st.frameRev,
@@ -754,8 +768,14 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         seenBeforeSubmit,
         elements,
       };
-    }, {goalSpec: goal, riskSource: riskPrompt.source, statusTo, startUrl:url, submitted, query,
+    }, {goalSpec: goal, riskSource: riskPrompt.source, statusTo, startUrl:expectedUrl, submitted, query,pageNumber,
         prior:[...priorLinks],media:space.media});
+    const links=snapshot.elements.filter(e=>e.nextHref);
+    nextWitness=links.length===1 ? {key:links[0].elemKey,href:links[0].nextHref,
+      items:new Set(snapshot.elements.filter(e=>e.itemKey).map(e=>e.itemKey)),
+      epoch:snapshot.docEpoch,rev:snapshot.frameRev} : undefined;
+    if(nextWitness) snapshot.nextPage={key:nextWitness.key,href:nextWitness.href};
+    for (const link of links) delete link.nextHref;
     for (const key of snapshot.seenBeforeSubmit) priorLinks.add(key);
     delete snapshot.seenBeforeSubmit;
     lastEdge = snapshot.edge;
@@ -783,12 +803,36 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
     async actuate(cmd) {
       const t0 = Date.now();
       const op = cmd.op;
-      if (space.media && !MEDIA_READ_OPS.has(op)) throw new Error("MEDIA_READ_ONLY");
+      const next=op==="BROWSER_NAV_OP" && cmd.navKind==="next";
+      if (space.media && !MEDIA_READ_OPS.has(op) && !next) throw new Error("MEDIA_READ_ONLY");
+      const previous=nextWitness;
       const boundEdge = lastEdge;
       const frameNow = await observeInPage();
       if (frameNow.hasCaptchaBarrier) {
         return {ok:true, actuationStatus:"refused_risk", refusalCode:"RISK_CONTROL_DETECTED",
           frame:frameNow, extractedItems:[], latencyMs:Date.now() - t0};
+      }
+      if (next) {
+        if (!previous || !nextWitness || previous.key!==cmd.targetElemKey ||
+            previous.epoch!==cmd.docEpoch || previous.rev!==cmd.frameRev ||
+            nextWitness.key!==previous.key || nextWitness.href!==previous.href ||
+            nextWitness.epoch!==previous.epoch || nextWitness.rev!==previous.rev+1 ||
+            frameNow.elements.some(e=>e.itemKey && !previous.items.has(e.itemKey)) ||
+            frameNow.visualLoading || frameNow.inflightMutations>0 || frameNow.scrollY<frameNow.maxScrollY-2 ||
+            frameNow.hasAuthBarrier || frameNow.hasPaymentBarrier || frameNow.hasBlockingModal ||
+            frameNow.unassessedBlockingGap) {
+          return {ok:true,actuationStatus:"refused_stale",refusalCode:"NEXT_PAGE_WITNESS_LOST",
+            frame:frameNow,extractedItems:[],latencyMs:Date.now()-t0};
+        }
+        // Only navigate to the exact href seen in both frames. Never construct a page URL.
+        expectedUrl=previous.href;
+        await page.goto(expectedUrl,{waitUntil:"domcontentloaded"});
+        pageNumber++;
+        awaitingResults=true;
+        const frame=await observeInPage();
+        if(frame.docEpoch!==pageNumber) throw new Error("NEXT_PAGE_NOT_OBSERVED");
+        return {ok:true,actuationStatus:"executed",refusalCode:"",domAddedCount:0,
+          latencyMs:Date.now()-t0,extractedItems:[],frame};
       }
       if (op === "EXTRACT_VIEWPORT_BATCH") {
         const frame = frameNow;
@@ -1707,6 +1751,7 @@ async function openHttpViewportEngine(profileId, url, goal) {
 // ============================================================================
 const MEDIA_SEARCH=new Map([
   ["https://s.weibo.com/weibo",{param:"q",card:'#pl_feedlist_index [action-type="feed_list_item"][mid]',
+    next:".m-page2 .page-list > a.next[href]",
     text:'.txt[node-type="feed_list_content"]',link:".from > a[href]",exclude:".card-comment",
     origin:"https://weibo.com",itemPath:"^/[0-9]+/[a-zA-Z0-9]{7,}$"}],
   ["https://www.xiaohongshu.com/search_result",{param:"keyword",trailingSlash:true,renderType:"51",card:"section.note-item",
@@ -1723,6 +1768,7 @@ async function egoSpace({profile,url,goal},bindings) {
     const target=new URL(url);
     route=MEDIA_SEARCH.get(target.origin+target.pathname);
     if (id!=="Default" || !route || target.username || target.password || target.hash ||
+        (goal.followNextPage===true && !route.next) ||
         target.searchParams.size!==1 || !target.searchParams.get(route.param)?.trim() ||
         goal.conditions?.length!==1 || goal.conditions[0]?.kind!=="extract_items" ||
         goal.riskRecovery || goal.allowNavBack || goal.whenAppears || goal.statusCondition)

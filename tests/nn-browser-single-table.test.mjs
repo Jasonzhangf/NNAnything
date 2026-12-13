@@ -909,7 +909,21 @@ test("offline media search binds visible text to the same card and drops trackin
       globalThis.taskSpace=async()=>{
         const browser=await chromium.launch({channel:"chrome",headless:true});
         const page=await browser.newPage({serviceWorkers:"block"});
-        await page.route("**/*",r=>r.fulfill({contentType:"text/html",body:process.env.FIXTURE}));
+        const evaluate=page.evaluate.bind(page);
+        let frames=0;
+        page.evaluate=async(fn,arg)=>{
+          const value=await evaluate(fn,arg);
+          if(process.env.LATE_POST && value.elements && ++frames===2)
+            await evaluate(html=>document.body.insertAdjacentHTML("afterbegin",html),process.env.LATE_POST);
+          return value;
+        };
+        await page.route("**/*",r=>{
+          const url=new URL(r.request().url());
+          const pageNumber=url.searchParams.get("page");
+          return r.fulfill({contentType:"text/html",body:pageNumber ?
+            (pageNumber==="2" && url.searchParams.get("q")==="spring" ? process.env.SECOND : "unexpected") :
+            process.env.FIXTURE});
+        });
         return {page:()=>page,finish:()=>browser.close()};
       };
       eval("(async()=>{"+process.argv[4]+"})()");
@@ -955,6 +969,40 @@ test("offline media search binds visible text to the same card and drops trackin
       const {items}=JSON.parse(replay.stdout);
       assert.deepEqual(items.map(i=>JSON.parse(i.fieldsJson)),[{key,label,query:"spring"}]);
       assert.equal(items[0].evidenceStatus,"observed");
+    }
+    const next=href=>`<div class="m-page2"><div class="page-list"><a class="next" href="${href}">Next</a></div></div>`;
+    const second=feed.replace("Abc123456","Def123456").replace("Spring post","Second post");
+    const valid=next("/weibo?q=spring&page=2");
+    const invalid=next("/weibo?q=winter&page=2")+next("/weibo?q=spring&page=3")+
+      next("https://example.invalid/weibo?q=spring&page=2")+next("/weibo?q=spring&page=2&extra=1");
+    for(const [enabled,links,pageTwo,status,late] of [
+      [true,valid,"<p>访问异常</p>"+second,"Achieved",second],
+      [true,valid,second,"Achieved"],[false,valid,second,"Unachievable"],
+      [true,invalid,second,"Unachievable"],[true,valid,"<p>访问异常</p>"+second,"PausedHuman"],
+    ]){
+      const goal={profileId:"media-default",url:weibo,followNextPage:enabled,maxSteps:480,
+        conditions:[{id:"results",kind:"extract_items",targetCount:2}]};
+      const run=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
+        "--driver-path",DRIVER_PATH,"--goal",JSON.stringify(goal)],{HOME:sb.dir,PATH:sb.dir+":"+process.env.PATH,
+        NN_BROWSER_BACKEND:"ego-browser",NN_BROWSER_EGO_PROFILES:'{"media-default":"Default"}',
+        FIXTURE:'<!doctype html><meta charset="utf-8">'+feed+links,
+        SECOND:'<!doctype html><meta charset="utf-8">'+pageTwo,LATE_POST:late});
+      const report=JSON.parse(run.stdout);
+      assert.equal(report.status,status,report.stopReason);
+      const trace=JSON.parse(runNnBrowser(["trace","--db-path",sb.dbPath,"--run-id",report.runId,"--items"]).stdout);
+      assert.equal(trace.maxSteps,enabled?480:200);
+      const nav=trace.steps.filter(s=>s.op==="BROWSER_NAV_OP");
+      assert.equal(nav.length,status==="Unachievable"?0:1);
+      assert.equal(trace.items.length,status==="Achieved"?2:1);
+      assert.ok(trace.items.every(i=>i.evidenceStatus==="observed"));
+      if(late){
+        assert.equal(nav[0].actuationStatus,"refused_stale");
+        assert.deepEqual(trace.items.map(i=>JSON.parse(i.fieldsJson).page),[1,1]);
+      } else if(status==="Achieved"){
+        assert.deepEqual(trace.items.map(i=>JSON.parse(i.fieldsJson).page),[1,2]);
+        assert.deepEqual(trace.navigation,[{receiptId:nav[0].receiptId,source:weibo,
+          href:weibo+"&page=2",arrived:weibo+"&page=2",targetElemKey:nav[0].targetElemKey}]);
+      }
     }
   } finally {sb.cleanup();}
 });
