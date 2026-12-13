@@ -1,8 +1,8 @@
 ---
 module: production-map
 mode: manual
-updated_at: 2026-12-13T03:53:11Z
-verified_commit: 8d3042a
+updated_at: 2026-12-13T04:21:57Z
+verified_commit: 667a70c
 source_paths:
   - package.json
   - lib/index.ts
@@ -10,6 +10,10 @@ source_paths:
   - lib/workflow/goal-schedule.ts
   - lib/workflow/recursive-goal/module.ts
   - lib/training/layered-samples.ts
+  - playground/sandbox/cases.mjs
+  - playground/sandbox/generate.mjs
+  - playground/sandbox/layered.mjs
+  - playground/sandbox/sample-inventory.mjs
   - lib/core/contracts.ts
   - lib/recursive-goal.ts
   - lib/workflow/compiler.ts
@@ -119,7 +123,8 @@ source_paths:
 | --- | --- | --- | --- | --- | --- |
 | req_in | package export | nnanything/recursive-goal | RecursiveGoalRequest | runRecursiveGoal | lib/recursive-goal.ts |
 | req_in | package export | nnanything/cli-search | CliSession + typed exact-name request | runCliEntrySearchGoal | lib/cli-search.ts |
-| req_in | package export | nnanything | GoalTask array and shared limits or reviewed LayeredSample partition | check; branch; scheduleGoals; appendSamples; readSamples | lib/index.ts; lib/workflow/goal-schedule.ts; lib/training/layered-samples.ts |
+| req_in | package export | nnanything | GoalTask array and shared limits or reviewed LayeredSample partition | check; branch; scheduleGoals; appendSamples; readSamples; inspectSampleCatalog | lib/index.ts; lib/workflow/goal-schedule.ts; lib/training/layered-samples.ts |
+| req_in | sandbox consumer | playground/sandbox/layered.mjs | sample root and independent signed approvals | inventory; publish; read; recover | playground/sandbox/cases.mjs; playground/sandbox/layered.mjs; playground/sandbox/sample-inventory.mjs |
 | req_in | package export | nnanything/cli-content-search | CliSession + typed byte needle | runCliContentSearchGoal | package.json; workflows/cli-content-search.graph.json |
 | req_in | package export | nnanything/cli-command-search | CliSession + explicit model package and scopes | runCliCommandSearchGoal | package.json; lib/adapters/cli/command-search-recursive.ts |
 | req_in | package export | nnanything/cli-read | CliSession + exact child source/range | runCliReadCompositionGoal | lib/cli-read.ts |
