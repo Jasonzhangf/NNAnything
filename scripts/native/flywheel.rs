@@ -716,6 +716,13 @@ fn label_receipted_episode(
                     observed.push((file.to_string(), version));
                 }
                 if op.starts_with("RG_") && op != "RG_CONFIG" {
+                    if lang == Lang::Cpp && qk_s == QueryKind::Calls.as_str() {
+                        let gaps = payload.field("scopeGaps").and_then(|value| value.as_arr())
+                            .ok_or_else(|| format!("LABEL_EVIDENCE_CPP_CALL_DISCOVERY_MISSING run={run_id}"))?;
+                        if !gaps.is_empty() {
+                            return Err(format!("LABEL_EVIDENCE_CPP_CALL_DISCOVERY_INCOMPLETE run={run_id}"));
+                        }
+                    }
                     if st.col_i64(3) != 0 {
                         return Err(format!("LABEL_EVIDENCE_TRUNCATED run={run_id}"));
                     }

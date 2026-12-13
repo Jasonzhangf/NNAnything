@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const RG_HIT_CAP: usize = 512;
+const CPP_CALL_DISCOVERY_LINE_SPLICE: &str = "CPP_CALL_DISCOVERY_LINE_SPLICE";
 
 #[derive(Clone, Debug)]
 pub struct CandidateAction {
@@ -188,6 +189,21 @@ pub fn observe_rg_scope(
     repo_root: &Path, scope: &str, lang: Lang,
 ) -> Result<BTreeMap<String, String>, String> {
     inspect_rg_scope(repo_root, scope, lang, |_, _| Ok(()))
+}
+
+fn cpp_call_splice_site(bytes: &[u8]) -> Option<(usize, usize)> {
+    bytes.split_inclusive(|b| *b == b'\n')
+        .enumerate()
+        .find_map(|(index, line)| {
+            let body = line.strip_suffix(b"\n")?;
+            let end = body.iter().rposition(|b| !b.is_ascii_whitespace())?;
+            if body[end] != b'\\' {
+                return None;
+            }
+            // The public column counts characters. The boundary itself is ASCII.
+            let col = String::from_utf8_lossy(&body[..end]).chars().count() + 1;
+            Some((index + 1, col))
+        })
 }
 
 fn inspect_rg_scope(
@@ -509,7 +525,16 @@ pub fn execute_atomic_operator(
             // Even equal inventories can bracket a transient edit. Prove absence
             // from the bytes we version. All four patterns require the literal
             // symbol. Let rg handle word boundaries, regexes and encoded input.
+            let cpp_calls = ep.lang == Lang::Cpp && ep.query_kind == QueryKind::Calls;
+            let mut splice_sites = BTreeMap::new();
             let after = inspect_rg_scope(&ep.repo_root, scope, ep.lang, |file, bytes| {
+                // C++ removes physical line splices before recognizing identifiers.
+                // Record the coverage boundary even when rg found no candidate.
+                if cpp_calls {
+                    if let Some(site) = cpp_call_splice_site(bytes) {
+                        splice_sites.insert(file.to_owned(), site);
+                    }
+                }
                 if checked.contains(file)
                     || std::str::from_utf8(bytes).is_ok_and(|text| !text.contains(sym)) {
                     return Ok(());
@@ -534,8 +559,15 @@ pub fn execute_atomic_operator(
                     )
                 })
                 .collect();
+            let scope_gaps = cpp_calls.then(|| format!(",\"scopeGaps\":[{}]",
+                splice_sites.iter().map(|(file, (line, col))| format!(
+                    "{{\"file\":{},\"line\":{line},\"col\":{col},\"version\":{},\"code\":{}}}",
+                    escape_json_str(file), escape_json_str(&file_versions[file]),
+                    escape_json_str(CPP_CALL_DISCOVERY_LINE_SPLICE)
+                )).collect::<Vec<_>>().join(",")
+            )).unwrap_or_default();
             let payload = format!(
-                "{{\"pattern\":{},\"scope\":{},\"coverageVersion\":1,\"scopeKey\":{},\"hitCount\":{},\"truncated\":{},\"hits\":[{}],\"fileVersions\":[{}]}}",
+                "{{\"pattern\":{},\"scope\":{},\"coverageVersion\":1,\"scopeKey\":{},\"hitCount\":{},\"truncated\":{},\"hits\":[{}],\"fileVersions\":[{}]{scope_gaps}}}",
                 escape_json_str(&pattern),
                 escape_json_str(scope),
                 escape_json_str(&scope_key),
@@ -573,7 +605,27 @@ pub fn execute_atomic_operator(
                     .bind_text(3, sym)?
                     .exec_done()?;
 
+                for (file, (line, col)) in &splice_sites {
+                    let site_key = format!("{file}:{line}:{col}:cpp_call_discovery");
+                    let stmt = db.prepare(
+                        "INSERT INTO site_facts (run_id, site_key, rel_path, line, col, fact_state, entity_kind, gap_code, hop_depth, receipt_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'blocking_gap', 'cpp_call_discovery', ?6, ?7, ?8)
+                         ON CONFLICT(run_id, site_key) DO NOTHING",
+                    )?;
+                    stmt.bind_text(1, &ep.run_id)?
+                        .bind_text(2, &site_key)?
+                        .bind_text(3, file)?
+                        .bind_i64(4, *line as i64)?
+                        .bind_i64(5, *col as i64)?
+                        .bind_text(6, CPP_CALL_DISCOVERY_LINE_SPLICE)?
+                        .bind_i64(7, hop)?
+                        .bind_text(8, &receipt_id)?
+                        .exec_done()?;
+                }
                 for h in &hits {
+                    if splice_sites.contains_key(&h.rel_path) {
+                        continue;
+                    }
                     let site_key = format!("{}:{}:{}:hit", h.rel_path, h.line, h.col);
                     let stmt = db.prepare(
                         "INSERT INTO site_facts (run_id, site_key, rel_path, line, col, fact_state, linked_symbol, snippet, hop_depth, receipt_id)

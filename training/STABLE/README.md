@@ -23,6 +23,7 @@
 
 | 现象 | 可复用处理方式 | 证据位置 |
 | --- | --- | --- |
+| C++ 物理续行能把真实调用拼成一个标识符，RG 却零命中 | 用独立 Clang 确认绑定，并用普通无命中源码校准对照。对 RG 实际记录的同一份文件版本做覆盖预检。零命中时也要保留缺口和位点回执，禁止给该证据写训练标签。用公开 CLI 测 LF 和 CRLF，并对照 trace 和飞轮。 | [公开 CLI 黑盒](../../tests/nn-code-single-table-flywheel.test.mjs) · [Clang 与旧 CLI 对照](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-134-cpp-zero-hit-red.json) |
 | 后台能重放 rg，但无法读取 Git 来源分区 | 从运行中的守护进程确认工具查找环境，再用只提供 rg 的启动环境重放真实 Git 夹具。守护启动沿原查找顺序补齐系统目录。以周期回执核对来源标签可写入、无来源错误，以及当前权重未被替换。 | [公开 CLI 黑盒](../../tests/nn-code-single-table-flywheel.test.mjs) · [修前回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-135-tool-path-red.tap) |
 | 值流按名称找到局部位点，却把没有绑定锚点当作不存在 | 用同一源码和权重比较有锚点、无锚点和名称不存在三组。已识别的候选读写位点缺少绑定身份时返回逐位点未决。加入真实声明锚点后核对完整位点及回执。对没有词法命中的对照仍可报告未找到。 | [公开 CLI 黑盒](../../tests/nn-code-single-table-flywheel.test.mjs) · [修前回执](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-134-local-flow-red.tap) |
 | 值流查询把普通覆盖赋值当作读取汇点 | 在同一局部绑定上成对查询 origin 和 sink。初始化与普通赋值只进入 origin，复合赋值进入两侧，单独读取只进入 sink。用同一语言范围和原模型复验 `VERIFY_REF_AT` 选择与实际位点回执。若模型已选中位点核验，先检查核验器的读写角色，再决定是否需要补训。 | [公开 CLI 黑盒](../../tests/nn-code-single-table-flywheel.test.mjs) · [修前原件](/Volumes/extension/playground/nnanything-runs/swift-model-query-20261204/live-usage-fix-20261205/patrol-133-sink-red.tap) |

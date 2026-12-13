@@ -514,6 +514,47 @@ test("version & Rust non-collateral macro verification + call edges + honest mac
   }
 });
 
+for (const newline of ["\n", "\r\n"]) {
+  test("C++ calls preserves a discovery gap for physical line splices (" + JSON.stringify(newline) + ")", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nn-cpp-discovery-splice-"));
+    try {
+      const db = join(dir, "state.sqlite3");
+      const shared = ["calls", "--repo", dir, "--language", "cpp", "--symbol", "specimen",
+        "--max-depth", "1", "--db-path", db, "--full"];
+      writeFileSync(join(dir, "continued.cc"), [
+        "int speci\\",
+        "men(int x) { return x + 1; }",
+        "int enclosing() { return speci\\",
+        "men(2); }",
+        "",
+      ].join(newline));
+      const continued = run([...shared, "--scope", "continued.cc"]);
+      assert.equal(continued.status, 2, continued.stdout);
+      assert.deepEqual(continued.json.verifiedMatches, []);
+      assert.deepEqual(continued.json.gaps.map(g => [g.file, g.line, g.col, g.code]),
+        [["continued.cc", 1, 10, "CPP_CALL_DISCOVERY_LINE_SPLICE"]]);
+      const receipt = continued.json.receipts.find(row => row.receiptId === continued.json.gaps[0].receiptId);
+      assert.equal(receipt.op, "RG_EXACT");
+      assert.equal(receipt.exitCode, 1);
+      assert.equal(receipt.payload.hitCount, 0);
+      assert.equal(receipt.payload.scopeGaps[0].version, receipt.payload.fileVersions[0].version);
+      const replay = run(["trace", "--db-path", db, "--run-id", continued.json.runId]);
+      assert.equal(replay.status, 0, replay.stdout);
+      assert.deepEqual(replay.json.gaps, continued.json.gaps);
+      const label = run(["flywheel", "label", "--db-path", db, "--run-id", continued.json.runId]);
+      assert.equal(label.status, 4, label.stdout);
+      assert.match(label.json.message, /LABEL_EVIDENCE_CPP_CALL_DISCOVERY_INCOMPLETE/);
+
+      writeFileSync(join(dir, "absent.cc"), "int other() { return 2; }" + newline);
+      const absent = run([...shared, "--scope", "absent.cc"]);
+      assert.equal(absent.status, 1, absent.stdout);
+      assert.deepEqual(absent.json.gaps, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("TS ESM re-export hop, shadow exclusion, comment not_found, trace DAG & unified table query", () => {
   const dir = mkdtempSync(join(tmpdir(), "nn-ts-"));
   try {
