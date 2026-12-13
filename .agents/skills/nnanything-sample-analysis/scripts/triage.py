@@ -148,11 +148,13 @@ def register(db,source,rows):
             events.append(analysis_event(*key))
     return {"seen":total,"added":len(events),"events":events}
 
-def inbox(db, source):
+def inbox(db, source, *, details=True):
     pending = set()
     rows = list(episodes(source, pending=pending))
     require(pending.issubset(row["runId"] for row in rows), "EVIDENCE_MISSING")
     result = register(db, source, rows)
+    if not details:
+        return result
     items = []
     for row in rows:
         latest = db.execute(
@@ -168,8 +170,8 @@ def unique(pairs):
 
 def perform(db,args):
     source=getattr(args,"source",None)
-    if args.op=="inbox":
-        return inbox(db,source)
+    if args.op in ("inbox", "ingest"):
+        return inbox(db,source,details=args.op=="inbox")
     if args.op=="events":
         return [analysis_event(s,run) for s,run in db.execute(
             "SELECT i.source,i.run FROM issues i WHERE NOT EXISTS "
@@ -210,7 +212,8 @@ def main():
     cli=argparse.ArgumentParser(allow_abbrev=False)
     cli.add_argument("--db",type=Path,default=ROOT/"training/results/sample-triage/issues.sqlite3")
     sub=cli.add_subparsers(dest="op",required=True)
-    sub.add_parser("inbox").add_argument("source",choices=list(SOURCES))
+    for op in ("inbox", "ingest"):
+        sub.add_parser(op).add_argument("source",choices=list(SOURCES))
     for op in ["scan","add","show","review"]:
         p=sub.add_parser(op)
         p.add_argument("source",choices=list(SOURCES)+([] if op=="add" else ["sandbox"]))
@@ -223,7 +226,8 @@ def main():
     sub.add_parser("contract")
     args=cli.parse_args()
     if args.op=="contract":
-        return {"review":{**FIELDS,"step":"uint","revision":"uint"},"repairs":REPAIR}
+        return {"review":{**FIELDS,"step":"uint","revision":"uint"},"repairs":REPAIR,
+                "sources":{key:name for key,(name,*_) in SOURCES.items()}}
     for name, *_ in SOURCES.values():
         origin = Path.home() / ".nn-node" / name
         require(args.db.resolve() != origin.resolve() and not (

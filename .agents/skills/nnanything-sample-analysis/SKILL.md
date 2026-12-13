@@ -11,6 +11,16 @@ description: 在 NNAnything 使用中出现误判、未知、漏查、执行异�
 
 ## 1. 使用时登记
 
+连续使用前，在仓库根目录另开前台收件进程。要求 Node 22、Python 3 和已存在的 `~/.nn-node` 目录。
+
+```sh
+node .agents/skills/nnanything-sample-analysis/scripts/watch.mjs
+```
+
+进程先监听目录及数据库文件，再补收已提交记录。`READY.unavailable` 列出启动时不可用的来源。后续读取失败输出 `SOURCE_ERROR`，新的文件事件可触发补收，恢复后输出 `SOURCE_RECOVERED`。另一来源独立处理。没有定时轮询。文件通知可能丢失，退出或中断后重启补扫仍保留的记录，用 `events` 恢复已入库但没有首次判断的事件。Ctrl+C 结束收件。
+
+只把 `ANALYZE_ISSUE` 交给大模型按下文复核。前台命令只输出本地 JSONL，不自动调用模型。对已报告成功的漏查仍需显式 `add`。沙箱预期与实际的差异沿用 `scan sandbox`。
+
 每次诊断先对目标域运行 inbox。它按需读取已落盘的运行终态和 CLI 飞轮待补证事件。遇到有 runId 的具体问题立即用 add，包含系统报告成功但用户指出目标未达成的情况。无常驻轮询。状态库不存在时保留错误，禁止新建空源替代。
 
 ```sh

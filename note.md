@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-12 [使用问题前台收件](.agents/skills/nnanything-sample-analysis/SKILL.md#1-使用时登记)已在隔离 HOME 接通。真实 nn-code 步数耗尽和 nn-browser 驱动缺失均自动入库，事件 runId 与 trace 一致。工程故障不计训练覆盖。进程退出后需重启补收，尚无常驻服务或自动模型调用。
+
 2026-12-12 [双沙箱单次量化](playground/sandbox/README.md#单次执行量化)接入原 manifest。分区统计以计划数为分母，执行异常保留未知。CLI 基础回归 6 次命中、3 次预期未命中，离线浏览器 3 次达成、3 次按预期暂停。错行对照通过真实命令复现了返回成功但场景不符，问题库首次登记产生一次事件。未启用多路径优化、扩样或训练。
 
 2026-12-12 [诊断事件](.agents/skills/nnanything-sample-analysis/SKILL.md)由 add、scan、inbox 在首次登记时返回，events 可恢复尚无首次判断的记录。浏览器 run 和 trace 保留观测失败阶段，旧记录不反推。CLI 在前向计算前用 STOP_RULES 排除不合法终点。5 次历史成功提议之前均有宏缺口回执，4 次另有状态快照。2 次搜索与验证顺序分歧缺少独立最优路径证据。双范围 one/all 与偏置模型对照见[原生回归](tests/nn-code-single-table-flywheel.test.mjs)。仅工程验证，未发布分层样本、训练生产模型或全局替换。

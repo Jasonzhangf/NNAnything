@@ -10,7 +10,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createInterface } from "node:readline";
+import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 
 function setup(t) {
@@ -75,6 +77,114 @@ function setup(t) {
   }
   return { run, home, file };
 }
+test(
+  "watch ingests committed receipts and catches up across downtime",
+  { timeout: 15000 },
+  async (t) => {
+    const { home, file, run } = setup(t);
+    const db = new DatabaseSync(
+      join(home, ".nn-node", "nn_code_state.sqlite3"),
+    );
+    db.exec("PRAGMA journal_mode=WAL");
+    const start = () => {
+      const child = spawn(
+        "node",
+        [
+          ".agents/skills/nnanything-sample-analysis/scripts/watch.mjs",
+          "--db",
+          file,
+        ],
+        {
+          env: { ...process.env, HOME: home },
+          stdio: ["ignore", "pipe", "inherit"],
+        },
+      );
+      const lines = createInterface({ input: child.stdout })[
+        Symbol.asyncIterator
+      ]();
+      const closed = once(child, "close");
+      const stop = () => {
+        child.kill();
+        return closed;
+      };
+      t.signal.addEventListener("abort", stop);
+      return {
+        stop,
+        async next() {
+          const line = await lines.next();
+          assert.equal(line.done, false);
+          return JSON.parse(line.value);
+        },
+      };
+    };
+    const event = (source, runId) => ({
+      kind: "ANALYZE_ISSUE",
+      source,
+      runId,
+      revision: 0,
+    });
+    let w = start();
+    try {
+      // Missing replay table must not block the browser or silently drop CLI.
+      assert.equal((await w.next()).kind, "SOURCE_ERROR");
+      assert.deepEqual(await w.next(), event("browser", "r1"));
+      assert.deepEqual(await w.next(), event("browser", "r3"));
+      assert.deepEqual((await w.next()).unavailable, ["cli"]);
+      db.exec("CREATE TABLE flywheel_replay_failures(run_id TEXT,status TEXT)");
+      assert.deepEqual(await w.next(), {
+        kind: "SOURCE_RECOVERED",
+        source: "cli",
+      });
+      assert.deepEqual(await w.next(), event("cli", "r1"));
+      db.exec(`BEGIN; INSERT INTO episodes(run_id,status) VALUES('rollback','failed'); ROLLBACK;
+      INSERT INTO episodes(run_id,status) VALUES('ok','achieved');
+      INSERT INTO flywheel_replay_failures VALUES('r2','pending_evidence')`);
+      assert.deepEqual(await w.next(), event("cli", "r2"));
+      db.exec(
+        "INSERT INTO episodes(run_id,status) VALUES('live','incomplete')",
+      );
+      assert.deepEqual(await w.next(), event("cli", "live"));
+      await w.stop();
+      // More than 1 MiB of JSON must survive startup reconciliation.
+      db.exec(`WITH RECURSIVE ids(n) AS (
+        VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<14000
+      ) INSERT INTO episodes(run_id,status) SELECT 'offline-'||n,'error' FROM ids`);
+      w = start();
+      const expected = new Set(
+        Array.from({ length: 14000 }, (_, i) => "offline-" + (i + 1)),
+      );
+      while (expected.size) {
+        const item = await w.next();
+        assert.deepEqual(item, event("cli", item.runId));
+        assert.ok(expected.delete(item.runId));
+      }
+      assert.deepEqual(await w.next(), { kind: "READY", unavailable: [] });
+      const browser = new DatabaseSync(
+        join(home, ".nn-node", "nn_browser_state.sqlite3"),
+      );
+      try {
+        browser.exec(
+          "INSERT INTO episodes(run_id,status,split_bucket) VALUES('post','PausedHuman','dev')",
+        );
+        assert.deepEqual(await w.next(), event("browser", "post"));
+      } finally {
+        browser.close();
+      }
+      const index = new DatabaseSync(file, { readOnly: true });
+      try {
+        assert.equal(
+          index.prepare("SELECT count(*) n FROM issues").get().n,
+          14006,
+        );
+      } finally {
+        index.close();
+      }
+    } finally {
+      await w.stop();
+      db.close();
+    }
+  },
+);
 test("inbox joins current replay failures to episodes without duplicating reviews", (t) => {
   const { run, home, file } = setup(t);
   const db = new DatabaseSync(join(home, ".nn-node", "nn_code_state.sqlite3"));
@@ -106,16 +216,24 @@ test("inbox joins current replay failures to episodes without duplicating review
   }
 });
 test("committed issue events survive a lost reply and close on review", (t) => {
-  const {run} = setup(t);
-  const event = {kind:"ANALYZE_ISSUE",source:"cli",runId:"r1",revision:0};
-  assert.deepEqual(run("scan cli").events,[event]);
-  assert.deepEqual(run("add cli r1").events,[]);
-  assert.deepEqual(run("events"),[event]);
-  assert.equal(run("review cli r1",{...decision,step:-1},2).error,"INVALID_REVIEW");
-  assert.deepEqual(run("events"),[event]);
-  run("review cli r1",decision);
-  assert.deepEqual(run("events"),[]);
-  assert.deepEqual(run("scan cli").events,[]);
+  const { run } = setup(t);
+  const event = {
+    kind: "ANALYZE_ISSUE",
+    source: "cli",
+    runId: "r1",
+    revision: 0,
+  };
+  assert.deepEqual(run("scan cli").events, [event]);
+  assert.deepEqual(run("add cli r1").events, []);
+  assert.deepEqual(run("events"), [event]);
+  assert.equal(
+    run("review cli r1", { ...decision, step: -1 }, 2).error,
+    "INVALID_REVIEW",
+  );
+  assert.deepEqual(run("events"), [event]);
+  run("review cli r1", decision);
+  assert.deepEqual(run("events"), []);
+  assert.deepEqual(run("scan cli").events, []);
 });
 test("an absent source cannot become an index", (t) => {
   const { run, home } = setup(t);
