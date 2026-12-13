@@ -727,6 +727,11 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       // A status must be painted, not merely named by aria-label or a hidden child.
       let edge = null;
       let observedOwner=null;
+      const statusNodes = owner => owner.querySelectorAll('[role~="status" i],[data-role~="status" i],output');
+      const paintedValue = async (item, el) =>
+        item?.exposureState === "exposed" && el?.childNodes.length === 1 &&
+        el.firstChild.nodeType === Node.TEXT_NODE && await visibleFragment(el.firstChild)
+          ? el.firstChild.data.trim() : "";
       if(statusTo?.baseline) visibleTexts.length=0;
       if (statusTo?.baseline && !unassessedRegions.length && !hasBlockingModal) {
         // Missing is observable only inside a unique, fully in-view card.
@@ -744,13 +749,28 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           const node=nodes.length===1 && nodes[0];
           const target=node && elements.find(e=>e.elemKey===keyFor(node) && e.containerElemKey===key &&
             e.exposureState==="exposed" && e.visibleLabel===goalSpec.conditions[0].expectedValue);
-          if(!nodes.length || (target && node.childNodes.length===1 && node.firstChild.nodeType===3 &&
-              node.firstChild.data.trim()===target.visibleLabel && await visibleFragment(node.firstChild))){
+          if(!nodes.length || (target && await paintedValue(target,node)===target.visibleLabel)){
             const available=!!target && !node.matches(":disabled") && !node.closest('[inert],[aria-disabled="true" i]');
             edge={target:target?.elemKey || key,available,busy:owner.getAttribute("aria-busy")==="true",
               binding:JSON.stringify([performance.timeOrigin,st.docEpoch,vw,vh,scrollX,scrollY,key,
                 statusTo.baseline==="absent" ? null : target?.elemKey]),
               value:!node?"absent":available?"enabled":"disabled"};
+            if(statusTo.source){
+              const statuses=statusNodes(owner);
+              const source=statuses.length===1 && statuses[0];
+              const witness=source && elements.find(e=>e.elemKey===keyFor(source) && e.containerElemKey===key);
+              if(!target) edge=null;
+              else if(!statuses.length && !st.triggerSource){
+                edge.value="statusAbsent";
+                edge.available=false;
+              } else if(witness && source!==node && !node.contains(source) &&
+                  source.getAttribute("role")==="status" &&
+                  await paintedValue(witness,source)===statusTo.source &&
+                  (!st.triggerSource || st.triggerSource===witness.elemKey)){
+                st.triggerSource=witness.elemKey;
+                edge.sourceKey=witness.elemKey;
+              } else edge=null;
+            }
           }
         }
       } else if (statusTo && !unassessedRegions.length && !hasBlockingModal) {
@@ -781,17 +801,13 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           const facts = {target:target.elemKey,relation,busy:owner?.getAttribute("aria-busy") === "true",
             available:target.enabled && target.exposureState === "exposed"};
           const removal = statusTo.removed === true;
-          const paintedValue = async (item, el) =>
-            item?.exposureState === "exposed" && el?.childNodes.length === 1 &&
-            el.firstChild.nodeType === Node.TEXT_NODE && await visibleFragment(el.firstChild)
-              ? el.firstChild.data.trim() : "";
           const box = owner?.getBoundingClientRect();
           const inViewport = box && box.left >= 0 && box.top >= 0 && box.right <= vw && box.bottom <= vh;
           // An empty projection is not proof of removal. Keep the single witnessed
           // node for this document and use other descendants only as a veto.
           // ARIA role is a token list. A hidden fallback must still veto absence.
           const possibleStatuses = removal && inViewport
-            ? owner.querySelectorAll('[role~="status" i],[data-role~="status" i],output') : null;
+            ? statusNodes(owner) : null;
           if (statusTo.names) {
             const readings = [];
             const ariaBool = (el,attr) => {

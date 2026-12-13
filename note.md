@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-13 [独立状态触发](docs/browser-conditions/README.md#观察状态-a点击按钮-b验证结果-c)新增 WHEN statusAppeared。指定卡片出现 Ready 后等待原按钮启用，按下前核对来源、按钮及归属，点击后只接受原卡反馈。独立 Ego 档案 nn-browser 在本地双卡页面实测，状态出现 400 毫秒后启用按钮，659 毫秒后按下，收到 Preview open 1。回执 run-1797160810400-fb46370f3dfa5e962e655396。仅验证单次同卡触发，未训练或更新全局运行时。
+
 2026-12-13 [单次按钮触发与相对时间](docs/browser-conditions/README.md#单次按钮触发与相对时间)支持指定卡片内按钮出现、禁用转启用和相对定时。沙箱种子 711 与 1729 通过真实按下次数、对象与时限核对。首次发现跨卡反馈及超时反馈会误报成功，已补入[公开入口回归](tests/browser-trigger-time.test.mjs)。独立 Ego 档案 nn-browser 在本地双卡页面等待 Preview 出现，260 毫秒后按下，收到原卡延迟反馈 Preview open 1，回执 run-1797158267749-131b4c72bdfb4257a65c4412。该值是单次实测。未执行真实交易，未训练、未更新全局运行时。
 
 2026-12-13 [同页加载更多](docs/skills/nn-browser/SKILL.md#同页加载更多)使用独立 Ego 档案 nn-browser 在 DuckDuckGo 英文结果页查 rust programming language。最终 run-1797155651572-68bd152d6679c5110beb27fd 目标 50，按链接去重取得 51 条。四批分别新增 10、13、15、13 条，点击回执 9、18、29 均对应可见可用的 More Results 按钮，零拒绝。逐条核对原查询、批次、步骤、回执和提取后帧。仅 web_search 显式 loadMore:true 可用，复用 MOUSE_CLICK_AT，与链接翻页互斥。未产生新链接时不再点击。已覆盖重复批次、悬停或点击后出现风险、标签与文字不符及 CSS 大小写差异。未验证详情页、其他语言或任意加载按钮，未训练或替换全局运行时。

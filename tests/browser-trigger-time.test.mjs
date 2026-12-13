@@ -14,7 +14,23 @@ const rule={mode:'WHEN',anchor:'Selected',event:'appeared',timeoutMs:1800};
 const button='<button id="action">Continue</button>';
 const disabled='<button id="action" disabled>Continue</button>';
 const insert='card.insertAdjacentHTML("beforeend",'+JSON.stringify(button)+')';
+const ready='<span role="status">Ready</span>';
+const publishReady='card.insertAdjacentHTML("beforeend",'+JSON.stringify(ready)+')';
+const source={source:'Ready'};
 const cases=[
+  ['statusAppeared',button,publishReady,'GOAL_ACHIEVED',1,source],
+  ['statusAppeared',disabled,publishReady+';setTimeout(()=>action.disabled=false,150)','GOAL_ACHIEVED',1,source],
+  ['statusAppeared',button+ready,'','EDGE_NOT_OBSERVED',0,source],
+  ['statusAppeared',button+'<span role="status" hidden>Ready</span>','','EDGE_UNKNOWN',0,source],
+  ['statusAppeared',button,publishReady+';'+publishReady,'EDGE_UNKNOWN',0,source],
+  ['statusAppeared',button,publishReady.replace('Ready','Not Ready'),'EDGE_UNKNOWN',0,source],
+  ['statusAppeared',disabled,publishReady+';setTimeout(()=>{card.lastChild.remove();action.disabled=false},180)','EDGE_UNKNOWN',0,source],
+  ['statusAppeared',button,publishReady+';notice.hidden=false','RISK_CONTROL_DETECTED',0,source],
+  ['statusAppeared',button,publishReady.replace('card.','other.'),'TRIGGER_TIMEOUT',0,{...source,timeoutMs:400}],
+  ['statusAppeared',button,publishReady+';action.replaceWith(action.cloneNode(true))','EDGE_UNKNOWN',0,source],
+  ['statusAppeared',button,publishReady+';action.onmouseenter=()=>card.lastChild.remove()','EDGE_EXPIRED',0,source],
+  ['statusAppeared',button,publishReady+';action.onmouseenter=()=>card.lastChild.replaceWith(card.lastChild.cloneNode(true))','EDGE_EXPIRED',0,source],
+  ['statusAppeared',button,publishReady+';card.onclick=()=>other.textContent="Finished"','EDGE_POSTCONDITION_MISSING',1,source],
   ['appeared','',insert,'GOAL_ACHIEVED',1],
   ['enabled',disabled,'action.disabled=false','GOAL_ACHIEVED',1,{afterMs:280}],
   ['timer',button,'','GOAL_ACHIEVED',1,{afterMs:240}],
@@ -36,6 +52,7 @@ const cases=[
 
 test('invalid trigger windows are rejected before a driver session',()=>{
   for(const patch of [{timeoutMs:0},{timeoutMs:0.5},{timeoutMs:30001},{afterMs:-1},
+    {event:'statusAppeared'},{event:'statusAppeared',source:' '},{source:'Ready'},
     {afterMs:1800},{event:'timer'},{anchor:''},{event:'arbitrary'},{unexpected:true}]){
     const goal={profileId:'isolated-time',url:'file:///unused',conditions,statusCondition:{...rule,...patch}};
     const r=spawnSync('dist/bin/nn-browser',['run','--goal',JSON.stringify(goal),'--model-path','/unused'],{encoding:'utf8'});
@@ -85,7 +102,8 @@ test('bounded triggers require one observed transition and a fresh target',
         if(last){
           assert.match(last.visible_label,/^Pressed action 1 [0-9]+$/,info);
           const ms=Number(last.visible_label.split(' ').at(-1));
-          assert.ok(ms>=(extra?.afterMs??delay) && ms<goal.statusCondition.timeoutMs,info);
+          const earliest=event==='statusAppeared' && initial===disabled ? delay+150 : extra?.afterMs??delay;
+          assert.ok(ms>=earliest && ms<goal.statusCondition.timeoutMs,info);
           t.diagnostic(JSON.stringify({seed,event,delay,pressMs:ms}));
         }
       } finally {db.close();}

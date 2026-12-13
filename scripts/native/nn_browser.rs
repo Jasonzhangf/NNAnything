@@ -394,7 +394,7 @@ impl RelationRequest {
 
 #[derive(Clone, Debug)]
 enum StatusCondition {
-    Trigger { baseline: &'static str, anchor: String, after: u64, timeout: u64 },
+    Trigger { baseline: &'static str, anchor: String, source: Option<String>, after: u64, timeout: u64 },
     Expression(StatusExpr, Vec<FactKey>, Option<RelationRequest>),
     Current(String),
     When { from: String, to: Option<String> },
@@ -404,9 +404,9 @@ enum StatusCondition {
 impl StatusCondition {
     fn driver_target(&self) -> String {
         match self {
-            Self::Trigger { baseline, anchor, after, timeout } => format!(
-                r#"{{"baseline":"{}","anchor":{},"afterMs":{},"timeoutMs":{}}}"#,
-                baseline,escape_json_str(anchor),after,timeout),
+            Self::Trigger { baseline, anchor, source, after, timeout } => format!(
+                r#"{{"baseline":"{}","anchor":{},"source":{},"afterMs":{},"timeoutMs":{}}}"#,
+                baseline,escape_json_str(anchor),source.as_deref().map(escape_json_str).unwrap_or_else(||"null".into()),after,timeout),
             Self::Expression(_, names, relation) => {
                 let scope=relation.as_ref().map(|r|format!(r#","relation":{}"#,
                     r.row.message(Some(&r.anchor)))).unwrap_or_default();
@@ -447,7 +447,7 @@ impl StatusCondition {
                 Self::Expression(StatusExpr::parse(spec.field("expr").unwrap(), &mut names)?, names,relation)
             }
             "IF" if allowed(&["mode","to"]) => Self::Current(text("to")?),
-            "WHEN" if fields.contains_key("mode") && allowed(&["mode","event","anchor","afterMs","timeoutMs"]) => {
+            "WHEN" if fields.contains_key("mode") && allowed(&["mode","event","anchor","source","afterMs","timeoutMs"]) => {
                 let baseline=browser_tables::TRIGGER_BASELINES.iter()
                     .find(|(event,_)|Some(*event)==spec.field_str("event"))
                     .ok_or("unknown trigger event")?.1;
@@ -459,7 +459,12 @@ impl StatusCondition {
                     || goal.field("searchResults").is_some() || goal.field_bool("stopBeforePay")==Some(false) {
                     return Err("invalid trigger window or competing target".into());
                 }
-                Self::Trigger {baseline,anchor:text("anchor")?,after,timeout}
+                let source=match (baseline,fields.contains_key("source")) {
+                    ("statusAbsent",_) => Some(text("source")?),
+                    (_,true) => return Err("unexpected trigger source".into()),
+                    _ => None,
+                };
+                Self::Trigger {baseline,anchor:text("anchor")?,source,after,timeout}
             }
             "WHEN" if allowed(&["mode","from","to"]) => {
                 let (from,to) = (text("from")?,text("to")?);
@@ -616,6 +621,7 @@ struct ParsedDriverFrame {
 }
 
 struct EdgeObservation {
+    source_key: Option<String>,
     elapsed_ms: Option<u64>,
     relation: Option<RelationRequest>,
     binding: String,
@@ -682,6 +688,7 @@ impl EdgeObservation {
             Some(facts)
         } else { None };
         Some(Self {
+            source_key:v.field_str("sourceKey").map(str::to_owned),
             elapsed_ms:v.field_i64("elapsedMs").and_then(|n|u64::try_from(n).ok()),
             binding: v.field_str("binding").filter(|s| !s.is_empty())?.into(),
             value: match (v.field_bool("removed"), v.field_str("value")) {
@@ -1794,8 +1801,23 @@ fn run_steps(
         let mut candidates = candidates_with_timer(&ctx,trigger && step_idx==0);
         if let Some(rule) = &goal.status_condition {
             let edge = before_parsed.edge.as_ref().filter(|e| {
-                if e.relation.is_none() { return true; }
+                let source=match rule {
+                    StatusCondition::Trigger {source:Some(label),..} => Some(label),
+                    _ => None,
+                };
+                if e.relation.is_none() && source.is_none() { return true; }
                 let Some(target)=before_parsed.elements.iter().find(|el|el.elem_key==e.target) else { return false };
+                if let Some(label)=source {
+                    if target.container_elem_key.is_empty() {return false;}
+                    let mut statuses=before_parsed.elements.iter().filter(|el|
+                        el.container_elem_key==target.container_elem_key && el.role=="status" && el.exposure_state=="exposed");
+                    match (statuses.next(),e.source_key.as_deref()) {
+                        (None,None) if e.value.as_deref()==Some("statusAbsent") => (),
+                        (Some(a),Some(key)) if key!=e.target && a.elem_key==key && &a.visible_label==label &&
+                            e.value.as_deref()!=Some("statusAbsent") && statuses.next().is_none() => (),
+                        _ => return false,
+                    }
+                }
                 let mut buttons=before_parsed.elements.iter().filter(|el|
                     el.container_elem_key==target.container_elem_key && el.tag=="button" &&
                     el.exposure_state=="exposed" && el.visible_label==goal.conditions[0].expected_value);

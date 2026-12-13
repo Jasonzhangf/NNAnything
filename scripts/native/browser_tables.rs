@@ -8,6 +8,7 @@ pub const MAX_CONSECUTIVE_WAITS: i64 = 2;
 // WHEN event -> required first observation. No implicit time budget.
 pub const TRIGGER_BASELINES: &[(&str,&str)] = &[
     ("appeared","absent"), ("enabled","disabled"), ("timer","enabled"),
+    ("statusAppeared","statusAbsent"),
 ];
 pub const MAX_TRIGGER_MS: u64 = 30_000;
 

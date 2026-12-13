@@ -135,6 +135,7 @@ Ensure 先核对同一对象已有属性。符合期望立即满足，不产生�
 | event | 首帧要求 | 触发要求 |
 | --- | --- | --- |
 | appeared | 卡内没有 button，隐藏按钮也会阻止认定缺席 | 出现唯一匹配且可用的按钮 |
+| statusAppeared | 卡内没有状态节点，目标按钮已存在 | 指定状态出现且保持可见，原按钮可用 |
 | enabled | 唯一匹配按钮处于禁用状态 | 同一节点变为可用 |
 | timer | 唯一匹配按钮已经可用 | 到达 afterMs 时重新核对同一按钮 |
 
@@ -145,6 +146,24 @@ Ensure 先核对同一对象已有属性。符合期望立即满足，不产生�
 首帧不符返回 EDGE_NOT_OBSERVED，缺证或绑定不明返回 EDGE_UNKNOWN，动作前失效可返回 EDGE_EXPIRED，已有结果返回 EDGE_PROOF_PREEXISTING。点击后未见结果返回 EDGE_POSTCONDITION_MISSING。超时或成功证据迟到返回 TRIGGER_TIMEOUT。检查步骤回执区分是否已经点击，禁止据超时自动重按。
 
 触发基线见 [browser_tables.rs](../../scripts/native/browser_tables.rs)，操作节奏见 [driver.mjs](../../application/browser-runner/driver.mjs) 的 TIMING。配置好沙箱的 NN_TEST_PLAYWRIGHT 后用 `NN_TIMING_SEED=711 node --test tests/browser-trigger-time.test.mjs` 复现。种子只改变本地页面事件的延迟。真实站点动作不注入随机等待。此能力不需要训练或改写页面搜索适配。
+
+### 观察状态 A，点击按钮 B，验证结果 C
+
+用以下字段等待 Selected 卡片新增 Ready 状态，点击该卡原有的 Continue，再核对同卡的 Finished。另一张卡片的同名状态、按钮和反馈均不能满足此任务。
+
+```json
+{
+  "statusCondition": {"mode":"WHEN","event":"statusAppeared","anchor":"Selected","source":"Ready","timeoutMs":5000},
+  "conditions": [
+    {"kind":"click_target","expectedValue":"Continue"},
+    {"kind":"reach_text","expectedValue":"Finished"}
+  ]
+}
+```
+
+仅 statusAppeared 接受且要求非空 source。它按去除首尾空白后的单个可见文本节点精确匹配唯一的 `role="status"` 元素。首帧出现隐藏状态、候选冲突或不确定的状态时停止。若已有状态文字从 Pending 变为 Ready，使用原有 WHEN 的 from 和 to。
+
+状态出现时按钮可以仍被禁用。驱动在原期限内等按钮可用，并在按下前复查状态和按钮。观察到状态撤回、来源或按钮节点替换时取消本次触发。只核对观测帧，不保证识别两帧之间已恢复的瞬时变化。当前仅支持同卡单次操作。
 
 ### 同卡当前状态组合
 
