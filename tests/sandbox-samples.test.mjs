@@ -39,8 +39,20 @@ test('browser timeout preserves failure, releases Chrome and continues',
         return server;
       };
       cp.execFile=function(file,args,options,cb){
-        if(first && file.endsWith('/nn-browser')) { first=false; options.timeout=350; }
-        return exec(file,args,options,cb);
+        if(!first || !file.endsWith('/nn-browser')) return exec(file,args,options,cb);
+        first=false;
+        // Inject timeout termination only after both resources under test exist.
+        const child=exec(file,args,options,(...result)=>{watcher.close(); cb(...result);});
+        const ready=()=>{
+          const pid=options.cwd+'/driver.pid';
+          if(fs.existsSync(pid) && fs.statSync(pid).size && fs.existsSync(options.cwd+'/browser.sqlite3')){
+            watcher.close();
+            child.kill('SIGTERM');
+          }
+        };
+        const watcher=fs.watch(options.cwd,ready);
+        ready();
+        return child;
       };
       require('node:module').syncBuiltinESMExports();
     `);

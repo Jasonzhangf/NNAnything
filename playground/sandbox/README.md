@@ -2,6 +2,20 @@
 
 [场景表](scenes.mjs)定义来源、分区、输入和目标。[生成器](generate.mjs)按来源派生对照，调用仓库 dist 中的真实引擎。保留原 CLI 固定向量库。这里交付的是可复查的监督提案，不直接写训练库或替换权重。
 
+## 维护入口
+
+| 要调整的内容 | 唯一维护位置 | 判断依据 |
+|---|---|---|
+| 场景来源与分区 | [scenes.mjs](scenes.mjs) | 同源派生例共用分区 |
+| 批次调度、失败归档、清单 | [generate.mjs](generate.mjs) | 先核对全部来源，再执行首例 |
+| 子进程环境与超时 | [invoke.mjs](invoke.mjs) | 独立 HOME，显式数据库，保留错误流 |
+| CLI 输入及判定 | [cli.mjs](cli.mjs) | 检索范围、声明位置、未找到 |
+| 浏览器目标及判定 | [browser.mjs](browser.mjs) | 真实操作回执、满足条件、风控终止 |
+| 浏览器生命周期与驱动桥接 | [offline.mjs](offline.mjs)、[driver.mjs](driver.mjs) | 采样器持有 Chrome，驱动只打开指定本地页 |
+| 外部采集包 | [replay.mjs](replay.mjs) | 只投影活动上下文的几何 |
+
+浏览器行为分类沿用[课程表](../../docs/browser-conditions/tables/lessons.json)。T09 检查输入回显，T01 检查激活及正文出现，T07 检查卡片归属，T19 检查风控停止。每个编号只说明该场景所覆盖的部分。整体进度见[项目记录](../../note.md)。
+
 ## 从仓库根目录运行
 
 使用 Node 22.13+、仓库已构建的 dist/bin/nn-code、nn-browser 和 dist/models 下的配套策略。浏览器需要本机 Google Chrome 与 Playwright。`NN_TEST_PLAYWRIGHT` 填可加载的模块绝对路径，已安装在仓库时可用下面的命令。测试未设置该变量会跳过 Chrome 用例。

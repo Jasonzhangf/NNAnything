@@ -2,6 +2,12 @@
 
 ## CLI 与浏览器本地采样沙箱
 
+| 阶段 | 当前证据 | 待完成 |
+|---|---|---|
+| 执行与分类 | [分域运行器与场景表](playground/sandbox/README.md)共用批次入口。原始失败、归档失败和语义偏差分别保留 | 扩展同源参数对照 |
+| 历史页面 | [几何回放](playground/sandbox/replay.mjs)验证矩形，数据留在 quarantine | 元素关系与操作前后状态仍需独立证据 |
+| 模型训练 | [课程与分区说明](docs/browser-conditions/training.md)定义监督要求 | 未做新拟合，未见验证与晋升未开放 |
+
 [入口与数据说明](playground/sandbox/README.md)和[公开回归](tests/sandbox-samples.test.mjs)。真实 nn-code 生成声明、字面查询和未命中对照。nn-browser 在离线 Chrome 下生成输入、展开、卡片选择和风控停止轨迹。首轮详情展开有点击回执但正文未进入 reach_text，驱动现复用前景文字见证，原例和隐藏、遮挡、屏外对照通过。小红书与知乎历史采集包仅做离线几何回读，保留负坐标，最大误差低于 0.016 CSS px。公开分区不计独立泛化，未拟合、未采用。
 
 ## 浏览器条件语义设计与合成监督提案
