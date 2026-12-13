@@ -1,0 +1,6 @@
+[
+  {"when":{"stage":"plan","goal":"change","literal":false},"plan":{"ops":["discover-verify"]}},
+  {"when":{"stage":"plan","goal":"debug","literal":true},"plan":{"ops":["search","discover-verify","calls"]}},
+  {"when":{"stage":"result","gaps":true},"plan":{"status":"incomplete","exit":2}},
+  {"when":{"stage":"result","gaps":false},"plan":{"status":"complete","exit":0}}
+]
