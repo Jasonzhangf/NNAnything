@@ -19,7 +19,7 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 - 可执行文件：`/Users/fanzhang/.local/bin/nn-browser`（真实二进制位于 `~/.nn-node/bin/nn-browser`，薄驱动位于 `~/.nn-node/share/nn-browser/driver.mjs`）。
 - 唯一状态库：`~/.nn-node/nn_browser_state.sqlite3`；唯一策略权重：`~/.nn-node/models/nn-browser-policy.nnbin`（`nnanything.browser.single-table-policy.encoder.v1`，自动加载，禁止手传旧版多模型目录）。
-- 浏览器 Profile 隔离铁律：`profileId` 必填且必须为独立工作 Profile（仅允许 `[A-Za-z0-9._-]+`）。空值、`Default`、`Profile 1`、`personal`、`system`、`user` 一律在启动浏览器前直接拒绝并返回退出码 `4`（`MISSING_ISOLATED_PROFILE` / `FORBIDDEN_DEFAULT_PROFILE`），绝不读取或回退到个人默认 Profile。
+- `profileId` 必填。直接填写空值、`Default`、`Profile 1`、`personal`、`system`、`user` 会在启动前被拒绝。常规操作和测试使用独立档案。只有用户授权的微博和小红书真实只读搜索可按第 5 节显式绑定默认档案，禁止自动切换。
 
 ## 2. BrowserGoalSpec 精确 JSON 契约（不用猜）
 
@@ -61,9 +61,22 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 ## 5. 单次采集与风控中止
 
+### 已授权的真实媒体搜索
+
+只用仓库配套驱动。实际微博搜索使用 `https://s.weibo.com/weibo?q=春天`，小红书使用 `https://www.xiaohongshu.com/search_result?keyword=春天`。按任务替换搜索词并做 URL 编码。仅接受一个非空查询参数和单个 `extract_items` 条件。只允许读取、滚动和等待。跳转后停止，风控交接人类。不得用于沙箱、登录、点击或发布。每站使用独立的本机数据库，不提交页面记录。
+
+```sh
+GOAL='{"profileId":"media-default","url":"https://s.weibo.com/weibo?q=%E6%98%A5%E5%A4%A9","maxSteps":200,"conditions":[{"id":"items","kind":"extract_items","targetCount":200}]}'
+NN_BROWSER_EGO_PROFILES='{"media-default":"Default"}' NN_BROWSER_BACKEND=ego-browser \
+  dist/bin/nn-browser run --db-path "${TASK_DB:?}" --model-path dist/models/nn-browser-policy.nnbin \
+  --driver-path "$PWD/application/browser-runner/driver.mjs" --goal "$GOAL"
+```
+
+打开页面不代表已识别帖子。按实际提取数量和逐条回执验收。
+
 ### 普通链接搜索
 
-在仓库根目录使用本次构建的原生入口和配套驱动。Ego 必须指定已授权的独立档案。将目标的 `profileId` 写为 `iso-search`，通过本机环境显式绑定到 SDK ID。不要提交档案 ID，不得映射到个人或默认档案。将 `TASK_DB` 指向任务私有数据库。
+在仓库根目录使用本次构建的原生入口和配套驱动。本机测试用 `EGO_TEST_ID=nn-browser`。驱动按名称唯一匹配并验证非默认状态，直接指定内部编号 `Profile 1` 仍会被拒绝。将普通搜索目标的 `profileId` 写为 `iso-search`，将 `TASK_DB` 指向任务私有数据库。测试不得绑定个人或默认档案。
 
 ```sh
 export NN_BROWSER_EGO_PROFILES="$(node -e 'console.log(JSON.stringify({"iso-search":process.argv[1]}))' "${EGO_TEST_ID:?}")"

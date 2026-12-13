@@ -173,6 +173,7 @@ async function isolatedChrome() {
 async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
   const space = await spaceFn({
     profile: profileId,
+    url, goal,
     headless: process.env.NN_BROWSER_HEADLESS === "1",
   });
   const page = space.page || (typeof space.newPage === "function" ? await space.newPage() : null);
@@ -204,7 +205,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
       }),watchMs);
     }
-    const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo, startUrl, submitted, query, prior}) => {
+    const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo, startUrl, submitted, query, prior,media}) => {
+      if (media && location.href!==new URL(startUrl).href) throw new Error("MEDIA_SEARCH_LOCATION_CHANGED");
       const oldLinks = new Set(prior);
       const seenBeforeSubmit = [];
       const prompt = new RegExp(riskSource, "i");
@@ -724,7 +726,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         elements,
       };
     }, {goalSpec: goal, riskSource: riskPrompt.source, statusTo, startUrl:url, submitted, query,
-        prior:[...priorLinks]});
+        prior:[...priorLinks],media:space.media===true});
     for (const key of snapshot.seenBeforeSubmit) priorLinks.add(key);
     delete snapshot.seenBeforeSubmit;
     lastEdge = snapshot.edge;
@@ -737,6 +739,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
     async actuate(cmd) {
       const t0 = Date.now();
       const op = cmd.op;
+      if (space.media && !MEDIA_READ_OPS.has(op)) throw new Error("MEDIA_READ_ONLY");
       const boundEdge = lastEdge;
       const frameNow = await observeInPage();
       if (frameNow.hasCaptchaBarrier) {
@@ -1658,14 +1661,39 @@ async function openHttpViewportEngine(profileId, url, goal) {
 // ============================================================================
 // Main Line-Delimited JSON Stdio Loop with Single Outer try/finally Cleanup
 // ============================================================================
-async function egoSpace({profile},bindings) {
-  const id=Object.hasOwn(bindings,profile) ? bindings[profile] : undefined;
-  if (typeof id!=="string" || !id.trim() || id.trim()!==id || FORBIDDEN_PROFILES.has(id.toLowerCase()))
+const MEDIA_SEARCH=new Map([
+  ["https://s.weibo.com/weibo","q"],
+  ["https://www.xiaohongshu.com/search_result","keyword"],
+]);
+const MEDIA_READ_OPS=new Set(["EXTRACT_VIEWPORT_BATCH","WHEEL_SCROLL","WAIT_VISUAL_SETTLE"]);
+
+async function egoSpace({profile,url,goal},bindings) {
+  let id=Object.hasOwn(bindings,profile) ? bindings[profile] : undefined;
+  const media=profile==="media-default";
+  if (media) {
+    const target=new URL(url);
+    const param=MEDIA_SEARCH.get(target.origin+target.pathname);
+    if (id!=="Default" || !param || target.username || target.password || target.hash ||
+        target.searchParams.size!==1 || !target.searchParams.get(param)?.trim() ||
+        goal.conditions?.length!==1 || goal.conditions[0]?.kind!=="extract_items" ||
+        goal.riskRecovery || goal.allowNavBack || goal.whenAppears || goal.statusCondition)
+      throw new Error("INVALID_MEDIA_SEARCH");
+  } else if (id!=="nn-browser")
     throw new Error("INVALID_EGO_PROFILE");
-  if (!(await globalThis.profiles()).some(p=>p.id===id)) throw new Error("EGO_PROFILE_NOT_FOUND");
+  const available=await globalThis.profiles();
+  if (!media) {
+    const matches=available.filter(p=>p.name==="nn-browser");
+    if (!matches.length) throw new Error("EGO_PROFILE_NOT_FOUND");
+    if (matches.length!==1 || matches[0].isDefault!==false ||
+        (matches[0].id!=="Profile 1" && !validateIsolatedProfile(matches[0].id).ok))
+      throw new Error("INVALID_EGO_PROFILE");
+    id=matches[0].id;
+  }
+  if (available.filter(p=>p.id===id).length!==1 || !available.some(p=>p.id===id && p.isDefault===media))
+    throw new Error("EGO_PROFILE_NOT_FOUND");
   const space=await globalThis.taskSpace("nn-browser "+randomUUID(),{profileId:id});
   try {
-    return {page:space.page("p1"),finish:options=>space.finish(options)};
+    return {media,page:space.page("p1"),finish:options=>space.finish(options)};
   } catch (error) {
     await space.finish({keep:[]});
     throw error;
@@ -1746,6 +1774,7 @@ async function closeActiveSession() {
 }
 
 async function runDriverLoop(input,output,pageHost) {
+  const egoRuntime=pageHost===egoSpace;
   for (const sig of ["SIGINT", "SIGTERM"]) {
     process.once(sig, async () => {
       await closeActiveSession();
@@ -1785,6 +1814,8 @@ async function runDriverLoop(input,output,pageHost) {
           break;
         }
         try {
+          if (gate.profileId==="media-default" && !egoRuntime)
+            throw new Error("EGO_RUNTIME_REQUIRED");
           if (Object.hasOwn(msg.goal ?? {}, "searchResults")) {
             const spec=msg.goal.searchResults;
             const fills=msg.goal.conditions.filter(c=>c.kind==="fill_slot" && c.slotName===spec?.slotName);

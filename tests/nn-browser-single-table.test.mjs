@@ -78,11 +78,16 @@ test("Ego transport opens p1 on the bound profile and closes after observation f
       require("node:assert/strict").deepEqual(process.argv.slice(2,4),["nodejs","-e"]);
       const record=x=>require("node:fs").appendFileSync(${JSON.stringify(log)},x+"\\n");
       if(process.env.EGO_FAIL_START) process.exit(2);
-      globalThis.profiles=async()=>[{id:"iso-test"},{id:"work@example.test"},{id:"Default"},{id:"broken"}];
+      const mode=process.env.PROFILE_CASE;
+      const dedicated={id:"Profile 1",name:"nn-browser",isDefault:mode==="unknown"?undefined:false};
+      globalThis.profiles=async()=>[{id:"iso-test"},{id:"work@example.test",isDefault:false},{id:"Default",isDefault:true},
+        ...(mode==="missing"?[]:[dedicated]),...(mode==="duplicate"?[{...dedicated,id:"second"}]:[])];
       globalThis.taskSpace=async(name,{profileId})=>{
         record(typeof name+" "+profileId);
-        return {page(label){record(label);if(profileId==="broken")throw Error("P1_FAILED");
-            return {async goto(url){record(url)},async evaluate(){throw Error("no frame")}}},
+        return {page(label){record(label);if(mode==="broken")throw Error("P1_FAILED");
+            return {async goto(url){record(url)},async evaluate(fn,arg){
+              if(mode==="redirect"){globalThis.location={href:"https://example.invalid/"};return fn(arg)}
+              throw Error("no frame")}}},
           async finish({keep}){record("finish "+keep.length)}};
       };
       (async()=>eval("(async()=>{"+process.argv[4]+"})()"))();
@@ -90,28 +95,55 @@ test("Ego transport opens p1 on the bound profile and closes after observation f
     const goal={profileId:"iso-test",url:"https://example.invalid/",conditions:[
       {id:"ready",kind:"reach_text",expectedValue:"ready"}]};
     const env={...process.env,PATH:sb.dir+":"+process.env.PATH,NN_BROWSER_BACKEND:"ego-browser"};
-    for(const [id,message] of [[undefined,"INVALID_EGO_PROFILE"],["Default","INVALID_EGO_PROFILE"],
-      ["missing","EGO_PROFILE_NOT_FOUND"],["broken","P1_FAILED"],["work@example.test",null]]){
+    for(const [id,message,mode] of [[undefined,"INVALID_EGO_PROFILE"],["Default","INVALID_EGO_PROFILE"],
+      ["work@example.test","INVALID_EGO_PROFILE"],["Profile 1","INVALID_EGO_PROFILE"],
+      ["nn-browser","EGO_PROFILE_NOT_FOUND","missing"],["nn-browser","INVALID_EGO_PROFILE","unknown"],
+      ["nn-browser","INVALID_EGO_PROFILE","duplicate"],["nn-browser","P1_FAILED","broken"],["nn-browser",null]]){
       const run=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
         "--driver-path",DRIVER_PATH,"--goal",JSON.stringify(goal)],{
-        ...env,
+        ...env,PROFILE_CASE:mode,
         NN_BROWSER_EGO_PROFILES:JSON.stringify({"iso-test":id})});
       assert.equal(run.status,3,run.stderr);
       const report=JSON.parse(run.stdout);
       if(message) assert.equal(report.message,message);
       const failure=report.observationFailure;
-      assert.equal(failure.phase,id==="work@example.test"?"OBSERVE":"OPEN",run.stderr+JSON.stringify(failure));
+      assert.equal(failure.phase,message?"OPEN":"OBSERVE",run.stderr+JSON.stringify(failure));
       assert.notEqual(failure.errorCode,"DRIVER_IO_ERROR");
     }
     const eof=extra=>spawnSync(process.execPath,[DRIVER_PATH],{
       input:JSON.stringify({...goal,cmd:"OPEN",goal})+"\n",timeout:10000,encoding:"utf8",
-      env:{...env,NN_BROWSER_EGO_PROFILES:JSON.stringify({"iso-test":"work@example.test"}),...extra}});
+      env:{...env,NN_BROWSER_EGO_PROFILES:JSON.stringify({"iso-test":"nn-browser"}),...extra}});
     const result=eof({});
     assert.equal(result.status,0,result.stderr);
     assert.equal(JSON.parse(result.stdout).mode,"ego-browser");
     assert.equal(eof({EGO_FAIL_START:"1"}).status,1);
-    assert.equal(readFileSync(log,"utf8"),"string broken\np1\nfinish 0\n"+
-      ("string work@example.test\np1\n"+goal.url+"\nfinish 0\n").repeat(2));
+    assert.equal(readFileSync(log,"utf8"),"string Profile 1\np1\nfinish 0\n"+
+      ("string Profile 1\np1\n"+goal.url+"\nfinish 0\n").repeat(2));
+    const weibo="https://s.weibo.com/weibo?q=spring";
+    const xhs="https://www.xiaohongshu.com/search_result?keyword=spring";
+    const read={id:"items",kind:"extract_items",targetCount:200};
+    const offline=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
+      "--driver-path",DRIVER_PATH,"--goal",JSON.stringify({profileId:"media-default",url:weibo,conditions:[read]})]);
+    assert.equal(JSON.parse(offline.stdout).message,"EGO_RUNTIME_REQUIRED");
+    writeFileSync(log,"");
+    for(const [url,condition,allowed] of [[weibo,read,true],[xhs,read,true],
+      [weibo.replace(".com/",".com.example.org/"),read,false],[weibo+"&q=other",read,false],
+      [xhs+"&redirect=x",read,false],[goal.url,read,false],[weibo,{kind:"click_target",id:"click",expectedValue:"Send"},false]]){
+      const media={profileId:"media-default",url,conditions:[condition]};
+      const result=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
+        "--driver-path",DRIVER_PATH,"--goal",JSON.stringify(media)],{...env,
+        NN_BROWSER_EGO_PROFILES:JSON.stringify({"media-default":"Default"})});
+      const report=JSON.parse(result.stdout);
+      assert.equal(report.observationFailure.phase,allowed?"OBSERVE":"OPEN",result.stdout);
+      if(!allowed) assert.equal(report.message,"INVALID_MEDIA_SEARCH");
+    }
+    assert.equal(readFileSync(log,"utf8"),[weibo,xhs].map(url=>"string Default\np1\n"+url+"\nfinish 0\n").join(""));
+    const probe=spawnSync(process.execPath,[DRIVER_PATH],{encoding:"utf8",timeout:10000,
+      env:{...env,PROFILE_CASE:"redirect",NN_BROWSER_EGO_PROFILES:'{"media-default":"Default"}'},
+      input:[{cmd:"OPEN",profileId:"media-default",url:weibo,goal:{conditions:[read]}},
+        {cmd:"ACTUATE",op:"MOUSE_CLICK_AT"},{cmd:"OBSERVE"}].map(x=>JSON.stringify(x)+"\n").join("")});
+    assert.deepEqual(probe.stdout.trim().split("\n").map(x=>JSON.parse(x).message),
+      [undefined,"MEDIA_READ_ONLY","MEDIA_SEARCH_LOCATION_CHANGED"]);
   } finally {sb.cleanup();}
 });
 

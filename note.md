@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-13 [Ego 档案分流](docs/skills/nn-browser/SKILL.md#已授权的真实媒体搜索)已实跑。由空白目录建立唯一的非默认 nn-browser 测试档案，Ego 受控页两次独立搜索均各自完成 200 条逐项回放。整套浏览器与 CLI 回归 78 项通过，无跳过。默认档案只对显式绑定的微博和小红书只读搜索开放。本次“春天”直达查询中，微博 16 个视口帧没有识别出 item，小红书首帧观测不完整且桥接进程报告 EGO_RUNTIME_FAILED。两站均为 0 条，实际站点验收未通过。未采用新权重，未更换全局运行时。
+
 2026-12-12 [Ego 接入及复跑](docs/skills/nn-browser/SKILL.md#普通链接搜索)已用仓库构建的 nn-browser 经私有套接字调用真实 Ego SDK。未找到独立档案时返回 EGO_PROFILE_NOT_FOUND，映射到 Default 时拒绝。模拟 SDK 验证 p1 选择、观察失败和清理。独立 Chrome 受控页搜索 200 条逐条回放通过，错误查询与风控均未采集。尚未指定获准的独立 Ego 档案，Ego 受控页和微博、小红书各单次 200 条未验收。未替换全局运行时或权重。
 
 2026-12-12 [搜索回归](tests/nn-browser-single-table.test.mjs)已用本机 nn-browser 和仓库驱动在临时 Chrome 页面完成同次输入、点击、滚动及 200 条普通链接去重回放。旧列表节点、错误查询、跨站链接和风控对照均未混入结果。现有权重未变。独立 Chrome 查询“春天”时，微博首帧无可用元素，小红书显示登录提示，两站均未提取到结果。尚未通过 Ego 和两站实测。当前 CLI 在 playground/sandbox/cli.mjs 第 9 行 query 上确认一处写入和五处读取。旧 unified-value-flow-runtime 的四项专用包 CLI 测试仍使用当前入口拒绝的参数。
