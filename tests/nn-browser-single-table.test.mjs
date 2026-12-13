@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -657,6 +658,117 @@ test("one run collects 200 distinct foreground items and exports only witnessed 
     }
     assert.equal(changed.items[1].evidenceStatus, "observed");
   } finally { sb.cleanup(); }
+});
+
+test("Chrome is released if the native controller pipe closes without CLOSE", {
+  skip: !process.env.NN_TEST_PLAYWRIGHT && "requires Playwright and Chrome",
+}, () => {
+  const sb = makeSandbox("chrome-eof");
+  try {
+    const probe=join(sb.dir,"observe-close.cjs");
+    writeFileSync(probe,`
+      const {chromium}=require(process.env.NN_BROWSER_PLAYWRIGHT);
+      const launch=chromium.launch.bind(chromium);
+      chromium.launch=async (...args)=>{
+        const browser=await launch(...args);
+        browser.once("disconnected",()=>require("node:fs").writeFileSync(__dirname+"/closed","yes"));
+        return browser;
+      };
+    `);
+    const open={cmd:"OPEN",profileId:"iso-eof",url:"about:blank",goal:{conditions:[]}};
+    const child=spawnSync(process.execPath,["--require",probe,DRIVER_PATH],{
+      env:{...process.env,HOME:sb.dir,NN_BROWSER_PLAYWRIGHT:process.env.NN_TEST_PLAYWRIGHT},
+      input:JSON.stringify(open)+"\n",encoding:"utf8",timeout:30000,
+    });
+    assert.equal(child.status,0,child.stderr);
+    assert.equal(JSON.parse(child.stdout).mode,"chrome");
+    assert.equal(readFileSync(join(sb.dir,"closed"),"utf8"),"yes");
+  } finally {sb.cleanup();}
+});
+
+test("Chrome submits one search and replays 200 unique ordinary result links", {
+  skip: !process.env.NN_TEST_PLAYWRIGHT && "requires Playwright and Chrome",
+}, async () => {
+  const sb = makeSandbox("search-links");
+  const server=createServer((req,res)=>{
+    res.writeHead(200,{"Content-Type":"text/html;charset=utf-8"});
+    res.end(readFileSync(join(sb.dir,"search.html")));
+  });
+  try {
+    await new Promise((done,reject)=>server.once("error",reject).listen(0,"127.0.0.1",done));
+    const origin="http://127.0.0.1:"+server.address().port;
+    writeFileSync(join(sb.dir,"search.html"), `<!doctype html><meta charset="utf-8">
+      <style>a{display:block;height:34px}input,button{height:40px}</style>
+      <form><input name="q"><button disabled>Search</button></form>
+      <main><a href="/post/before">Previous</a><a href="/post/old?from=list">Old</a></main>
+      <script>
+        const input=document.querySelector("input"), button=document.querySelector("button");
+        input.oninput=()=>button.disabled=input.value!=="spring";
+        document.forms[0].onsubmit=event=>{
+          event.preventDefault();
+          if(input.value!=="spring") return;
+          const scenario=location.pathname;
+          history.pushState({}, "", "/search?q="+(scenario==="/wrong"?"winter":encodeURIComponent(input.value)));
+          const main=document.querySelector("main");
+          main.append(main.firstElementChild.cloneNode(true));
+          main.insertAdjacentHTML("beforeend",'<a href="/post/old">Old</a>');
+          main.insertAdjacentHTML("beforeend",'<a href="https://other.test/post/x">Outside</a><a href="/help">Help</a>'+
+            '<a href="/post/1#copy">spring 1</a><a href="/post/hidden" hidden style="display:none">Hidden</a>');
+          if(scenario==="/risk") main.insertAdjacentHTML("afterbegin","<p>访问异常</p>");
+          for(let i=1;i<=(scenario==="/wrong"?2:200);i++){
+            const a=document.createElement("a");
+            a.href="/post/"+i;
+            a.textContent=input.value+" "+i;
+            main.append(a);
+          }
+        };
+      </script>`);
+    const paths=["--db-path",sb.dbPath,"--model-path",sb.modelPath];
+    const goal={profileId:"iso-search",url:origin+"/",maxSteps:200,
+      searchResults:{slotName:"q",submitId:"submit",queryParam:"q",path:"/search",itemPathPrefix:"/post/"},
+      conditions:[{id:"query",kind:"fill_slot",slotName:"q",expectedValue:"spring"},
+        {id:"submit",kind:"click_target",expectedValue:"Search"},
+        {id:"items",kind:"extract_items",targetCount:200}]};
+    const execute=(url,name="search")=>new Promise((done,reject)=>execFile(NN_BROWSER_BIN,
+      ["run","--db-path",name==="search"?sb.dbPath:join(sb.dir,name+".db"),"--model-path",sb.modelPath,
+        "--driver-path",DRIVER_PATH,"--goal",JSON.stringify({...goal,url,profileId:"iso-"+name})],
+      {timeout:60000,env:{...process.env,NN_BROWSER_BACKEND:"http-viewport",
+        HOME:sb.dir, NN_BROWSER_PLAYWRIGHT:process.env.NN_TEST_PLAYWRIGHT}},
+      (error,stdout,stderr)=>error && error.code!==3 ? reject(error) : done({status:error?.code??0,stdout,stderr})));
+    const run=await execute(goal.url);
+    const report=JSON.parse(run.stdout);
+    assert.equal(run.status,0,JSON.stringify([report.stopReason,report.errorCode,report.message,
+      report.extractedItemsCount,report.steps?.slice(0,8).map(s=>s.op)]));
+    assert.equal(report.refusalCount,0);
+    assert.equal(report.observationComplete,true);
+    const replay=runNnBrowser(["trace",...paths,"--run-id",report.runId,"--items"]);
+    const {items,steps}=JSON.parse(replay.stdout);
+    const typed=steps.find(s=>s.op==="KEY_TYPE_TEXT" && s.echoMatched);
+    const submit=steps.find(s=>s.op==="MOUSE_CLICK_AT" && s.stepIdx>typed.stepIdx);
+    assert.equal(items.length,200);
+    assert.equal(new Set(items.map(i=>i.itemKey)).size,200);
+    for(const [index,item] of items.entries()){
+      const key=origin+"/post/"+(index+1);
+      assert.equal(item.itemKey,key);
+      assert.equal(item.evidenceStatus,"observed");
+      assert.deepEqual(JSON.parse(item.fieldsJson),{key,label:"spring "+(index+1),query:"spring"});
+      const step=steps.find(s=>s.stepIdx===item.stepIdx);
+      assert.ok(step.stepIdx>submit.stepIdx);
+      assert.equal(step.op,"EXTRACT_VIEWPORT_BATCH");
+      assert.equal(step.receiptId,item.receiptId);
+      assert.equal(step.afterFrameId,item.frameId);
+    }
+    const wrong=JSON.parse((await execute(origin+"/wrong","wrong")).stdout);
+    assert.equal(wrong.status,"Unachievable");
+    assert.equal(wrong.extractedItemsCount,0);
+    const risk=JSON.parse((await execute(origin+"/risk","risk")).stdout);
+    assert.equal(risk.status,"PausedHuman");
+    assert.equal(risk.stopReason,"RISK_CONTROL_DETECTED");
+    assert.equal(risk.extractedItemsCount,0);
+  } finally {
+    await new Promise(done=>server.close(done));
+    sb.cleanup();
+  }
 });
 
 test("unwitnessed extraction fields cannot satisfy the item goal", () => {

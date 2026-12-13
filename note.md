@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-12 [搜索回归](tests/nn-browser-single-table.test.mjs)已用本机 nn-browser 和仓库驱动在临时 Chrome 页面完成同次输入、点击、滚动及 200 条普通链接去重回放。旧列表节点、错误查询、跨站链接和风控对照均未混入结果。现有权重未变。独立 Chrome 查询“春天”时，微博首帧无可用元素，小红书显示登录提示，两站均未提取到结果。尚未通过 Ego 和两站实测。当前 CLI 在 playground/sandbox/cli.mjs 第 9 行 query 上确认一处写入和五处读取。旧 unified-value-flow-runtime 的四项专用包 CLI 测试仍使用当前入口拒绝的参数。
+
 2026-12-12 [诊断与单次复现](.agents/skills/nnanything-sample-analysis/SKILL.md#单次沙箱复现与二次诊断)取消根因到动作的固定映射。大模型显式给出步骤、证据、处理、复测、补样目标和训练建议。程序拒绝无效引用和越权决定。CLI 错行对照及离线 Chrome 登记场景通过沙箱复现入口，二次提案与审核分开保存。仅验证工程流程，不作为训练或泛化成绩。
 
 2026-12-12 [样本初判](.agents/skills/nnanything-sample-analysis/SKILL.md#可选的模型初判)支持按上限处理积压和前台持续收件。隔离 HOME 下由真实 nn-code 和 nn-browser 产生步数耗尽和驱动缺失，GCM 分别建议 workflow、environment，层级均保留 unknown。提案独立于 review，风控暂停不调用模型。仅验证工程流程，不作为语义准确率或训练成绩。

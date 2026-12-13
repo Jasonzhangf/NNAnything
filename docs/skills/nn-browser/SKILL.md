@@ -61,6 +61,33 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 ## 5. 单次采集与风控中止
 
+### 普通链接搜索
+
+在 NNAnything 仓库根目录运行。已确认页面有具名输入框、明确提交按钮和唯一结果区时，可使用独立临时 Chrome。指定本机 Playwright 模块的绝对路径。`NN_BROWSER_BACKEND=http-viewport` 让原生入口使用 Node 启动仓库驱动，`NN_BROWSER_PLAYWRIGHT` 显式选择 Chrome。不会读取个人浏览器登录态。
+
+```sh
+NN_BROWSER_BACKEND=http-viewport NN_BROWSER_PLAYWRIGHT="$PLAYWRIGHT_PATH" \
+  /Users/fanzhang/.local/bin/nn-browser run \
+  --driver-path "$PWD/application/browser-runner/driver.mjs" --goal "$GOAL"
+```
+
+以下为目标片段，需按实际站点填写并加入独立 profileId、url 和 maxSteps。只能在已确认该路径前缀唯一标识搜索条目时使用。页面结构不符时保留缺口。
+
+```json
+{
+  "searchResults":{"slotName":"q","submitId":"submit","queryParam":"q","path":"/search","itemPathPrefix":"/post/"},
+  "conditions":[
+    {"id":"query","kind":"fill_slot","slotName":"q","expectedValue":"spring"},
+    {"id":"submit","kind":"click_target","expectedValue":"Search"},
+    {"id":"items","kind":"extract_items","targetCount":200}
+  ]
+}
+```
+
+提交时要求命名控件前景回显匹配。结果地址必须同源、路径一致且查询参数唯一并精确相等。只采集 main 内有可见正文、同源且路径前缀匹配的新链接。跳过含查询串的条目链接、既有节点和外站链接。忽略片段去重，回放字段为 key、label 和 query。站点复用节点、未提供稳定路径或依赖登录时，不能据此宣称覆盖。运行本地对照可用 `NN_TEST_PLAYWRIGHT="$PLAYWRIGHT_PATH" node --test --test-name-pattern "Chrome submits" tests/nn-browser-single-table.test.mjs`。
+
+### 单次验收
+
 只用已确认的独立 Profile 和目标。对已具备稳定 itemKey 的列表，把 `extract_items` 的 `targetCount` 设为 200，`maxSteps` 设为 200。搜索还需独立核验提交的查询、结果页面和逐条归属。仅输入回显、页面文字出现或累计数量都不足以证明搜索成立。普通网页缺少条目标识时报告缺口。
 
 在 shell 中把已核准的 BrowserGoalSpec JSON 赋给 GOAL，按下列方式只运行一次。回放只读本地数据库。回执可能包含页面内容，请在私有目录保存。

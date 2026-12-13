@@ -5,6 +5,7 @@
 // actuation, and executes 100% humanized pointer/keyboard/wheel operations.
 
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { appendFile, readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -152,13 +153,21 @@ function classifyContainerMatch(containerText, goal) {
 }
 
 // ============================================================================
-// Mode A: Live Browser Session via ego-browser taskSpace (Playwright Page API)
+// Mode A: one viewport loop shared by page hosts with a Playwright Page API.
 // ============================================================================
-async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
-  const spaceFn = globalThis.taskSpace;
-  if (typeof spaceFn !== "function") {
-    return null;
+async function isolatedChrome() {
+  const {chromium} = createRequire(import.meta.url)(process.env.NN_BROWSER_PLAYWRIGHT);
+  const browser = await chromium.launch({channel:"chrome",headless:true});
+  try {
+    const page = await browser.newPage({acceptDownloads:false,serviceWorkers:"block"});
+    return {page,finish:()=>browser.close()};
+  } catch (error) {
+    await browser.close();
+    throw error;
   }
+}
+
+async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
   const space = await spaceFn({
     profile: profileId,
     headless: process.env.NN_BROWSER_HEADLESS === "1",
@@ -168,9 +177,19 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
     await (space.finish?.({ keep: [] }) || space.close?.());
     throw new Error("ego-browser taskSpace did not expose a page handle");
   }
-  await page.goto(url, { waitUntil: "domcontentloaded" });
+  try {
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+  } catch (error) {
+    await (space.finish?.({ keep: [] }) || space.close?.());
+    throw error;
+  }
   let cursorPos = { x: 64, y: 64 };
   let lastEdge;
+  let submitted = false;
+  const priorLinks = new Set();
+  const search = goal.searchResults;
+  const query = search && goal.conditions.find(c=>c.kind==="fill_slot" && c.slotName===search.slotName).expectedValue;
+  const submit = search && goal.conditions.find(c=>c.id===search.submitId);
 
   const observeInPage = async (watchMs = 0) => {
     if (watchMs) {
@@ -182,7 +201,9 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
         observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
       }),watchMs);
     }
-    const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo, startUrl}) => {
+    const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo, startUrl, submitted, query, prior}) => {
+      const oldLinks = new Set(prior);
+      const seenBeforeSubmit = [];
       const prompt = new RegExp(riskSource, "i");
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 800;
@@ -347,8 +368,14 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
       const requestedText = (goalSpec?.conditions ?? [])
         .filter(c => c.kind === "reach_text" && typeof c.expectedValue === "string" && c.expectedValue)
         .map(c => c.expectedValue.toLowerCase());
+      const search = goalSpec.searchResults;
+      const linkText = new Map();
       const foreground = await Promise.all([...blocks.values()].map(async parts => {
         const visible = await Promise.all(parts.map(visibleFragment));
+        if (search) parts.forEach((t,i) => {
+          const link = visible[i] && t.parentElement.closest("main a[href]");
+          if (link) linkText.set(t,t.data.trim());
+        });
         return parts.filter((_, i) => visible[i]).map(t => t.data.trim());
       }));
       hasCaptchaBarrier = foreground.some(text => text.some(s => prompt.test(s)) || prompt.test(text.join("")));
@@ -385,6 +412,11 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
         }
       }
 
+      const currentUrl = new URL(location.href);
+      const onResults = search && submitted && currentUrl.origin === new URL(startUrl).origin &&
+        currentUrl.pathname === search.path &&
+        currentUrl.searchParams.getAll(search.queryParam).length === 1 &&
+        currentUrl.searchParams.get(search.queryParam) === query;
       for (const el of allNodes) {
         const op = effOpacity(el);
         if (op <= 0.05) continue;
@@ -450,10 +482,26 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
         }
 
         const explicitKind = el.getAttribute("data-surface-kind") || "";
-        const itemKey = el.getAttribute("data-item-key") || "";
+        let itemKey = search ? "" : el.getAttribute("data-item-key") || "";
+        let itemLabel = label;
+        if (search && witnessPt && tag === "a" && !st.beforeSearch?.has(el) &&
+            el.closest("main") && el.hasAttribute("href")) {
+          const link = URL.parse(el.getAttribute("href"), document.baseURI);
+          if (link && link.origin === currentUrl.origin && !link.username && !link.password &&
+              link.pathname.startsWith(search.itemPathPrefix) &&
+              link.pathname.length > search.itemPathPrefix.length) {
+            const text = document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
+            const parts = [];
+            for (let t; (t=text.nextNode());) if (linkText.has(t)) parts.push(linkText.get(t));
+            itemLabel = parts.join(" ").trim().slice(0,160);
+            const key = link.origin + link.pathname;
+            if (!submitted) seenBeforeSubmit.push(key);
+            else if (onResults && !link.search && itemLabel && !oldLinks.has(key)) itemKey = key;
+          }
+        }
         let surfaceKind = explicitKind;
         if (!surfaceKind) {
-          if (itemKey) surfaceKind = "item";
+          if (itemKey && !search) surfaceKind = "item";
           else if (editable) surfaceKind = "input";
           else if (modalRoot && modalRoot.contains(el) && /(close|dismiss|cancel|got it|关闭|跳过|取消|×)/i.test(label)) {
             surfaceKind = "dismiss";
@@ -461,7 +509,8 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
             surfaceKind = "payment";
           } else if (inputType === "password" || /(captcha|verify human|扫码登录|安全验证)/i.test(label)) {
             surfaceKind = "auth";
-          } else if (["button", "a", "select"].includes(tag) || ["button", "link", "menuitem_trigger"].includes(role)) {
+          } else if (itemKey) surfaceKind = "item";
+          else if (["button", "a", "select"].includes(tag) || ["button", "link", "menuitem_trigger"].includes(role)) {
             surfaceKind = "control";
           } else {
             surfaceKind = "content";
@@ -498,7 +547,7 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
         const targetSlotName = el.getAttribute("data-slot") || el.getAttribute("name") || "";
         const currentValue = editable ? String(el.value ?? el.textContent ?? "") : "";
         const itemFieldsJson = itemKey
-          ? JSON.stringify({ key: itemKey, label })
+          ? JSON.stringify({ key: itemKey, label:itemLabel, ...(search ? {query} : {}) })
           : "{}";
 
         let goalMatchScore = 0;
@@ -668,15 +717,19 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
         unassessedBlockingGap,
         unassessedRegions,
         visibleTexts,
+        seenBeforeSubmit,
         elements,
       };
-    }, {goalSpec: goal, riskSource: riskPrompt.source, statusTo, startUrl:url});
+    }, {goalSpec: goal, riskSource: riskPrompt.source, statusTo, startUrl:url, submitted, query,
+        prior:[...priorLinks]});
+    for (const key of snapshot.seenBeforeSubmit) priorLinks.add(key);
+    delete snapshot.seenBeforeSubmit;
     lastEdge = snapshot.edge;
     return snapshot;
   };
 
   return {
-    mode: "ego-browser",
+    mode: spaceFn===isolatedChrome ? "chrome" : "ego-browser",
     observe: observeInPage,
     async actuate(cmd) {
       const t0 = Date.now();
@@ -779,9 +832,19 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
             if (!hit) return {ok:true,actuationStatus:"refused_stale",refusalCode:"EDGE_EXPIRED",
               frame:fresh,extractedItems:[],latencyMs:Date.now()-t0};
           }
+          const submitting = submit && cmd.expectedLabel===submit.expectedValue &&
+            frameNow.elements.some(e=>e.exposureState==="exposed" && e.editable &&
+              e.targetSlotName===search.slotName && e.currentValue===query);
+          if (submitting) {
+            // Keep identities only. A URL change must not relabel the old result list.
+            await page.evaluate(()=>{
+              window.__nnViewportState.beforeSearch=new WeakSet(document.querySelectorAll("main a[href]"));
+            });
+          }
           await page.mouse.down();
           await sleepMs(22);
           await page.mouse.up();
+          if (submitting) submitted=true;
         }
         await sleepMs(35);
         const afterDomCount = await page.evaluate(() => document.getElementsByTagName("*").length);
@@ -1655,11 +1718,25 @@ async function runDriverLoop() {
           break;
         }
         try {
+          const pageHost = globalThis.taskSpace ?? (process.env.NN_BROWSER_PLAYWRIGHT ? isolatedChrome : undefined);
+          if (Object.hasOwn(msg.goal ?? {}, "searchResults")) {
+            const spec=msg.goal.searchResults;
+            const fills=msg.goal.conditions.filter(c=>c.kind==="fill_slot" && c.slotName===spec?.slotName);
+            const submits=msg.goal.conditions.filter(c=>c.kind==="click_target" && c.id===spec?.submitId);
+            if (!spec || typeof pageHost!=="function" ||
+                !["https:", "http:"].includes(new URL(msg.url).protocol) ||
+                ![spec.slotName,spec.submitId,spec.queryParam,spec.path,spec.itemPathPrefix].every(v=>typeof v==="string" && v.trim()) ||
+                !spec.path.startsWith("/") || !spec.itemPathPrefix.startsWith("/") ||
+                !spec.itemPathPrefix.endsWith("/") || spec.itemPathPrefix==="/" ||
+                fills.length!==1 || !fills[0].expectedValue || fills[0].required===false ||
+                submits.length!==1 || !submits[0].expectedValue || submits[0].required===false)
+              throw new Error("INVALID_SEARCH_RESULTS");
+          }
           if (Object.hasOwn(msg.goal ?? {}, "statusCondition") && !msg.statusTo)
             throw new Error("STATUS_CONDITION_ENGINE_REQUIRED");
-          if (typeof globalThis.taskSpace === "function") {
+          if (typeof pageHost === "function") {
             const statusTo = msg.statusTo ?? msg.goal?.whenAppears?.to?.trim();
-            activeSession = await openEgoBrowserBackend(gate.profileId, msg.url, msg.goal, statusTo);
+            activeSession = await openPageBackend(pageHost, gate.profileId, msg.url, msg.goal, statusTo);
           } else if (hasEgoBrowserCli() && process.env.NN_BROWSER_BACKEND === "ego-browser") {
             throw new Error(
               "Invoke via ego-browser nodejs runtime or unset NN_BROWSER_BACKEND=ego-browser",
