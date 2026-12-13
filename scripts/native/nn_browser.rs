@@ -152,18 +152,14 @@ impl BrowserDriverGuard {
             ));
         }
         let backend_pref = env::var("NN_BROWSER_BACKEND").unwrap_or_default();
-        let use_ego = backend_pref != "http-viewport" && Command::new("ego-browser")
+        let use_ego = backend_pref == "ego-browser" || backend_pref != "http-viewport" && Command::new("ego-browser")
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .map(|st| st.success())
             .unwrap_or(false);
-        let mut cmd = if use_ego {
-            let mut c = Command::new("ego-browser");
-            c.arg("nodejs").arg(driver_path);
-            c
-        } else {
+        let mut cmd = {
             let node_bin = env::var("NN_NODE_BIN").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| {
                 if Path::new("/opt/homebrew/bin/node").exists() {
                     "/opt/homebrew/bin/node".to_string()
@@ -174,6 +170,9 @@ impl BrowserDriverGuard {
                 }
             });
             let mut c = Command::new(&node_bin);
+            if use_ego {
+                c.env("NN_BROWSER_BACKEND", "ego-browser");
+            }
             c.arg(driver_path);
             c
         };
@@ -238,7 +237,7 @@ impl Drop for BrowserDriverGuard {
             let _ = stdin.flush();
             drop(stdin);
         }
-        for _ in 0..15 {
+        for _ in 0..125 {
             if let Ok(Some(_)) = self.child.try_wait() {
                 return;
             }

@@ -63,6 +63,18 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 ### 普通链接搜索
 
+在仓库根目录使用本次构建的原生入口和配套驱动。Ego 必须指定已授权的独立档案。将目标的 `profileId` 写为 `iso-search`，通过本机环境显式绑定到 SDK ID。不要提交档案 ID，不得映射到个人或默认档案。将 `TASK_DB` 指向任务私有数据库。
+
+```sh
+export NN_BROWSER_EGO_PROFILES="$(node -e 'console.log(JSON.stringify({"iso-search":process.argv[1]}))' "${EGO_TEST_ID:?}")"
+NN_BROWSER_BACKEND=ego-browser dist/bin/nn-browser run \
+  --db-path "${TASK_DB:?}" --model-path dist/models/nn-browser-policy.nnbin \
+  --driver-path "$PWD/application/browser-runner/driver.mjs" --goal "$GOAL"
+NN_TEST_EGO_PROFILE="${EGO_TEST_ID:?}" node --test --test-name-pattern "Ego submits" tests/nn-browser-single-table.test.mjs
+```
+
+最后一条只验证本机受控页的搜索与 200 条回放。没有设置测试档案时，该用例跳过。遇到 `EGO_PROFILE_NOT_FOUND` 或 `INVALID_EGO_PROFILE` 时停止并核对绑定，不切换档案或浏览器。
+
 在 NNAnything 仓库根目录运行。已确认页面有具名输入框、明确提交按钮和唯一结果区时，可使用独立临时 Chrome。指定本机 Playwright 模块的绝对路径。`NN_BROWSER_BACKEND=http-viewport` 让原生入口使用 Node 启动仓库驱动，`NN_BROWSER_PLAYWRIGHT` 显式选择 Chrome。不会读取个人浏览器登录态。
 
 ```sh

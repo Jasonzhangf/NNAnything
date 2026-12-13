@@ -4,9 +4,12 @@
 // (zero DOM attribute injection), verifies live target connectedness + geometry right before
 // actuation, and executes 100% humanized pointer/keyboard/wheel operations.
 
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createServer, createConnection } from "node:net";
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { appendFile, readFile } from "node:fs/promises";
+import { appendFile, readFile, mkdtemp, rm } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
@@ -1655,11 +1658,74 @@ async function openHttpViewportEngine(profileId, url, goal) {
 // ============================================================================
 // Main Line-Delimited JSON Stdio Loop with Single Outer try/finally Cleanup
 // ============================================================================
-function hasEgoBrowserCli() {
-  if (typeof globalThis.taskSpace === "function") return true;
-  if (process.env.NN_BROWSER_BACKEND === "http-viewport") return false;
-  const probe = spawnSync("which", ["ego-browser"], { encoding: "utf8" });
-  return probe.status === 0 && Boolean(probe.stdout?.trim());
+async function egoSpace({profile},bindings) {
+  const id=Object.hasOwn(bindings,profile) ? bindings[profile] : undefined;
+  if (typeof id!=="string" || !id.trim() || id.trim()!==id || FORBIDDEN_PROFILES.has(id.toLowerCase()))
+    throw new Error("INVALID_EGO_PROFILE");
+  if (!(await globalThis.profiles()).some(p=>p.id===id)) throw new Error("EGO_PROFILE_NOT_FOUND");
+  const space=await globalThis.taskSpace("nn-browser "+randomUUID(),{profileId:id});
+  try {
+    return {page:space.page("p1"),finish:options=>space.finish(options)};
+  } catch (error) {
+    await space.finish({keep:[]});
+    throw error;
+  }
+}
+
+// Ego executes source and owns stdio. Keep SDK output off the native JSONL channel.
+async function bridgeEgo() {
+  const bindings=JSON.parse(process.env.NN_BROWSER_EGO_PROFILES ?? "{}");
+  if (!bindings || typeof bindings!=="object" || Array.isArray(bindings))
+    throw new Error("INVALID_EGO_BINDINGS");
+  const dir=await mkdtemp("/tmp/nn-ego-");
+  const path=dir+"/driver";
+  const server=createServer();
+  let socket, child, timer, deadline;
+  const stop=()=>{
+    if(deadline) return;
+    child.kill("SIGTERM");
+    deadline=setTimeout(()=>child.kill("SIGKILL"),1000);
+  };
+  const disconnected=()=>{
+    clearTimeout(timer);
+    timer=setTimeout(stop,3000);
+  };
+  try {
+    server.once("connection",stream=>{
+      clearTimeout(timer);
+      server.close();
+      socket=stream;
+      stream.on("error",stop);
+      stream.once("close",disconnected);
+      process.stdin.once("end",disconnected);
+      // The SDK does not inherit custom environment variables.
+      stream.write(JSON.stringify(bindings)+"\n");
+      process.stdin.pipe(stream);
+      stream.pipe(process.stdout,{end:false});
+    });
+    server.listen(path);
+    await once(server,"listening");
+    const url=new URL(import.meta.url);
+    url.searchParams.set("egoSocket",path);
+    child=spawn("ego-browser",["nodejs","-e","await import("+JSON.stringify(url.href)+")"],
+      {stdio:["ignore","ignore","inherit"]});
+    timer=setTimeout(stop,15000);
+    process.once("SIGTERM",stop);
+    process.once("SIGINT",stop);
+    const [code]=await once(child,"close");
+    if(code!==0 || !socket) throw new Error("EGO_RUNTIME_FAILED");
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(deadline);
+    process.stdin.off("end",disconnected);
+    process.off("SIGTERM",stop);
+    process.off("SIGINT",stop);
+    process.stdin.pause();
+    socket?.off("close",disconnected);
+    socket?.destroy();
+    server.close();
+    await rm(dir,{recursive:true,force:true});
+  }
 }
 
 let activeSession = null;
@@ -1679,21 +1745,22 @@ async function closeActiveSession() {
   }
 }
 
-for (const sig of ["SIGINT", "SIGTERM"]) {
-  process.once(sig, async () => {
-    await closeActiveSession();
-    process.exit(0);
-  });
-}
-
-function writeJsonLine(obj) {
-  process.stdout.write(`${JSON.stringify(obj)}\n`);
-}
-
-async function runDriverLoop() {
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+async function runDriverLoop(input,output,pageHost) {
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.once(sig, async () => {
+      await closeActiveSession();
+      process.exit(0);
+    });
+  }
+  const writeJsonLine=obj=>output.write(`${JSON.stringify(obj)}\n`);
+  const rl = createInterface({ input, crlfDelay: Infinity });
   try {
     for await (const line of rl) {
+      if (pageHost===egoSpace) {
+        const bindings=JSON.parse(line);
+        pageHost=options=>egoSpace(options,bindings);
+        continue;
+      }
       const trimmed = line.trim();
       if (!trimmed) continue;
       let msg;
@@ -1718,7 +1785,6 @@ async function runDriverLoop() {
           break;
         }
         try {
-          const pageHost = globalThis.taskSpace ?? (process.env.NN_BROWSER_PLAYWRIGHT ? isolatedChrome : undefined);
           if (Object.hasOwn(msg.goal ?? {}, "searchResults")) {
             const spec=msg.goal.searchResults;
             const fills=msg.goal.conditions.filter(c=>c.kind==="fill_slot" && c.slotName===spec?.slotName);
@@ -1737,10 +1803,6 @@ async function runDriverLoop() {
           if (typeof pageHost === "function") {
             const statusTo = msg.statusTo ?? msg.goal?.whenAppears?.to?.trim();
             activeSession = await openPageBackend(pageHost, gate.profileId, msg.url, msg.goal, statusTo);
-          } else if (hasEgoBrowserCli() && process.env.NN_BROWSER_BACKEND === "ego-browser") {
-            throw new Error(
-              "Invoke via ego-browser nodejs runtime or unset NN_BROWSER_BACKEND=ego-browser",
-            );
           } else {
             activeSession = await openHttpViewportEngine(gate.profileId, msg.url, msg.goal);
           }
@@ -1803,4 +1865,14 @@ async function runDriverLoop() {
   }
 }
 
-await runDriverLoop();
+const egoSocket=new URL(import.meta.url).searchParams.get("egoSocket");
+if (egoSocket) {
+  const socket=createConnection({path:egoSocket,allowHalfOpen:true});
+  try { await runDriverLoop(socket,socket,egoSpace); }
+  finally { socket.end(); }
+} else if (process.env.NN_BROWSER_BACKEND==="ego-browser") {
+  await bridgeEgo();
+} else {
+  await runDriverLoop(process.stdin,process.stdout,
+    globalThis.taskSpace ?? (process.env.NN_BROWSER_PLAYWRIGHT ? isolatedChrome : undefined));
+}

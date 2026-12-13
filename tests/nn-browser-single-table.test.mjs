@@ -52,6 +52,69 @@ function runNnBrowser(args, extraEnv = {}) {
   });
 }
 
+test("Ego transport bounds shutdown when the SDK disconnects but stays alive", async () => {
+  const sb=makeSandbox("ego-disconnect");
+  try {
+    writeFileSync(join(sb.dir,"ego-browser"),`#!/usr/bin/env node
+      const url=new URL(JSON.parse(process.argv[4].slice("await import(".length,-1)));
+      const socket=require("node:net").createConnection(url.searchParams.get("egoSocket"));
+      socket.once("data",()=>socket.end());
+      setInterval(()=>{},60000);
+    `,{mode:0o700});
+    const error=await new Promise(done=>execFile(process.execPath,[DRIVER_PATH],{
+      env:{...process.env,PATH:sb.dir+":"+process.env.PATH,NN_BROWSER_BACKEND:"ego-browser"},
+      timeout:8000},err=>done(err)));
+    assert.equal(error?.killed,false);
+    assert.match(error.message,/EGO_RUNTIME_FAILED/);
+  } finally {sb.cleanup();}
+});
+
+test("Ego transport opens p1 on the bound profile and closes after observation failure", () => {
+  const sb=makeSandbox("ego");
+  try {
+    const log=join(sb.dir,"events");
+    writeFileSync(join(sb.dir,"ego-browser"),`#!/usr/bin/env node
+      if(process.argv[2]==="--version") process.exit(0);
+      require("node:assert/strict").deepEqual(process.argv.slice(2,4),["nodejs","-e"]);
+      const record=x=>require("node:fs").appendFileSync(${JSON.stringify(log)},x+"\\n");
+      if(process.env.EGO_FAIL_START) process.exit(2);
+      globalThis.profiles=async()=>[{id:"iso-test"},{id:"work@example.test"},{id:"Default"},{id:"broken"}];
+      globalThis.taskSpace=async(name,{profileId})=>{
+        record(typeof name+" "+profileId);
+        return {page(label){record(label);if(profileId==="broken")throw Error("P1_FAILED");
+            return {async goto(url){record(url)},async evaluate(){throw Error("no frame")}}},
+          async finish({keep}){record("finish "+keep.length)}};
+      };
+      (async()=>eval("(async()=>{"+process.argv[4]+"})()"))();
+    `,{mode:0o700});
+    const goal={profileId:"iso-test",url:"https://example.invalid/",conditions:[
+      {id:"ready",kind:"reach_text",expectedValue:"ready"}]};
+    const env={...process.env,PATH:sb.dir+":"+process.env.PATH,NN_BROWSER_BACKEND:"ego-browser"};
+    for(const [id,message] of [[undefined,"INVALID_EGO_PROFILE"],["Default","INVALID_EGO_PROFILE"],
+      ["missing","EGO_PROFILE_NOT_FOUND"],["broken","P1_FAILED"],["work@example.test",null]]){
+      const run=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
+        "--driver-path",DRIVER_PATH,"--goal",JSON.stringify(goal)],{
+        ...env,
+        NN_BROWSER_EGO_PROFILES:JSON.stringify({"iso-test":id})});
+      assert.equal(run.status,3,run.stderr);
+      const report=JSON.parse(run.stdout);
+      if(message) assert.equal(report.message,message);
+      const failure=report.observationFailure;
+      assert.equal(failure.phase,id==="work@example.test"?"OBSERVE":"OPEN",run.stderr+JSON.stringify(failure));
+      assert.notEqual(failure.errorCode,"DRIVER_IO_ERROR");
+    }
+    const eof=extra=>spawnSync(process.execPath,[DRIVER_PATH],{
+      input:JSON.stringify({...goal,cmd:"OPEN",goal})+"\n",timeout:10000,encoding:"utf8",
+      env:{...env,NN_BROWSER_EGO_PROFILES:JSON.stringify({"iso-test":"work@example.test"}),...extra}});
+    const result=eof({});
+    assert.equal(result.status,0,result.stderr);
+    assert.equal(JSON.parse(result.stdout).mode,"ego-browser");
+    assert.equal(eof({EGO_FAIL_START:"1"}).status,1);
+    assert.equal(readFileSync(log,"utf8"),"string broken\np1\nfinish 0\n"+
+      ("string work@example.test\np1\n"+goal.url+"\nfinish 0\n").repeat(2));
+  } finally {sb.cleanup();}
+});
+
 test("first-frame failures retain the exact boundary across trace reload", () => {
   const sb = makeSandbox("first-frame");
   try {
@@ -686,8 +749,9 @@ test("Chrome is released if the native controller pipe closes without CLOSE", {
   } finally {sb.cleanup();}
 });
 
-test("Chrome submits one search and replays 200 unique ordinary result links", {
-  skip: !process.env.NN_TEST_PLAYWRIGHT && "requires Playwright and Chrome",
+for (const backend of ["Chrome","Ego"]) test(backend+" submits one search and replays 200 unique ordinary result links", {
+  skip: backend==="Ego" ? !process.env.NN_TEST_EGO_PROFILE && "requires a dedicated Ego profile" :
+    !process.env.NN_TEST_PLAYWRIGHT && "requires Playwright and Chrome",
 }, async () => {
   const sb = makeSandbox("search-links");
   const server=createServer((req,res)=>{
@@ -729,11 +793,13 @@ test("Chrome submits one search and replays 200 unique ordinary result links", {
       conditions:[{id:"query",kind:"fill_slot",slotName:"q",expectedValue:"spring"},
         {id:"submit",kind:"click_target",expectedValue:"Search"},
         {id:"items",kind:"extract_items",targetCount:200}]};
+    const backendEnv=backend==="Ego" ? {NN_BROWSER_BACKEND:"ego-browser",
+      NN_BROWSER_EGO_PROFILES:JSON.stringify({"iso-search":process.env.NN_TEST_EGO_PROFILE})} :
+      {NN_BROWSER_BACKEND:"http-viewport",HOME:sb.dir,NN_BROWSER_PLAYWRIGHT:process.env.NN_TEST_PLAYWRIGHT};
     const execute=(url,name="search")=>new Promise((done,reject)=>execFile(NN_BROWSER_BIN,
       ["run","--db-path",name==="search"?sb.dbPath:join(sb.dir,name+".db"),"--model-path",sb.modelPath,
         "--driver-path",DRIVER_PATH,"--goal",JSON.stringify({...goal,url,profileId:"iso-"+name})],
-      {timeout:60000,env:{...process.env,NN_BROWSER_BACKEND:"http-viewport",
-        HOME:sb.dir, NN_BROWSER_PLAYWRIGHT:process.env.NN_TEST_PLAYWRIGHT}},
+      {timeout:backend==="Ego"?240000:60000,env:{...process.env,...backendEnv}},
       (error,stdout,stderr)=>error && error.code!==3 ? reject(error) : done({status:error?.code??0,stdout,stderr})));
     const run=await execute(goal.url);
     const report=JSON.parse(run.stdout);
@@ -758,6 +824,7 @@ test("Chrome submits one search and replays 200 unique ordinary result links", {
       assert.equal(step.receiptId,item.receiptId);
       assert.equal(step.afterFrameId,item.frameId);
     }
+    if(backend==="Ego") return;
     const wrong=JSON.parse((await execute(origin+"/wrong","wrong")).stdout);
     assert.equal(wrong.status,"Unachievable");
     assert.equal(wrong.extractedItemsCount,0);
