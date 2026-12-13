@@ -133,6 +133,15 @@ node --test tests/browser-properties.test.mjs
 
 在 `witness.observations[].requests` 查看真实发送的读取请求，在 `edge.facts` 查看当帧回复。新增属性时在场景表加入成功与拒绝对照，并给公开回归指定预期结果。测试从 `nn-browser table properties` 读取所有绑定，逐行比对真实请求，并检查每个属性都经过 Chrome。缺失算子的协议故障用例单独运行，不进入训练集。
 
+## 同卡关系
+
+```sh
+node playground/sandbox/generate.mjs browser "$run/relations" --relations
+node --test tests/browser-relations.test.mjs
+```
+
+使用上面的离线 Chrome 配置。检查 dev.jsonl 的 witness.observations[].relationRequest、edge.relation、witness.clicks 与 evidence.stopReason。两张卡片有相同的按钮和选项，点击后各自产生独立的完成文字。first、second 只更换锚点，reordered 调换页面顺序。changed-owner 与 new-anchor 在移动后改变归属或节点。legacy 不提供关系，仍要求全局唯一按钮。
+
 ## 风控解除
 
 沿用 Chrome 沙箱的环境和独立输出目录。

@@ -6,6 +6,8 @@
 
 ## 1. 本轮状态与假设
 
+[T07 同卡关系](../../playground/sandbox/README.md#同卡关系)继续归入 status-change 的 dev 组。指定的锚点、按钮所属容器、正确按钮和点击后验仅用于核对确定性绑定。不得把按归属缩窄后的单选结果计入模型消歧成绩。
+
 [同卡元素属性](../../playground/sandbox/README.md#同卡元素属性)与同卡状态组合同属 status-change，保留在 dev。一个控件可同时产生多个属性读数。未见证与明确的 false 分开记录。冲突样本不自动转为负例，受条件限制的点击不能计为模型自主选择。
 
 [同卡组合条件](../../playground/sandbox/README.md#同卡组合条件)沿用 status-change 来源，全部进入 dev。运行时按明确表达式计算，保留逐帧事实、冲突、动作拒绝和后验。样本为 rule_proposed，禁止把受限动作作为模型独立选择的成绩。独立来源验证和拟合仍未进行。

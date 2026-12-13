@@ -288,7 +288,7 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
       let activeElemKey = "";
       let activeEditable = false;
 
-      const observeProperties = statusTo?.names?.some(n=>typeof n==="object");
+      const observeProperties = statusTo?.relation || statusTo?.names?.some(n=>typeof n==="object");
       const allNodes = Array.from(
         document.querySelectorAll(
           "button, a[href], input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='menuitem'], [data-surface-kind], [data-item-key], article, h1, h2, h3, [role='status']" +
@@ -536,6 +536,7 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
           hitY: Number((witnessPt ? witnessPt.y : top + ch * 0.5).toFixed(2)),
           effectiveOpacity: Number(op.toFixed(3)),
           visibleLabel: label,
+          ariaLabel:statusTo?.relation && exposureState==="exposed" ? el.getAttribute("aria-label") : undefined,
           currentValue,
           targetSlotName,
           goalMatchScore,
@@ -552,7 +553,20 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
       if (statusTo && !unassessedRegions.length && !hasBlockingModal) {
         const targets = elements.filter(e => e.tag === "button" &&
           e.visibleLabel === goalSpec.conditions[0].expectedValue);
-        const target = targets.length === 1 ? targets[0] : null;
+        const relations = {
+          BIND_UNIQUE_OWNER(request) {
+            const anchors=elements.filter(e=>e.ariaLabel===request.anchor);
+            if (anchors.length!==1 || !anchors[0].containerElemKey) return null;
+            const {elemKey:anchorKey,containerElemKey:ownerKey}=anchors[0];
+            return {...request,anchorKey,ownerKey};
+          },
+        };
+        const request=statusTo.relation;
+        if (request && !Object.hasOwn(relations,request.operation)) throw new Error("UNKNOWN_RELATION_OPERATION");
+        const relation=request && relations[request.operation](request);
+        const scoped=request ? targets.filter(e=>e.containerElemKey===relation?.ownerKey &&
+          e.exposureState==="exposed") : targets;
+        const target = scoped.length===1 && scoped[0].elemKey!==relation?.anchorKey ? scoped[0] : null;
         if (target?.containerElemKey) {
           const owner = st.keyToWeak.get(target.containerElemKey)?.deref();
           const statuses = elements.filter(e => e.role === "status" &&
@@ -560,8 +574,8 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
           const status = statuses.length === 1 ? statuses[0] : null;
           const node = status && st.keyToWeak.get(status.elemKey)?.deref();
           const binding = key => JSON.stringify([performance.timeOrigin,st.docEpoch,vw,vh,scrollX,scrollY,
-            target.containerElemKey,key,target.elemKey]);
-          const facts = {target:target.elemKey,busy:owner?.getAttribute("aria-busy") === "true",
+            target.containerElemKey,key,target.elemKey,...(relation?[relation.anchorKey]:[])]);
+          const facts = {target:target.elemKey,relation,busy:owner?.getAttribute("aria-busy") === "true",
             available:target.enabled && target.exposureState === "exposed"};
           const removal = statusTo.removed === true;
           const paintedValue = async (item, el) =>

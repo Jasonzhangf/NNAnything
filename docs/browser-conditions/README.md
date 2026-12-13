@@ -163,7 +163,25 @@ element 精确匹配前景节点的 aria-label，保留首尾空格。条件元�
 | pressed | button 或 role 为 button 的 aria-pressed | mixed、缺测或非法值为未知 |
 | focused | 当前文档 activeElement 与具名节点的身份关系 | 无法唯一绑定时保留未知或冲突 |
 
-同一名称出现多个前景候选时保留冲突。即使 OR 另有真分支也不能以冲突绑定发起点击。按下前复核全部读数和节点键。此入口只判断当前状态，不能证明从无到有的上升沿，也不在多个同名目标按钮之间自动消歧。见[属性回归](../../playground/sandbox/README.md#同卡元素属性)。
+同一名称出现多个前景候选时保留冲突。即使 OR 另有真分支也不能以冲突绑定发起点击。按下前复核全部读数和节点键。此入口只判断当前状态，不能证明从无到有的上升沿。未指定关系时仍要求唯一目标按钮。见[属性回归](../../playground/sandbox/README.md#同卡元素属性)。
+
+### 关系表单与同名按钮
+
+运行 `nn-browser table relations` 读取当前编译版本的关系表单。下面的 statusCondition 片段适用于两张卡片都有 Continue 按钮的页面。它指定 Beta 卡片，并要求其中的 Option 已勾选。完整请求仍需提供独立 profileId、URL、click_target 和能区分目标卡片结果的 reach_text。
+
+```json
+{
+  "mode":"IF",
+  "relation":{"kind":"sameOwner","anchor":"Beta"},
+  "expr":{"element":"Option","property":"checked","equals":true}
+}
+```
+
+1. 原生入口从 [ELEMENT_RELATIONS](../../scripts/native/browser_tables.rs) 生成公开表单和 OPEN.statusTo.relation。调用方只填 kind 和 anchor，不能覆盖 operation。relation 只与 IF expr 一起使用，不接受同时指定 containerFilter。
+2. 真实视口驱动在当前前景中按 aria-label 精确绑定唯一锚点，保留首尾空格。采用锚点最近的 `[data-card], article, li, tr, section` 容器，限定其中唯一同名的前景按钮。锚点不能是该按钮。表达式只读取该容器内的事实。
+3. OBSERVE 返回锚点、容器和按钮键。原生入口核对请求、回传关系和当前帧的归属证据。锚点缺失、多解或目标不唯一时返回 EDGE_UNKNOWN。移动后换卡片或替换锚点时返回 EDGE_EXPIRED。已确认的风控始终优先。
+
+归属只对当次视口有效。该操作没有跨文档跟踪对象，也没有自动推断哪个业务对象符合用户意图。参见[关系样本](../../playground/sandbox/README.md#同卡关系)。
 
 #### 属性表单与观察消息
 

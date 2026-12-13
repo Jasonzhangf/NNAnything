@@ -34,7 +34,7 @@ use browser_schema::{BrowserDb, SqlParam};
 use browser_tables::{
     validate_isolated_profile_id, BrowserOp, BROWSER_CONFIG, BROWSER_OBJECTS,
     DEFAULT_MAX_STEPS, Truth, RiskObservation, RECOVERY_STABLE_MS, RECOVERY_MAX_MS,
-    ElementProperty, ELEMENT_PROPERTIES,
+    ElementProperty, ELEMENT_PROPERTIES, ElementRelation, ELEMENT_RELATIONS,
 };
 use json::{escape_json_str, parse_json, JsonVal};
 use nnbin::{forward_mlp64, load_nnbin};
@@ -369,9 +369,31 @@ fn three_valued_status_tables() {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct RelationRequest {
+    row: &'static ElementRelation,
+    anchor: String,
+}
+
+impl ElementRelation {
+    fn message(&self, anchor: Option<&str>) -> String {
+        let binding=anchor.map(|s|format!(r#","anchor":{}"#,escape_json_str(s))).unwrap_or_default();
+        format!(r#"{{"kind":{},"operation":{}{}}}"#,escape_json_str(self.kind),escape_json_str(self.operation),binding)
+    }
+}
+
+impl RelationRequest {
+    fn parse(v: &JsonVal) -> Option<Self> {
+        let kind=v.field_str("kind")?;
+        let row=ELEMENT_RELATIONS.iter().find(|r|r.kind==kind)?;
+        let anchor=v.field_str("anchor").filter(|a|!a.trim().is_empty())?.to_owned();
+        Some(Self{row,anchor})
+    }
+}
+
 #[derive(Clone, Debug)]
 enum StatusCondition {
-    Expression(StatusExpr, Vec<FactKey>),
+    Expression(StatusExpr, Vec<FactKey>, Option<RelationRequest>),
     Current(String),
     When { from: String, to: Option<String> },
     Until { to: String, max_waits: i64 },
@@ -380,8 +402,12 @@ enum StatusCondition {
 impl StatusCondition {
     fn driver_target(&self) -> String {
         match self {
-            Self::Expression(_, names) => format!(r#"{{"names":[{}]}}"#,
-                names.iter().map(FactKey::request).collect::<Vec<_>>().join(",")),
+            Self::Expression(_, names, relation) => {
+                let scope=relation.as_ref().map(|r|format!(r#","relation":{}"#,
+                    r.row.message(Some(&r.anchor)))).unwrap_or_default();
+                format!(r#"{{"names":[{}]{}}}"#,
+                    names.iter().map(FactKey::request).collect::<Vec<_>>().join(","),scope)
+            }
             Self::When { to: None, .. } => r#"{"removed":true}"#.to_string(),
             Self::Current(to) | Self::When { to: Some(to), .. } | Self::Until { to, .. } => escape_json_str(to),
         }
@@ -405,9 +431,15 @@ impl StatusCondition {
             .ok_or_else(|| format!("missing status condition {}", key));
         let allowed = |keys: &[&str]| fields.keys().all(|k| keys.contains(&k.as_str()));
         let rule = match mode {
-            "IF" if spec.field("expr").is_some() && allowed(&["mode","expr"]) => {
+            "IF" if spec.field("expr").is_some() && allowed(&["mode","expr","relation"]) => {
+                let relation=if let Some(v)=spec.field("relation") {
+                    if goal.field("containerFilter").is_some() || v.as_obj().map(|o|o.len())!=Some(2) {
+                        return Err("invalid or competing relation fields".into());
+                    }
+                    Some(RelationRequest::parse(v).ok_or("invalid element relation")?)
+                } else { None };
                 let mut names = Vec::new();
-                Self::Expression(StatusExpr::parse(spec.field("expr").unwrap(), &mut names)?, names)
+                Self::Expression(StatusExpr::parse(spec.field("expr").unwrap(), &mut names)?, names,relation)
             }
             "IF" if allowed(&["mode","to"]) => Self::Current(text("to")?),
             "WHEN" if allowed(&["mode","from","to"]) => {
@@ -554,6 +586,7 @@ struct ParsedDriverFrame {
 }
 
 struct EdgeObservation {
+    relation: Option<RelationRequest>,
     binding: String,
     facts: Option<HashMap<FactKey, Option<String>>>,
     binding_conflict: bool,
@@ -564,7 +597,30 @@ struct EdgeObservation {
 }
 
 impl EdgeObservation {
-    fn parse(v: &JsonVal) -> Option<Self> {
+    fn parse(v: &JsonVal, elements: &[ElementSnapshot], frame: &JsonVal) -> Option<Self> {
+        let target=v.field_str("target").filter(|s|!s.is_empty())?;
+        let relation=if let Some(witness)=v.field("relation") {
+            let request=RelationRequest::parse(witness)?;
+            let anchor=witness.field_str("anchorKey")?;
+            let owner=witness.field_str("ownerKey").filter(|s|!s.is_empty())?;
+            if anchor==target || witness.field_str("operation")?!=request.row.operation { return None; }
+            // The echoed request alone cannot identify which node actually bore this label.
+            let mut anchors=frame.field("elements")?.as_arr()?.iter().filter(|e|
+                e.field_str("exposureState")==Some("exposed") &&
+                e.field_str("ariaLabel")==Some(request.anchor.as_str()));
+            if anchors.next()?.field_str("elemKey")?!=anchor || anchors.next().is_some() { return None; }
+            for key in [anchor,target] {
+                let el=elements.iter().find(|e|e.elem_key==key)?;
+                if el.container_elem_key!=owner || el.exposure_state!="exposed" { return None; }
+            }
+            for fact in v.field("facts")?.as_arr()? {
+                if fact.field_str("state")!=Some("known") { continue; }
+                let key=fact.field_str("key")?;
+                let el=elements.iter().find(|e|e.elem_key==key)?;
+                if key==target || el.container_elem_key!=owner || el.exposure_state!="exposed" { return None; }
+            }
+            Some(request)
+        } else { None };
         let mut binding_conflict = false;
         let facts = if let Some(rows) = v.field("facts") {
             if v.field("removed").is_some() || v.field("value").is_some() { return None; }
@@ -603,7 +659,8 @@ impl EdgeObservation {
                 _ => return None,
             },
             facts, binding_conflict,
-            target: v.field_str("target").filter(|s| !s.is_empty())?.into(),
+            target: target.into(),
+            relation,
             busy: v.field_bool("busy")?,
             available: v.field_bool("available")?,
         })
@@ -620,7 +677,8 @@ fn status_decision(rule: &StatusCondition, first: Option<&EdgeObservation>, curr
     if now.facts.is_some() != matches!(rule, StatusCondition::Expression(..)) { return Unknown; }
     if waits > 0 && first.map(|e| &e.binding) != Some(&now.binding) { return Unknown; }
     match rule {
-        StatusCondition::Expression(expr, names) => {
+        StatusCondition::Expression(expr, names, relation) => {
+            if &now.relation!=relation { return Unknown; }
             let Some(facts) = &now.facts else { return Unknown };
             if facts.len() != names.len() || names.iter().any(|n| !facts.contains_key(n)) { return Unknown; }
             match expr.evaluate(facts) {
@@ -770,7 +828,7 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
             same_site:v.field_bool("sameSite")?, foreground:v.field_bool("foreground")?,
             revision:v.field_i64("revision")?, observed_ms:v.field_i64("observedMs")?,
         })),
-        edge: frame_val.field("edge").and_then(EdgeObservation::parse),
+        edge: frame_val.field("edge").and_then(|v|EdgeObservation::parse(v,&elements,frame_val)),
         frame: FrameSnapshot {
             doc_epoch,
             frame_rev,
@@ -1672,7 +1730,14 @@ fn run_steps(
         };
         let mut candidates = enumerate_candidates(&ctx);
         if let Some(rule) = &goal.status_condition {
-            let edge = before_parsed.edge.as_ref();
+            let edge = before_parsed.edge.as_ref().filter(|e| {
+                if e.relation.is_none() { return true; }
+                let Some(target)=before_parsed.elements.iter().find(|el|el.elem_key==e.target) else { return false };
+                let mut buttons=before_parsed.elements.iter().filter(|el|
+                    el.container_elem_key==target.container_elem_key && el.tag=="button" &&
+                    el.exposure_state=="exposed" && el.visible_label==goal.conditions[0].expected_value);
+                buttons.next().is_some_and(|el|el.elem_key==e.target) && buttons.next().is_none()
+            });
             let proof_seen = ctx.ledger.iter().any(|c| c.cond_kind == "reach_text" && c.status == "satisfied");
             let decision = status_decision(rule, first_edge.as_ref(), edge, consecutive_waits, attempted, expired, proof_seen);
             browser_features::restrict_status(&mut candidates, decision, edge.map_or("", |e| e.target.as_str()));
@@ -2098,6 +2163,20 @@ fn cmd_verify_features(args: &[String]) -> i32 {
     EXIT_OK
 }
 
+fn cmd_table(args: &[String]) -> i32 {
+    let form=args.first().map(String::as_str).unwrap_or("");
+    let (fields,rows) = match form {
+        "relations" => (r#"{"kind":"enum","anchor":"string"}"#,
+            ELEMENT_RELATIONS.iter().map(|r|r.message(None)).collect::<Vec<_>>()),
+        "properties" => (r#"{"element":"string","property":"enum","equals":"boolean"}"#,
+            ELEMENT_PROPERTIES.iter().map(|r|r.message(None)).collect::<Vec<_>>()),
+        _ => return cmd_table_status(args),
+    };
+    if args.len()!=1 { eprintln!("expected table {}",form); return EXIT_USAGE_OR_ERROR; }
+    println!(r#"{{"schema":"nn-browser.element-{}.v1","fields":{},"rows":[{}]}}"#,form,fields,rows.join(","));
+    EXIT_OK
+}
+
 fn cmd_table_status(args: &[String]) -> i32 {
     let mut db_flag: Option<String> = None;
     let mut model_flag: Option<String> = None;
@@ -2389,6 +2468,7 @@ Usage:
   nn-browser behavior-report --model-path <p>
   nn-browser table status [--db-path <p>] [--model-path <p>]
   nn-browser table properties
+  nn-browser table relations
   nn-browser flywheel <bootstrap|label|tick|status|history|conflicts> [--promote-local] [--db-path <p>] [--model-path <p>]"
     );
 }
@@ -2412,15 +2492,7 @@ fn main() {
             }
             _ => { eprintln!("expected --model-path <p>"); EXIT_USAGE_OR_ERROR }
         },
-        "table" if argv.get(2).map(String::as_str)==Some("properties") => {
-            if argv.len()!=3 { eprintln!("expected table properties"); EXIT_USAGE_OR_ERROR }
-            else {
-                let rows=ELEMENT_PROPERTIES.iter().map(|r|r.message(None)).collect::<Vec<_>>().join(",");
-                println!(r#"{{"schema":"nn-browser.element-properties.v1","fields":{{"element":"string","property":"enum","equals":"boolean"}},"rows":[{}]}}"#,rows);
-                EXIT_OK
-            }
-        }
-        "table" => cmd_table_status(&argv[2..]),
+        "table" => cmd_table(&argv[2..]),
         "flywheel" => cmd_flywheel(&argv[2..]),
         "--help" | "-h" | "help" => {
             print_help();

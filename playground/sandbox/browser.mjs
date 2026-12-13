@@ -78,7 +78,7 @@ async function browser(cwd,scene,variant) {
       const frames=rows('SELECT frame_id,doc_epoch,frame_rev FROM viewport_frames WHERE run_id=? ORDER BY frame_id');
       const observations=frames.map(f=>{
         const sample=samples.find(s=>f.doc_epoch===s.docEpoch && f.frame_rev===s.frameRev);
-        return {...f,edge:sample?.edge,requests:sample?.requests};
+        return {...f,edge:sample?.edge,requests:sample?.requests,relationRequest:sample?.relationRequest};
       });
       const stopReason=scene.reason;
       const success=stopReason==='GOAL_ACHIEVED', risk=stopReason==='RISK_CONTROL_DETECTED';
@@ -87,6 +87,8 @@ async function browser(cwd,scene,variant) {
       const first=elements.filter(e=>e.frame_id===steps[0]?.frame_id);
       const targets=first.filter(e=>e.tag==='button' && e.visible_label===scene.conditions[0].expectedValue &&
         e.exposure_state==='exposed');
+      const owner=first.find(e=>e.tag==='h2' && e.visible_label===scene.expectedOwner);
+      const scoped=scene.expectedOwner ? targets.filter(e=>e.container_elem_key===owner?.container_elem_key) : targets;
       const expectClick=success || stopReason==='EDGE_POSTCONDITION_MISSING';
       const before=observations[0]?.edge;
       const atClick=observations.find(o=>o.frame_id===clicks[0]?.before_frame_id)?.edge;
@@ -99,14 +101,16 @@ async function browser(cwd,scene,variant) {
         (!rule.from || (before.busy && before.value===rule.from)) &&
         (rule.expr ? matchesFacts &&
           JSON.stringify(atClick.facts)===JSON.stringify(before.facts) &&
-          atClick.target===targets[0]?.elem_key :
+          atClick.target===scoped[0]?.elem_key :
           rule.event==='removed'?atClick.removed===true:atClick.value===rule.to);
       const matchesExpected=exit===(success?0:3) && evidence.status===expected.status &&
         evidence.stopReason===stopReason && steps[0]?.chosen_op===scene.firstOp &&
         (scene.waits===undefined || waits===scene.waits) &&
         (!expectClick || matched) &&
-        targets.length===1 && Boolean(targets[0].enabled)===scene.enabled &&
-        clicks.length===(expectClick?1:0) && clicks.every(r=>r.target_elem_key===targets[0].elem_key) &&
+        targets.length===(scene.targetCount??1) &&
+        ((scene.targetCount!==undefined && !expectClick) ||
+          (scoped.length===1 && Boolean(scoped[0].enabled)===scene.enabled)) &&
+        clicks.length===(expectClick?1:0) && clicks.every(r=>r.target_elem_key===scoped[0]?.elem_key) &&
         steps.every(s=>s.split_bucket===scene.split && s.candidates[s.chosen_idx]?.op===s.chosen_op);
       return {lesson:risk?'T19':scene.lesson,input:{body,conditions:scene.conditions,...guard},
         expected,exit,evidence,steps,receipts,elements,witness:{clicks,observations},matchesExpected};

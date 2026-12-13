@@ -5,6 +5,16 @@
 // Shared with the physical WAIT_VISUAL_SETTLE gate.
 pub const MAX_CONSECUTIVE_WAITS: i64 = 2;
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElementRelation {
+    pub kind: &'static str,
+    pub operation: &'static str,
+}
+
+pub const ELEMENT_RELATIONS: &[ElementRelation] = &[
+    ElementRelation { kind:"sameOwner", operation:"BIND_UNIQUE_OWNER" },
+];
+
 // The public form and the OPEN observation plan project the same rows.
 #[derive(Debug, Eq, PartialEq, Hash)]
 pub struct ElementProperty {

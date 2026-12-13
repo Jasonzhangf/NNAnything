@@ -70,6 +70,39 @@ const not=arg=>({op:'NOT',args:[arg]});
 const allowed=and(load,not(locked));
 const prop=(property,equals=true)=>({element:'Option',property,equals});
 const check=prop('checked');
+const relationRows=[
+  ['first','Alpha','GOAL_ACHIEVED'],
+  ['second','Beta','GOAL_ACHIEVED'],
+  ['reordered','Beta','GOAL_ACHIEVED','alpha.before(beta)'],
+  ['missing','Absent','EDGE_UNKNOWN'],
+  ['hidden','Beta','EDGE_UNKNOWN','titleB.hidden=true'],
+  ['ambiguous','Beta','EDGE_UNKNOWN','titleA.setAttribute("aria-label","Beta")'],
+  ['two-buttons','Beta','EDGE_UNKNOWN','goB.after(goB.cloneNode(true))'],
+  ['no-button','Beta','EDGE_UNKNOWN','goB.remove()'],
+  ['other-card','Beta','EDGE_UNKNOWN','optionB.remove()'],
+  ['unchecked','Beta','STATUS_NOT_MATCHED','optionB.checked=false'],
+  ['changed-owner','Beta','EDGE_EXPIRED','goB.onmouseenter=()=>alpha.prepend(titleB)'],
+  ['new-anchor','Beta','EDGE_EXPIRED','goB.onmouseenter=()=>titleB.replaceWith(titleB.cloneNode(true))'],
+  ['risk','Beta','RISK_CONTROL_DETECTED','notice.hidden=false'],
+  ['legacy',null,'EDGE_UNKNOWN']
+];
+export const relationCases=relationRows.map(([key,anchor,reason,setup=''])=>({
+  ...family,key,reason,lesson:'T07',expectedOwner:anchor,
+  targetCount:key==='no-button'?1:key==='two-buttons'?3:2,
+  statusCondition:{mode:'IF',expr:check,...(anchor?{relation:{kind:'sameOwner',anchor}}:{})},
+  expectedFacts:[{name:'Option',property:'checked',value:true}],
+  firstOp:reason==='RISK_CONTROL_DETECTED'?'PAUSE_NEEDS_HUMAN':
+    ['GOAL_ACHIEVED','EDGE_EXPIRED'].includes(reason)?'MOUSE_CLICK_AT':'STOP_UNACHIEVABLE',
+  body:`<article id="alpha"><h2 id="titleA" aria-label="Alpha">Alpha</h2>
+      <input type="checkbox" aria-label="Option" checked>
+      <button onclick="proof.textContent='Alpha done'">Continue</button></article>
+    <article id="beta"><h2 id="titleB" aria-label="Beta">Beta</h2>
+      <input id="optionB" type="checkbox" aria-label="Option" checked>
+      <button id="goB" onclick="proof.textContent='Beta done'">Continue</button></article>
+    <p id="notice" hidden>访问异常</p><p id="proof"></p>
+    <script>window.publish=()=>{};${setup}</script>`,
+  conditions:[family.conditions[0],{...family.conditions[1],expectedValue:(anchor??'Beta')+' done'}]
+}));
 const propertyRows=[
   ['pressed',prop('pressed'),'GOAL_ACHIEVED',
     'option.outerHTML=\'<button aria-label="Option" aria-pressed="true">Pin</button>\'',{pressed:true}],
