@@ -1,8 +1,8 @@
 ---
 module: production-map
 mode: manual
-updated_at: 2026-12-13T00:22:09Z
-verified_commit: 13e6816
+updated_at: 2026-12-13T00:32:58Z
+verified_commit: 60e67d6
 source_paths:
   - package.json
   - lib/core/contracts.ts
