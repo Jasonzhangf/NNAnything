@@ -381,6 +381,12 @@ CREATE TABLE IF NOT EXISTS episodes (
     updated_at_ms INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS observation_failures (
+    run_id TEXT PRIMARY KEY REFERENCES episodes(run_id) ON DELETE CASCADE,
+    phase TEXT NOT NULL,
+    error_code TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS viewport_frames (
     frame_id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,

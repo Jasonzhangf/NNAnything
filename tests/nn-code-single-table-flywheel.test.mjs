@@ -166,7 +166,7 @@ test("full trace preserves observed policy states through verification and budge
   }
 });
 
-function writeBrokenEarlyStopModel(outPath) {
+function writeBrokenEarlyStopModel(outPath, slot = 16) {
   const src = Buffer.from(readFileSync(MODEL));
   const metaLen = src.readUInt32LE(24);
   const off = 28 + metaLen;
@@ -174,7 +174,8 @@ function writeBrokenEarlyStopModel(outPath) {
   const set = (i, v) => src.writeDoubleLE(v, off + i * 8);
   const w3 = 4096 + 64 + 4096 + 64;
   for (let h = 0; h < 16; h += 1) {
-    set(h * 64 + 14, Math.abs(get(h * 64 + 14)) + 4.5);
+    // STOP_INCOMPLETE stays legal. Bias it to exercise learning after hard filtering.
+    set(h * 64 + slot, Math.abs(get(h * 64 + slot)) + 4.5);
     const w2 = 4096 + 64;
     set(w2 + h * 64 + h, Math.abs(get(w2 + h * 64 + h)) + 2.5);
     set(w3 + h, Math.abs(get(w3 + h)) + 3.0);
@@ -301,14 +302,16 @@ test("mixed tick isolates truncated replay, trains the valid item, and records i
   try {
     const db = join(dir, "state.sqlite3");
     const live = join(dir, "live.nnbin");
-    writeBrokenEarlyStopModel(live);
+    writeBrokenEarlyStopModel(live, 14);
     const originalModel = readFileSync(live);
     writeFileSync(join(dir, "bad.ts"), "dispatchJob();\n".repeat(513));
     writeFileSync(join(dir, "good.ts"), "export function processBatch() {}\n");
     const bad = run(["discover-verify", "--repo", dir, "--scope", "bad.ts", "--language", "ts",
       "--symbol", "dispatchJob", "--model", MODEL, "--max-steps", "1", "--db-path", db]);
+    // Both runs use the same budget. Only the truncated search lacks replay evidence.
     const good = run(["discover-verify", "--repo", dir, "--scope", "good.ts", "--language", "ts",
-      "--symbol", "processBatch", "--model", live, "--db-path", db]);
+      "--symbol", "processBatch", "--model", live, "--max-steps", "1", "--db-path", db]);
+    assert.equal(good.json.terminalReason, "STEP_BUDGET_EXHAUSTED");
     assert.equal(bad.json.flywheelQueued, true);
     assert.equal(good.json.flywheelQueued, true);
     const tick = run(["flywheel", "tick", "--db-path", db, "--base-model", live,
@@ -509,6 +512,11 @@ test("version & Rust non-collateral macro verification + call edges + honest mac
     assert.equal(gap.status, 2);
     assert.equal(gap.json.status, "incomplete");
     assert.ok(gap.json.gaps.some(g => g.code === "RUST_SITE_INSIDE_UNEXPANDED_MACRO"));
+    const blocked = run(["trace","--run-id",gap.json.runId,"--db-path",db]).json;
+    const last = blocked.decisionPath.at(-1).stepIdx;
+    assert.ok(blocked.decisionPath.some(d => d.stepIdx===last && d.selected && d.op==="STOP_INCOMPLETE"));
+    assert.deepEqual(blocked.decisionPath.filter(d => d.stepIdx===last && ["STOP_ACHIEVED","STOP_NOT_FOUND"].includes(d.op)),[]);
+    assert.deepEqual(blocked.gateRefusals,[]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -927,6 +935,43 @@ test("a candidate that learns to stop on an unresolved call still queues that ev
   }
 });
 
+test("an early-success bias cannot score a stop before the declaration is verified", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-stop-mask-"));
+  try {
+    const model = join(dir,"early.nnbin");
+    writeBrokenEarlyStopModel(model,14);
+    writeFileSync(join(dir,"svc.ts"),"export function dispatchJob() {}\n");
+    const result = run(["discover-verify","--repo",dir,"--scope","svc.ts","--language","ts",
+      "--symbol","dispatchJob","--candidate-model",model,"--db-path",join(dir,"db"),"--full"]);
+    assert.equal(result.status,0,result.stdout);
+    assert.deepEqual(result.json.gateRefusals,[]);
+    const decisions = result.json.decisionPath;
+    const verified = decisions.find(d=>d.selected && d.op==="VERIFY_DECL_AT");
+    assert.ok(verified?.receiptId);
+    assert.ok(decisions.every(d=>d.op!=="STOP_ACHIEVED" || d.stepIdx>verified.stepIdx));
+    assert.equal(decisions.findLast(d=>d.selected).op,"STOP_ACHIEVED");
+    // Two independent witnesses. A one-result request may stop at the first,
+    // while all must cover both, regardless of discovery order.
+    writeFileSync(join(dir,"other.ts"),"export function dispatchJob() {}\n");
+    for (const scope of ["svc.ts,other.ts","other.ts,svc.ts"]) {
+      for (const mode of ["one","all"]) {
+        const probe = run(["discover-verify","--repo",dir,"--scope",scope,"--language","ts",
+          "--symbol","dispatchJob","--candidate-model",model,"--db-path",join(dir,"db"),
+          "--full","--result-mode",mode]);
+        assert.equal(probe.status,0,probe.stdout);
+        const {verifiedMatches,decisionPath,gateRefusals} = probe.json;
+        assert.deepEqual(gateRefusals,[]);
+        const firstSuccess = decisionPath.find(d=>d.op==="STOP_ACHIEVED");
+        assert.ok(firstSuccess);
+        const verifiedBefore = decisionPath.filter(d=>d.selected && d.op==="VERIFY_DECL_AT" &&
+          d.stepIdx < firstSuccess.stepIdx);
+        assert.equal(verifiedBefore.length,mode==="one" ? 1 : 2);
+        if (mode==="all") assert.deepEqual(verifiedMatches.map(m=>m.file).sort(),["other.ts","svc.ts"]);
+      }
+    }
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
 test("Flywheel trains and reloads a repaired candidate but holds adoption without independent evidence", () => {
   const dir = mkdtempSync(join(tmpdir(), "nn-fw-"));
   try {
@@ -942,21 +987,16 @@ test("Flywheel trains and reloads a repaired candidate but holds adoption withou
     writeFileSync(join(repo, "src", "svc.ts"), "export function dispatchJob(id: string) { return id; }\n");
 
     const failRun = run(["discover-verify", "--repo", repo, "--scope", "src", "--language", "ts", "--symbol", "dispatchJob", "--candidate-model", broken, "--db-path", db]);
-    assert.ok(failRun.json.gateRefusals.length >= 1);
+    assert.equal(failRun.status, 2, failRun.stdout);
+    assert.deepEqual(failRun.json.gateRefusals, []);
     assert.equal(failRun.json.flywheelQueued, true);
     const trace = run(["trace", "--run-id", failRun.json.runId, "--db-path", db]).json;
-    for (const refusal of trace.gateRefusals) {
-      const choice = trace.decisionPath.find(d => d.stepIdx === refusal.stepIdx && d.selected);
-      assert.equal(choice.gateRefused, refusal.refusalCode);
-      assert.equal(choice.receiptId, null);
-      assert.equal(choice.postStateRef, null);
-      const before = trace.policyStates.find(s => s.stateRef === choice.preStateRef);
-      const next = trace.decisionPath.find(d => d.selected && d.stepIdx === refusal.stepIdx + 1);
-      const retry = trace.policyStates.find(s => s.stateRef === next.preStateRef);
-      assert.equal(retry.stats.priorRefusalOnStop, true);
-      assert.equal(retry.stats.stepsExecuted, before.stats.stepsExecuted);
-      assert.ok(!trace.receipts.some(r => r.stepIdx === choice.stepIdx));
-    }
+    const choice = trace.decisionPath.findLast(d => d.selected);
+    assert.equal(choice.op, "STOP_INCOMPLETE");
+    assert.equal(choice.receiptId, null);
+    assert.equal(choice.postStateRef, null);
+    assert.ok(!trace.receipts.some(r => r.stepIdx === choice.stepIdx));
+    assert.ok(trace.policyStates.every(s => !s.stats.priorRefusalOnStop));
 
     const mutRepo = join(dir, "mut");
     mkdirSync(join(mutRepo, "src"), { recursive: true });

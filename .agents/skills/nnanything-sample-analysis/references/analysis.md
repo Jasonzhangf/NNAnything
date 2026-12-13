@@ -31,7 +31,8 @@
 ## 真实偏差示例
 
 - CLI 原生 stepIdx 从 0 开始，提交分析用 stepIdx + 1。检查最早分歧时同时对照 selected、gateRefused、oracleAllowed 和同一步可选动作。缺少 oracle 与明确拒绝分开记录。飞轮标记 pending_evidence 时核对当时版本、搜索回执和截断状态。不得用新版本补写旧证据。同一校验器生成的标签和门禁结果不足以充当独立真值。
-- 浏览器没有首帧且没有动作时，先查驱动启动、打开页面、首次观测与解析的原始错误。缺少当时错误就保留未知，禁止把它记成元素分类失败。只有终止门禁标签时，还需要独立目标证据才能判断任务是否确实不可达。遇到权限或副作用不明的原页面只读对账。
+- 浏览器先读 run 或 trace 的 observationFailure.phase 和 errorCode。DRIVER_SPAWN、OPEN、OBSERVE、FRAME_PARSE 分别定位驱动启动、页面打开、观察请求、视口解析。ACT、AFTER_FRAME_PARSE、EXTRACTION 表示动作或后验问题，不能假定动作没有产生副作用。旧记录的 null 表示没有分阶段证据。缺帧时禁止认定元素分类失败。只有终止门禁标签时还需要独立目标证据。遇到权限或副作用不明的原页面只读对账。
+- CLI 新查询的 decisionPath 仅保留通过 STOP_RULES 的候选，旧记录仍可能有 gateRefused。对照前序回执的 gapCode 和 sites[].gapCode，再核实同一步 policyStates。没有证据时保留未知。非法成功被排除不证明其余候选中存在唯一正确路径，也不能据此宣称模型已学会停止。
 
 浏览器沙箱的 expand-details/reveal 两次都返回 Achieved，首次 witness.appeared 为 false，后次为 true。应查展开前后的前景观测、点击目标和时间顺序。仅凭两个终态无法证明是模型误选，不能把两个回执分别标为模型负例和正例。来源为 dev，修复后保留同源回归。
 

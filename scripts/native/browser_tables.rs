@@ -5,6 +5,12 @@
 // Shared with the physical WAIT_VISUAL_SETTLE gate.
 pub const MAX_CONSECUTIVE_WAITS: i64 = 2;
 
+// Only protocol codes may enter persistent diagnostics, never driver text or URLs.
+pub const DRIVER_ERROR_CODES: &[&str] = &[
+    "BAD_JSON", "INVALID_PROFILE_IDENTIFIER", "OPEN_FAILED", "SESSION_OPEN_ERROR",
+    "NO_ACTIVE_SESSION", "OBSERVATION_INCOMPLETE", "UNKNOWN_CMD",
+];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementRelation {
     pub kind: &'static str,

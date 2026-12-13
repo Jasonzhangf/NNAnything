@@ -105,6 +105,18 @@ test("inbox joins current replay failures to episodes without duplicating review
     db.close();
   }
 });
+test("committed issue events survive a lost reply and close on review", (t) => {
+  const {run} = setup(t);
+  const event = {kind:"ANALYZE_ISSUE",source:"cli",runId:"r1",revision:0};
+  assert.deepEqual(run("scan cli").events,[event]);
+  assert.deepEqual(run("add cli r1").events,[]);
+  assert.deepEqual(run("events"),[event]);
+  assert.equal(run("review cli r1",{...decision,step:-1},2).error,"INVALID_REVIEW");
+  assert.deepEqual(run("events"),[event]);
+  run("review cli r1",decision);
+  assert.deepEqual(run("events"),[]);
+  assert.deepEqual(run("scan cli").events,[]);
+});
 test("an absent source cannot become an index", (t) => {
   const { run, home } = setup(t);
   const source = join(home, ".nn-node", "nn_code_state.sqlite3");

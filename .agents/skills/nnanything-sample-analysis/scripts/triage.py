@@ -130,8 +130,12 @@ def current(source, issue):
             if n==issue["line"]:
                 return from_row(path,n,json.loads(line))
 
+def analysis_event(source, run):
+    return {"kind":"ANALYZE_ISSUE", "source":source, "runId":run, "revision":0}
+
 def register(db,source,rows):
-    total=added=0
+    total=0
+    events=[]
     for row in rows:
         total+=1
         key=(source,row["runId"])
@@ -141,8 +145,8 @@ def register(db,source,rows):
             require(old[0]==raw,"EVIDENCE_CONFLICT")
         else:
             db.execute("INSERT INTO issues VALUES(?,?,?)",(*key,raw))
-            added+=1
-    return {"seen":total,"added":added}
+            events.append(analysis_event(*key))
+    return {"seen":total,"added":len(events),"events":events}
 
 def inbox(db, source):
     pending = set()
@@ -166,6 +170,10 @@ def perform(db,args):
     source=getattr(args,"source",None)
     if args.op=="inbox":
         return inbox(db,source)
+    if args.op=="events":
+        return [analysis_event(s,run) for s,run in db.execute(
+            "SELECT i.source,i.run FROM issues i WHERE NOT EXISTS "
+            "(SELECT 1 FROM reviews r WHERE r.source=i.source AND r.run=i.run) ORDER BY i.rowid")]
     if args.op=="scan":
         require((source=="sandbox")==bool(args.samples),"INVALID_SOURCE")
         return register(db,source,mismatches(args.samples) if args.samples else episodes(source))
@@ -211,6 +219,7 @@ def main():
         else:
             p.add_argument("run")
     sub.add_parser("list")
+    sub.add_parser("events")
     sub.add_parser("contract")
     args=cli.parse_args()
     if args.op=="contract":

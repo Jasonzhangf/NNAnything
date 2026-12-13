@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-12 [诊断事件](.agents/skills/nnanything-sample-analysis/SKILL.md)由 add、scan、inbox 在首次登记时返回，events 可恢复尚无首次判断的记录。浏览器 run 和 trace 保留观测失败阶段，旧记录不反推。CLI 在前向计算前用 STOP_RULES 排除不合法终点。5 次历史成功提议之前均有宏缺口回执，4 次另有状态快照。2 次搜索与验证顺序分歧缺少独立最优路径证据。双范围 one/all 与偏置模型对照见[原生回归](tests/nn-code-single-table-flywheel.test.mjs)。仅工程验证，未发布分层样本、训练生产模型或全局替换。
+
 2026-12-12 [样本分析入口](.agents/skills/nnanything-sample-analysis/SKILL.md)增加 inbox，按需关联原生终态与 CLI 飞轮待补证事件。首次核对发现 13 条回放失败已包含在 23 条 CLI 问题中。5 条提前报成功的选择被门禁拒绝，须独立核对真值。浏览器 18 条无首帧，另 3 条只验证终止门禁。沙箱 1 条见证不一致。逐例判断留在本机问题库。未新增训练数据或采用权重。
 
 [使用期样本分析](.agents/skills/nnanything-sample-analysis/SKILL.md)提供显式登记、按需扫描、查询与版本化归因。大模型负责自然语言解释、诊断和训练组织，程序只接受结构化判断。问题索引与已审训练库隔离。见[公开命令回归](tests/sample-triage.test.mjs)。未改变原生采集和模型采用。

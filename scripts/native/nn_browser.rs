@@ -715,8 +715,11 @@ fn status_decision(rule: &StatusCondition, first: Option<&EdgeObservation>, curr
 fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> {
     let doc_epoch = frame_val.field_i64("docEpoch").unwrap_or(1);
     let frame_rev = frame_val.field_i64("frameRev").unwrap_or(1);
-    let vw = frame_val.field_f64("vw").unwrap_or(1280.0).max(1.0);
-    let vh = frame_val.field_f64("vh").unwrap_or(800.0).max(1.0);
+    let dimension = |key| frame_val.field_f64(key).filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| format!("invalid viewport {key}"));
+    let vw = dimension("vw")?;
+    let vh = dimension("vh")?;
+    frame_val.field("elements").and_then(|v| v.as_arr()).ok_or("missing viewport elements")?;
     let scroll_x = frame_val.field_f64("scrollX").unwrap_or(0.0);
     let scroll_y = frame_val.field_f64("scrollY").unwrap_or(0.0);
     let max_scroll_y = frame_val.field_f64("maxScrollY").unwrap_or(0.0).max(0.0);
@@ -1153,6 +1156,27 @@ fn set_episode_status(
     Ok(())
 }
 
+fn driver_error_code(code: &str) -> &str {
+    if browser_tables::DRIVER_ERROR_CODES.contains(&code) { code } else { "UNKNOWN_DRIVER_ERROR" }
+}
+
+fn failure_json(phase: &str, code: &str) -> String {
+    format!(r#"{{"phase":{},"errorCode":{}}}"#, escape_json_str(phase), escape_json_str(code))
+}
+
+fn record_observation_failure(db: &BrowserDb, id: &str, phase: &str, code: &str,
+    reason: &str, steps: i64, refusals: i64, waits: i64) -> Result<(), String> {
+    db.exec_batch("BEGIN IMMEDIATE")?;
+    let result = (|| {
+        db.execute_one("INSERT INTO observation_failures(run_id,phase,error_code) VALUES(?1,?2,?3)",
+            &[SqlParam::Text(id.into()), SqlParam::Text(phase.into()), SqlParam::Text(code.into())])?;
+        set_episode_status(db,id,"Unachievable",reason,steps,refusals,waits,false)?;
+        db.exec_batch("COMMIT")
+    })();
+    if result.is_err() { db.exec_batch("ROLLBACK")?; }
+    result
+}
+
 fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result<String, String> {
     let ep_rows = db.query(
         "SELECT profile_id, source_family, split_bucket, goal_kind, status, stop_reason,
@@ -1164,6 +1188,10 @@ fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result
         return Err(format!("run_id '{}' not found in episodes", run_id));
     };
 
+    let failures = db.query("SELECT phase,error_code FROM observation_failures WHERE run_id=?1",
+        &[SqlParam::Text(run_id.into())])?;
+    let failure = failures.first().map(|r| failure_json(r[0].as_str(), r[1].as_str()))
+        .unwrap_or_else(|| "null".into());
     let ledger_rows = db.query(
         "SELECT cond_id, cond_kind, slot_name, expected_value, target_count, current_count, required, status, evidence
          FROM goal_ledger WHERE run_id = ?1 ORDER BY cond_row_id ASC",
@@ -1318,7 +1346,7 @@ fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result
         ledger_json.join(","),
         steps_json.join(","),
         frame_json.join(","),
-        item_suffix,
+        format!(r#"{item_suffix},"observationFailure":{failure}"#),
     ))
 }
 
@@ -1494,26 +1522,20 @@ fn cmd_run(args: &[String]) -> i32 {
         return EXIT_USAGE_OR_ERROR;
     }
 
+    let startup_failure = |phase: &str, code: &str, message: &str| {
+        if let Err(e) = record_observation_failure(&db, &run_id, phase, code,
+            "OBSERVATION_INCOMPLETE", 0, 0, 0) {
+            eprintln!(r#"{{"ok":false,"runId":{},"errorCode":"EVIDENCE_WRITE_ERROR","message":{}}}"#,
+                escape_json_str(&run_id), escape_json_str(&e));
+            return EXIT_USAGE_OR_ERROR;
+        }
+        println!(r#"{{"ok":false,"runId":{},"status":"Unachievable","errorCode":{},"message":{},"observationFailure":{}}}"#,
+            escape_json_str(&run_id), escape_json_str(code), escape_json_str(message), failure_json(phase,code));
+        EXIT_UNACHIEVABLE_OR_PAUSED
+    };
     let mut driver = match BrowserDriverGuard::spawn(&paths.driver_path) {
         Ok(d) => d,
-        Err(e) => {
-            let _ = set_episode_status(
-                &db,
-                &run_id,
-                "Unachievable",
-                "OBSERVATION_INCOMPLETE",
-                0,
-                0,
-                0,
-                false,
-            );
-            println!(
-                "{{\"ok\":false,\"runId\":{},\"status\":\"Unachievable\",\"errorCode\":\"DRIVER_SPAWN_ERROR\",\"message\":{}}}",
-                escape_json_str(&run_id),
-                escape_json_str(&e)
-            );
-            return EXIT_UNACHIEVABLE_OR_PAUSED;
-        }
+        Err(e) => return startup_failure("DRIVER_SPAWN","DRIVER_SPAWN_ERROR",&e),
     };
 
     let open_req = format!(
@@ -1539,42 +1561,9 @@ fn cmd_run(args: &[String]) -> i32 {
                 );
                 return EXIT_PROFILE_GATE_REFUSED;
             }
-            let _ = set_episode_status(
-                &db,
-                &run_id,
-                "Unachievable",
-                "OBSERVATION_INCOMPLETE",
-                0,
-                0,
-                0,
-                false,
-            );
-            println!(
-                "{{\"ok\":false,\"runId\":{},\"status\":\"Unachievable\",\"errorCode\":{},\"message\":{}}}",
-                escape_json_str(&run_id),
-                escape_json_str(err_code),
-                escape_json_str(msg)
-            );
-            return EXIT_UNACHIEVABLE_OR_PAUSED;
+            return startup_failure("OPEN", driver_error_code(err_code), msg);
         }
-        Err(e) => {
-            let _ = set_episode_status(
-                &db,
-                &run_id,
-                "Unachievable",
-                "OBSERVATION_INCOMPLETE",
-                0,
-                0,
-                0,
-                false,
-            );
-            println!(
-                "{{\"ok\":false,\"runId\":{},\"status\":\"Unachievable\",\"errorCode\":\"DRIVER_IO_ERROR\",\"message\":{}}}",
-                escape_json_str(&run_id),
-                escape_json_str(&e)
-            );
-            return EXIT_UNACHIEVABLE_OR_PAUSED;
-        }
+        Err(e) => return startup_failure("OPEN", "DRIVER_IO_ERROR", &e),
     }
 
     let achieved = match run_steps(&db, &run_id, &goal, &bound_model, &mut driver) {
@@ -1670,8 +1659,9 @@ fn run_steps(
     let mut expired = false;
 
     loop {
-        let incomplete = |reason: &str, step, refusals| {
-            set_episode_status(db, run_id, "Unachievable", reason, step, refusals, consecutive_waits, false)?;
+        let incomplete = |phase: &str, code: &str, step, refusals| {
+            let reason = if phase == "OBSERVE" && code != "DRIVER_IO_ERROR" { code } else { "OBSERVATION_INCOMPLETE" };
+            record_observation_failure(db,run_id,phase,code,reason,step,refusals,consecutive_waits)?;
             Ok(false)
         };
         // 1. OBSERVE_VIEWPORT (reuse post-action frame if already freshly sampled!)
@@ -1684,12 +1674,12 @@ fn run_steps(
                     let reason = v
                         .field_str("errorCode")
                         .unwrap_or("OBSERVATION_INCOMPLETE");
-                    return incomplete(reason, step_idx, refusal_count);
+                    return incomplete("OBSERVE", driver_error_code(reason), step_idx, refusal_count);
                 }
-                Err(_) => return incomplete("OBSERVATION_INCOMPLETE", step_idx, refusal_count),
+                Err(_) => return incomplete("OBSERVE","DRIVER_IO_ERROR", step_idx, refusal_count),
             };
             let Some(parsed) = obs_resp.field("frame").and_then(|v| parse_driver_frame(v).ok()) else {
-                return incomplete("OBSERVATION_INCOMPLETE", step_idx, refusal_count);
+                return incomplete("FRAME_PARSE","INVALID_FRAME", step_idx, refusal_count);
             };
             let fid = persist_frame_and_elements(db, run_id, step_idx, &parsed)?;
             (fid, parsed)
@@ -1835,13 +1825,14 @@ fn run_steps(
 
         let act_resp = match driver.request(&act_req) {
             Ok(v) if v.field_bool("ok") == Some(true) => v,
-            _ => return incomplete("OBSERVATION_INCOMPLETE", step_idx + 1, refusal_count + 1),
+            Ok(v) => return incomplete("ACT",driver_error_code(v.field_str("errorCode").unwrap_or("OBSERVATION_INCOMPLETE")),step_idx + 1,refusal_count + 1),
+            Err(_) => return incomplete("ACT","DRIVER_IO_ERROR",step_idx + 1,refusal_count + 1),
         };
         let Some(act_status) = act_resp.field_str("actuationStatus").filter(|s| !s.is_empty()) else {
-            return incomplete("OBSERVATION_INCOMPLETE", step_idx + 1, refusal_count + 1);
+            return incomplete("ACT","MISSING_ACTUATION_STATUS", step_idx + 1, refusal_count + 1);
         };
         let Some(after_parsed) = act_resp.field("frame").and_then(|v| parse_driver_frame(v).ok()) else {
-            return incomplete("OBSERVATION_INCOMPLETE", step_idx + 1, refusal_count + 1);
+            return incomplete("AFTER_FRAME_PARSE","INVALID_FRAME", step_idx + 1, refusal_count + 1);
         };
         let refusal_code = act_resp.field_str("refusalCode").unwrap_or("").to_string();
         attempted |= chosen.op == BrowserOp::MouseClickAt;
@@ -1860,7 +1851,7 @@ fn run_steps(
                 if ikey.is_empty() || fjson.is_empty() || !after_parsed.elements.iter().any(|el|
                     el.exposure_state == "exposed" && el.surface_kind == "item"
                         && el.item_key == ikey && el.item_fields_json == fjson) {
-                    return incomplete("OBSERVATION_INCOMPLETE", step_idx + 1, refusal_count + 1);
+                    return incomplete("EXTRACTION","UNWITNESSED_ITEM", step_idx + 1, refusal_count + 1);
                 }
                 witnessed.push((ikey, fjson));
             }

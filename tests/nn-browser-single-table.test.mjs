@@ -51,6 +51,46 @@ function runNnBrowser(args, extraEnv = {}) {
   });
 }
 
+test("first-frame failures retain the exact boundary across trace reload", () => {
+  const sb = makeSandbox("first-frame");
+  try {
+    const goal = {profileId:"iso-start",url:"https://example.invalid/",conditions:[
+      {id:"ready",kind:"reach_text",expectedValue:"ready"}]};
+    for (const [phase, reply, code] of [
+      ["DRIVER_SPAWN", null, "DRIVER_SPAWN_ERROR"],
+      ["OPEN", {ok:false,errorCode:"OPEN_FAILED"}, "OPEN_FAILED"],
+      ["OPEN", {ok:false,errorCode:"PRIVATE_DRIVER_TEXT"}, "UNKNOWN_DRIVER_ERROR"],
+      ["OBSERVE", {ok:false,errorCode:"OBSERVATION_INCOMPLETE"}, "OBSERVATION_INCOMPLETE"],
+      ["FRAME_PARSE", {ok:true,frame:{}}, "INVALID_FRAME"],
+      ["FRAME_PARSE", {ok:true,frame:{vw:0,vh:720,elements:[]}}, "INVALID_FRAME"],
+    ]) {
+      const driver = join(sb.dir, phase + ".mjs");
+      if (reply) writeFileSync(driver, `
+        import {createInterface} from "node:readline";
+        for await (const line of createInterface({input:process.stdin})) {
+          const {cmd} = JSON.parse(line);
+          if (cmd==="CLOSE") break;
+          console.log(JSON.stringify(cmd==="OPEN" && "${phase}"!=="OPEN" ? {ok:true} : ${JSON.stringify(reply)}));
+        }`);
+      const res = runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
+        "--driver-path",driver,"--goal",JSON.stringify(goal)]);
+      assert.equal(res.status,3,res.stderr+res.stdout);
+      const initial = JSON.parse(res.stdout);
+      const trace = JSON.parse(runNnBrowser(["trace","--db-path",sb.dbPath,"--run-id",initial.runId]).stdout);
+      assert.deepEqual(trace.observationFailure,{phase,errorCode:code});
+      assert.deepEqual(initial.observationFailure,trace.observationFailure);
+      assert.equal(trace.framesCount,0);
+      assert.equal(trace.stepCount,0);
+      assert.equal(trace.stopReason,"OBSERVATION_INCOMPLETE");
+      assert.ok(!JSON.stringify(trace).includes("PRIVATE_DRIVER_TEXT"));
+    }
+    const legacy = spawnSync("sqlite3",[sb.dbPath,"DROP TABLE observation_failures; SELECT run_id FROM episodes LIMIT 1;"],{encoding:"utf8"});
+    assert.equal(legacy.status,0,legacy.stderr);
+    const old = runNnBrowser(["trace","--db-path",sb.dbPath,"--run-id",legacy.stdout.trim()]);
+    assert.equal(JSON.parse(old.stdout).observationFailure,null);
+  } finally { sb.cleanup(); }
+});
+
 test("behavior report replays the fixed curriculum from an explicit model without bootstrapping", () => {
   const dir = mkdtempSync(join(tmpdir(), "nn-browser-report-"));
   try {
@@ -641,6 +681,7 @@ test("unwitnessed extraction fields cannot satisfy the item goal", () => {
     assert.equal(r.status, 3, r.stderr);
     const report = JSON.parse(r.stdout);
     assert.equal(report.stopReason, "OBSERVATION_INCOMPLETE");
+    assert.deepEqual(report.observationFailure,{phase:"EXTRACTION",errorCode:"UNWITNESSED_ITEM"});
     assert.equal(report.extractedItemsCount, 0);
   } finally { sb.cleanup(); }
 });

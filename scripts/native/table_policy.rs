@@ -421,9 +421,11 @@ pub fn enumerate_table_candidates(
     }
 
     if ep.steps_executed >= 1 || out.is_empty() {
-        push_cand(&mut out, blocked_ops_this_step, AtomicOp::StopAchieved, "null".to_string(), CandidateTargetFeatures::default());
-        push_cand(&mut out, blocked_ops_this_step, AtomicOp::StopNotFound, "null".to_string(), CandidateTargetFeatures::default());
-        push_cand(&mut out, blocked_ops_this_step, AtomicOp::StopIncomplete, "null".to_string(), CandidateTargetFeatures::default());
+        for op in [AtomicOp::StopAchieved, AtomicOp::StopNotFound, AtomicOp::StopIncomplete] {
+            if check_soundness_gate(ep, g, op).is_ok() {
+                push_cand(&mut out, blocked_ops_this_step, op, "null".to_string(), CandidateTargetFeatures::default());
+            }
+        }
     }
 
     Ok(out)

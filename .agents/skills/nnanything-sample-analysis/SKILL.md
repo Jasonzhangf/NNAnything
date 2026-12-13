@@ -17,6 +17,7 @@ description: 在 NNAnything 使用中出现误判、未知、漏查、执行异�
 triage=.agents/skills/nnanything-sample-analysis/scripts/triage.py
 python3 "$triage" inbox cli
 python3 "$triage" inbox browser
+python3 "$triage" events
 python3 "$triage" contract
 python3 "$triage" add cli "$RUN_ID"
 python3 "$triage" scan cli
@@ -26,6 +27,7 @@ python3 "$triage" list
 python3 "$triage" show "$SOURCE" "$RUN_ID"
 ```
 
+- add、scan、inbox 返回的 events 中每个 ANALYZE_ISSUE 都触发本轮大模型分析。只用 source 和 runId 读取 show，检查权限和证据后按下节提交 review。没有事件时结束增量处理。中断恢复用 events 取尚未完成首次分析的记录，按 source 和 runId 去重，revision 防止重复写入。已分析的问题有新证据时显式复查，不反复消费旧事件。事件不会启动外部服务。
 - inbox 只列本次源库筛出的记录。latest 为最近建议，空值表示尚未分析。pendingEvidence 只反映 CLI 飞轮当前是否挂起证据回放。标记消失不代表模型改善。查看手工登记或历史问题用 list 和 show。scan 仅做终态或沙箱偏差登记。没有 runId 的反馈先定位原始调用，找不到时报告缺证，不合成 ID。
 - cli、browser 分别沿 nn-code、nn-browser 的 trace --run-id 查询。sandbox 依索引的 path、line 读取原记录，与同 case 的其他回执比较。先看当时输入、版本、选择、实际动作、后验，再看独立真值。只读取有权访问的本地证据。保留初次错误，成功复测不得覆盖。
 - 同一 source 与 runId 只登记一次。定位字段变化时停止并核查原始证据。索引不保证正文完整性，提交分析前须复读原件。未查清的状态保持未知。
