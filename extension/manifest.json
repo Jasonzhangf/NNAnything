@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "options_page": "library.html",
   "name": "NNAnything DOM Inspector",
   "version": "0.1.0",
   "description": "Local Chrome/Chromium DOM classifier inspector, focus scoping, and capture tool",

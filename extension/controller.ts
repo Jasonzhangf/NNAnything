@@ -87,6 +87,7 @@ function generateUUID(): string {
 }
 
 export class DOMInspectorController {
+  public openDemo?: () => void;
   private doc: Document;
   private win: Window;
   private overlayGraph: any;
@@ -897,6 +898,13 @@ export class DOMInspectorController {
 
     const body = this.doc.createElement("div");
     body.className = "panel-body";
+    if(this.openDemo){
+      const demo=this.doc.createElement("button");
+      demo.className="btn btn-primary";
+      demo.textContent="操作示范";
+      demo.onclick=event=>{if(event.isTrusted) this.openDemo?.();};
+      body.appendChild(demo);
+    }
 
     // 1. Action Toolbar
     const toolbar = this.doc.createElement("div");

@@ -1,3 +1,14 @@
+import { demonstrationStore } from "./demo-store.js";
+
+chrome.runtime.onMessage.addListener((message,sender,reply)=>{
+  if(sender.id!==chrome.runtime.id || !sender.tab || sender.tab.incognito || sender.frameId!==0) return false;
+  const work=message?.type==="demo.save" ? demonstrationStore("add",message.demo)
+    : message?.type==="demo.library" ? chrome.runtime.openOptionsPage() : null;
+  if(!work) return false;
+  work.then(()=>reply({ok:true}),()=>reply({ok:false}));
+  return true;
+});
+
 const RESTRICTED_PROTOCOLS = [
   "chrome:",
   "chrome-extension:",

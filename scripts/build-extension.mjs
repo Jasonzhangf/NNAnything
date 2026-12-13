@@ -35,6 +35,7 @@ for (const dir of ["artifacts/chrome-extension", "artifacts/overlay-harness"]) {
 }
 for (const [entry, output] of [
   ["extension/background.ts", "artifacts/chrome-extension/background.js"],
+  ["extension/library.ts", "artifacts/chrome-extension/library.js"],
   ["extension/content.ts", "artifacts/chrome-extension/content.js"],
   ["playground/overlay/harness.ts", "artifacts/overlay-harness/harness.js"],
   ["playground/overlay/foreground-harness.ts", "artifacts/overlay-harness/foreground-harness.js"],
@@ -54,6 +55,7 @@ for (const [entry, output] of [
 }
 for (const [source, target] of [
   ["extension/manifest.json", "artifacts/chrome-extension/manifest.json"],
+  ["extension/library.html", "artifacts/chrome-extension/library.html"],
   ["playground/overlay/index.html", "artifacts/overlay-harness/index.html"],
   ["playground/overlay/style.css", "artifacts/overlay-harness/style.css"],
   ["playground/overlay/foreground.html", "artifacts/overlay-harness/foreground.html"],
