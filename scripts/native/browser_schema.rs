@@ -142,6 +142,26 @@ impl BrowserDb {
                     .map_err(|e| format!("failed to create db dir {}: {}", parent.display(), e))?;
             }
         }
+        let db=Self::connect(path,SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)?;
+        db.exec_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+        db.exec_batch(BROWSER_SINGLE_TABLE_DDL)?;
+        Ok(db)
+    }
+
+    pub fn query_only(path: &Path) -> Result<Self,String> {
+        // A restored WAL database can need its -shm sidecar initialized on macOS.
+        // Never create the source database or run schema/bootstrap code here.
+        let db=Self::connect(path,SQLITE_OPEN_READWRITE)?;
+        db.exec_batch("PRAGMA query_only=ON;")?;
+        Ok(db)
+    }
+
+    fn connect(path: &Path, flags: i32) -> Result<Self,String> {
         let path_str = path
             .to_str()
             .ok_or_else(|| format!("non-utf8 sqlite path: {}", path.display()))?;
@@ -151,7 +171,7 @@ impl BrowserDb {
             sqlite3_open_v2(
                 c_path.as_ptr(),
                 &mut raw,
-                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                flags | SQLITE_OPEN_FULLMUTEX,
                 ptr::null(),
             )
         };
@@ -172,15 +192,7 @@ impl BrowserDb {
         unsafe {
             sqlite3_busy_timeout(raw, 5000);
         }
-        let db = Self { raw };
-        db.exec_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA temp_store = MEMORY;",
-        )?;
-        db.exec_batch(BROWSER_SINGLE_TABLE_DDL)?;
-        Ok(db)
+        Ok(Self { raw })
     }
 
     fn err_msg(&self) -> String {

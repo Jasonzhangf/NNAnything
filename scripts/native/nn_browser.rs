@@ -6,6 +6,7 @@
 
 mod browser_features;
 mod browser_flywheel;
+mod browser_memory;
 mod browser_schema;
 mod browser_tables;
 mod json;
@@ -1597,6 +1598,16 @@ fn cmd_run(args: &[String]) -> i32 {
         return EXIT_USAGE_OR_ERROR;
     }
 
+    let code=execute_episode(&db,&paths,&goal,&bound_model,&run_id,&verified_profile);
+    // The operation may already have effects. Never request a retry for an index failure.
+    if browser_memory::episode(&db,&paths.db_path,&run_id,true).is_err() {
+        eprintln!(r#"{{"errorCode":"MEMORY_INDEX_WRITE_ERROR","recovery":"memory --split {} --rebuild"}}"#,goal.split_bucket);
+    }
+    code
+}
+
+fn execute_episode(db:&BrowserDb, paths:&ResolvedPaths, goal:&ParsedGoalSpec,
+    bound_model:&nnbin::Model, run_id:&str, verified_profile:&str) -> i32 {
     let startup_failure = |phase: &str, code: &str, message: &str| {
         if let Err(e) = record_observation_failure(&db, &run_id, phase, code,
             "OBSERVATION_INCOMPLETE", 0, 0, 0) {
@@ -1648,7 +1659,7 @@ fn cmd_run(args: &[String]) -> i32 {
             let status = db.execute_one(
                 "UPDATE episodes SET status='Unachievable', stop_reason='EVIDENCE_WRITE_ERROR',
                  observation_complete=0, updated_at_ms=?1 WHERE run_id=?2",
-                &[SqlParam::Int(now_ms()), SqlParam::Text(run_id.clone())],
+                &[SqlParam::Int(now_ms()), SqlParam::Text(run_id.to_owned())],
             );
             let message = match status {
                 Ok(_) => error,
@@ -2554,6 +2565,7 @@ fn print_help() {
 Usage:
   nn-browser run --goal <json-or-file> [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
   nn-browser trace --run-id <id> [--db-path <p>] [--items]
+  nn-browser memory --split <train|dev|verification> [--db-path <p>] [--rebuild]
   nn-browser verify-features [--db-path <p>] [--model-path <p>] [--no-seed]
   nn-browser behavior-report --model-path <p>
   nn-browser table status [--db-path <p>] [--model-path <p>]
@@ -2572,6 +2584,10 @@ fn main() {
     let code = match argv[1].as_str() {
         "run" => cmd_run(&argv[2..]),
         "trace" => cmd_trace(&argv[2..]),
+        "memory" => match browser_memory::recall(&argv[2..]) {
+            Ok(report) => {println!("{}",report); EXIT_OK}
+            Err(_) => {eprintln!(r#"{{"errorCode":"MEMORY_RECALL_ERROR"}}"#); EXIT_USAGE_OR_ERROR}
+        },
         "verify-features" => cmd_verify_features(&argv[2..]),
         "behavior-report" => match &argv[2..] {
             [flag, path] if flag == "--model-path" => {

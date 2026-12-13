@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-13 [浏览器运行记忆](.agents/skills/nnanything-sample-analysis/references/browser-memory.md)按数据库和分区保存脱敏摘要。memory 从原始运行库只读回顾，显式 --rebuild 补索引。相同目标在本地合成视口执行十次，五次初始按钮可见直接点击，五次按钮位于屏外先滚动。样本分析 Skill 将这一关联整理为 L3 待审假设，保留五条对照。两次历史 Ego 运行均先等待，缺少对照。两组均未证明前置条件必要性，未训练或更新全局运行时。
+
 2026-12-13 [独立状态触发](docs/browser-conditions/README.md#观察状态-a点击按钮-b验证结果-c)新增 WHEN statusAppeared。指定卡片出现 Ready 后等待原按钮启用，按下前核对来源、按钮及归属，点击后只接受原卡反馈。独立 Ego 档案 nn-browser 在本地双卡页面实测，状态出现 400 毫秒后启用按钮，659 毫秒后按下，收到 Preview open 1。回执 run-1797160810400-fb46370f3dfa5e962e655396。仅验证单次同卡触发，未训练或更新全局运行时。
 
 2026-12-13 [单次按钮触发与相对时间](docs/browser-conditions/README.md#单次按钮触发与相对时间)支持指定卡片内按钮出现、禁用转启用和相对定时。沙箱种子 711 与 1729 通过真实按下次数、对象与时限核对。首次发现跨卡反馈及超时反馈会误报成功，已补入[公开入口回归](tests/browser-trigger-time.test.mjs)。独立 Ego 档案 nn-browser 在本地双卡页面等待 Preview 出现，260 毫秒后按下，收到原卡延迟反馈 Preview open 1，回执 run-1797158267749-131b4c72bdfb4257a65c4412。该值是单次实测。未执行真实交易，未训练、未更新全局运行时。
