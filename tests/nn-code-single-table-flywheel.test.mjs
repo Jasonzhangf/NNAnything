@@ -1,9 +1,9 @@
 import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, symlinkSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -11,8 +11,8 @@ const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const BIN = process.env.NN_CODE_TEST_BIN ?? join(ROOT, "dist", "bin", process.platform === "win32" ? "nn-code.exe" : "nn-code");
 const MODEL = join(ROOT, "dist", "models", "nn-code-policy.nnbin");
 
-function run(args, environment = {}) {
-  const res = spawnSync(BIN, args, {
+function run(args, environment = {}, executable = BIN) {
+  const res = spawnSync(executable, args, {
     cwd: ROOT,
     encoding: "utf8",
     timeout: 25_000,
@@ -534,7 +534,18 @@ test("C++ call verification uses the bound Clang declaration and preserves reque
       [2, Array.from(source[1].split("specimen")[0]).length + 1, "enclosing"],
       [3, source[2].indexOf("specimen") + 1, "second"],
     ];
-    const singleHop = run([...query, "--max-depth", "1"]);
+    const minimalRelease = join(dir, "release");
+    const releaseBinary = join(minimalRelease, "dist/bin/nn-code");
+    mkdirSync(dirname(releaseBinary), { recursive: true });
+    copyFileSync(BIN, releaseBinary);
+    writeFileSync(join(minimalRelease, "package.json"), '{"type":"module"}\n');
+    for (const asset of ["application/cli-runner/cpp-call-sites.mjs",
+      "dist/adapters/cli/cpp-retained-observation.js", "dist/adapters/cli/cpp-direct-call-observation.js"]) {
+      const target = join(minimalRelease, asset);
+      mkdirSync(dirname(target), { recursive: true });
+      copyFileSync(join(ROOT, asset), target);
+    }
+    const singleHop = run([...query, "--max-depth", "1"], {}, releaseBinary);
     assert.equal(singleHop.status, 0, singleHop.stdout);
     assert.deepEqual(singleHop.json.verifiedMatches.map(m => [m.line, m.col, m.caller]), expected);
     assert.deepEqual(singleHop.json.gaps, []);

@@ -3,7 +3,6 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { createReadOnlyCliFilesystemSandbox, DEFAULT_READ_ONLY_SESSION_ID } from "./filesystem-sandbox.js";
 
 const sourceLimit = 256 * 1024;
 const astLimit = 8 * 1024 * 1024;
@@ -278,6 +277,7 @@ export async function readCppSource(repo: string, file: string, scope: Observati
     ({ status: "incomplete" as const, reason, stoppedAt, reads, compiler });
   const physicalRepo = await realpath(repo).catch(() => null);
   if (physicalRepo === null) return incomplete("CPP_REPOSITORY_UNAVAILABLE", "source_binding");
+  const { createReadOnlyCliFilesystemSandbox, DEFAULT_READ_ONLY_SESSION_ID } = await import("./filesystem-sandbox.js");
   const sandbox = await createReadOnlyCliFilesystemSandbox({ root: physicalRepo });
   try {
     const session = sandbox.bindSession(DEFAULT_READ_ONLY_SESSION_ID);
