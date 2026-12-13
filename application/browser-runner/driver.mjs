@@ -182,7 +182,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
     throw new Error("ego-browser taskSpace did not expose a page handle");
   }
   try {
-    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.goto(url, { waitUntil: "domcontentloaded", ...(space.media?.engine ? {timeout:30000} : {}) });
   } catch (error) {
     await (space.finish?.({ keep: [] }) || space.close?.());
     throw error;
@@ -207,16 +207,21 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       }),watchMs);
     }
     const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber}) => {
+      let challenge=false;
       const checkLocation=()=>{
         if (!media) return;
         const start=new URL(startUrl);
         if(location.href===start.href) return;
+        if(media.challenge && location.origin===start.origin && location.pathname.startsWith(media.challenge)){
+          challenge=true;
+          return;
+        }
         if(media.trailingSlash && location.pathname===start.pathname+"/") start.pathname+="/";
-        if(media.renderType && location.search!==start.search)
-          start.searchParams.append("type",media.renderType);
+        if(media.renderParam && location.search!==start.search)
+          start.searchParams.append(...media.renderParam);
         if(location.href!==start.href) throw new Error("MEDIA_SEARCH_LOCATION_CHANGED");
       };
-      checkLocation();
+      if(!media?.engine) checkLocation();
       const oldLinks = new Set(prior);
       const seenBeforeSubmit = [];
       const prompt = new RegExp(riskSource, "i");
@@ -245,6 +250,13 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         document.addEventListener("visibilitychange",()=>{ window.__nnViewportState.revision++; });
         const mo = new MutationObserver((list) => {
           window.__nnViewportState.revision++;
+          // Animated decorations must not keep a read-only results list busy.
+          // Recheck the actual foreground, including barriers, on every frame.
+          if(media?.engine && !list.some(change=>{
+            const owner=change.target.nodeType===1 ? change.target : change.target.parentElement;
+            return owner?.closest(media.link) || [...change.addedNodes,...change.removedNodes]
+              .some(node=>node.nodeType===1 && (node.matches("a[href]") || node.querySelector("a[href]")));
+          })) return;
           window.__nnViewportState.inflightMutations += list.length;
           clearTimeout(window.__nnViewportState.moTimer);
           window.__nnViewportState.moTimer = setTimeout(() => {
@@ -372,7 +384,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
       const blocks = new Map();
       for (let t; (t = walker.nextNode());) {
-        if (!t.data.trim() || t.parentElement.closest("script, style, noscript")) continue;
+        if (t.parentElement.closest("script, style, noscript")) continue;
+        if (!t.data.trim() && !(media?.engine && t.parentElement.closest(media.text))) continue;
         let block = t.parentElement;
         while (block.parentElement && getComputedStyle(block).display === "inline") block = block.parentElement;
         if (!blocks.has(block)) blocks.set(block, []);
@@ -394,11 +407,11 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         });
         if(media) parts.forEach((t,i)=>{
           const field=visible[i] && t.parentElement.closest(media.text);
-          if(field && !field.closest(media.exclude)) cardText.set(t,t.data.trim());
+          if(field && !field.closest(media.exclude)) cardText.set(t,media.engine ? t.data : t.data.trim());
         });
         return parts.filter((_, i) => visible[i]).map(t => t.data.trim());
       }));
-      hasCaptchaBarrier = foreground.some(text => text.some(s => prompt.test(s)) || prompt.test(text.join("")));
+      hasCaptchaBarrier = challenge || foreground.some(text => text.some(s => prompt.test(s)) || prompt.test(text.join("")));
       const recovery = goalSpec?.riskRecovery;
       let recoveryWitness;
       if (recovery) {
@@ -433,8 +446,9 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       }
 
       const currentUrl = new URL(location.href);
-      checkLocation();
-      const itemPath=media && new RegExp(media.itemPath);
+      if(!media?.engine || !hasCaptchaBarrier) checkLocation();
+      if(challenge) hasCaptchaBarrier=true;
+      const itemPath=media?.itemPath && new RegExp(media.itemPath);
       const onResults = search && submitted && currentUrl.origin === new URL(startUrl).origin &&
         currentUrl.pathname === search.path &&
         currentUrl.searchParams.getAll(search.queryParam).length === 1 &&
@@ -515,17 +529,31 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         }
         let itemKey = search || media ? "" : el.getAttribute("data-item-key") || "";
         let itemLabel = label;
+        let linkKind;
         if (media && !hasCaptchaBarrier && witnessPt && el.matches(media.link) && !el.closest(media.exclude)) {
-          const card=el.closest(media.card);
-          const link=URL.parse(el.href);
-          if(card && link?.origin===media.origin && !link.username && !link.password && itemPath.test(link.pathname)){
+          const card=media.engine ? el : el.closest(media.card);
+          let link=URL.parse(el.href);
+          const internal=link?.hostname===currentUrl.hostname;
+          const destination=internal && media.destination?.[link.pathname];
+          const direct=destination && URL.parse(link.searchParams.get(destination));
+          const redirect=internal && !direct && media.redirect===link?.pathname && link.searchParams.get(media.redirectParam);
+          if(redirect && /^[A-Za-z0-9_~.+=%-]+$/.test(redirect)){
+            link.search="";
+            link.searchParams.set(media.redirectParam,redirect);
+          } else if(destination || redirect) link=direct;
+          const matched=media.external ? (!internal || destination || redirect) :
+            link?.origin===media.origin && itemPath.test(link.pathname);
+          if(card && link && matched && /^https?:$/.test(link.protocol) && !link.username && !link.password){
             const text=document.createTreeWalker(card,NodeFilter.SHOW_TEXT);
             const parts=[];
             for(let t;(t=text.nextNode());) {
-              if(cardText.has(t) && t.parentElement.closest(media.card)===card) parts.push(cardText.get(t));
+              if(cardText.has(t) && t.parentElement.closest(media.engine ? "a" : media.card)===card) parts.push(cardText.get(t));
             }
-            itemLabel=parts.join(" ").trim().slice(0,160);
-            if(itemLabel) itemKey=link.origin+link.pathname;
+            itemLabel=(media.engine ? parts.join("").replace(/\s+/g," ") : parts.join(" ")).trim().slice(0,160);
+            if(itemLabel){
+              itemKey=link.origin+link.pathname+(media.external ? link.search : "");
+              linkKind=redirect ? "redirect" : "direct";
+            }
           }
         }
         if (search && witnessPt && tag === "a" && !st.beforeSearch?.has(el) &&
@@ -592,6 +620,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         const currentValue = editable ? String(el.value ?? el.textContent ?? "") : "";
         const itemFieldsJson = itemKey
           ? JSON.stringify({ key: itemKey, label:itemLabel, ...(media ? {query:currentUrl.searchParams.get(media.param)} : search ? {query} : {}),
+              ...(media?.engine ? {engine:media.engine,linkKind} : {}),
               ...(media && goalSpec.followNextPage===true ? {page:pageNumber} : {}) })
           : "{}";
 
@@ -743,7 +772,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         }
       }
 
-      checkLocation();
+      if(!media?.engine || !hasCaptchaBarrier) checkLocation();
+      if(challenge) hasCaptchaBarrier=true;
       return {
         pageUrl:media && goalSpec.followNextPage===true ? location.href : undefined,
         edge,recoveryWitness,
@@ -788,7 +818,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
     awaitingResults=false;
     // Reuse the full foreground check while the result list renders. A barrier
     // seen before the first item is terminal even if it disappears later.
-    const deadline=Date.now()+4000;
+    const deadline=Date.now()+(space.media?.engine ? 8000 : 4000);
     let frame=await captureFrame();
     while(!frame.hasCaptchaBarrier && !frame.hasAuthBarrier && !frame.hasPaymentBarrier &&
           !frame.hasBlockingModal && !frame.elements.some(e=>e.itemKey) && Date.now()<deadline){
@@ -804,7 +834,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       const t0 = Date.now();
       const op = cmd.op;
       const next=op==="BROWSER_NAV_OP" && cmd.navKind==="next";
-      if (space.media && !MEDIA_READ_OPS.has(op) && !next) throw new Error("MEDIA_READ_ONLY");
+      if (space.media && !SEARCH_READ_OPS.has(op) && !next) throw new Error("MEDIA_READ_ONLY");
       const previous=nextWitness;
       const boundEdge = lastEdge;
       const frameNow = await observeInPage();
@@ -1749,30 +1779,56 @@ async function openHttpViewportEngine(profileId, url, goal) {
 // ============================================================================
 // Main Line-Delimited JSON Stdio Loop with Single Outer try/finally Cleanup
 // ============================================================================
-const MEDIA_SEARCH=new Map([
+const SEARCH_ROUTES=new Map([
+  ["https://www.google.com/search",{engine:"google",param:"q",external:true,
+    link:"#search a[href]:has(h3)",text:"h3",exclude:"#tads,#bottomads,[data-text-ad],[data-ad-slot]",
+    destination:{"/goto":"url","/url":"q"},redirect:"/goto",redirectParam:"url",challenge:"/sorry/"}],
+  ["https://www.bing.com/search",{engine:"bing",param:"q",external:true,
+    link:"#b_results li.b_algo h2 a[href]",text:"h2 a",exclude:".b_ad,.b_adTop,.b_adBottom",
+    redirect:"/ck/a",redirectParam:"u"}],
+  ["https://www.baidu.com/s",{engine:"baidu",param:"wd",external:true,
+    link:"#content_left .c-container h3 a[href]",text:"h3 a",exclude:".ec_title,.ad-block,[data-tuiguang]",
+    redirect:"/link",redirectParam:"url"}],
+  ["https://duckduckgo.com/",{engine:"duckduckgo",param:"q",external:true,
+    link:'article h2 a[data-testid="result-title-a"][href]',text:"h2 a",exclude:'[data-testid="ad"],.result--ad',
+    destination:{"/l/":"uddg"},renderParam:["ia","web"]}],
+  ["https://github.com/search",{engine:"github",param:"q",fixed:{type:"repositories"},
+    link:'[data-testid="results-list"] h3 a[href]',text:"h3 a",exclude:"[hidden]",
+    origin:"https://github.com",itemPath:"^/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$"}],
+  ["https://en.wikipedia.org/w/index.php",{engine:"wikipedia",param:"search",fixed:{fulltext:"1"},renderParam:["ns0","1"],
+    link:".mw-search-results .mw-search-result-heading > a[href]",text:".mw-search-result-heading a",
+    exclude:".iw-results",origin:"https://en.wikipedia.org",itemPath:"^/wiki/[^:]+$"}],
   ["https://s.weibo.com/weibo",{param:"q",card:'#pl_feedlist_index [action-type="feed_list_item"][mid]',
     next:".m-page2 .page-list > a.next[href]",
     text:'.txt[node-type="feed_list_content"]',link:".from > a[href]",exclude:".card-comment",
     origin:"https://weibo.com",itemPath:"^/[0-9]+/[a-zA-Z0-9]{7,}$"}],
-  ["https://www.xiaohongshu.com/search_result",{param:"keyword",trailingSlash:true,renderType:"51",card:"section.note-item",
+  ["https://www.xiaohongshu.com/search_result",{param:"keyword",trailingSlash:true,renderParam:["type","51"],card:"section.note-item",
     text:".title",link:"a.cover[href]",exclude:"[hidden]",origin:"https://www.xiaohongshu.com",
     itemPath:"^/search_result/[a-f0-9]{24}$"}],
 ]);
-const MEDIA_READ_OPS=new Set(["EXTRACT_VIEWPORT_BATCH","WHEEL_SCROLL","WAIT_VISUAL_SETTLE"]);
+const SEARCH_READ_OPS=new Set(["OBSERVE_VIEWPORT","EXTRACT_VIEWPORT_BATCH","WHEEL_SCROLL","WAIT_VISUAL_SETTLE"]);
+const isWebSearch=goal=>(goal?.goalKind ?? goal?.goal_kind)==="web_search";
 
 async function egoSpace({profile,url,goal},bindings) {
   let id=Object.hasOwn(bindings,profile) ? bindings[profile] : undefined;
   const media=profile==="media-default";
+  const web=isWebSearch(goal);
   let route;
-  if (media) {
+  if (media || web) {
     const target=new URL(url);
-    route=MEDIA_SEARCH.get(target.origin+target.pathname);
-    if (id!=="Default" || !route || target.username || target.password || target.hash ||
+    route=SEARCH_ROUTES.get(target.origin+target.pathname);
+    const fixed=Object.entries(route?.fixed??{});
+    const condition=goal.conditions?.[0];
+    if ((media && web) || id!==(media?"Default":"nn-browser") || !route || Boolean(route.engine)!==web ||
+        (web && (goal.searchResults || condition?.required===false ||
+          !Number.isSafeInteger(condition?.targetCount) || condition.targetCount<1)) ||
+        target.username || target.password || target.hash ||
         (goal.followNextPage===true && !route.next) ||
-        target.searchParams.size!==1 || !target.searchParams.get(route.param)?.trim() ||
+        target.searchParams.size!==1+fixed.length || !target.searchParams.get(route.param)?.trim() ||
+        fixed.some(([key,value])=>target.searchParams.get(key)!==value) ||
         goal.conditions?.length!==1 || goal.conditions[0]?.kind!=="extract_items" ||
         goal.riskRecovery || goal.allowNavBack || goal.whenAppears || goal.statusCondition)
-      throw new Error("INVALID_MEDIA_SEARCH");
+      throw new Error(web?"INVALID_WEB_SEARCH":"INVALID_MEDIA_SEARCH");
   } else if (id!=="nn-browser")
     throw new Error("INVALID_EGO_PROFILE");
   const available=await globalThis.profiles();
@@ -1910,7 +1966,7 @@ async function runDriverLoop(input,output,pageHost) {
           break;
         }
         try {
-          if (gate.profileId==="media-default" && !egoRuntime)
+          if ((gate.profileId==="media-default" || isWebSearch(msg.goal)) && !egoRuntime)
             throw new Error("EGO_RUNTIME_REQUIRED");
           if (Object.hasOwn(msg.goal ?? {}, "searchResults")) {
             const spec=msg.goal.searchResults;

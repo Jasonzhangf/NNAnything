@@ -144,3 +144,37 @@ NN_BROWSER_BACKEND=http-viewport NN_BROWSER_PLAYWRIGHT="$PLAYWRIGHT_PATH" \
 
 - 看到风控、验证码或账号安全提示立即停止。返回 `PausedHuman` / `RISK_CONTROL_DETECTED` 时保留先前结果并交接人类。禁止自动重启、重试、拖动验证或补数。即使达到目标数也不能报成功。图形、跨域区域和未覆盖提示可能无法判定。
 - 默认回放不含条目正文。显式 `--items` 返回首次提取的条目，按 `itemKey` 去重。只有 `observed` 才可解析 `fieldsJson`，并用 `stepIdx`、`receiptId`、`frameId` 查同次提取。缺证为 `unknown`。同一站须在同一 run 内无错误完成，禁止跨次拼接。
+
+## 通用网站只读搜索
+
+在仓库根目录用已构建的 CLI 和当前驱动。独立 Ego 档案名必须为 `nn-browser`。按下表对查询词做 URL 编码，只替换 Q。直接打开结果页，不点击结果，不操作登录或挑战。匹配规则由 `application/browser-runner/driver.mjs` 的 `SEARCH_ROUTES` 维护。
+
+| 范围 | 起始 URL |
+| --- | --- |
+| Google | `https://www.google.com/search?q=Q` |
+| Bing | `https://www.bing.com/search?q=Q` |
+| 百度 | `https://www.baidu.com/s?wd=Q` |
+| DuckDuckGo | `https://duckduckgo.com/?q=Q` |
+| GitHub 仓库 | `https://github.com/search?q=Q&type=repositories` |
+| 英文维基百科全文 | `https://en.wikipedia.org/w/index.php?search=Q&fulltext=1` |
+
+```bash
+(
+  set -eu
+  umask 077
+  out=$(mktemp -d)
+  echo "$out"
+  export NN_BROWSER_BACKEND=ego-browser NN_BROWSER_EGO_PROFILES='{"iso-search":"nn-browser"}'
+  goal='{"profileId":"iso-search","goalKind":"web_search","url":"https://github.com/search?q=rust&type=repositories","maxSteps":80,"conditions":[{"id":"items","kind":"extract_items","targetCount":5}]}'
+  rc=0
+  dist/bin/nn-browser run --db-path "$out/search.db" --model-path dist/models/nn-browser-policy.nnbin \
+    --driver-path "$PWD/application/browser-runner/driver.mjs" --goal "$goal" >"$out/run.json" || rc=$?
+  cat "$out/run.json"
+  case "$rc" in 0|3) ;; *) exit "$rc";; esac
+  id=$(node -p 'require(process.argv[1]).runId' "$out/run.json")
+  dist/bin/nn-browser trace --db-path "$out/search.db" --run-id "$id" --items >"$out/trace.json"
+  exit "$rc"
+)
+```
+
+只接收一个必需的 `extract_items` 条件。目标数为正整数，按视口批量返回，末批可能超过目标。当前支持页内滚动，不自动翻页。遇风险立即停止并交接，禁止重试补数。只读取 `observed` 条目的 `fieldsJson`，核对 `engine`、`query`、可见标题片段 `label` 和去重键 `key`。`linkKind=redirect` 仅表示引擎跳转引用，可能依赖原页面。`direct` 表示直接地址。两类均未验证落地页。

@@ -897,16 +897,13 @@ test("unwitnessed extraction fields cannot satisfy the item goal", () => {
   } finally { sb.cleanup(); }
 });
 
-test("offline media search binds visible text to the same card and drops tracking parameters", {
-  skip: !process.env.NN_TEST_PLAYWRIGHT && "requires Playwright and Chrome",
-}, () => {
-  const sb=makeSandbox("media-cards");
-  try {
+function installOfflineSearchSdk(sb) {
     // SDK double in a fresh Chrome process. Every network request is intercepted locally.
     writeFileSync(join(sb.dir,"ego-browser"),`#!/usr/bin/env node
       const {chromium}=require(process.env.NN_TEST_PLAYWRIGHT);
-      globalThis.profiles=async()=>[{id:"Default",isDefault:true}];
-      globalThis.taskSpace=async()=>{
+      globalThis.profiles=async()=>[{id:"Default",isDefault:true},{id:"test",name:"nn-browser",isDefault:false}];
+      globalThis.taskSpace=async(name,{profileId})=>{
+        if(profileId!==process.env.EXPECT_PROFILE) throw new Error("WRONG_TASK_SPACE_PROFILE");
         const browser=await chromium.launch({channel:"chrome",headless:true});
         const page=await browser.newPage({serviceWorkers:"block"});
         const evaluate=page.evaluate.bind(page);
@@ -928,6 +925,66 @@ test("offline media search binds visible text to the same card and drops trackin
       };
       eval("(async()=>{"+process.argv[4]+"})()");
     `,{mode:0o700});
+}
+
+test("offline web search matches organic title links and rejects other routes", {
+  skip: !process.env.NN_TEST_PLAYWRIGHT && "requires Playwright and Chrome",
+}, () => {
+  const sb=makeSandbox("web-search");
+  try {
+    installOfflineSearchSdk(sb);
+    const run=(url,body,profileId="iso-search",condition={})=>{
+      const goal={profileId,url,goalKind:"web_search",conditions:[{id:"results",kind:"extract_items",targetCount:1,...condition}]};
+      const p=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
+        "--driver-path",DRIVER_PATH,"--goal",JSON.stringify(goal)],{HOME:sb.dir,PATH:sb.dir+":"+process.env.PATH,
+        NN_BROWSER_BACKEND:"ego-browser",NN_BROWSER_EGO_PROFILES:'{"iso-search":"nn-browser","media-default":"Default"}',
+        EXPECT_PROFILE:"test",FIXTURE:'<!doctype html><meta charset="utf-8"><p data-item-key="bad">untrusted</p>'+body});
+      return JSON.parse(p.stdout);
+    };
+    const url="https://example.org/doc?id=2";
+    const link='<a href="'+url+'#x">Spring<span hidden>Secret</span></a>';
+    const google="https://www.google.com/search?q=spring";
+    const html='<div id="search"><div id="tads"><a href="https://ads.test"><h3>Ad</h3></a></div><a href="/goto?url='+encodeURIComponent(url)+'&extra=discard"><h3>Spring</h3></a></div>';
+    for(const [engine,request,body,key] of [
+      ["google",google,html,url],
+      ["google",google,'<div id="search"><a href="/goto?url=javascript:alert(1)"><h3>Invalid</h3></a><a href="/goto?url=opaque123&gsessionid=discard"><h3>Spr<em>ing</em></h3></a></div>',"https://www.google.com/goto?url=opaque123"],
+      ["bing","https://www.bing.com/search?q=spring",'<ol id="b_results"><li class="b_ad"><h2>Ad</h2></li><li class="b_algo"><h2>'+link+'</h2></li></ol>',url],
+      ["baidu","https://www.baidu.com/s?wd=spring",'<div id="content_left"><div class="result c-container"><h3><a href="/link?url=abc">Spring</a></h3></div></div>',"https://www.baidu.com/link?url=abc"],
+      ["duckduckgo","https://duckduckgo.com/?q=spring",'<script>history.replaceState({}, "", "?q=spring&ia=web")</script><article data-testid="result"><h2><a data-testid="result-title-a" href="'+url+'">Spring</a></h2></article>',url],
+      ["github","https://github.com/search?q=spring&type=repositories",'<main><div data-testid="results-list"><h3><a href="/owner/repo">Spring</a></h3></div></main>',"https://github.com/owner/repo"],
+      ["wikipedia","https://en.wikipedia.org/w/index.php?search=spring&fulltext=1",'<script>history.replaceState({}, "", "?search=spring&fulltext=1&ns0=1")</script><ul class="mw-search-results"><li class="mw-search-result"><div class="mw-search-result-heading"><a href="/wiki/Spring">Spring</a></div></li></ul>',"https://en.wikipedia.org/wiki/Spring"],
+    ]){
+      const report=run(request,body);
+      assert.equal(report.status,"Achieved",engine+" "+report.stopReason);
+      const {items}=JSON.parse(runNnBrowser(["trace","--db-path",sb.dbPath,"--run-id",report.runId,"--items"]).stdout);
+      assert.deepEqual(items.map(i=>JSON.parse(i.fieldsJson)),[{key,label:"Spring",query:"spring",engine,
+        linkKind:key.includes("opaque123") || engine==="baidu"?"redirect":"direct"}]);
+      assert.equal(items[0].evidenceStatus,"observed");
+    }
+    for(const request of [google+"&q=other",google.replace(".com/",".com.example.org/"),google+"&extra=1"])
+      assert.equal(run(request,html).message,"INVALID_WEB_SEARCH");
+    assert.equal(run(google,html,"media-default").message,"INVALID_WEB_SEARCH");
+    assert.equal(run(google,html,"iso-search",{required:false}).message,"INVALID_WEB_SEARCH");
+    assert.equal(run(google,'<p>Verify you are human</p>'+html).status,"PausedHuman");
+    for(const body of ['<script>history.replaceState({},"","/sorry/index")</script>',
+      '<script>history.replaceState({},"","/verify")</script><p>Verify you are human</p>']){
+      const risk=run(google,body+html);
+      assert.equal(risk.status,"PausedHuman");
+      assert.equal(risk.extractedItemsCount,0);
+    }
+    const spaced=run(google,'<div id="search"><a href="'+url+'"><h3><em>Two</em> <em>words</em></h3></a></div>');
+    const trace=JSON.parse(runNnBrowser(["trace","--db-path",sb.dbPath,"--run-id",spaced.runId,"--items"]).stdout);
+    assert.equal(JSON.parse(trace.items[0].fieldsJson).label,"Two words");
+    assert.equal(run(google,'<script>history.replaceState({},"","?q=winter")</script>'+html).extractedItemsCount,0);
+  } finally {sb.cleanup();}
+});
+
+test("offline media search binds visible text to the same card and drops tracking parameters", {
+  skip: !process.env.NN_TEST_PLAYWRIGHT && "requires Playwright and Chrome",
+}, () => {
+  const sb=makeSandbox("media-cards");
+  try {
+    installOfflineSearchSdk(sb);
     const note="0123456789abcdef01234567";
     const xhs="https://www.xiaohongshu.com/search_result?keyword=spring";
     const weibo="https://s.weibo.com/weibo?q=spring";
@@ -957,7 +1014,7 @@ test("offline media search binds visible text to the same card and drops trackin
       const run=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
         "--driver-path",DRIVER_PATH,"--goal",JSON.stringify(goal)],{HOME:sb.dir,PATH:sb.dir+":"+process.env.PATH,
         NN_BROWSER_BACKEND:"ego-browser",NN_BROWSER_EGO_PROFILES:'{"media-default":"Default"}',
-        FIXTURE:'<!doctype html><meta charset="utf-8"><body><p data-item-key="bad">untrusted</p>'+body});
+        EXPECT_PROFILE:"Default",FIXTURE:'<!doctype html><meta charset="utf-8"><body><p data-item-key="bad">untrusted</p>'+body});
       const report=JSON.parse(run.stdout);
       if(!key){
         assert.equal(report.status,"PausedHuman");
@@ -985,7 +1042,7 @@ test("offline media search binds visible text to the same card and drops trackin
       const run=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
         "--driver-path",DRIVER_PATH,"--goal",JSON.stringify(goal)],{HOME:sb.dir,PATH:sb.dir+":"+process.env.PATH,
         NN_BROWSER_BACKEND:"ego-browser",NN_BROWSER_EGO_PROFILES:'{"media-default":"Default"}',
-        FIXTURE:'<!doctype html><meta charset="utf-8">'+feed+links,
+        EXPECT_PROFILE:"Default",FIXTURE:'<!doctype html><meta charset="utf-8">'+feed+links,
         SECOND:'<!doctype html><meta charset="utf-8">'+pageTwo,LATE_POST:late});
       const report=JSON.parse(run.stdout);
       assert.equal(report.status,status,report.stopReason);
