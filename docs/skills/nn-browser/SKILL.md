@@ -72,7 +72,13 @@ NN_BROWSER_EGO_PROFILES='{"media-default":"Default"}' NN_BROWSER_BACKEND=ego-bro
   --driver-path "$PWD/application/browser-runner/driver.mjs" --goal "$GOAL"
 ```
 
-打开页面不代表已识别帖子。按实际提取数量和逐条回执验收。
+在媒体搜索中，小红书加载后可在原查询上添加路径尾斜杠或 `type=51`，其他跳转停止。首屏等待期间持续核对前景风险。微博使用同一卡片中的可见帖子文本与时间链接，小红书使用同一卡片中的可见标题与封面链接。只保留规范链接、可见文本片段（最多 160 个字符）和查询词。未打开详情页，不能据此声称取得全文。
+
+```sh
+dist/bin/nn-browser trace --db-path "${TASK_DB:?}" --run-id "${RUN_ID:?}" --items
+```
+
+按同一 run 的 `itemKey` 去重。逐条核对 `evidenceStatus=observed`、查询词、提取步骤、回执与可见后帧。最后一批可能使数量超过目标。未满 200 条、存在拒绝或缺少证据时保留原始结果，禁止合并多次运行补足数量。
 
 ### 普通链接搜索
 

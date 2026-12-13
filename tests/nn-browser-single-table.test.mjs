@@ -897,6 +897,68 @@ test("unwitnessed extraction fields cannot satisfy the item goal", () => {
   } finally { sb.cleanup(); }
 });
 
+test("offline media search binds visible text to the same card and drops tracking parameters", {
+  skip: !process.env.NN_TEST_PLAYWRIGHT && "requires Playwright and Chrome",
+}, () => {
+  const sb=makeSandbox("media-cards");
+  try {
+    // SDK double in a fresh Chrome process. Every network request is intercepted locally.
+    writeFileSync(join(sb.dir,"ego-browser"),`#!/usr/bin/env node
+      const {chromium}=require(process.env.NN_TEST_PLAYWRIGHT);
+      globalThis.profiles=async()=>[{id:"Default",isDefault:true}];
+      globalThis.taskSpace=async()=>{
+        const browser=await chromium.launch({channel:"chrome",headless:true});
+        const page=await browser.newPage({serviceWorkers:"block"});
+        await page.route("**/*",r=>r.fulfill({contentType:"text/html",body:process.env.FIXTURE}));
+        return {page:()=>page,finish:()=>browser.close()};
+      };
+      eval("(async()=>{"+process.argv[4]+"})()");
+    `,{mode:0o700});
+    const note="0123456789abcdef01234567";
+    const xhs="https://www.xiaohongshu.com/search_result?keyword=spring";
+    const weibo="https://s.weibo.com/weibo?q=spring";
+    const cards=`<section class="note-item"><a class="cover" href="/search_result/${note}?tracking=discard">Cover</a>
+      <span class="title">Spring note<span hidden>Secret</span></span></section>
+      <section class="note-item"><a class="cover" href="/search_result/aaaaaaaaaaaaaaaaaaaaaaaa">Other</a></section>`;
+    const feed=`<div id="pl_feedlist_index"><div action-type="feed_list_item" mid="123">
+      <p class="txt" node-type="feed_list_content">Spring post<span hidden>Secret</span></p>
+      <div class="from"><a href="https://weibo.com/1234567890/Abc123456?from=discard">Time</a></div>
+      <div class="card-comment"><div class="from"><a href="https://weibo.com/1234567890/Quoted123">Quote</a></div></div>
+      </div></div>`;
+    for(const [url,body,key,label] of [
+      [weibo,feed,"https://weibo.com/1234567890/Abc123456","Spring post"],
+      [xhs,`<script>history.replaceState({}, "", "/search_result/?keyword=spring");
+        setTimeout(()=>{history.replaceState({}, "", "/search_result?keyword=spring&type=51");
+          document.body.insertAdjacentHTML("beforeend",${JSON.stringify(cards)});
+          const card=document.querySelector("section");
+          card.hidden=true;
+          requestAnimationFrame(()=>requestAnimationFrame(()=>card.hidden=false));
+        },150)</script>`,
+        "https://www.xiaohongshu.com/search_result/"+note,"Spring note"],
+      [xhs,"<p>访问异常</p>"+cards,null,null],
+      [xhs,`<script>setTimeout(()=>document.body.insertAdjacentHTML("beforeend","<p>访问异常</p>"),150);
+        setTimeout(()=>document.body.innerHTML=${JSON.stringify(cards)},700)</script>`,null,null],
+    ]){
+      const goal={profileId:"media-default",url,conditions:[{id:"results",kind:"extract_items",targetCount:1}]};
+      const run=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
+        "--driver-path",DRIVER_PATH,"--goal",JSON.stringify(goal)],{HOME:sb.dir,PATH:sb.dir+":"+process.env.PATH,
+        NN_BROWSER_BACKEND:"ego-browser",NN_BROWSER_EGO_PROFILES:'{"media-default":"Default"}',
+        FIXTURE:'<!doctype html><meta charset="utf-8"><body><p data-item-key="bad">untrusted</p>'+body});
+      const report=JSON.parse(run.stdout);
+      if(!key){
+        assert.equal(report.status,"PausedHuman");
+        assert.equal(report.extractedItemsCount,0);
+        continue;
+      }
+      assert.equal(report.status,"Achieved",report.stopReason);
+      const replay=runNnBrowser(["trace","--db-path",sb.dbPath,"--run-id",report.runId,"--items"]);
+      const {items}=JSON.parse(replay.stdout);
+      assert.deepEqual(items.map(i=>JSON.parse(i.fieldsJson)),[{key,label,query:"spring"}]);
+      assert.equal(items[0].evidenceStatus,"observed");
+    }
+  } finally {sb.cleanup();}
+});
+
 test("offline Chrome distinguishes painted notices from covered noninteractive text", {
   skip: !process.env.NN_TEST_PLAYWRIGHT && "set NN_TEST_PLAYWRIGHT to an absolute Playwright module path",
 }, () => {
