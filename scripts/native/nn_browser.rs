@@ -265,13 +265,20 @@ struct ParsedGoalSpec {
 }
 
 #[derive(Clone, Debug)]
-struct StatusCondition {
-    // Only a transition requires an earlier value and one wait.
-    from: Option<String>,
-    to: String,
+enum StatusCondition {
+    Current(String),
+    When { from: String, to: Option<String> },
+    Until { to: String, max_waits: i64 },
 }
 
 impl StatusCondition {
+    fn driver_target(&self) -> String {
+        match self {
+            Self::When { to: None, .. } => r#"{"removed":true}"#.to_string(),
+            Self::Current(to) | Self::When { to: Some(to), .. } | Self::Until { to, .. } => escape_json_str(to),
+        }
+    }
+
     fn parse(goal: &JsonVal, conditions: &[LedgerCondition]) -> Result<Option<Self>, String> {
         let (spec, mode) = match (goal.field("statusCondition"), goal.field("whenAppears")) {
             (None, None) => return Ok(None),
@@ -281,23 +288,32 @@ impl StatusCondition {
             _ => return Err("whenAppears only accepts from and to".into()),
         };
         let fields = spec.as_obj().ok_or("status condition must be an object")?;
-        let to = spec.field_str("to").unwrap_or("").trim();
-        if fields.keys().any(|k| !matches!(k.as_str(), "mode" | "from" | "to")) ||
-            to.is_empty() || conditions.len() != 2 ||
+        if conditions.len() != 2 ||
             conditions[0].cond_kind != "click_target" || conditions[1].cond_kind != "reach_text" ||
             conditions.iter().any(|c| !c.required || c.target_count != 1 || c.expected_value.trim().is_empty()) {
-            return Err("status condition requires to and required click_target then reach_text".into());
+            return Err("status condition requires click_target then reach_text".into());
         }
-        let from = match mode {
-            "IF" if !fields.contains_key("from") => None,
-            "WHEN" => {
-                let value = spec.field_str("from").unwrap_or("").trim();
-                if value.is_empty() || value == to { return Err("WHEN requires distinct from and to".into()); }
-                Some(value.to_owned())
+        let text = |key| spec.field_str(key).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+            .ok_or_else(|| format!("missing status condition {}", key));
+        let allowed = |keys: &[&str]| fields.keys().all(|k| keys.contains(&k.as_str()));
+        let rule = match mode {
+            "IF" if allowed(&["mode","to"]) => Self::Current(text("to")?),
+            "WHEN" if allowed(&["mode","from","to"]) => {
+                let (from,to) = (text("from")?,text("to")?);
+                if from == to { return Err("WHEN requires distinct from and to".into()); }
+                Self::When { from, to: Some(to) }
             }
-            _ => return Err("expected IF with to or WHEN with from and to".into()),
+            "WHEN" if fields.contains_key("mode") && allowed(&["mode","from","event"]) &&
+                spec.field_str("event") == Some("removed") => Self::When { from: text("from")?, to: None },
+            "UNTIL" if allowed(&["mode","to","maxWaits"]) => {
+                let max_waits = spec.field_f64("maxWaits").filter(|n| n.fract() == 0.0 &&
+                    *n >= 1.0 && *n <= browser_tables::MAX_CONSECUTIVE_WAITS as f64)
+                    .ok_or("UNTIL requires an integer maxWaits within the consecutive wait cap")?;
+                Self::Until { to: text("to")?, max_waits: max_waits as i64 }
+            }
+            _ => return Err("invalid status condition mode or fields".into()),
         };
-        Ok(Some(Self { from, to: to.to_owned() }))
+        Ok(Some(rule))
     }
 }
 
@@ -400,7 +416,8 @@ struct ParsedDriverFrame {
 
 struct EdgeObservation {
     binding: String,
-    value: String,
+    // An absent value is valid only with explicit removal evidence.
+    value: Option<String>,
     target: String,
     busy: bool,
     available: bool,
@@ -410,7 +427,11 @@ impl EdgeObservation {
     fn parse(v: &JsonVal) -> Option<Self> {
         Some(Self {
             binding: v.field_str("binding").filter(|s| !s.is_empty())?.into(),
-            value: v.field_str("value").filter(|s| !s.is_empty())?.into(),
+            value: match (v.field_bool("removed"), v.field_str("value")) {
+                (Some(true), None) => None,
+                (None | Some(false), Some(s)) if !s.is_empty() => Some(s.into()),
+                _ => return None,
+            },
             target: v.field_str("target").filter(|s| !s.is_empty())?.into(),
             busy: v.field_bool("busy")?,
             available: v.field_bool("available")?,
@@ -419,23 +440,33 @@ impl EdgeObservation {
 }
 
 fn status_decision(rule: &StatusCondition, first: Option<&EdgeObservation>, current: Option<&EdgeObservation>,
-                   step: i64, expired: bool, proof_seen: bool) -> browser_tables::StatusDecision {
+                   waits: i64, attempted: bool, expired: bool, proof_seen: bool) -> browser_tables::StatusDecision {
     use browser_tables::StatusDecision::*;
     if expired { return Expired; }
-    if step > i64::from(rule.from.is_some()) { return NoProof; }
+    if attempted { return NoProof; }
     if proof_seen { return Preexisting; }
     let Some(now) = current else { return Unknown };
-    if let Some(from) = &rule.from {
-        if step == 0 {
-            if now.value == rule.to { return Unchanged; }
-            return if now.busy && &now.value == from { Wait } else { Unknown };
+    if waits > 0 && first.map(|e| &e.binding) != Some(&now.binding) { return Unknown; }
+    match rule {
+        StatusCondition::When { from, to } => {
+            if waits == 0 {
+                if now.value == *to { return Unchanged; }
+                return if now.busy && now.value.as_ref() == Some(from) { Wait } else { Unknown };
+            }
+            if now.busy { return Unknown; }
+            if now.value != *to { return Unchanged; }
         }
-        let Some(before) = first else { return Unknown };
-        if before.binding != now.binding || now.busy { return Unknown; }
-        if &before.value != from || now.value != rule.to { return Unchanged; }
-    } else {
-        if now.value != rule.to { return Mismatch; }
-        if now.busy { return Unknown; }
+        StatusCondition::Current(to) => {
+            if now.value.as_ref() != Some(to) { return Mismatch; }
+            if now.busy { return Unknown; }
+        }
+        StatusCondition::Until { to, max_waits } => {
+            if now.busy || now.value.as_ref() != Some(to) {
+                if !now.busy { return NoSource; }
+                if waits >= *max_waits { return Limit; }
+                return Wait;
+            }
+        }
     }
     if !now.available { return Blocked; }
     Click
@@ -1237,7 +1268,7 @@ fn cmd_run(args: &[String]) -> i32 {
         escape_json_str(&run_id),
         escape_json_str(&verified_profile),
         escape_json_str(&goal.url),
-        goal.status_condition.as_ref().map_or_else(|| "null".to_string(), |rule| escape_json_str(&rule.to)),
+        goal.status_condition.as_ref().map_or_else(|| "null".to_string(), StatusCondition::driver_target),
         goal.raw_json
     );
     match driver.request(&open_req) {
@@ -1340,6 +1371,7 @@ fn run_steps(
     let mut consecutive_waits = 0i64;
     let mut cached_after_frame: Option<(i64, ParsedDriverFrame)> = None;
     let mut first_edge = None;
+    let mut attempted = false;
     let mut expired = false;
 
     loop {
@@ -1405,7 +1437,7 @@ fn run_steps(
         if let Some(rule) = &goal.status_condition {
             let edge = before_parsed.edge.as_ref();
             let proof_seen = ctx.ledger.iter().any(|c| c.cond_kind == "reach_text" && c.status == "satisfied");
-            let decision = status_decision(rule, first_edge.as_ref(), edge, step_idx, expired, proof_seen);
+            let decision = status_decision(rule, first_edge.as_ref(), edge, consecutive_waits, attempted, expired, proof_seen);
             browser_features::restrict_status(&mut candidates, decision, edge.map_or("", |e| e.target.as_str()));
             if step_idx == 0 { first_edge = before_parsed.edge; }
         }
@@ -1457,7 +1489,7 @@ fn run_steps(
                 step_idx + 1,
                 refusal_count,
                 consecutive_waits,
-                obs_complete && stop_reason != "EDGE_UNKNOWN",
+                obs_complete && !matches!(stop_reason, "EDGE_UNKNOWN" | "WAIT_LIMIT_REACHED" | "WAIT_SOURCE_MISSING"),
             )?;
             return Ok(chosen.op == BrowserOp::StopAchieved);
         }
@@ -1502,6 +1534,7 @@ fn run_steps(
             return incomplete("OBSERVATION_INCOMPLETE", step_idx + 1, refusal_count + 1);
         };
         let refusal_code = act_resp.field_str("refusalCode").unwrap_or("").to_string();
+        attempted |= chosen.op == BrowserOp::MouseClickAt;
         expired = refusal_code == "EDGE_EXPIRED";
         let dom_added_count = act_resp.field_i64("domAddedCount").unwrap_or(0);
         let latency_ms = act_resp.field_i64("latencyMs").unwrap_or(0);

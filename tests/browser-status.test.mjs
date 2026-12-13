@@ -18,6 +18,10 @@ test('invalid or conflicting status conditions fail before opening any database'
   for(const statusCondition of [{mode:'IF',to:''},{mode:'WHEN',to:'Ready'},
     {mode:'IF',from:'Pending',to:'Ready'},{mode:'WHILE',to:'Ready'},null,
     {mode:'IF',to:'Ready',unexpected:true},{mode:'WHEN',from:'Ready',to:'Ready'},
+    {mode:'UNTIL',to:'Ready'},{mode:'UNTIL',to:'Ready',maxWaits:0},
+    {mode:'UNTIL',to:'Ready',maxWaits:1.5},{mode:'UNTIL',to:'Ready',maxWaits:3},
+    {mode:'WHEN',event:'removed',from:'Busy',to:'Ready'},
+    {mode:'WHEN',event:'removed'}, {mode:'IF',to:'Ready',maxWaits:1},
     {mode:'IF',to:'Ready'}]) {
     const goal={...base,statusCondition};
     if(statusCondition?.mode==='IF' && Object.keys(statusCondition).length===2 && statusCondition.to)

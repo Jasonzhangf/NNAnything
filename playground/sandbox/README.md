@@ -83,6 +83,19 @@ node --test tests/browser-rise.test.mjs tests/browser-status.test.mjs
 
 `--status` 在同一来源下生成配对的开发样本，ID 以 `/status` 结尾。检查 ready-if 和 ready-when 的页面正文与目标一致，前者直接点击，后者零派发。对 loading-if 和 loading-when 则应看到前者首帧结束，后者在确认变化后点击。保留按钮禁用、状态歧义、隐藏、其他卡片命中、风控、移入撤回和缺少后验等对照。不要单用最终状态评估，须检查首帧、实际点击回执和后验。
 
+### 节点移除与有界等待
+
+沿用前面的运行环境与输出父目录。新建批次时运行以下命令。
+
+```sh
+node playground/sandbox/generate.mjs browser "$run/wait" --wait
+node --test tests/browser-wait.test.mjs
+```
+
+[场景表](triggers.mjs)将同源样本放在 dev.jsonl，ID 以 `/wait` 结尾。移除正例要同时核对首次可见、前后 binding、removed=true 和动作回执。空 edge 表示缺证。hidden-replacement 用隐藏的多角色状态节点替换原节点，应保留未知。reappeared 在鼠标移入后恢复原节点，候选入选但不允许真的按下。
+
+later 和 short 复用同一页面，首帧后夹具发布 Working，在第一轮等待后验被读取后发布 Ready。只改变 maxWaits，核对 WAIT_VISUAL_SETTLE 次数、最后可见值和实际点击。timeout 保持加载，idle 没有加载来源。unproven 执行一次点击却没有成功后验，剩余等待次数不得转成重试。该组只验证确定性操作合同。
+
 ## 分区和证据
 
 故障时先写回执，再按 archivePrefix 复制可读的 SQLite 文件。数据库归档失败另记 `archive-errors.jsonl`，不会覆盖执行错误或终止后续场景。

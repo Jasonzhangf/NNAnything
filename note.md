@@ -6,8 +6,9 @@
 |---|---|---|
 | 执行与分类 | [分域运行器与场景表](playground/sandbox/README.md)共用批次入口。原始失败、归档失败和语义偏差分别保留 | CLI 继续扩展调用和跨文件引用 |
 | 参数对照 | [矩阵回归](tests/sandbox-matrix.test.mjs)检查文件位置、输入值、展开后点击、同名归属和风控停止。首轮发现折叠子项误报可见，已在观察与动作前复核中排除单纯祖先命中 | 继续扩展多对象绑定 |
-| T02 单次触发 | [真实 Chrome 对照](tests/browser-rise.test.mjs)固定按钮，独立改变同卡状态。保留提前点击与旧成功文字误判的失败证据，按 [独立触发表](playground/sandbox/triggers.mjs)复验 | 仅覆盖单次加载和已知状态值。任意元素出现、下降沿触发、重复订阅与模型学习仍未完成 |
-| T05 当前状态 | [同页对照](tests/browser-status.test.mjs)为 IF 和 WHEN 复用状态、对象绑定与点击后验。目标当前值和历史变化由[统一合同](docs/browser-conditions/README.md#单次状态变化的运行范围)区分 | 当前只支持同卡单文本状态和唯一按钮。T03 消失事件及持续等待另行验证 |
+| T02 单次触发 | [真实 Chrome 对照](tests/browser-rise.test.mjs)固定按钮，独立改变同卡状态。保留提前点击与旧成功文字误判的失败证据，按 [独立触发表](playground/sandbox/triggers.mjs)复验 | 任意元素出现、重复订阅与模型学习仍未完成 |
+| T05 当前状态 | [同页对照](tests/browser-status.test.mjs)为 IF 和 WHEN 复用状态、对象绑定与点击后验。目标当前值和历史变化由[统一合同](docs/browser-conditions/README.md#单次状态变化的运行范围)区分 | 当前只支持同卡单文本状态和唯一按钮 |
+| T03 移除与 T18 有界等待 | [黑盒回归](tests/browser-wait.test.mjs)核对节点断开、遮挡、移出视口、换绑、等待边界、风控和单次后验。[样本说明](playground/sandbox/README.md#节点移除与有界等待) | 仅覆盖同卡加载与已绑定状态对象。多条件组合和独立留出未完成 |
 | 历史页面 | [几何回放](playground/sandbox/replay.mjs)验证矩形，数据留在 quarantine | 元素关系与操作前后状态仍需独立证据 |
 | 模型训练 | [课程与分区说明](docs/browser-conditions/training.md)定义监督要求 | 未做新拟合，未见验证与晋升未开放 |
 

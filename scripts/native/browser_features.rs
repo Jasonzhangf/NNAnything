@@ -409,7 +409,7 @@ pub fn enumerate_candidates(ctx: &DecisionContext) -> Vec<ActionCandidate> {
         .clamp(0.0, 1.0);
     let breaker_by_refusal = ctx.refusal_count >= CIRCUIT_BREAKER_MAX_REFUSALS
         || ctx.step_idx >= ctx.max_steps;
-    let wait_cap_reached = ctx.consecutive_waits >= 2;
+    let wait_cap_reached = ctx.consecutive_waits >= crate::browser_tables::MAX_CONSECUTIVE_WAITS;
 
     let stamp_frame_slots = |f: &mut [f64; BROWSER_FEATURE_DIM], breaker_flag: bool| {
         set_slot(

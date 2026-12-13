@@ -2,15 +2,19 @@
 // All domain objects, relations, state transitions, decision tables, resource lifecycles,
 // and runtime config keys live in this file and are audited via table_tool.py.
 
-// IF consumes the current observation, WHEN a busy-to-settled pair.
+// Shared with the physical WAIT_VISUAL_SETTLE gate.
+pub const MAX_CONSECUTIVE_WAITS: i64 = 2;
+
 #[derive(Clone, Copy)]
-pub enum StatusDecision { Wait, Click, Unknown, Unchanged, Mismatch, Blocked, Expired, Preexisting, NoProof }
+pub enum StatusDecision { Wait, Click, Unknown, Unchanged, Mismatch, Blocked, Expired, Preexisting, NoProof, Limit, NoSource }
 
 impl StatusDecision {
     pub fn rule(self) -> (BrowserOp, &'static str) {
         use BrowserOp::*;
         match self {
             Self::Wait => (WaitVisualSettle, "EDGE_WAIT"),
+            Self::Limit => (StopUnachievable, "WAIT_LIMIT_REACHED"),
+            Self::NoSource => (StopUnachievable, "WAIT_SOURCE_MISSING"),
             Self::Click => (MouseClickAt, "EDGE_CONFIRMED"),
             Self::Unknown => (StopUnachievable, "EDGE_UNKNOWN"),
             Self::Unchanged => (StopUnachievable, "EDGE_NOT_OBSERVED"),

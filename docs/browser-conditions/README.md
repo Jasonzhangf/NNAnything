@@ -84,7 +84,7 @@ Ensure 先核对同一对象已有属性。符合期望立即满足，不产生�
 
 ## 单次状态变化的运行范围
 
-[原生引擎](../../scripts/native/nn_browser.rs)支持 T05 当前状态和 T02 单次状态变化。只在配套的新版原生引擎和真实视口驱动上使用。旧引擎可能忽略未知字段。先用[本地对照](../../playground/sandbox/README.md#独立条件触发)核对版本与行为。下面是 BrowserGoalSpec 的字段片段，运行时仍需隔离 profileId 和目标 URL。
+[原生引擎](../../scripts/native/nn_browser.rs)支持 T05 当前状态、T02 单次状态变化、T03 节点移除和 T18 有界等待。只在配套的新版原生引擎和真实视口驱动上使用。旧引擎可能忽略未知字段。先用[本地对照](../../playground/sandbox/README.md#独立条件触发)核对版本与行为。下面是 BrowserGoalSpec 的字段片段，运行时仍需隔离 profileId 和目标 URL。
 
 ```json
 {
@@ -102,14 +102,19 @@ Ensure 先核对同一对象已有属性。符合期望立即满足，不产生�
 |---|---|---|
 | `{"mode":"IF","to":"Ready"}` | 允许点击一次 | 直接返回 STATUS_NOT_MATCHED，不等下一帧 |
 | `{"mode":"WHEN","from":"Pending","to":"Ready"}` | 直接返回 EDGE_NOT_OBSERVED | 容器 aria-busy 先为 true 再解除，且状态和绑定复核通过时允许点击一次 |
+| `{"mode":"UNTIL","to":"Ready","maxWaits":2}` | 首帧直接允许点击 | 只在同卡加载期间等待，最多两次，最后一次后验达到目标仍允许点击 |
 
-IF 匹配时如容器仍在加载，结果为 EDGE_UNKNOWN。两个模式都不接受空值。IF 禁止 from，WHEN 要求 from 和 to 不同。原有 `whenAppears: {"from":"Pending","to":"Ready"}` 在入口归一为 WHEN。两个字段同时存在、模式不支持或条件包含未定义字段时，返回 INVALID_GOAL_SPEC。
+IF 匹配时如容器仍在加载，结果为 EDGE_UNKNOWN。各模式都不接受空文本。IF 禁止 from，WHEN 的两个状态值必须不同。原有 `whenAppears: {"from":"Pending","to":"Ready"}` 在入口归一为 WHEN。两个字段同时存在、模式不支持或条件包含未定义字段时，返回 INVALID_GOAL_SPEC。
+
+T03 用 `{"mode":"WHEN","from":"Pending","event":"removed"}`，禁止同时传 to。首帧必须见证原状态并确认卡片正在加载。一次等待后，容器须在视口内，原节点须已脱离文档，容器内不得有替代状态节点，且容器加载已经结束。按钮、卡片、文档和视口绑定保持一致。隐藏、遮挡、屏外、替换、首帧缺失都不能证明移除。此能力只覆盖已绑定的状态控件，不能据此断言页面上所有同类对象都消失。
+
+T18 的 maxWaits 是等待算子的执行次数，取整数 1 或 2，受[原生等待上限](../../scripts/native/browser_tables.rs)和根目标步数预算共同约束。仅同一容器的 aria-busy=true 可驱动下一轮。未达标且缺少变化来源时返回 WAIT_SOURCE_MISSING。耗尽等待次数后仍在加载时返回 WAIT_LIMIT_REACHED。两者均保留观测不完整，不能当作目标不存在。证据不可比则返回 EDGE_UNKNOWN。
 
 ```text
-第一帧绑定 → IF 核对当前值，或 WHEN 等待一次并核对同一绑定的前后状态
+第一帧绑定 → IF 核对当前值，WHEN 比较一次变化，或 UNTIL 有界重读
   → 收窄原生合法候选 → 移动后复核 → 最多一次点击 → 核对后验并停止
 ```
 
-任一阶段可显式中止。风控优先暂停。缺少可靠状态、对象重绑或加载未收口时保留未知。目标遮挡或状态撤销时不补点。后验使用原有视口 reach_text 规则，提前满足则拒绝派发。后验只证明目标文字在页面可观察，不能证明服务端操作成功。限定一次等待与一次派发，不支持持续订阅、任意 DOM 插入、跨文档续接或同名按钮多选。
+任一阶段可显式中止。风控优先暂停。缺少可靠状态、对象重绑或加载未收口时保留未知。目标遮挡或状态撤销时不补点。后验使用原有视口 reach_text 规则，提前满足则拒绝派发。后验只证明目标文字在页面可观察，不能证明服务端操作成功。点击已尝试后不再消费剩余等待次数或重新派发。不支持持续订阅、任意 DOM 插入、跨文档续接或同名按钮多选。
 
 [运行决策](../../scripts/native/browser_tables.rs)在模型排序前缩小动作集合。明确条件由调用方提供，模型未学习条件推导。决策单独标记 rule_proposed，排除在自动标注及拟合之外。逐例预期和失败原因见[采样说明](../../playground/sandbox/README.md#独立条件触发)。

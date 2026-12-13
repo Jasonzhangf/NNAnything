@@ -51,6 +51,7 @@ async function browser(cwd,scene,variant) {
         NN_SAMPLE_PUBLISH:rule?'1':'0'});
   } finally { await server.close(); }
   const {exit,evidence}=result;
+  if(!evidence.runId) throw new Error(evidence.errorCode || 'Missing browser runId');
   const db=new DatabaseSync(dbPath,{readOnly:true});
   try {
     const rows=(sql)=>db.prepare(sql).all(evidence.runId);
@@ -71,13 +72,15 @@ async function browser(cwd,scene,variant) {
       const targets=first.filter(e=>e.tag==='button' && e.visible_label===scene.conditions[0].expectedValue &&
         e.exposure_state==='exposed');
       const expectClick=success || stopReason==='EDGE_POSTCONDITION_MISSING';
-      const [before,after]=observations.map(o=>o.edge);
-      const current=rule.mode==='IF';
-      const matched=current?before?.value===rule.to && !before.busy && before.available:
-        before?.busy && !after?.busy && before.binding===after?.binding &&
-        before.value===rule.from && after.value===rule.to;
+      const before=observations[0]?.edge;
+      const atClick=observations.find(o=>o.frame_id===clicks[0]?.before_frame_id)?.edge;
+      const waits=steps.filter(s=>s.chosen_op==='WAIT_VISUAL_SETTLE').length;
+      const matched=before && atClick?.available && !atClick.busy && before.binding===atClick.binding &&
+        (!rule.from || (before.busy && before.value===rule.from)) &&
+        (rule.event==='removed'?atClick.removed===true:atClick.value===rule.to);
       const matchesExpected=exit===(success?0:3) && evidence.status===expected.status &&
         evidence.stopReason===stopReason && steps[0]?.chosen_op===scene.firstOp &&
+        (scene.waits===undefined || waits===scene.waits) &&
         (!expectClick || matched) &&
         targets.length===1 && Boolean(targets[0].enabled)===scene.enabled &&
         clicks.length===(expectClick?1:0) && clicks.every(r=>r.target_elem_key===targets[0].elem_key) &&

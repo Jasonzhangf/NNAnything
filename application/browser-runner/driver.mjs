@@ -514,20 +514,30 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
           e.visibleLabel === goalSpec.conditions[0].expectedValue);
         const target = targets.length === 1 ? targets[0] : null;
         if (target?.containerElemKey) {
+          const owner = st.keyToWeak.get(target.containerElemKey)?.deref();
           const statuses = elements.filter(e => e.role === "status" &&
             e.containerElemKey === target.containerElemKey);
           const status = statuses.length === 1 ? statuses[0] : null;
           const node = status && st.keyToWeak.get(status.elemKey)?.deref();
-          if (status?.exposureState === "exposed" && node?.childNodes.length === 1 &&
-              node.firstChild.nodeType === Node.TEXT_NODE && await visibleFragment(node.firstChild)) {
-            const owner = st.keyToWeak.get(target.containerElemKey)?.deref();
-            edge = {
-              binding: JSON.stringify([performance.timeOrigin,st.docEpoch,vw,vh,scrollX,scrollY,
-                target.containerElemKey,status.elemKey,target.elemKey]),
-              target:target.elemKey, value:node.firstChild.data.trim(),
-              busy:owner?.getAttribute("aria-busy") === "true",
-              available:target.enabled && target.exposureState === "exposed"
-            };
+          const binding = key => JSON.stringify([performance.timeOrigin,st.docEpoch,vw,vh,scrollX,scrollY,
+            target.containerElemKey,key,target.elemKey]);
+          const facts = {target:target.elemKey,busy:owner?.getAttribute("aria-busy") === "true",
+            available:target.enabled && target.exposureState === "exposed"};
+          const removal = statusTo.removed === true;
+          const box = owner?.getBoundingClientRect();
+          const inViewport = box && box.left >= 0 && box.top >= 0 && box.right <= vw && box.bottom <= vh;
+          // An empty projection is not proof of removal. Keep the single witnessed
+          // node for this document and use other descendants only as a veto.
+          // ARIA role is a token list. A hidden fallback must still veto absence.
+          const possibleStatuses = removal && inViewport
+            ? owner.querySelectorAll('[role~="status" i],[data-role~="status" i],output') : null;
+          if (possibleStatuses?.length === 0 && st.removal && !st.removal.node.isConnected && !statuses.length) {
+            edge = {...facts,binding:binding(st.removal.key),removed:true};
+          } else if (status?.exposureState === "exposed" && node?.childNodes.length === 1 &&
+              node.firstChild.nodeType === Node.TEXT_NODE && await visibleFragment(node.firstChild) &&
+              (!removal || (possibleStatuses?.length === 1 && possibleStatuses[0] === node))) {
+            if (removal && !st.removal) st.removal = {node,key:status.elemKey};
+            edge = {...facts,binding:binding(status.elemKey),value:node.firstChild.data.trim()};
           }
         }
       }
@@ -651,7 +661,8 @@ async function openEgoBrowserBackend(profileId, url, goal, statusTo) {
               !frame.hasCaptchaBarrier && !frame.hasAuthBarrier && !frame.hasPaymentBarrier &&
               !frame.visibleTexts.includes(goal.conditions[1].expectedValue) &&
               frame.edge?.available && frame.edge.binding === boundEdge?.binding &&
-              frame.edge.target === cmd.targetElemKey && frame.edge.value === statusTo &&
+              frame.edge.target === cmd.targetElemKey &&
+              (statusTo.removed === true ? frame.edge.removed === true : frame.edge.value === statusTo) &&
               !frame.edge.busy);
             const hit = stillValid && await page.evaluate(({x,y,key}) => {
               const node = window.__nnViewportState?.keyToWeak.get(key)?.deref();

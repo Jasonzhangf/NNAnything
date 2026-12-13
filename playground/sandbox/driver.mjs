@@ -20,6 +20,7 @@ globalThis.taskSpace = async () => {
         const {frameRev,docEpoch,edge}=result;
         appendFileSync('observations.jsonl',JSON.stringify({frameRev,docEpoch,edge})+'\n');
         if(frameRev===1) await evaluate(()=>window.publish());
+        if(frameRev===3) await evaluate(()=>window.advance?.());
       }
       return result;
     };

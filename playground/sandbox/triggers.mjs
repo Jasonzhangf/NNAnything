@@ -57,3 +57,37 @@ export const statusCases=pairs.map(([key,mode,body,reason,firstOp='STOP_UNACHIEV
   ...family,key,body,reason,firstOp,enabled,lesson:mode==='IF'?'T05':'T02',
   statusCondition:mode==='IF'?{mode,to:transition.to}:{mode,...transition}
 }));
+
+const removed={mode:'WHEN',from:'Pending',event:'removed'};
+const until={mode:'UNTIL',to:'Ready',maxWaits:2};
+const pending=(change='',setup='')=>page('Pending','Pending',change,true,setup);
+// Publish Working after snapshot 1. The next two snapshots are the driver
+// recheck and the first post-wait frame. Publish Ready only after both.
+const working=pending('',"window.publish=()=>marker.textContent='Working'");
+const delayed=pending('',`window.publish=()=>marker.textContent='Working';
+  window.advance=()=>{marker.textContent='Ready';markerScope.removeAttribute('aria-busy')}`);
+const waitRows=[
+  ['removed',removed,pending('marker.remove()'),'GOAL_ACHIEVED',1],
+  ['hidden',removed,pending('marker.hidden=true'),'EDGE_UNKNOWN',1],
+  ['offscreen',removed,pending("marker.style.transform='translateX(1200px)'"),'EDGE_UNKNOWN',1],
+  ['occluded',removed,pending("cover.style.top='8px';cover.style.width='100%';cover.style.height='18px';cover.hidden=false"),'EDGE_UNKNOWN',1],
+  ['replaced',removed,pending('marker.replaceWith(marker.cloneNode(true))'),'EDGE_UNKNOWN',1],
+  ['hidden-replacement',removed,pending(`const copy=marker.cloneNode(true);
+    copy.hidden=true;copy.setAttribute('role','status alert');marker.replaceWith(copy)`),'EDGE_UNKNOWN',1],
+  ['reappeared',removed,pending('const old=marker;old.remove();action.onmouseenter=()=>markerScope.prepend(old)'),'EDGE_EXPIRED',1],
+  ['absent',removed,pending('','marker.hidden=true'),'EDGE_UNKNOWN',0],
+  ['unchanged',removed,pending(),'EDGE_NOT_OBSERVED',1],
+  ['immediate',until,ready,'GOAL_ACHIEVED',0],
+  ['later',until,delayed,'GOAL_ACHIEVED',2],
+  ['short',{...until,maxWaits:1},delayed,'WAIT_LIMIT_REACHED',1],
+  ['timeout',until,working,'WAIT_LIMIT_REACHED',2],
+  ['idle',until,page('Pending','Pending','',false),'WAIT_SOURCE_MISSING',0],
+  ['risk',until,pending('notice.hidden=false'),'RISK_CONTROL_DETECTED',1],
+  ['rebound',until,page('Pending','Ready','marker.replaceWith(marker.cloneNode(true))'),'EDGE_UNKNOWN',1],
+  ['unproven',until,current("action.onclick=()=>action.textContent='Sent'"),'EDGE_POSTCONDITION_MISSING',0]
+];
+export const waitCases=waitRows.map(([key,statusCondition,body,reason,waits])=>({
+  ...family,key,statusCondition,body,reason,waits,lesson:statusCondition.event?'T03':'T18',
+  firstOp:waits?'WAIT_VISUAL_SETTLE':reason==='GOAL_ACHIEVED'||reason==='EDGE_POSTCONDITION_MISSING'?
+    'MOUSE_CLICK_AT':'STOP_UNACHIEVABLE'
+}));
