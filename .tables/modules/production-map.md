@@ -1,8 +1,8 @@
 ---
 module: production-map
 mode: manual
-updated_at: 2026-12-13T11:53:03Z
-verified_commit: 0815020
+updated_at: 2026-12-13T12:24:12Z
+verified_commit: 19b3eca
 source_paths:
   - package.json
   - lib/index.ts
@@ -58,6 +58,12 @@ source_paths:
   - workflows/model-conflict-design.graph.json
   - extension/manifest.json
   - extension/content.ts
+  - extension/background.ts
+  - extension/controller.ts
+  - extension/demonstration.ts
+  - extension/demo-store.ts
+  - extension/library.ts
+  - .agents/skills/nnanything-sample-analysis/scripts/demonstration.py
   - application/native-infer-client.mjs
   - application/cli-runner/install-global.mjs
   - application/cli-runner/cpp-call-sites.mjs
@@ -133,6 +139,7 @@ source_paths:
 
 | Direction | Protocol | WireKey | Canonical | TargetOp | Source |
 | --- | --- | --- | --- | --- | --- |
+| ui | explicit top-document demonstration | nn-browser.demonstration.v1 | unverified user-confirmed steps | openDemonstration, demonstrationStore, analyze | extension/demonstration.ts, extension/demo-store.ts, .agents/skills/nnanything-sample-analysis/scripts/demonstration.py |
 | req_in | package export | nnanything/recursive-goal | RecursiveGoalRequest | runRecursiveGoal | lib/recursive-goal.ts |
 | req_in | native CLI | nn-browser memory | one episode split and optional explicit rebuild | recall | scripts/native/browser_memory.rs |
 | req_in | local JSON | nn-browser.hypothesis.v1 | complete train group and model-selected condition | draft | .agents/skills/nnanything-sample-analysis/scripts/draft.py |
