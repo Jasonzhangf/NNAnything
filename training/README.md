@@ -1,5 +1,7 @@
 # 本地训练数据与权重资产 (training/)
 
+浏览器条件语义见[研究设计](../docs/browser-conditions/README.md)和[合成样本与导出说明](../playground/browser/conditions/README.md)。本地提案副本位于 `training/samples/browser-conditions/v1/`。公开 verification 不作为独立验收集。
+
 本目录为 NNAnything 本地训练样本数据、评估报告与权重资产的根目录。
 遵循数据、报告与权重三分类原则，本目录与 `lib/training/`（源码/契约实现）及 `lib/nodes/trainable/`（节点定义）物理分离。
 训练方法、已验证经验和可回放的证据入口见 [STABLE](STABLE/README.md)。每轮训练和复验完成后更新对应经验。

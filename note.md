@@ -1,5 +1,9 @@
 # 当前任务
 
+## 浏览器条件语义设计与合成监督提案
+
+[设计](docs/browser-conditions/README.md)连接[目标、关系、控制和课程表](docs/browser-conditions/tables/README.md)及[分区样例](playground/browser/conditions/README.md)。T01–T20 沿用讨论中的课程编号。执行 `node --test tests/browser-condition-contract.test.mjs` 检查提案合同。当前无新增训练或上线，真实来源采集、64 维可辨性及实验审计仍待完成。
+
 ## 2026-12-12 浏览器用户行为与原生动作分类
 
 [行为目录与复跑方法](docs/browser-behavior-framework.md) 已连接原生合成课程。离线预训练和新进程加载复验中，验证分区 14 个模板有 10 个只有一个合法候选，4 个需要模型排序。排序由固定种子的 3/4 提升至 4/4，变化为聚焦后从滚动改为输入。与当前本机策略逐项选择完全相同，未替换运行时。未训练用户意图分类器，未证明跨模板泛化。原始回执在本机 `/Volumes/extension/playground/nnanything-runs/browser-behavior-20261212/` 的 fit.json、replay.json、compare.log、full.log。下一步优先按页面族准备搜索与表单共享控件的对照，不把同源模板当独立留出。

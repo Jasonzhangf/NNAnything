@@ -1,0 +1,13 @@
+[
+  {"order":1,"guard":"barrier","decision":"pause","meaning":"已确认访问限制、登录、验证、支付或敏感权限"},
+  {"order":2,"guard":"incomplete_safety","decision":"unknown","meaning":"当前动作所需安全观测缺失或矛盾"},
+  {"order":3,"guard":"verified","decision":"done","meaning":"根条件有真实证据，持续任务同时达到检查周期终点"},
+  {"order":4,"guard":"incomplete_deadline","decision":"unknown","meaning":"观察时限到但范围缺测，不能声称未找到"},
+  {"order":5,"guard":"exhausted","decision":"stop","meaning":"完整范围已穷尽，或未满足目标且明确的硬限制已到"},
+  {"order":6,"guard":"in_flight","decision":"wait","meaning":"事件已消费或已有派发待回执，且有未过期的变化锚点"},
+  {"order":7,"guard":"stale_refresh","decision":"observe","meaning":"有明确新帧来源和剩余预算，需要刷新失效引用"},
+  {"order":8,"guard":"unresolved","decision":"unknown","meaning":"条件未知、关系多解、执行结果不明、无可证实的恢复路径"},
+  {"order":9,"guard":"await_change","decision":"wait","meaning":"前提尚不满足或持续观察中，有生产者、锚点和剩余预算"},
+  {"order":10,"guard":"eligible","decision":"act","meaning":"子条件待满足、授权有效、事件有效、存在可绑定的新鲜合法候选"},
+  {"order":11,"guard":"no_evidence","decision":"unknown","meaning":"其余未决情形，禁止派发"}
+]

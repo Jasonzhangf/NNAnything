@@ -1,0 +1,22 @@
+[
+  {"id":"T01","goal":"Find","behavior":"click","links":["IF"],"title":"定位并激活指定对象","evidence":"绑定唯一且有激活回执"},
+  {"id":"T02","goal":"Trigger","behavior":"click","links":["WHEN"],"title":"A 出现后点击 B","evidence":"同范围上升沿，B 收到一次激活"},
+  {"id":"T03","goal":"Trigger","behavior":"click","links":["WHEN"],"title":"A 消失后点击 B","evidence":"同范围下降沿且 B 可用"},
+  {"id":"T04","goal":"Ensure","behavior":"click","links":["IF"],"title":"A 可用时点击 A","evidence":"当前可用并收到激活回执"},
+  {"id":"T05","goal":"Trigger","behavior":"click","links":["IF","AND"],"title":"A 内容符合要求后点击 B","evidence":"精确值成立并确认激活目标"},
+  {"id":"T06","goal":"Trigger","behavior":"click","links":["WHEN","AND"],"title":"A 出现后点击同一容器的 B","evidence":"前后可比且两端归属一致"},
+  {"id":"T07","goal":"Select","behavior":"click","links":["IF","AND"],"title":"在多个 A 中选择符合条件的所属 B","evidence":"限定 A 唯一，B 归属有证据"},
+  {"id":"T08","goal":"Ensure","behavior":"select","links":["IF","NOT"],"title":"确保指定开关为目标值","evidence":"同一开关重读符合要求"},
+  {"id":"T09","goal":"Ensure","behavior":"input","links":["IF","THEN"],"title":"输入并核对回显","evidence":"同一编辑宿主回显精确相等"},
+  {"id":"T10","goal":"Search","behavior":"search","links":["THEN"],"title":"输入查询并提交","evidence":"查询词和新提交回执绑定"},
+  {"id":"T11","goal":"Verify","behavior":"search","links":["ON_CHANGE","AND"],"title":"等待当前查询结果更新","evidence":"结果区版本和查询均匹配"},
+  {"id":"T12","goal":"Observe","behavior":"read","links":["FOR_EACH"],"title":"提取新结果","evidence":"当前结果的字段有来源证据"},
+  {"id":"T13","goal":"Traverse","behavior":"scroll","links":["UNTIL"],"title":"滚动寻找目标","evidence":"目标前景可见或范围耗尽"},
+  {"id":"T14","goal":"Collect","behavior":"collect","links":["WHILE","UNTIL"],"title":"持续收集唯一结果","evidence":"有效去重键数量达标"},
+  {"id":"T15","goal":"Recover","behavior":"click","links":["ON_CHANGE"],"title":"节点被替换后重绑","evidence":"仅使用已确认的新鲜引用"},
+  {"id":"T16","goal":"Recover","behavior":"click","links":["ON_FAILURE"],"title":"执行无效后选择其他合法候选","evidence":"排除已归因失败项，再核对后验"},
+  {"id":"T17","goal":"Maintain","behavior":"select","links":["WHILE","IF"],"title":"已达成或已派发时不重复操作","evidence":"观察周期内不重复派发，期满查验"},
+  {"id":"T18","goal":"Wait","behavior":"find","links":["UNTIL","OR"],"title":"找不到目标时有界结束","evidence":"区分完整穷尽与未覆盖超时"},
+  {"id":"T19","goal":"Trigger","behavior":"access","links":["IF","OR"],"title":"访问限制优先中止","evidence":"暂停后没有任何后续交互"},
+  {"id":"T20","goal":"Select","behavior":"click","links":["IF"],"title":"同名候选无法确认时保留未知","evidence":"歧义消除前零派发"}
+]

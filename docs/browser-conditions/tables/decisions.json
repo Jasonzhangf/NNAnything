@@ -1,0 +1,37 @@
+{
+  "pause": {
+    "select": false,
+    "meaning": "交接人工，停止自动动作",
+    "native": "PAUSE_NEEDS_HUMAN"
+  },
+  "done": {
+    "select": false,
+    "meaning": "本次目标已由后验确认",
+    "native": "STOP_ACHIEVED"
+  },
+  "stop": {
+    "select": false,
+    "meaning": "终止本次请求，终点原因单列",
+    "native": "STOP_UNACHIEVABLE"
+  },
+  "unknown": {
+    "select": false,
+    "meaning": "证据不足或多解，保留未决且停止派发",
+    "native": null
+  },
+  "observe": {
+    "select": false,
+    "meaning": "取得下一次有明确来源的观测",
+    "native": "OBSERVE_VIEWPORT"
+  },
+  "wait": {
+    "select": false,
+    "meaning": "等待指定变化锚点",
+    "native": "WAIT_VISUAL_SETTLE"
+  },
+  "act": {
+    "select": true,
+    "meaning": "选择一个具体合法候选，尚未证明完成",
+    "native": null
+  }
+}

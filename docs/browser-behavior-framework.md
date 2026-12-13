@@ -6,6 +6,8 @@
 
 ### 2026-12-12 原生动作课程与用户行为
 
+新增[条件触发与状态达成设计](browser-conditions/README.md)、[语义表](browser-conditions/tables/README.md)、[样本与分区说明](../playground/browser/conditions/README.md)和[训练评价方案](browser-conditions/training.md)。T01–T20 是下一阶段监督提案，原生课程统计仍按已有入口单列。
+
 上面的历史状态针对 TypeScript 合同。当前原生浏览器从 [BROWSER_BEHAVIORS](../scripts/native/browser_tables.rs) 导出可机读的目标目录。本文定义行为语义，第二节保留最初八项的验收细则。目录按目标效果组织，每行的 `related` 表示可能相关的子行为。是否需要、先做哪一项、是否允许执行，取决于本次目标、观测和授权。目录本身不启用新动作。
 
 横向按用户要改变或取得的对象区分交互、导航、信息、编辑、传输、内容和外部效果。纵向保留父目标、当前子条件、合法候选、模型选择、执行回执和后验。访问限制与引擎控制单列，不计入用户意图准确率。键盘和鼠标是实现方式。例如点击可能用于聚焦，也可能用于关浮层。不能从点击本身推断用户意图。
@@ -67,7 +69,7 @@ LLM 用于定义、监督复核和训练纠错；当前设计不训练任意自�
 
 ## 3. 单步流程及递归组合
 
-复用 `workflows/operation-episode.graph.json` 的 `0.1.0-design` 7N6E SESE，拓扑不改，不新建第二张同义图。
+下表保留历史 `operation-episode` 单步设计的七项职责。仓库已无该图文件。当前单步执行以 [nn-browser](../scripts/native/nn_browser.rs) 为准，条件学习的组合边界见[单步与跨步设计](browser-conditions/README.md#3-单步执行与跨步状态)。
 
 | 现有节点 | 输入/输出责任 |
 |---|---|
