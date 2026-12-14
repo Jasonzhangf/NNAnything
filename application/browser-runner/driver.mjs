@@ -4,6 +4,8 @@
 // (zero DOM attribute injection), verifies live target connectedness + geometry right before
 // actuation, and executes 100% humanized pointer/keyboard/wheel operations.
 
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer, createConnection } from "node:net";
@@ -1991,7 +1993,7 @@ const SEARCH_ROUTES=new Map(searchRoutes);
 const SEARCH_READ_OPS=new Set(["OBSERVE_VIEWPORT","EXTRACT_VIEWPORT_BATCH","WHEEL_SCROLL","WAIT_VISUAL_SETTLE"]);
 const isWebSearch=goal=>(goal?.goalKind ?? goal?.goal_kind)==="web_search";
 
-async function egoProfile({profile,url,goal},bindings) {
+async function egoProfile({profile,url,goal},{bindings,dedicated}) {
   let id=Object.hasOwn(bindings,profile) ? bindings[profile] : undefined;
   const media=profile==="media-default";
   const web=isWebSearch(goal);
@@ -2016,11 +2018,17 @@ async function egoProfile({profile,url,goal},bindings) {
     throw new Error("INVALID_EGO_PROFILE");
   const available=await globalThis.profiles();
   if (!media) {
-    const matches=available.filter(p=>p.name==="nn-browser");
+    // A local binding pins a newly provisioned blank profile by both name and SDK ID.
+    // Never switch to another profile when a pin is invalid or has become default.
+    if (dedicated!==null && (dedicated?.name!=="nn-browser-isolated" ||
+        typeof dedicated.id!=="string" || !/^Profile [1-9][0-9]*$/.test(dedicated.id)))
+      throw new Error("INVALID_EGO_PROFILE");
+    const matches=available.filter(p=>p.name===(dedicated?.name ?? "nn-browser"));
     if (!matches.length) throw new Error("EGO_PROFILE_NOT_FOUND");
     if (matches.length===1 && matches[0].isDefault===true) throw new Error("EGO_PROFILE_IS_DEFAULT");
     if (matches.length!==1 || matches[0].isDefault!==false ||
-        (matches[0].id!=="Profile 1" && !validateIsolatedProfile(matches[0].id).ok))
+        (dedicated ? matches[0].id!==dedicated.id :
+          matches[0].id!=="Profile 1" && !validateIsolatedProfile(matches[0].id).ok))
       throw new Error("INVALID_EGO_PROFILE");
     id=matches[0].id;
   }
@@ -2046,6 +2054,15 @@ async function bridgeEgo() {
   const bindings=JSON.parse(process.env.NN_BROWSER_EGO_PROFILES ?? "{}");
   if (!bindings || typeof bindings!=="object" || Array.isArray(bindings))
     throw new Error("INVALID_EGO_BINDINGS");
+  let dedicated=null;
+  try {
+    dedicated=JSON.parse(await readFile(join(homedir(),".nn-node","nn-browser-ego.json"),"utf8")) ?? false;
+  } catch (error) {
+    if (error.code!=="ENOENT") dedicated=false;
+  }
+  // An explicit environment map is authoritative, including an empty map.
+  if (process.env.NN_BROWSER_EGO_PROFILES===undefined && dedicated?.alias==="iso-search")
+    bindings["iso-search"]="nn-browser";
   const dir=await mkdtemp("/tmp/nn-ego-");
   const path=dir+"/driver";
   const server=createServer();
@@ -2068,7 +2085,7 @@ async function bridgeEgo() {
       stream.once("close",disconnected);
       process.stdin.once("end",disconnected);
       // The SDK does not inherit custom environment variables.
-      stream.write(JSON.stringify(bindings)+"\n");
+      stream.write(JSON.stringify({bindings,dedicated})+"\n");
       process.stdin.pipe(stream);
       stream.pipe(process.stdout,{end:false});
     });

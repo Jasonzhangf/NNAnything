@@ -7,7 +7,7 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 ## 从任意项目检查真实页面
 
-验收 localhost、其他项目首页或普通网页的可见文字，直接在当前目录用全局入口和已建立的独立 Ego 档案。只需要填目标 URL 和必须出现在前景的文字。不要自行编造 profileId。这里的 `iso-search` 是逻辑名，`nn-browser` 是本机独立档案名，两者通过下面的映射绑定。无需安装另一个浏览器，无需切到 NNAnything 仓库。
+验收 localhost、其他项目首页或普通网页的可见文字，直接在当前目录用全局入口和已建立的独立 Ego 档案。只需要填目标 URL 和必须出现在前景的文字。不要自行编造 profileId。`iso-search` 是逻辑名，`nn-browser` 指独立档案绑定。已配置本机绑定时，直接运行 `nn-browser doctor --profile-id iso-search` 即可检查。显式环境映射优先。无需安装另一个浏览器，无需切到 NNAnything 仓库。
 
 ```sh
 (
@@ -38,7 +38,7 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 | `DRIVER_SPAWN_ERROR` | 先查 `ls -l "$HOME/.local/bin/nn-browser" "$HOME/.nn-node/share/nn-browser/"` 和是否误设 `NN_BROWSER_DRIVER_PATH`。若旧版报仓库相对路径而安装目录有 driver.mjs 与 search-routes.mjs，保留原回执，用同一目标及绑定显式指定 `--driver-path "$HOME/.nn-node/share/nn-browser/driver.mjs"` 做一次启动诊断。 |
 | `DRIVER_IO_ERROR` / EOF / SyntaxError | 保留 stderr 和回执，核对安装版二进制、Node、驱动和路由表是否配套。不要直接用 ego-browser 执行 driver.mjs 文件路径。 |
 | stderr 含 `listen EPERM` 和 `/tmp/nn-ego-…/driver` | 桥接进程已启动，宿主拒绝本地套接字监听。记录环境权限限制，只有在已授权使用本机 IPC 的环境才可复测。不要重装驱动、改用个人档案或宣称页面不可用。 |
-| `EGO_PROFILE_IS_DEFAULT` | Ego 当前把独立档案标记为默认。停在启动前。由用户在 Ego 恢复非默认档案后重新执行 doctor。 |
+| `EGO_PROFILE_IS_DEFAULT` | Ego 当前把独立档案标记为默认。先从当前目录重跑全局 doctor，勿沿用历史错误。检查本机专用绑定和实际档案状态。不得使用默认档案或修改个人档案。 |
 | `EMPTY_VIEWPORT` | 有限次数等待页面变化后仍无前景证据。保存 runId 和 trace，按观测不足处理，不标为目标不存在。 |
 | `INVALID_EGO_PROFILE` / `EGO_PROFILE_NOT_FOUND` | 检查目标逻辑名和映射，确认独立档案存在且唯一。禁止改用默认档案。 |
 
@@ -55,6 +55,12 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 | 查看 SQLite 状态与当前生效模型摘要 | `/Users/fanzhang/.local/bin/nn-browser table status` | 检查 `episodes`、`decision_steps`、`flywheel_cycles`、`conflict_records` |
 | 校验 64 维纯视口特征零碰撞与零站点字符串泄漏 | `/Users/fanzhang/.local/bin/nn-browser verify-features` | 退出码 `0` 为零碰撞，退出码 `2` 为检测到冲突并已落表 |
 | 查看 2 小时周期自进化飞轮状态、历史与冲突记录 | `/Users/fanzhang/.local/bin/nn-browser flywheel <status\|history\|conflicts>` | 普通业务执行无需手工触发重训 |
+
+### 恢复独立 Ego 档案
+
+已经有本机绑定时直接使用它。仅在新建独立档案已获授权且现有绑定不可用时，通过 Ego 官方增量导入入口，从临时空白 Chromium 数据目录创建名为 `nn-browser-isolated` 的档案。必须指定空白目录的 `--data-path`，不得导入个人数据或清除已有档案。`--no-default` 只控制系统默认浏览器，仍要单独验证 Ego 返回的新档案 ID、名称唯一和 `isDefault=false`。不得重复创建同名档案。
+
+本机配置 `~/.nn-node/nn-browser-ego.json` 只保存 `alias`、`name`、`id` 三个字段，分别为 `iso-search`、`nn-browser-isolated` 和刚才核实的 SDK 档案 ID。仅本用户可写。不要把内部 ID 填入 Goal。无配置的旧安装继续按同名非默认 `nn-browser` 解析。绑定异常时禁止自动切换。恢复后用 doctor 和无副作用页面连续验证，再恢复原任务的已授权部分。任何提交都须按原任务授权单独判断。
 
 ## 1. 固定入口与硬红线
 

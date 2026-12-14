@@ -81,7 +81,8 @@ test("Ego transport opens p1 on the bound profile and closes after observation f
       const mode=process.env.PROFILE_CASE;
       const dedicated={id:"Profile 1",name:"nn-browser",isDefault:mode==="unknown"?undefined:mode==="default"};
       globalThis.profiles=async()=>[{id:"iso-test"},{id:"work@example.test",isDefault:false},{id:"Default",isDefault:true},
-        ...(mode==="missing"?[]:[dedicated]),...(mode==="duplicate"?[{...dedicated,id:"second"}]:[])];
+        ...(mode==="missing"?[]:[dedicated]),
+        {id:"Profile 3",name:"nn-browser-isolated",isDefault:mode==="switched"},...(mode==="duplicate"?[{...dedicated,id:"second"}]:[])];
       globalThis.taskSpace=async(name,{profileId})=>{
         record(typeof name+" "+profileId);
         return {page(label){record(label);if(mode==="broken")throw Error("P1_FAILED");
@@ -94,7 +95,7 @@ test("Ego transport opens p1 on the bound profile and closes after observation f
     `,{mode:0o700});
     const goal={profileId:"iso-test",url:"https://example.invalid/",conditions:[
       {id:"ready",kind:"reach_text",expectedValue:"ready"}]};
-    const env={...process.env,PATH:sb.dir+":"+process.env.PATH,NN_BROWSER_BACKEND:"ego-browser"};
+    const env={...process.env,HOME:sb.dir,PATH:sb.dir+":"+process.env.PATH,NN_BROWSER_BACKEND:"ego-browser"};
     for(const [mode,code] of [["valid",0],["default",3],["missing",3],["duplicate",3]]) {
       const check=runNnBrowser(["doctor","--profile-id","iso-test"],{...env,PROFILE_CASE:mode,
         NN_BROWSER_EGO_PROFILES:JSON.stringify({"iso-test":"nn-browser"})});
@@ -133,6 +134,25 @@ test("Ego transport opens p1 on the bound profile and closes after observation f
     assert.equal(eof({EGO_FAIL_START:"1"}).status,1);
     assert.equal(readFileSync(log,"utf8"),"string Profile 1\np1\nfinish 0\n"+
       ("string Profile 1\np1\n"+goal.url+"\nfinish 0\n").repeat(2));
+    const config=join(sb.dir,".nn-node","nn-browser-ego.json");
+    mkdirSync(dirname(config),{recursive:true});
+    for(const [id,mode,code] of [["Profile 3","default",0],["Profile 2","default",3],
+        ["Default","default",3],["Profile 3","switched",3],["Profile 1","valid",3]]){
+      writeFileSync(config,JSON.stringify({id,name:"nn-browser-isolated"}));
+      const check=runNnBrowser(["doctor","--profile-id","iso-test"],{...env,PROFILE_CASE:mode,
+        NN_BROWSER_EGO_PROFILES:JSON.stringify({"iso-test":"nn-browser"})});
+      assert.equal(check.status,code,check.stdout+check.stderr);
+    }
+    writeFileSync(config,JSON.stringify({id:"Profile 3",name:"nn-browser-isolated",alias:"iso-search"}));
+    for(const [map,code] of [[undefined,0],["{}",3],['{"iso-search":"Default"}',3]]){
+      const check=runNnBrowser(["doctor","--profile-id","iso-search"],{...env,PROFILE_CASE:"default",
+        NN_BROWSER_EGO_PROFILES:map});
+      assert.equal(check.status,code,check.stdout+check.stderr);
+    }
+    writeFileSync(config,"{");
+    const invalid=runNnBrowser(["doctor","--profile-id","iso-test"],{...env,
+      NN_BROWSER_EGO_PROFILES:'{"iso-test":"nn-browser"}'});
+    assert.equal(invalid.status,3);
     const weibo="https://s.weibo.com/weibo?q=spring";
     const xhs="https://www.xiaohongshu.com/search_result?keyword=spring";
     const read={id:"items",kind:"extract_items",targetCount:200};
