@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { copyFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, rmSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -31,59 +31,21 @@ if (!env.RUSTUP_HOME && existsSync(join(realHome, ".rustup"))) {
 if (!env.CARGO_HOME && existsSync(join(realHome, ".cargo"))) {
   env.CARGO_HOME = join(realHome, ".cargo");
 }
-const cargoRustc = join(realHome, ".cargo", "bin", process.platform === "win32" ? "rustc.exe" : "rustc");
-const rustcBin = existsSync(cargoRustc) ? cargoRustc : "rustc";
-
-const latestSrcMtime = Math.max(
-  statSync(fileURLToPath(import.meta.url)).mtimeMs,
-  ...readdirSync(nativeDir)
-    .filter((f) => f.endsWith(".rs"))
-    .map((f) => statSync(join(nativeDir, f)).mtimeMs),
-);
-
-const targets = [
-  {
-    src: resolve(rootDir, "scripts/native/nn_infer.rs"),
-    bin: resolve(outDir, process.platform === "win32" ? "nn-infer.exe" : "nn-infer"),
-    label: "Rust native inference binary",
-  },
-  {
-    src: resolve(rootDir, "scripts/native/nn_code.rs"),
-    bin: resolve(outDir, process.platform === "win32" ? "nn-code.exe" : "nn-code"),
-    label: "Rust single-table nn-code CLI binary",
-  },
-  {
-    manifest: resolve(nativeDir, "Cargo.toml"),
-    bin: resolve(outDir, process.platform === "win32" ? "nn-browser.exe" : "nn-browser"),
-    label: "Rust single-table nn-browser CLI binary",
-  },
-];
-
+const exe = name => process.platform === "win32" ? name + ".exe" : name;
+const cargo = join(env.CARGO_HOME, "bin", exe("cargo"));
+const targetDir = resolve(rootDir, "dist/browser-target");
 await mkdir(outDir, { recursive: true });
 await mkdir(modelsOutDir, { recursive: true });
+execFileSync(existsSync(cargo) ? cargo : "cargo", [
+  "build", "--release", "--locked", "--bins",
+  "--manifest-path", resolve(nativeDir, "Cargo.toml"), "--target-dir", targetDir,
+], { stdio: "inherit", env });
 
-const forceRebuild = env.NN_FORCE_NATIVE_BUILD === "1";
-
-for (const target of targets) {
-  if (target.manifest) {
-    const dir = resolve(rootDir, "dist/browser-target");
-    execFileSync(join(dirname(rustcBin), process.platform === "win32" ? "cargo.exe" : "cargo"),
-      ["build", "--release", "--locked", "--manifest-path", target.manifest, "--target-dir", dir],
-      {stdio:"inherit", env});
-    copyFileSync(join(dir,"release",process.platform === "win32" ? "nn-browser.exe" : "nn-browser"), target.bin);
-    continue;
-  }
-  if (!forceRebuild && existsSync(target.bin) && statSync(target.bin).mtimeMs >= latestSrcMtime) {
-    continue;
-  }
-  execFileSync(rustcBin, ["--edition", "2021", "-O", target.src, "-o", target.bin], {
-    stdio: "inherit",
-    env,
-  });
-  console.log("Built " + target.label + ":", target.bin);
+for (const name of ["nn-infer", "nn-code", "nn-browser"]) {
+  copyFileSync(join(targetDir, "release", exe(name)), join(outDir, exe(name)));
 }
 
-const nnCodeBin = targets[1].bin;
+const nnCodeBin = join(outDir, exe("nn-code"));
 const defaultPolicyBin = resolve(modelsOutDir, "nn-code-policy.nnbin");
 const defaultPolicyPkg = resolve(modelsOutDir, "nn-code-policy.package.json");
 if (!existsSync(defaultPolicyBin)) {
@@ -94,7 +56,7 @@ if (!existsSync(defaultPolicyBin)) {
   );
 }
 
-const nnBrowserBin = targets[2].bin;
+const nnBrowserBin = join(outDir, exe("nn-browser"));
 const defaultBrowserPolicyBin = resolve(modelsOutDir, "nn-browser-policy.nnbin");
 const defaultBrowserPolicyPkg = resolve(modelsOutDir, "nn-browser-policy.package.json");
 if (!existsSync(defaultBrowserPolicyBin)) {

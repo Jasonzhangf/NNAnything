@@ -6,11 +6,9 @@ mod ast_verify;
 mod cpp_call_verify;
 mod encoder64;
 mod flywheel;
-mod json;
+use nn_native::{json, nnbin, sha256};
 mod lexer;
-mod nnbin;
 mod rg_exec;
-mod sha256;
 mod sqlite;
 mod table_policy;
 
@@ -21,7 +19,12 @@ use flywheel::{
     run_flywheel_label, run_flywheel_tick, run_flywheel_train_outcome, DEFAULT_FLYWHEEL_INTERVAL_SEC,
 };
 use json::escape_json_str;
-use nnbin::{forward_mlp64, load_nnbin, Model};
+use nnbin::{forward_mlp64, Model};
+
+const CODE_MODEL_ID: &str = "nn-code-single-table-policy";
+fn load_nnbin(path: &std::path::Path) -> Result<Model, String> {
+    nnbin::load_policy(path, CODE_MODEL_ID, nnbin::SINGLE_TABLE_ENCODER_VERSION)
+}
 use rg_exec::{
     execute_atomic_operator, normalize_rel_path, run_rg_json,
     verify_confined_rel_path, EpisodeMeta,

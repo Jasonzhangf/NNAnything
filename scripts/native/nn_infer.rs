@@ -1,9 +1,9 @@
-mod json;
+use nn_native::json;
 mod preprocess;
 
 use std::collections::HashMap;
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -11,138 +11,22 @@ use std::process;
 use std::sync::Arc;
 use std::thread;
 
-const MAGIC: &[u8; 8] = b"NNBIN001";
-const FORMAT_VERSION: u32 = 1;
-const HEADER_BYTES: usize = 28;
-const INPUT_DIM: usize = 64;
-const HIDDEN_DIM: usize = 64;
-const TOTAL_FLOATS: usize = 64 * 64 + 64 + 64 * 64 + 64 + 64 + 1; // 8385
+use nn_native::nnbin::{decode_nnbin, forward_mlp64, FORMAT_VERSION, HIDDEN_DIM, INPUT_DIM, OUTPUT_DIM};
 
 struct Model {
     name: String,
-    encoder_version: String,
-    input_dim: u32,
-    hidden_dim: u32,
-    output_dim: u32,
+    weights: nn_native::nnbin::Model,
     metadata_json: String,
-    w1: Vec<f64>,
-    b1: Vec<f64>,
-    w2: Vec<f64>,
-    b2: Vec<f64>,
-    wout: Vec<f64>,
-    bout: f64,
-}
-
-fn read_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-fn read_f64_slice(buf: &[u8], off: &mut usize, count: usize) -> Vec<f64> {
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let end = *off + 8;
-        let bytes: [u8; 8] = buf[*off..end].try_into().expect("slice length 8");
-        out.push(f64::from_le_bytes(bytes));
-        *off = end;
-    }
-    out
 }
 
 fn load_model(path: &Path) -> Result<Model, String> {
-    let mut file = File::open(path).map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-
-    if buf.len() < HEADER_BYTES {
-        return Err("binary model smaller than header".to_string());
-    }
-    if &buf[0..8] != MAGIC {
-        return Err("invalid NNBIN magic".to_string());
-    }
-    let fmt = read_u32_le(&buf, 8);
-    if fmt != FORMAT_VERSION {
-        return Err(format!("unsupported NNBIN format version: {}", fmt));
-    }
-    let input_dim = read_u32_le(&buf, 12);
-    let hidden_dim = read_u32_le(&buf, 16);
-    let output_dim = read_u32_le(&buf, 20);
-    if input_dim as usize != INPUT_DIM || hidden_dim as usize != HIDDEN_DIM || output_dim != 1 {
-        return Err("unsupported model dimensions".to_string());
-    }
-    let meta_len = read_u32_le(&buf, 24) as usize;
-    let expected_total = HEADER_BYTES + meta_len + TOTAL_FLOATS * 8;
-    if buf.len() != expected_total {
-        return Err(format!(
-            "binary model byte size mismatch: expected {}, got {}",
-            expected_total,
-            buf.len()
-        ));
-    }
-    let metadata_json = String::from_utf8(buf[HEADER_BYTES..HEADER_BYTES + meta_len].to_vec())
-        .map_err(|e| format!("invalid metadata utf-8: {}", e))?;
-
-    let mut off = HEADER_BYTES + meta_len;
-    let w1 = read_f64_slice(&buf, &mut off, HIDDEN_DIM * INPUT_DIM);
-    let b1 = read_f64_slice(&buf, &mut off, HIDDEN_DIM);
-    let w2 = read_f64_slice(&buf, &mut off, HIDDEN_DIM * HIDDEN_DIM);
-    let b2 = read_f64_slice(&buf, &mut off, HIDDEN_DIM);
-    let wout = read_f64_slice(&buf, &mut off, HIDDEN_DIM);
-    let bout = read_f64_slice(&buf, &mut off, 1)[0];
-
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model")
-        .to_string();
-    let encoder_version = json::parse_json(&metadata_json)
-        .ok()
-        .and_then(|v| v.field_str("encoderVersion").map(|s| s.to_string()))
-        .unwrap_or_default();
-
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let (weights, metadata) = decode_nnbin(&bytes)?;
     Ok(Model {
-        name: stem,
-        encoder_version,
-        input_dim,
-        hidden_dim,
-        output_dim,
-        metadata_json,
-        w1,
-        b1,
-        w2,
-        b2,
-        wout,
-        bout,
+        name: path.file_stem().and_then(|s| s.to_str()).ok_or("invalid model filename")?.into(),
+        weights,
+        metadata_json: metadata.into(),
     })
-}
-
-fn forward_one(m: &Model, x: &[f64]) -> f64 {
-    let mut h1 = [0.0f64; HIDDEN_DIM];
-    let mut h2 = [0.0f64; HIDDEN_DIM];
-
-    for i in 0..HIDDEN_DIM {
-        let mut sum = m.b1[i];
-        let row = &m.w1[i * INPUT_DIM..(i + 1) * INPUT_DIM];
-        for j in 0..INPUT_DIM {
-            sum += row[j] * x[j];
-        }
-        h1[i] = if sum > 0.0 { sum } else { 0.0 };
-    }
-
-    for i in 0..HIDDEN_DIM {
-        let mut sum = m.b2[i];
-        let row = &m.w2[i * HIDDEN_DIM..(i + 1) * HIDDEN_DIM];
-        for j in 0..HIDDEN_DIM {
-            sum += row[j] * h1[j];
-        }
-        h2[i] = if sum > 0.0 { sum } else { 0.0 };
-    }
-
-    let mut out = m.bout;
-    for i in 0..HIDDEN_DIM {
-        out += m.wout[i] * h2[i];
-    }
-    out
 }
 
 fn parse_number_array(bytes: &[u8], pos: &mut usize) -> Result<Vec<f64>, ()> {
@@ -192,10 +76,7 @@ fn infer_json(m: &Model, body: &str) -> Result<String, ()> {
                 break;
             }
             let vec = parse_number_array(bytes, &mut pos)?;
-            if vec.len() != INPUT_DIM {
-                return Err(());
-            }
-            scores.push(forward_one(m, &vec));
+            scores.push(forward_mlp64(&m.weights, vec.as_slice().try_into().map_err(|_| ())?));
         }
         let mut out = String::from("{\"scores\":[");
         for (i, s) in scores.iter().enumerate() {
@@ -211,10 +92,7 @@ fn infer_json(m: &Model, body: &str) -> Result<String, ()> {
     if let Some(idx) = body.find("\"input\"") {
         let mut pos = idx;
         let vec = parse_number_array(bytes, &mut pos)?;
-        if vec.len() != INPUT_DIM {
-            return Err(());
-        }
-        let score = forward_one(m, &vec);
+        let score = forward_mlp64(&m.weights, vec.as_slice().try_into().map_err(|_| ())?);
         return Ok(format!("{{\"score\":{:.17}}}", score));
     }
 
@@ -290,7 +168,7 @@ fn handle_http_connection(mut stream: TcpStream, registry: Arc<HashMap<String, A
             .map(|(k, m)| {
                 format!(
                     "{{\"name\":\"{}\",\"inputDim\":{},\"hiddenDim\":{},\"outputDim\":{},\"metadata\":{}}}",
-                    k, m.input_dim, m.hidden_dim, m.output_dim, m.metadata_json
+                    k, INPUT_DIM, HIDDEN_DIM, OUTPUT_DIM, m.metadata_json
                 )
             })
             .collect::<Vec<_>>()
@@ -315,7 +193,7 @@ fn handle_http_connection(mut stream: TcpStream, registry: Arc<HashMap<String, A
                 return;
             }
         };
-        match preprocess::adaptive_decide(&model.encoder_version, &parsed, &|vec| forward_one(model, vec)) {
+        match preprocess::adaptive_decide(&model.weights.encoder_version, &parsed, &|vec| forward_mlp64(&model.weights, vec)) {
             Ok(res) => write_http_response(&mut stream, "200 OK", &res),
             Err(code) => write_http_response(&mut stream, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", code)),
         }
@@ -421,7 +299,7 @@ fn main() {
     if mode == "--info" {
         println!(
             "{{\"formatVersion\":{},\"inputDim\":{},\"hiddenDim\":{},\"outputDim\":{},\"metadata\":{}}}",
-            FORMAT_VERSION, model.input_dim, model.hidden_dim, model.output_dim, model.metadata_json
+            FORMAT_VERSION, INPUT_DIM, HIDDEN_DIM, OUTPUT_DIM, model.metadata_json
         );
         return;
     }

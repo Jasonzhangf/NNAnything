@@ -28,6 +28,19 @@ name = "nn-browser"
 version = "0.1.0"
 dependencies = [
  "appsdk-table-engine",
+ "pipeline_runtime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pipeline_runtime"
+version = "0.4.0"
+source = "git+https://github.com/Jasonzhangf/appsdk.git?rev=ade9028721b0482885c81ec1706033751b50e2e6#ade9028721b0482885c81ec1706033751b50e2e6"
+dependencies = [
+ "appsdk-table-engine",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

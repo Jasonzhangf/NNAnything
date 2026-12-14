@@ -4,14 +4,13 @@
 // one 64-dim NNBIN001 policy model (~/.nn-node/models/nn-browser-policy.nnbin),
 // and one thin humanized viewport driver (application/browser-runner/driver.mjs).
 
+mod browser_chips;
 mod browser_features;
 mod browser_flywheel;
 mod browser_memory;
 mod browser_schema;
 mod browser_tables;
-mod json;
-mod nnbin;
-mod sha256;
+use nn_native::{json, nnbin, sha256};
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -38,7 +37,8 @@ use browser_tables::{
     ElementProperty, ELEMENT_PROPERTIES, ElementRelation, ELEMENT_RELATIONS,
 };
 use json::{escape_json_str, parse_json, JsonVal};
-use nnbin::{forward_mlp64, load_nnbin};
+use nnbin::forward_mlp64;
+use browser_flywheel::load_nnbin;
 use sha256::short_id_hex;
 
 const EXIT_OK: i32 = 0;
@@ -1774,6 +1774,8 @@ fn run_steps(
     bound_model: &nnbin::Model,
     driver: &mut BrowserDriverGuard,
 ) -> Result<bool, String> {
+    let observe = browser_chips::OBSERVE.as_ref().map_err(Clone::clone)?;
+    let decisions = browser_chips::decisions()?;
     set_episode_status(db, run_id, "Observing", "", 0, 0, 0, true)?;
     let mut step_idx = 0i64;
     let mut refusal_count = 0i64;
@@ -1814,13 +1816,9 @@ fn run_steps(
             let fid = persist_frame_and_elements(db, run_id, step_idx, &parsed)?;
             (fid, parsed)
           };
-          let p=&pair.1;
-          let f=&p.frame;
-          let empty=p.elements.is_empty() && !p.has_foreground_text && p.visible_texts.is_empty()
-            && !f.has_blocking_modal && !f.has_auth_barrier && !f.has_payment_barrier
-            && !f.has_captcha_barrier && !f.visual_loading && f.inflight_mutations==0
-            && f.max_scroll_y==0.0 && !f.unassessed_blocking_gap && goal.status_condition.is_none();
-          match browser_tables::observation_plan(empty,retries>=browser_tables::MAX_CONSECUTIVE_WAITS)? {
+          match observe.run(&pair.1, browser_chips::Observation::Frame {
+              conditional: goal.status_condition.is_some(), retries,
+          })? {
             "use" => break pair,
             "watch" => retries+=1,
             "unknown" => return incomplete("OBSERVE","EMPTY_VIEWPORT",step_idx,refusal_count),
@@ -1864,8 +1862,7 @@ fn run_steps(
             history_by_elem,
             global_no_effect_ops,
         };
-        let mut candidates = candidates_with_timer(&ctx,trigger && step_idx==0);
-        if let Some(rule) = &goal.status_condition {
+        let restriction = if let Some(rule) = &goal.status_condition {
             let edge = before_parsed.edge.as_ref().filter(|e| {
                 let source=match rule {
                     StatusCondition::Trigger {source:Some(label),..} => Some(label),
@@ -1893,16 +1890,16 @@ fn run_steps(
             let decision = if timed_out {browser_tables::StatusDecision::Timeout} else {
                 status_decision(rule, first_edge.as_ref(), edge, consecutive_waits, attempted, expired, proof_seen)
             };
-            browser_features::restrict_status(&mut candidates, decision, edge.map_or("", |e| e.target.as_str()));
-            if step_idx == 0 { first_edge = before_parsed.edge; }
+            Some((decision, edge.map_or("", |e| e.target.as_str()).to_owned()))
+        } else { None };
+        let request = browser_chips::Decision {
+            context: ctx, armed: trigger && step_idx == 0, restriction, model: bound_model,
+        };
+        let (candidates, chosen_idx) = decisions.run(&request, browser_chips::Stage::Start)?;
+        let ctx = request.context;
+        if goal.status_condition.is_some() && step_idx == 0 {
+            first_edge = before_parsed.edge;
         }
-
-        let chosen_idx = rank_allowed(bound_model, &candidates).unwrap_or_else(|| {
-            candidates
-                .iter()
-                .position(|c| c.op == BrowserOp::StopUnachievable)
-                .unwrap_or(candidates.len() - 1)
-        });
         let chosen: ActionCandidate = candidates[chosen_idx].clone();
         let candidates_json = serialize_candidates_json(&candidates);
 
@@ -2260,7 +2257,10 @@ fn cmd_verify_features(args: &[String]) -> i32 {
         }
     };
     if !no_seed {
-        let _ = ensure_model_loaded(&db, &paths.model_path);
+        if let Err(error) = ensure_model_loaded(&db, &paths.model_path) {
+            eprintln!("{}", error);
+            return EXIT_USAGE_OR_ERROR;
+        }
     }
 
     // Verify 0 forbidden identity tokens in slot names
@@ -2648,6 +2648,12 @@ fn main() {
     if argv.len() < 2 {
         print_help();
         std::process::exit(EXIT_USAGE_OR_ERROR);
+    }
+    if matches!(argv[1].as_str(), "run" | "verify-features" | "flywheel" | "behavior-report") {
+        if let Err(error) = browser_tables::validate_policies() {
+            eprintln!("{}", error);
+            std::process::exit(EXIT_VERIFICATION_FAILED);
+        }
     }
     let code = match argv[1].as_str() {
         "doctor" => cmd_doctor(&argv[2..]),

@@ -955,9 +955,30 @@ const MODAL_RULES: &[(bool,Option<bool>,Option<bool>,ModalPolicy)]=&[
     (true,Some(false),Some(false),ModalPolicy{blocks_completion:true,reserve_target:false}),
 ];
 pub fn modal_policy(blocking:bool, named:bool, witnessed:bool)->ModalPolicy {
-    appsdk_table_engine::decide(MODAL_RULES,appsdk_table_engine::Mode::Unique,
+    decide_modal(blocking, named, witnessed).expect("validated static modal policy")
+}
+fn decide_modal(blocking:bool, named:bool, witnessed:bool)->Result<ModalPolicy,String> {
+    Ok(appsdk_table_engine::decide(MODAL_RULES,appsdk_table_engine::Mode::Unique,
         |r| r.0==blocking && r.1.is_none_or(|v|v==named) && r.2.is_none_or(|v|v==witnessed),
-        |r|Ok(r.3)).expect("static modal policy must have one result")[0]
+        |r|Ok(r.3))?[0])
+}
+
+// Check the complete, finite policy domains before opening a store or driver.
+pub fn validate_policies() -> Result<(), String> {
+    for [empty, exhausted] in boolean_inputs() {
+        observation_plan(empty, exhausted)?;
+    }
+    for [blocking, named, witnessed] in boolean_inputs() {
+        decide_modal(blocking, named, witnessed)?;
+    }
+    for [legal, achieved, progressed, executed] in boolean_inputs() {
+        supervise(legal, achieved, progressed, executed)?;
+    }
+    Ok(())
+}
+
+fn boolean_inputs<const N: usize>() -> impl Iterator<Item = [bool; N]> {
+    (0..1usize << N).map(|bits| std::array::from_fn(move |i| bits & (1 << i) != 0))
 }
 
 // Only the matching required condition can supervise a successful actuation.

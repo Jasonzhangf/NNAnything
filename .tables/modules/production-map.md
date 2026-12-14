@@ -75,6 +75,10 @@ source_paths:
   - application/browser-runner/collect.mjs
   - application/browser-runner/search-routes.mjs
   - application/browser-runner/install-global.mjs
+  - scripts/build-native-infer.mjs
+  - scripts/native/lib.rs
+  - scripts/native/nnbin.rs
+  - scripts/native/nn_infer.rs
   - scripts/native/nn_code.rs
   - scripts/native/ast_verify.rs
   - scripts/native/cpp_call_verify.rs
@@ -85,6 +89,7 @@ source_paths:
   - scripts/native/table_policy.rs
   - scripts/native/flywheel.rs
   - scripts/native/browser_tables.rs
+  - scripts/native/browser_chips.rs
   - scripts/native/Cargo.toml
   - scripts/native/Cargo.lock
   - scripts/native/browser_schema.rs
@@ -168,7 +173,8 @@ source_paths:
 | req_in | repository executable | nn-code | typed CLI args and single-table SQLite WAL | nn_code.rs single-table loop | scripts/native/nn_code.rs |
 | req_in | local consumer | debug, change | scope, symbols or error literal, evidence budget | AppSDK Table Engine v1 plan, native nn-code, syntax observations, local sections | playground/cli/evidence/query.mjs, playground/cli/evidence/plans.json, playground/cli/evidence/syntax.mjs |
 | req_in | repository executable | nn-computer | one typed JSON request on stdin | AppSDK Table Engine v1 selects the operation, macOS AppKit and AX return a receipt | lib/adapters/computer-use/operations.json; lib/adapters/computer-use/main.swift |
-| req_in | repository executable | nn-browser | typed BrowserGoalSpec JSON + isolated profileId | nn_browser.rs single-table pure-viewport loop | scripts/native/nn_browser.rs; scripts/native/browser_tables.rs |
+| req_in | repository executable | nn-infer | NNBIN001 and 64 input features | shared NNBIN decoder and forward computation | scripts/native/nn_infer.rs; scripts/native/nnbin.rs |
+| req_in | repository executable | nn-browser | typed BrowserGoalSpec JSON + isolated profileId | DAGPipe observation, gated action ranking and receipt supervision | scripts/native/nn_browser.rs; scripts/native/browser_tables.rs; scripts/native/browser_chips.rs |
 | req_in | repository executable | nn-browser doctor | isolated logical profile | check binding without a TaskSpace | scripts/native/nn_browser.rs; application/browser-runner/driver.mjs |
 | req_in | repository executable | nn-browser behavior-report | explicit offline policy file | behavior catalog and gated curriculum replay | scripts/native/browser_tables.rs; scripts/native/browser_flywheel.rs; scripts/native/nn_browser.rs |
 | req_in | package export | nnanything/browser-classify | BrowserDocument + explicit file weight options | classifyBrowserBasicKinds | lib/browser-classify.ts; lib/adapters/browser/file-weight-classify.ts |

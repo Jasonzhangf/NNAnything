@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-14 原生 Chip 试点。三个原生入口共用 [NNBIN 解析与前向](scripts/native/nnbin.rs)，策略入口核对模型与编码器。浏览器通过 [DAGPipe 0.4](scripts/native/browser_chips.rs) 执行前景观测、候选限制与排序、监督证据准入。隔离测试 [改表和冲突拒绝](tests/nn-browser-chips.test.mjs) 已过，Chrome 与独立 Ego 在受控本地页各回放 200 条唯一结果。未部署全局，未更改在用模型。AppSDK 布局检查仍报告既有 lib/adapters 冲突。
+
 2026-12-14 [Ego 独立档案已恢复](docs/skills/nn-browser/SKILL.md#恢复独立-ego-档案)。从空白目录增量导入专用档案，按 SDK ID 与唯一名称绑定。全局入口在仓库外无环境变量连续两次执行真实 Ego 本地搜索，各 200 条唯一结果、27 步、零拒绝，逐条核对回执与帧。开始和两次结束后 doctor 均通过。未重放外部任务。
 
 2026-12-14 [浏览器诊断与监督](docs/skills/nn-browser/SKILL.md)新增独立档案预检、空视口事件复观、目标弹窗见证和精确点击。诊断可按库分列模型与任务，飞轮按决策记录必需条件进展和验证成员。隔离 Chrome 验证延迟出现、持续空白、目标弹窗与支付交接。现有 Ego 档案被标记为默认，禁止改用个人档案。历史站点结果不计本次复测。

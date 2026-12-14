@@ -29,12 +29,10 @@ test("operation, query and ordered stop rules have one static authority", () => 
 test("stop gate preserves refusal priority and one/all boundaries", () => {
   const dir = mkdtempSync(join(tmpdir(), "nn-stop-gate-"));
   try {
-    const bin = join(dir, "gate-tests");
-    const build = spawnSync(join(homedir(), ".cargo/bin/rustc"), ["--edition", "2021", "--test",
-      join(ROOT, "scripts/native/nn_code.rs"), "-o", bin], { encoding: "utf8", timeout: 60_000 });
-    assert.ifError(build.error);
-    assert.equal(build.status, 0, build.stderr);
-    const result = spawnSync(bin, ["operation_spec_tests", "--nocapture"], { encoding: "utf8", timeout: 10_000 });
+    const result = spawnSync(join(homedir(), ".cargo/bin/cargo"), [
+      "test", "--locked", "--manifest-path", join(ROOT, "scripts/native/Cargo.toml"),
+      "--bin", "nn-code", "--target-dir", dir, "operation_spec_tests", "--", "--nocapture",
+    ], { encoding: "utf8", timeout: 120_000 });
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.match(result.stdout, /2 passed/);

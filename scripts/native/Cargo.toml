@@ -4,9 +4,24 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lib]
+name = "nn_native"
+path = "lib.rs"
+
+[[bin]]
+name = "nn-code"
+path = "nn_code.rs"
+
+[[bin]]
+name = "nn-infer"
+path = "nn_infer.rs"
+
 [[bin]]
 name = "nn-browser"
 path = "nn_browser.rs"
 
 [dependencies]
+pipeline_runtime = { git = "https://github.com/Jasonzhangf/appsdk.git", rev = "ade9028721b0482885c81ec1706033751b50e2e6" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 appsdk-table-engine = { git = "https://github.com/Jasonzhangf/routecodex.git", rev = "ae45194cbfd7a55b6878e9078e9730a4e0630902" }

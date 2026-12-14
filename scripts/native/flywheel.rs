@@ -12,12 +12,13 @@ use crate::encoder64::{
 };
 use crate::json::{escape_json_str, parse_json, parse_object_fields};
 use crate::nnbin::{
-    create_xavier_model, evaluate_groups, forward_mlp64, load_nnbin, save_nnbin_atomic,
+    create_xavier_model, evaluate_groups, forward_mlp64, save_nnbin_atomic,
     save_unified_package_json_atomic, train_group_loss_inherited, Model, TrainCandidate,
     TrainGroup,
 };
 use crate::rg_exec::{observe_rg_scope, rg_scope_key, run_rg_json, verify_confined_rel_path};
 use crate::sha256::sha256_hex;
+use crate::load_nnbin;
 use crate::sqlite::{Db, SQLITE_ROW};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -450,7 +451,7 @@ pub fn bootstrap_baseline_policy(
     out_pkg_json: Option<&Path>,
 ) -> Result<String, String> {
     let curriculum = build_anchor_curriculum();
-    let init = create_xavier_model(0x20261211, "nn-code-single-table-policy", "1.0.0");
+    let init = create_xavier_model(0x20261211, crate::CODE_MODEL_ID, "1.0.0");
     let mut outcome = train_group_loss_inherited(
         &init,
         &curriculum,

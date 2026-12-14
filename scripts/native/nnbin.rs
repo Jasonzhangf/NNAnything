@@ -1,7 +1,7 @@
 // NNBIN001 v1 (64 -> 64 -> 64 -> 1 ReLU MLP, 8,385 f64 parameters)
 // Forward inference, analytic backpropagation, and inherited L_group(g) = logZ_all - logZ_allowed trainer.
 
-use crate::json::{escape_json_str, parse_json};
+use crate::json::escape_json_str;
 use crate::sha256::short_id_hex;
 use std::fs;
 use std::io::Write;
@@ -115,6 +115,20 @@ pub fn serialize_nnbin(model: &Model) -> Result<Vec<u8>, String> {
 }
 
 pub fn parse_nnbin_bytes(buf: &[u8]) -> Result<Model, String> {
+    decode_nnbin(buf).map(|(model, _)| model)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Metadata {
+    model_id: String,
+    version: String,
+    encoder_version: String,
+    #[serde(alias = "candidateAdoption")]
+    adoption: String,
+}
+
+pub fn decode_nnbin(buf: &[u8]) -> Result<(Model, &str), String> {
     if buf.len() < HEADER_BYTES || &buf[0..8] != MAGIC {
         return Err("invalid NNBIN001 magic header".to_string());
     }
@@ -133,28 +147,13 @@ pub fn parse_nnbin_bytes(buf: &[u8]) -> Result<Model, String> {
         return Err(format!("nnbin size mismatch: expected {expected}, got {}", buf.len()));
     }
 
-    let meta_str = std::str::from_utf8(&buf[HEADER_BYTES..HEADER_BYTES + meta_len]).unwrap_or("{}");
-    let meta_val = parse_json(meta_str).ok();
-    let model_id = meta_val
-        .as_ref()
-        .and_then(|v| v.field_str("modelId"))
-        .unwrap_or("nn-code-single-table-policy")
-        .to_string();
-    let version = meta_val
-        .as_ref()
-        .and_then(|v| v.field_str("version"))
-        .unwrap_or("1.0.0")
-        .to_string();
-    let encoder_version = meta_val
-        .as_ref()
-        .and_then(|v| v.field_str("encoderVersion"))
-        .unwrap_or(SINGLE_TABLE_ENCODER_VERSION)
-        .to_string();
-    let adoption = meta_val
-        .as_ref()
-        .and_then(|v| v.field_str("adoption"))
-        .unwrap_or("not_applied")
-        .to_string();
+    let meta_str = std::str::from_utf8(&buf[HEADER_BYTES..HEADER_BYTES + meta_len])
+        .map_err(|_| "invalid NNBIN metadata UTF-8")?;
+    let Metadata { model_id, version, encoder_version, adoption } =
+        serde_json::from_str(meta_str).map_err(|e| format!("invalid NNBIN metadata: {e}"))?;
+    if [&model_id, &version, &encoder_version, &adoption].iter().any(|v| v.trim().is_empty()) {
+        return Err("empty NNBIN metadata field".into());
+    }
 
     let mut off = HEADER_BYTES + meta_len;
     let w1 = read_f64_slice(buf, &mut off, HIDDEN_DIM * INPUT_DIM);
@@ -163,9 +162,12 @@ pub fn parse_nnbin_bytes(buf: &[u8]) -> Result<Model, String> {
     let b2 = read_f64_slice(buf, &mut off, HIDDEN_DIM);
     let wout = read_f64_slice(buf, &mut off, HIDDEN_DIM);
     let bout = read_f64_slice(buf, &mut off, 1)[0];
+    if !bout.is_finite() || [&w1, &b1, &w2, &b2, &wout].iter().any(|v| v.iter().any(|x| !x.is_finite())) {
+        return Err("non-finite NNBIN parameter".into());
+    }
     let digest = short_id_hex(buf);
 
-    Ok(Model {
+    Ok((Model {
         model_id,
         version,
         encoder_version,
@@ -177,12 +179,16 @@ pub fn parse_nnbin_bytes(buf: &[u8]) -> Result<Model, String> {
         wout,
         bout,
         digest,
-    })
+    }, meta_str))
 }
 
-pub fn load_nnbin(path: &Path) -> Result<Model, String> {
+pub fn load_policy(path: &Path, model_id: &str, encoder: &str) -> Result<Model, String> {
     let buf = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    parse_nnbin_bytes(&buf)
+    let model = parse_nnbin_bytes(&buf)?;
+    if model.model_id != model_id || model.encoder_version != encoder {
+        return Err(format!("MODEL_IDENTITY_MISMATCH: expected {model_id} / {encoder}"));
+    }
+    Ok(model)
 }
 
 fn publish_bytes(path: &Path, extension: &str, bytes: &[u8]) -> Result<(), String> {
@@ -204,8 +210,9 @@ fn publish_bytes(path: &Path, extension: &str, bytes: &[u8]) -> Result<(), Strin
 
 pub fn save_nnbin_atomic(path: &Path, model: &Model) -> Result<Model, String> {
     let bytes = serialize_nnbin(model)?;
+    let decoded = parse_nnbin_bytes(&bytes)?;
     publish_bytes(path, "nnbin", &bytes)?;
-    parse_nnbin_bytes(&bytes)
+    Ok(decoded)
 }
 
 pub fn save_unified_package_json_atomic(path: &Path, model: &Model) -> Result<(), String> {
@@ -268,29 +275,7 @@ pub fn create_xavier_model(seed: u32, model_id: &str, version: &str) -> Model {
 }
 
 pub fn forward_mlp64(model: &Model, x: &[f64; 64]) -> f64 {
-    let mut h1 = [0.0f64; 64];
-    for i in 0..64 {
-        let mut s = model.b1[i];
-        let base = i * 64;
-        for j in 0..64 {
-            s += model.w1[base + j] * x[j];
-        }
-        h1[i] = if s > 0.0 { s } else { 0.0 };
-    }
-    let mut h2 = [0.0f64; 64];
-    for i in 0..64 {
-        let mut s = model.b2[i];
-        let base = i * 64;
-        for j in 0..64 {
-            s += model.w2[base + j] * h1[j];
-        }
-        h2[i] = if s > 0.0 { s } else { 0.0 };
-    }
-    let mut out = model.bout;
-    for i in 0..64 {
-        out += model.wout[i] * h2[i];
-    }
-    out
+    forward_trace64(model, x).score
 }
 
 struct Trace64 {
@@ -301,6 +286,8 @@ struct Trace64 {
     score: f64,
 }
 
+// Inference needs only the score. Inline so unused training activations can be eliminated.
+#[inline]
 fn forward_trace64(model: &Model, x: &[f64; 64]) -> Trace64 {
     let mut z1 = [0.0f64; 64];
     let mut h1 = [0.0f64; 64];

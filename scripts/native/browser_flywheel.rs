@@ -15,7 +15,7 @@ use crate::browser_schema::{BrowserDb, SqlParam};
 use crate::browser_tables::{BrowserOp, CIRCUIT_BREAKER_MAX_REFUSALS};
 use crate::json::{escape_json_str, parse_json};
 use crate::nnbin::{
-    create_xavier_model, evaluate_groups, forward_mlp64, load_nnbin, parse_nnbin_bytes,
+    create_xavier_model, evaluate_groups, forward_mlp64, parse_nnbin_bytes,
     save_nnbin_atomic, serialize_nnbin, train_group_loss_inherited, Model, TrainCandidate,
     TrainGroup,
 };
@@ -1048,73 +1048,29 @@ pub fn label_unlabeled_decisions(db: &BrowserDb) -> Result<(usize, usize), Strin
          ORDER BY d.decision_id ASC",
         &[],
     )?;
+    let policy = crate::browser_chips::supervision()?;
     let mut labeled_count = 0usize;
     let mut incomplete_count = 0usize;
-
-    for r in rows {
-        let decision_id = r[0].as_i64();
-        let chosen_idx = r[3].as_i64();
-        let chosen_op = r[4].as_str().to_string();
-        let candidates_json = r[5].as_str().to_string();
-        let obs_complete = r[6].as_i64() != 0;
-        let blocking_gap = r[7].as_i64() != 0;
-
-        if !obs_complete || blocking_gap {
-            db.execute(
-                "UPDATE decision_steps
-                 SET label_status = 'incomplete', label_reason = 'OBSERVATION_INCOMPLETE'
-                 WHERE decision_id = ?1",
-                &[SqlParam::Int(decision_id)],
-            )?;
-            incomplete_count += 1;
-            continue;
-        }
-
-        let (ops, gates, feats) = match deserialize_candidates_json(&candidates_json) {
-            Ok(v) => v,
-            Err(_) => {
+    for row in rows {
+        let receipt = row.as_slice().try_into().map_err(|_| "INVALID_SUPERVISION_ROW")?;
+        match policy.run(receipt, crate::browser_chips::Witness::Receipt)? {
+            Ok(()) => {
                 db.execute(
                     "UPDATE decision_steps
-                     SET label_status = 'incomplete', label_reason = 'CORRUPT_CANDIDATES_JSON'
-                     WHERE decision_id = ?1",
-                    &[SqlParam::Int(decision_id)],
+                     SET gold_idx = ?1, label_status = 'labeled', label_reason = 'required_progress_verified'
+                     WHERE decision_id = ?2",
+                    &[SqlParam::Int(row[3].as_i64()), SqlParam::Int(row[0].as_i64())],
+                )?;
+                labeled_count += 1;
+            }
+            Err(reason) => {
+                db.execute(
+                    "UPDATE decision_steps SET label_status = 'incomplete', label_reason = ?1
+                     WHERE decision_id = ?2",
+                    &[SqlParam::Text(reason.into()), SqlParam::Int(row[0].as_i64())],
                 )?;
                 incomplete_count += 1;
-                continue;
             }
-        };
-
-        if chosen_idx < 0 || (chosen_idx as usize) >= feats.len() {
-            db.execute(
-                "UPDATE decision_steps
-                 SET label_status = 'incomplete', label_reason = 'INVALID_CHOSEN_IDX'
-                 WHERE decision_id = ?1",
-                &[SqlParam::Int(decision_id)],
-            )?;
-            incomplete_count += 1;
-            continue;
-        }
-
-        // A terminal gate, scroll or disappearing dialog is not a teacher.
-        let idx=chosen_idx as usize;
-        if crate::browser_tables::supervise(gates[idx] && ops[idx]==chosen_op,
-            r[8].as_str()=="Achieved", r[9].as_i64()==1,
-            r[10].as_str()=="executed" && r[11].as_i64()==0)? {
-            db.execute(
-                "UPDATE decision_steps
-                 SET gold_idx = ?1, label_status = 'labeled', label_reason = 'required_progress_verified'
-                 WHERE decision_id = ?2",
-                &[SqlParam::Int(chosen_idx), SqlParam::Int(decision_id)],
-            )?;
-            labeled_count += 1;
-        } else {
-            db.execute(
-                "UPDATE decision_steps
-                 SET label_status = 'incomplete', label_reason = 'NO_CAUSAL_PROGRESS_WITNESS'
-                 WHERE decision_id = ?1",
-                &[SqlParam::Int(decision_id)],
-            )?;
-            incomplete_count += 1;
         }
     }
 
@@ -1202,11 +1158,12 @@ fn curriculum_seed() -> Result<Model, String> {
     create_browser_seed_model(0x2026_1211, "1.0.0-seed")
 }
 
+pub fn load_nnbin(path: &Path) -> Result<Model, String> {
+    crate::nnbin::load_policy(path, BROWSER_MODEL_ID, NN_BROWSER_POLICY_ENCODER_VERSION)
+}
+
 pub fn behavior_report(path: &Path) -> Result<String, String> {
     let model = load_nnbin(path)?;
-    if model.model_id != BROWSER_MODEL_ID || model.encoder_version != NN_BROWSER_POLICY_ENCODER_VERSION {
-        return Err("expected a compatible nn-browser model".into());
-    }
     let seed = curriculum_seed()?;
     let mut rows = Vec::new();
     for spec in build_curriculum_specs() {
@@ -1294,10 +1251,7 @@ pub fn bootstrap_browser_model(
 
 pub fn ensure_model_loaded(db: &BrowserDb, model_path: &Path) -> Result<Model, String> {
     if model_path.exists() {
-        let m = load_nnbin(model_path)?;
-        if m.encoder_version == NN_BROWSER_POLICY_ENCODER_VERSION {
-            return Ok(m);
-        }
+        return load_nnbin(model_path);
     }
     bootstrap_browser_model(db, model_path, None)
 }
