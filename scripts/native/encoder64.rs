@@ -84,6 +84,10 @@ const OPERATION_SPECS: &[OperationSpec] = &[
 ];
 
 impl AtomicOp {
+    pub fn terminals() -> impl Iterator<Item = Self> {
+        OPERATION_SPECS.iter().filter(|row| row.terminal).map(|row| row.wire)
+    }
+
     fn spec(&self) -> &'static OperationSpec {
         OPERATION_SPECS.iter().find(|row| row.wire == *self).expect("atomic op has a spec")
     }

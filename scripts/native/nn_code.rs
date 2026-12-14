@@ -3,6 +3,7 @@
 // Zero Node/Python/Shell bypasses. Every state transition, tool receipt, training vector, and 2-hour self-evolution cycle lives in one SQLite database.
 
 mod ast_verify;
+mod code_chips;
 mod cpp_call_verify;
 mod encoder64;
 mod flywheel;
@@ -12,21 +13,21 @@ mod rg_exec;
 mod sqlite;
 mod table_policy;
 
-use encoder64::{encode_candidate_64, features_to_blob, AtomicOp, Lang, QueryKind};
+use encoder64::{Lang, QueryKind};
 use flywheel::{
     bootstrap_baseline_policy, daemon_run_loop, daemon_start, daemon_status_json, daemon_stop,
     ensure_periodic_daemon_alive, query_flywheel_history, query_flywheel_status,
     run_flywheel_label, run_flywheel_tick, run_flywheel_train_outcome, DEFAULT_FLYWHEEL_INTERVAL_SEC,
 };
 use json::escape_json_str;
-use nnbin::{forward_mlp64, Model};
+use nnbin::Model;
 
 const CODE_MODEL_ID: &str = "nn-code-single-table-policy";
 fn load_nnbin(path: &std::path::Path) -> Result<Model, String> {
     nnbin::load_policy(path, CODE_MODEL_ID, nnbin::SINGLE_TABLE_ENCODER_VERSION)
 }
 use rg_exec::{
-    execute_atomic_operator, normalize_rel_path, run_rg_json,
+    normalize_rel_path, run_rg_json,
     verify_confined_rel_path, EpisodeMeta,
 };
 use sha256::short_id_hex;
@@ -37,7 +38,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
-use table_policy::{check_soundness_gate, enumerate_table_candidates, query_table_global_stats};
 
 const CLI_VERSION: &str = "2.0.0-single-table";
 const LITERAL_SEARCH_RECEIPT: &str = "rg-literal-receipt";
@@ -232,10 +232,11 @@ fn save_policy_state(db: &Db, run: &str, boundary: usize, g: &encoder64::TableGl
         .bind_text(1, run)?.bind_i64(2, boundary as i64)?.bind_text(3, &stats)?.exec_done()
 }
 
-fn run_single_symbol_episode(
-    db: &Db,
+fn run_single_symbol_episode<'a>(
+    inference: &code_chips::Inference<'a>,
+    db: &'a Db,
     db_path: &Path,
-    model: &Model,
+    model: &'a Model,
     repo_root: &Path,
     repo_id: &str,
     query_kind: QueryKind,
@@ -288,7 +289,7 @@ fn run_single_symbol_episode(
             .exec_done()?;
     }
 
-    let mut ep = EpisodeMeta {
+    let ep = EpisodeMeta {
         run_id: run_id.clone(),
         repo_id: repo_id.to_string(),
         repo_root: repo_root.to_path_buf(),
@@ -305,166 +306,31 @@ fn run_single_symbol_episode(
         steps_executed: 0,
     };
 
-    let mut final_status = "incomplete";
-    let mut terminal_reason: Option<String> = None;
-    let mut had_refusal = false;
-    let mut decision_idx: usize = 0;
-    let mut previous_post = None;
-    let mut state_error = None;
-
-    'steps: while ep.steps_executed < ep.max_steps {
-        let mut blocked_this_turn = BTreeSet::new();
-        let mut dispatched_or_terminated = false;
-
-        for _attempt in 0..4 {
-            let needs_snapshot = previous_post.is_none();
-            let g_stats = match previous_post.take() {
-                Some(state) => state,
-                None => query_table_global_stats(db, &ep)?,
-            };
-            let candidates = enumerate_table_candidates(db, &ep, &g_stats, &blocked_this_turn)?;
-            if candidates.is_empty() {
-                final_status = "incomplete";
-                terminal_reason = Some("NO_ENABLED_CANDIDATES".to_string());
-                dispatched_or_terminated = true;
-                break;
-            }
-
-            let mut encoded_vecs: Vec<[f64; 64]> = Vec::with_capacity(candidates.len());
-            let mut scores: Vec<f64> = Vec::with_capacity(candidates.len());
-            let mut best_idx = 0usize;
-            for (idx, cand) in candidates.iter().enumerate() {
-                let vec = encode_candidate_64(
-                    ep.query_kind,
-                    ep.result_mode_all,
-                    cand.op,
-                    ep.lang,
-                    &g_stats,
-                    &cand.target_features,
-                );
-                let sc = forward_mlp64(model, &vec);
-                if sc > scores.get(best_idx).copied().unwrap_or(f64::NEG_INFINITY) {
-                    best_idx = idx;
-                }
-                encoded_vecs.push(vec);
-                scores.push(sc);
-            }
-
-            let chosen = &candidates[best_idx];
-            let gate_res = check_soundness_gate(&ep, &g_stats, chosen.op);
-            let refusal_code = gate_res.err();
-
-            let cur_step = decision_idx;
-            decision_idx += 1;
-
-            let recorded = db.with_tx(|| {
-                if needs_snapshot {
-                    save_policy_state(db, &ep.run_id, cur_step, &g_stats)?;
-                }
-                for (c_idx, cand) in candidates.iter().enumerate() {
-                    let blob = features_to_blob(&encoded_vecs[c_idx]);
-                    let is_sel = if c_idx == best_idx { 1 } else { 0 };
-                    let gref = if c_idx == best_idx { refusal_code } else { None };
-                    let ins_d = db.prepare(
-                        "INSERT INTO decision_steps (
-                           run_id, step_idx, cand_idx, candidate_ref, op, target_arg,
-                           features_blob, model_score, is_selected, gate_refused
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    )?;
-                    ins_d
-                        .bind_text(1, &ep.run_id)?
-                        .bind_i64(2, cur_step as i64)?
-                        .bind_i64(3, c_idx as i64)?
-                        .bind_text(4, &cand.candidate_ref)?
-                        .bind_text(5, cand.op.as_str())?
-                        .bind_text(6, &cand.target_arg)?
-                        .bind_blob(7, &blob)?
-                        .bind_f64(8, scores[c_idx])?
-                        .bind_i64(9, is_sel)?
-                        .bind_opt_text(10, gref)?
-                        .exec_done()?;
-                }
-                Ok(())
-            });
-            if let Err(error) = recorded {
-                state_error = Some(error);
-                break 'steps;
-            }
-
-            if refusal_code.is_some() {
-                had_refusal = true;
-                blocked_this_turn.insert(chosen.candidate_ref.clone());
-                continue;
-            }
-
-            if chosen.op.is_terminal() {
-                match chosen.op {
-                    AtomicOp::StopAchieved => {
-                        final_status = "achieved";
-                        terminal_reason = None;
-                    }
-                    AtomicOp::StopNotFound => {
-                        final_status = "not_found";
-                        terminal_reason = None;
-                    }
-                    AtomicOp::StopIncomplete => {
-                        final_status = "incomplete";
-                        terminal_reason = Some(table_policy::abstention_reason(&ep, &g_stats).to_string());
-                    }
-                    _ => unreachable!(),
-                }
-                dispatched_or_terminated = true;
-                break;
-            }
-
-            let receipt_id = execute_atomic_operator(
-                db,
-                &ep,
-                cur_step,
-                chosen.op,
-                &chosen.target_arg,
-                now_ms(),
-            )?;
-            ep.steps_executed += 1;
-            // The operator already committed its receipt. A failed observation
-            // must not roll back the link to the action that actually ran.
-            db.prepare("UPDATE decision_steps SET receipt_id = ?1 WHERE run_id = ?2 AND step_idx = ?3 AND is_selected = 1")?
-                .bind_text(1, &receipt_id)?
-                .bind_text(2, &ep.run_id)?
-                .bind_i64(3, cur_step as i64)?
-                .exec_done()?;
-            match query_table_global_stats(db, &ep).and_then(|post| {
-                save_policy_state(db, &ep.run_id, decision_idx, &post)?;
-                Ok(post)
-            }) {
-                Ok(post) => previous_post = Some(post),
-                Err(error) => {
-                    state_error = Some(error);
-                    break 'steps;
-                }
-            }
-            dispatched_or_terminated = true;
-            break;
+    let mut query = code_chips::Query { db, model, ep };
+    let mut previous = None;
+    let (final_status, terminal_reason, state_error) = loop {
+        if query.ep.steps_executed >= query.ep.max_steps {
+            break ("incomplete", Some("STEP_BUDGET_EXHAUSTED"), None);
         }
-
-        if !dispatched_or_terminated || final_status != "incomplete" || terminal_reason.is_some() {
-            if final_status == "achieved" || final_status == "not_found" || terminal_reason.is_some() {
-                break;
+        match inference.run(&query, previous) {
+            Ok(code_chips::Outcome::Next(post)) => {
+                query.ep.steps_executed += 1;
+                previous = Some(post);
             }
+            Ok(code_chips::Outcome::Stop(status, reason)) => break (status, reason, None),
+            Ok(code_chips::Outcome::StateFailed { executed, error }) => {
+                query.ep.steps_executed += usize::from(executed);
+                break ("rejected", Some("POLICY_STATE_FAILED"), Some(error));
+            }
+            Err(error) => break ("rejected", Some("EPISODE_EXECUTION_FAILED"), Some(error)),
         }
-    }
-
-    if state_error.is_some() {
-        final_status = "rejected";
-        terminal_reason = Some("POLICY_STATE_FAILED".to_string());
-    } else if ep.steps_executed >= ep.max_steps && final_status == "incomplete" && terminal_reason.is_none() {
-        terminal_reason = Some("STEP_BUDGET_EXHAUSTED".to_string());
-    }
+    };
+    let ep = query.ep;
 
     // A correct abstention still carries an unresolved site for later learning.
     let (exit_u8, flywheel_queued) = match final_status {
-        "achieved" => (0, had_refusal),
-        "not_found" => (1, had_refusal),
+        "achieved" => (0, false),
+        "not_found" => (1, false),
         "incomplete" => (2, true),
         "rejected" => (4, false),
         _ => return Err(format!("invalid final query status: {final_status}")),
@@ -479,7 +345,7 @@ fn run_single_symbol_episode(
         up_ep
             .bind_i64(1, ep.steps_executed as i64)?
             .bind_text(2, final_status)?
-            .bind_opt_text(3, terminal_reason.as_deref())?
+            .bind_opt_text(3, terminal_reason)?
             .bind_i64(4, if flywheel_queued { 1 } else { 0 })?
             .bind_i64(5, duration_ms)?
             .bind_text(6, &ep.run_id)?
@@ -1330,6 +1196,14 @@ fn main() -> ExitCode {
         Err(e) => return reject_json("MODEL_LOAD_FAILED", &e),
     };
 
+    let inference = if sub == "search" {
+        None
+    } else {
+        match code_chips::Inference::bind() {
+            Ok(plan) => Some(plan),
+            Err(error) => return reject_json("INVALID_QUERY_POLICY", &error),
+        }
+    };
     if is_using_default_global_db(db_raw.as_deref()) && model_raw.is_none() {
         ensure_periodic_daemon_alive(&db_path, &model_path);
     }
@@ -1339,7 +1213,7 @@ fn main() -> ExitCode {
         Err(e) => return reject_json("DB_OPEN_FAILED", &e),
     };
 
-    if sub == "search" {
+    let Some(inference) = inference else {
         let sym = &symbols[0];
         let lang = lang_raw
             .as_deref()
@@ -1434,7 +1308,7 @@ fn main() -> ExitCode {
             all_hits.len(),
         );
         return ExitCode::from(exit);
-    }
+    };
 
     let lang = if let Some(ref lr) = lang_raw {
         match Lang::from_alias(lr) {
@@ -1483,6 +1357,7 @@ fn main() -> ExitCode {
 
     if symbols.len() == 1 {
         match run_single_symbol_episode(
+            &inference,
             &db,
             &db_path,
             &model,
@@ -1513,6 +1388,7 @@ fn main() -> ExitCode {
         let mut all_not_found = true;
         for sym in &symbols {
             match run_single_symbol_episode(
+                &inference,
                 &db,
                 &db_path,
                 &model,

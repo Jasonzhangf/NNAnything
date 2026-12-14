@@ -7,7 +7,7 @@ use crate::rg_exec::{verify_confined_rel_path, CandidateAction, EpisodeMeta};
 use crate::sqlite::{Db, SQLITE_ROW};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub fn query_table_global_stats(db: &Db, ep: &EpisodeMeta) -> Result<TableGlobalStats, String> {
+pub fn query_table_global_stats(db: &Db, ep: &EpisodeMeta, steps_executed: usize) -> Result<TableGlobalStats, String> {
     let mut searched_exact_scopes = BTreeSet::new();
     let mut latest_rg_truncated = false;
     let mut config_observed = false;
@@ -99,7 +99,7 @@ pub fn query_table_global_stats(db: &Db, ep: &EpisodeMeta) -> Result<TableGlobal
     let remaining_depth_ratio = (rem_depth as f64) / (ep.max_depth.max(1) as f64);
 
     Ok(TableGlobalStats {
-        steps_executed: ep.steps_executed,
+        steps_executed,
         max_steps: ep.max_steps,
         has_full_exact_rg,
         latest_rg_truncated,
@@ -159,8 +159,7 @@ pub fn enumerate_table_candidates(
     db: &Db,
     ep: &EpisodeMeta,
     g: &TableGlobalStats,
-    blocked_ops_this_step: &BTreeSet<String>,
-) -> Result<Vec<CandidateAction>, String> {
+) -> Result<(Vec<CandidateAction>, Option<&'static str>), String> {
     let mut executed_op_targets: BTreeMap<String, usize> = BTreeMap::new();
     {
         let st = db.prepare("SELECT op, target_arg FROM receipts WHERE run_id = ?1")?;
@@ -181,9 +180,9 @@ pub fn enumerate_table_candidates(
     }
 
     let mut out: Vec<CandidateAction> = Vec::new();
-    fn push_cand(out: &mut Vec<CandidateAction>, blocked: &BTreeSet<String>, op: AtomicOp, target_arg: String, tf: CandidateTargetFeatures) {
+    fn push_cand(out: &mut Vec<CandidateAction>, op: AtomicOp, target_arg: String, tf: CandidateTargetFeatures) {
         let cref = format!("{}::{}", op.as_str(), target_arg);
-        if blocked.contains(&cref) || out.iter().any(|c| c.candidate_ref == cref) {
+        if out.iter().any(|c| c.candidate_ref == cref) {
             return;
         }
         out.push(CandidateAction { op, target_arg, candidate_ref: cref, target_features: tf });
@@ -199,8 +198,7 @@ pub fn enumerate_table_candidates(
         let is_dir = ep.repo_root.join(sc).is_dir();
         if !executed_op_targets.contains_key(&key_exact) {
             push_cand(
-            &mut out,
-            blocked_ops_this_step,
+                &mut out,
                 AtomicOp::RgExact,
                 targ.clone(),
                 CandidateTargetFeatures {
@@ -215,8 +213,7 @@ pub fn enumerate_table_candidates(
         let key_decl = format!("RG_DECL_PATTERN::{targ}");
         if is_dir && g.latest_rg_truncated && !executed_op_targets.contains_key(&key_decl) {
             push_cand(
-            &mut out,
-            blocked_ops_this_step,
+                &mut out,
                 AtomicOp::RgDeclPattern,
                 targ,
                 CandidateTargetFeatures {
@@ -231,8 +228,7 @@ pub fn enumerate_table_candidates(
         let key_cfg = format!("RG_CONFIG::{cfg_targ}");
         if !g.config_observed && !executed_op_targets.contains_key(&key_cfg) {
             push_cand(
-            &mut out,
-            blocked_ops_this_step,
+                &mut out,
                 AtomicOp::RgConfig,
                 cfg_targ,
                 CandidateTargetFeatures {
@@ -267,8 +263,7 @@ pub fn enumerate_table_candidates(
                 let key = format!("RG_EXACT::{targ}");
                 if !executed_op_targets.contains_key(&key) {
                     push_cand(
-            &mut out,
-            blocked_ops_this_step,
+                        &mut out,
                         AtomicOp::RgExact,
                         targ,
                         CandidateTargetFeatures {
@@ -297,8 +292,7 @@ pub fn enumerate_table_candidates(
                     let key = format!("{}::{targ}", op.as_str());
                     if !executed_op_targets.contains_key(&key) {
                         push_cand(
-            &mut out,
-            blocked_ops_this_step,
+                            &mut out,
                             op,
                             targ,
                             CandidateTargetFeatures {
@@ -397,7 +391,7 @@ pub fn enumerate_table_candidates(
                 let slice_targ = format!("{{\"file\":{},\"line\":{line}}}", escape_json_str(&rel_path));
                 let key_s = format!("READ_SLICE::{slice_targ}");
                 if !executed_op_targets.contains_key(&key_s) {
-                    push_cand(&mut out, blocked_ops_this_step, AtomicOp::ReadSlice, slice_targ, base_tf.clone());
+                    push_cand(&mut out, AtomicOp::ReadSlice, slice_targ, base_tf.clone());
                 }
             }
 
@@ -416,71 +410,86 @@ pub fn enumerate_table_candidates(
                     }
                 }
             };
-            push_cand(&mut out, blocked_ops_this_step, verify_op, site_targ, base_tf);
+            push_cand(&mut out, verify_op, site_targ, base_tf);
         }
     }
 
-    if ep.steps_executed >= 1 || out.is_empty() {
-        for op in [AtomicOp::StopAchieved, AtomicOp::StopNotFound, AtomicOp::StopIncomplete] {
-            if check_soundness_gate(ep, g, op).is_ok() {
-                push_cand(&mut out, blocked_ops_this_step, op, "null".to_string(), CandidateTargetFeatures::default());
-            }
-        }
-    }
-
-    Ok(out)
+    let reason = if ep.steps_executed >= 1 || out.is_empty() {
+        enable_stops(ep, g, |op| {
+            push_cand(&mut out, op, "null".to_string(), CandidateTargetFeatures::default());
+        })
+    } else { None };
+    Ok((out, reason))
 }
 
+// One binding per terminal. Within a binding, guard order is public refusal priority.
+// Eligibility is decided once, before scoring. The selected action keeps that authority.
 struct StopRule {
     op: AtomicOp,
-    all_only: bool,
-    violated: fn(&TableGlobalStats) -> bool,
-    escalation: &'static str,
+    available: Option<&'static str>,
+    guards: &'static [appsdk_table_engine::DenyGuard<TableGlobalStats>],
+    all_only: &'static [appsdk_table_engine::DenyGuard<TableGlobalStats>],
 }
 
-// First matching refusal wins. Row order preserves the public error priority.
-// Running -> refused (continue inference) or permitted terminal; no IO here.
+impl StopRule {
+    fn check(&self, ep: &EpisodeMeta, g: &TableGlobalStats) -> Result<(), String> {
+        appsdk_table_engine::eval_deny_guards(g, self.guards)?;
+        if ep.result_mode_all {
+            appsdk_table_engine::eval_deny_guards(g, self.all_only)?;
+        }
+        Ok(())
+    }
+}
+
 // @table:decisions object=QueryStop module=nn-code-policy
 const STOP_RULES: &[StopRule] = &[
-    StopRule { op: AtomicOp::StopAchieved, all_only: false, violated: |g| g.blocking_gaps > 0, escalation: "REFUSED_PREMATURE_ACHIEVED_BLOCKING_GAP" },
-    StopRule { op: AtomicOp::StopAchieved, all_only: false, violated: |g| g.verified_matches == 0, escalation: "REFUSED_PREMATURE_ACHIEVED_ZERO_VERIFIED" },
-    StopRule { op: AtomicOp::StopAchieved, all_only: true, violated: |g| !g.has_full_exact_rg || g.latest_rg_truncated, escalation: "REFUSED_PREMATURE_ACHIEVED_DISCOVERY_INCOMPLETE" },
-    StopRule { op: AtomicOp::StopAchieved, all_only: true, violated: |g| g.unverified_hits > 0 || g.slice_observed_hits > 0, escalation: "REFUSED_PREMATURE_ACHIEVED_UNVERIFIED_SITES_REMAIN" },
-    StopRule { op: AtomicOp::StopAchieved, all_only: true, violated: |g| g.pending_dep_hops > 0, escalation: "REFUSED_PREMATURE_ACHIEVED_PENDING_DEP_HOPS" },
-    StopRule { op: AtomicOp::StopNotFound, all_only: false, violated: |g| !g.has_full_exact_rg || g.latest_rg_truncated, escalation: "REFUSED_PREMATURE_NOT_FOUND_DISCOVERY_INCOMPLETE" },
-    StopRule { op: AtomicOp::StopNotFound, all_only: false, violated: |g| g.verified_matches > 0, escalation: "REFUSED_PREMATURE_NOT_FOUND_HAS_MATCHES" },
-    StopRule { op: AtomicOp::StopNotFound, all_only: false, violated: |g| g.unverified_hits > 0 || g.slice_observed_hits > 0 || g.pending_dep_hops > 0, escalation: "REFUSED_PREMATURE_NOT_FOUND_UNVERIFIED_REMAIN" },
-    StopRule { op: AtomicOp::StopNotFound, all_only: false, violated: |g| g.blocking_gaps > 0, escalation: "REFUSED_PREMATURE_NOT_FOUND_BLOCKING_GAP" },
+    StopRule {
+        op: AtomicOp::StopAchieved,
+        available: Some("MODEL_ABSTAINED_ACHIEVED_AVAILABLE"),
+        guards: &[
+            (|g| g.blocking_gaps > 0, "REFUSED_PREMATURE_ACHIEVED_BLOCKING_GAP"),
+            (|g| g.verified_matches == 0, "REFUSED_PREMATURE_ACHIEVED_ZERO_VERIFIED"),
+        ],
+        all_only: &[
+            (|g| !g.has_full_exact_rg || g.latest_rg_truncated, "REFUSED_PREMATURE_ACHIEVED_DISCOVERY_INCOMPLETE"),
+            (|g| g.unverified_hits > 0 || g.slice_observed_hits > 0, "REFUSED_PREMATURE_ACHIEVED_UNVERIFIED_SITES_REMAIN"),
+            (|g| g.pending_dep_hops > 0, "REFUSED_PREMATURE_ACHIEVED_PENDING_DEP_HOPS"),
+        ],
+    },
+    StopRule {
+        op: AtomicOp::StopNotFound,
+        available: Some("MODEL_ABSTAINED_NOT_FOUND_AVAILABLE"),
+        guards: &[
+            (|g| !g.has_full_exact_rg || g.latest_rg_truncated, "REFUSED_PREMATURE_NOT_FOUND_DISCOVERY_INCOMPLETE"),
+            (|g| g.verified_matches > 0, "REFUSED_PREMATURE_NOT_FOUND_HAS_MATCHES"),
+            (|g| g.unverified_hits > 0 || g.slice_observed_hits > 0 || g.pending_dep_hops > 0, "REFUSED_PREMATURE_NOT_FOUND_UNVERIFIED_REMAIN"),
+            (|g| g.blocking_gaps > 0, "REFUSED_PREMATURE_NOT_FOUND_BLOCKING_GAP"),
+        ],
+        all_only: &[],
+    },
+    StopRule { op: AtomicOp::StopIncomplete, available: None, guards: &[], all_only: &[] },
 ];
 
-pub fn check_soundness_gate(
-    ep: &EpisodeMeta,
-    g: &TableGlobalStats,
-    op: AtomicOp,
-) -> Result<(), &'static str> {
-    STOP_RULES.iter()
-        .find(|row| row.op == op && (!row.all_only || ep.result_mode_all) && (row.violated)(g))
-        .map_or(Ok(()), |row| Err(row.escalation))
-}
-
-// Read-only counterfactuals. These never change the selected stop or exit code.
-struct AbstentionRule {
-    op: AtomicOp,
-    reason: &'static str,
-}
-
-// @table:decisions object=CliAvailableStop module=table_policy
-const AVAILABLE_STOPS: &[AbstentionRule] = &[
-    AbstentionRule { op: AtomicOp::StopAchieved, reason: "MODEL_ABSTAINED_ACHIEVED_AVAILABLE" },
-    AbstentionRule { op: AtomicOp::StopNotFound, reason: "MODEL_ABSTAINED_NOT_FOUND_AVAILABLE" },
-];
-
-pub fn abstention_reason(ep: &EpisodeMeta, g: &TableGlobalStats) -> &'static str {
-    if g.blocking_gaps > 0 {
-        return "BLOCKING_SITE_GAP_PRESENT";
+pub fn validate_stops() -> Result<(), &'static str> {
+    for op in AtomicOp::terminals() {
+        appsdk_table_engine::find_rule(STOP_RULES, |row| row.op == op)?.ok_or("STOP_BINDING_MISSING")?;
     }
-    AVAILABLE_STOPS.iter().find(|r| check_soundness_gate(ep, g, r.op).is_ok())
-        .map_or("MODEL_CHOSE_STOP_INCOMPLETE_WITHOUT_BLOCKING_GAP", |r| r.reason)
+    if STOP_RULES.iter().any(|row| !row.op.is_terminal()) {
+        return Err("NON_TERMINAL_STOP_BINDING");
+    }
+    Ok(())
+}
+
+fn enable_stops(ep: &EpisodeMeta, g: &TableGlobalStats, mut emit: impl FnMut(AtomicOp)) -> Option<&'static str> {
+    let mut alternative = None;
+    for rule in STOP_RULES {
+        if rule.check(ep, g).is_ok() {
+            alternative = alternative.or(rule.available);
+            emit(rule.op);
+        }
+    }
+    Some(if g.blocking_gaps > 0 { "BLOCKING_SITE_GAP_PRESENT" }
+        else { alternative.unwrap_or("MODEL_CHOSE_STOP_INCOMPLETE_WITHOUT_BLOCKING_GAP") })
 }
 
 #[cfg(test)]
@@ -490,6 +499,12 @@ mod operation_spec_tests {
 
     #[test]
     fn stop_gate_priority_and_modes() {
+        validate_stops().unwrap();
+        let check_soundness_gate = |ep: &EpisodeMeta, g: &TableGlobalStats, op| {
+            appsdk_table_engine::find_rule(STOP_RULES, |row| row.op == op)
+                .unwrap().map_or(Ok(()), |rule| rule.check(ep, g))
+        };
+        let abstention_reason = |ep: &EpisodeMeta, g: &TableGlobalStats| enable_stops(ep, g, |_| {}).unwrap();
         let mut ep = EpisodeMeta {
             run_id: String::new(), repo_id: String::new(), repo_root: Default::default(),
             query_kind: QueryKind::Symbols, target_symbol: "seed".into(), lang: Lang::Ts,
@@ -497,8 +512,8 @@ mod operation_spec_tests {
             anchor_line: None, anchor_col: None, max_depth: 2, max_steps: 48, steps_executed: 1,
         };
         let mut g = TableGlobalStats { blocking_gaps: 1, ..Default::default() };
-        let check = |ep: &EpisodeMeta, g: &TableGlobalStats, op, code| {
-            assert_eq!(check_soundness_gate(ep, g, op), Err(code));
+        let check = |ep: &EpisodeMeta, g: &TableGlobalStats, op, code: &str| {
+            assert_eq!(check_soundness_gate(ep, g, op), Err(code.to_owned()));
         };
         check(&ep, &g, AtomicOp::StopAchieved, "REFUSED_PREMATURE_ACHIEVED_BLOCKING_GAP");
         g.blocking_gaps = 0;

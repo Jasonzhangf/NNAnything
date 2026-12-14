@@ -80,6 +80,7 @@ source_paths:
   - scripts/native/nnbin.rs
   - scripts/native/nn_infer.rs
   - scripts/native/nn_code.rs
+  - scripts/native/code_chips.rs
   - scripts/native/ast_verify.rs
   - scripts/native/cpp_call_verify.rs
   - scripts/native/encoder64.rs
@@ -170,7 +171,7 @@ source_paths:
 | req_in | package export | nnanything/cli-goal | CliSession + policy/profile + typed property goal | createCliCommandPolicy; runCliCommandTraining | lib/cli-goal.ts |
 | req_in | package export | nnanything/cli-call-depth | CliSession + source scope and entry | runCliCalleeCallGraphGoal | lib/cli-call-depth.ts |
 | req_in | package export | nnanything/cli-value-flow | CliSession + source point/direction/scope | runCliValueFlowCli; reusable goal API | lib/cli-value-flow.ts |
-| req_in | repository executable | nn-code | typed CLI args and single-table SQLite WAL | nn_code.rs single-table loop | scripts/native/nn_code.rs |
+| req_in | repository executable | nn-code | typed CLI args and single-table SQLite WAL | DAGPipe observation, eligible candidates, scoring, decision log, dispatch and post-state. Literal search uses its own fixed operation | scripts/native/nn_code.rs; scripts/native/code_chips.rs; scripts/native/table_policy.rs |
 | req_in | local consumer | debug, change | scope, symbols or error literal, evidence budget | AppSDK Table Engine v1 plan, native nn-code, syntax observations, local sections | playground/cli/evidence/query.mjs, playground/cli/evidence/plans.json, playground/cli/evidence/syntax.mjs |
 | req_in | repository executable | nn-computer | one typed JSON request on stdin | AppSDK Table Engine v1 selects the operation, macOS AppKit and AX return a receipt | lib/adapters/computer-use/operations.json; lib/adapters/computer-use/main.swift |
 | req_in | repository executable | nn-infer | NNBIN001 and 64 input features | shared NNBIN decoder and forward computation | scripts/native/nn_infer.rs; scripts/native/nnbin.rs |

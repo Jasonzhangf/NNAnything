@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-14 [nn-code 单步推理](scripts/native/code_chips.rs)接入 DAGPipe。每次查询批次绑定一次，依次执行边界观测、候选准入、模型排序、决策记录、原子操作和后验记录。停止资格由 [停止表](scripts/native/table_policy.rs) 和 AppSDK 的有序拒绝条件决定，字面搜索仍走固定操作。[改表、冲突与非有限分数回归](tests/nn-code-chips.test.mjs) 已纳入公开验收。六种语言的单符号查询和 12 组查询对照一致。旧 Python、TS/JS 套件中的 40 项失败在改造前同样复现。未部署全局，模型和训练配置不变。
+
 2026-12-14 原生 Chip 试点。三个原生入口共用 [NNBIN 解析与前向](scripts/native/nnbin.rs)，策略入口核对模型与编码器。浏览器通过 [DAGPipe 0.4](scripts/native/browser_chips.rs) 执行前景观测、候选限制与排序、监督证据准入。隔离测试 [改表和冲突拒绝](tests/nn-browser-chips.test.mjs) 已过，Chrome 与独立 Ego 在受控本地页各回放 200 条唯一结果。未部署全局，未更改在用模型。AppSDK 布局检查仍报告既有 lib/adapters 冲突。
 
 2026-12-14 [Ego 独立档案已恢复](docs/skills/nn-browser/SKILL.md#恢复独立-ego-档案)。从空白目录增量导入专用档案，按 SDK ID 与唯一名称绑定。全局入口在仓库外无环境变量连续两次执行真实 Ego 本地搜索，各 200 条唯一结果、27 步、零拒绝，逐条核对回执与帧。开始和两次结束后 doctor 均通过。未重放外部任务。
