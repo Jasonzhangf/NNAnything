@@ -1,8 +1,8 @@
 ---
 module: production-map
 mode: manual
-updated_at: 2026-12-13T15:59:04Z
-verified_commit: 875fc7e
+updated_at: 2026-12-14T01:18:50Z
+verified_commit: 388363e
 source_paths:
   - package.json
   - lib/index.ts
@@ -12,6 +12,7 @@ source_paths:
   - lib/training/layered-samples.ts
   - playground/sandbox/cases.mjs
   - playground/cli/evidence/query.mjs
+  - playground/cli/evidence/syntax.mjs
   - playground/cli/evidence/plans.json
   - playground/sandbox/generate.mjs
   - playground/sandbox/reproduce.mjs
@@ -161,7 +162,7 @@ source_paths:
 | req_in | package export | nnanything/cli-call-depth | CliSession + source scope and entry | runCliCalleeCallGraphGoal | lib/cli-call-depth.ts |
 | req_in | package export | nnanything/cli-value-flow | CliSession + source point/direction/scope | runCliValueFlowCli; reusable goal API | lib/cli-value-flow.ts |
 | req_in | repository executable | nn-code | typed CLI args and single-table SQLite WAL | nn_code.rs single-table loop | scripts/native/nn_code.rs |
-| req_in | local consumer | debug, change | explicit scope, symbols, evidence budget | AppSDK Table Engine v1 plan, native nn-code, local evidence sections | playground/cli/evidence/query.mjs, playground/cli/evidence/plans.json |
+| req_in | local consumer | debug, change | scope, symbols or error literal, evidence budget | AppSDK Table Engine v1 plan, native nn-code, syntax observations, local sections | playground/cli/evidence/query.mjs, playground/cli/evidence/plans.json, playground/cli/evidence/syntax.mjs |
 | req_in | repository executable | nn-browser | typed BrowserGoalSpec JSON + isolated profileId | nn_browser.rs single-table pure-viewport loop | scripts/native/nn_browser.rs; scripts/native/browser_tables.rs |
 | req_in | repository executable | nn-browser behavior-report | explicit offline policy file | behavior catalog and gated curriculum replay | scripts/native/browser_tables.rs; scripts/native/browser_flywheel.rs; scripts/native/nn_browser.rs |
 | req_in | package export | nnanything/browser-classify | BrowserDocument + explicit file weight options | classifyBrowserBasicKinds | lib/browser-classify.ts; lib/adapters/browser/file-weight-classify.ts |
