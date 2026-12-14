@@ -881,8 +881,8 @@ pub const BROWSER_CONFIG: &[ConfigRow] = &[
     (
         "NN_BROWSER_DRIVER_PATH",
         "path",
-        "cli_flag > env > application/browser-runner/driver.mjs",
-        "application/browser-runner/driver.mjs",
+        "cli_flag > env > canonical executable prefix",
+        "share/nn-browser/driver.mjs (repository dist: application/browser-runner/driver.mjs)",
         "no",
         "no",
     ),

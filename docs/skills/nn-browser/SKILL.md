@@ -5,13 +5,49 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 # nn-browser 纯视口拟人浏览器引擎
 
+## 从任意项目检查真实页面
+
+验收 localhost、其他项目首页或普通网页的可见文字，直接在当前目录用全局入口和已建立的独立 Ego 档案。只需要填目标 URL 和必须出现在前景的文字。不要自行编造 profileId。这里的 `iso-search` 是逻辑名，`nn-browser` 是本机独立档案名，两者通过下面的映射绑定。无需安装另一个浏览器，无需切到 NNAnything 仓库。
+
+```sh
+(
+  set -eu
+  umask 077
+  export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+  export NN_BROWSER_BACKEND=ego-browser NN_BROWSER_EGO_PROFILES='{"iso-search":"nn-browser"}'
+  cli="$HOME/.local/bin/nn-browser"
+  goal=$(node -e 'const [url,expectedValue]=process.argv.slice(1);console.log(JSON.stringify({profileId:"iso-search",url,maxSteps:3,conditions:[{id:"visible",kind:"reach_text",expectedValue,required:true}]}))' -- "${PAGE_URL:?set PAGE_URL}" "${VISIBLE_TEXT:?set VISIBLE_TEXT}")
+  out=$(mktemp -d)
+  echo "$out"
+  rc=0
+  "$cli" run --db-path "$out/session.db" --goal "$goal" >"$out/run.json" || rc=$?
+  cat "$out/run.json"
+  id=$(node -p 'require(process.argv[1]).runId || ""' "$out/run.json")
+  if [ -n "$id" ]; then
+    "$cli" trace --db-path "$out/session.db" --run-id "$id" >"$out/trace.json"
+  fi
+  exit "$rc"
+)
+```
+
+只把 `Achieved` 且相应条件满足作为文字可见证据。不能据此宣称整个页面、控制台或业务流程正常。仅检查首页时不要加入点击、输入或提交条件。遇风控、登录或支付交接即停。
+
+| 首次失败 | 处理 |
+| --- | --- |
+| `DRIVER_SPAWN_ERROR` | 先查 `ls -l "$HOME/.local/bin/nn-browser" "$HOME/.nn-node/share/nn-browser/"` 和是否误设 `NN_BROWSER_DRIVER_PATH`。若旧版报仓库相对路径而安装目录有 driver.mjs 与 search-routes.mjs，保留原回执，用同一目标及绑定显式指定 `--driver-path "$HOME/.nn-node/share/nn-browser/driver.mjs"` 做一次启动诊断。 |
+| `DRIVER_IO_ERROR` / EOF / SyntaxError | 保留 stderr 和回执，核对安装版二进制、Node、驱动和路由表是否配套。不要直接用 ego-browser 执行 driver.mjs 文件路径。 |
+| stderr 含 `listen EPERM` 和 `/tmp/nn-ego-…/driver` | 桥接进程已启动，宿主拒绝本地套接字监听。记录环境权限限制，只有在已授权使用本机 IPC 的环境才可复测。不要重装驱动、改用个人档案或宣称页面不可用。 |
+| `INVALID_EGO_PROFILE` / `EGO_PROFILE_NOT_FOUND` | 检查目标逻辑名和映射，确认独立档案存在且唯一。禁止改用默认档案。 |
+
+引擎未能打开页面时，报告启动失败。其他工具的结果单独说明，不能代替 nn-browser 验收。以下标明仓库根目录的命令仅适用于 NNAnything 研发或对应场景。
+
 适配新页面的搜索框、提交、结果列表或续取锚点时，先用 [nn-page-search](../nn-page-search/SKILL.md)。只填写页面目标并回放验收。缺少通用算子时单独交回开发，不在适配过程中修改驱动或规则表。
 
 先定义独立 `profileId` 与结构化 `BrowserGoalSpec`。引擎仅观测当前视口 `[0, vw] x [0, vh]` 内的前景暴露元素，通过 64 维单一策略模型（`NNBIN001`）与物理门禁选择 12 个原子算子执行拟人动作，全程落盘唯一 SQLite WAL 状态表。
 
 | 任务场景 | 固定命令 | 说明 |
 | --- | --- | --- |
-| 执行结构化网页目标（输入、关弹窗、跨卡片点击、多屏批量提取） | `/Users/fanzhang/.local/bin/nn-browser run --goal "$GOAL_JSON_OR_FILE"` | 自动加载模型与状态表，返回完整 JSON 回执 |
+| 执行普通网页目标 | 沿用上面的 Ego 环境和同名绑定，再用 `"$HOME/.local/bin/nn-browser" run --goal "$GOAL_JSON_OR_FILE"` | 任务库和 trace 路径须一致 |
 | 按 `runId` 回放目标账本、每步算子与物理增量回执 | `/Users/fanzhang/.local/bin/nn-browser trace --run-id "$RUN_ID"` | 核对 `focusAcquired`、`echoMatched`、`scrollDelta`、`extractedItemsCount` |
 | 查看 SQLite 状态与当前生效模型摘要 | `/Users/fanzhang/.local/bin/nn-browser table status` | 检查 `episodes`、`decision_steps`、`flywheel_cycles`、`conflict_records` |
 | 校验 64 维纯视口特征零碰撞与零站点字符串泄漏 | `/Users/fanzhang/.local/bin/nn-browser verify-features` | 退出码 `0` 为零碰撞，退出码 `2` 为检测到冲突并已落表 |
@@ -27,7 +63,7 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 ```json
 {
-  "profileId": "iso-task-worker-01",
+  "profileId": "iso-search",
   "url": "https://example.com/pricing",
   "sourceFamily": "pricing:plan_selection",
   "maxSteps": 48,
@@ -154,6 +190,7 @@ NN_BROWSER_BACKEND=http-viewport NN_BROWSER_PLAYWRIGHT="$PLAYWRIGHT_PATH" \
   out=$(mktemp -d)
   echo "$out"
   cli=/Users/fanzhang/.local/bin/nn-browser
+  export NN_BROWSER_BACKEND=ego-browser NN_BROWSER_EGO_PROFILES='{"iso-search":"nn-browser"}'
   rc=0
   "$cli" run --goal "${GOAL:?missing BrowserGoalSpec}" >"$out/run.json" || rc=$?
   case "$rc" in 0|3) ;; *) cat "$out/run.json" >&2; exit "$rc";; esac

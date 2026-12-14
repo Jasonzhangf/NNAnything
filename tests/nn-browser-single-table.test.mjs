@@ -280,6 +280,24 @@ test("browser installer preserves an already installed nn-code table audit", () 
     ], { encoding: "utf8" });
     assert.equal(browser.status, 0, browser.stderr || browser.stdout);
     assert.equal(JSON.parse(browser.stdout).collisionCount, 0);
+    // A foreign project must never need its own copy of NNAnything's driver.
+    const url=writeViewportFixture(project,"page",{vw:720,vh:400,nodes:[
+      {id:"welcome",tag:"p",label:"Installed browser ready",x:20,y:20,w:340,h:45}
+    ]});
+    const goal={url,profileId:"iso-search",maxSteps:2,conditions:[
+      {id:"ready",kind:"reach_text",expectedValue:"Installed browser ready"}
+    ]};
+    const env={...process.env,NN_BROWSER_BACKEND:"http-viewport",NN_BROWSER_HOME:stateDir};
+    for(const key of ["NN_BROWSER_DRIVER_PATH","NN_BROWSER_MODEL_PATH","NN_BROWSER_DB_PATH"]) delete env[key];
+    const execute=()=>spawnSync(join(binDir,`nn-browser${suffix}`),["run","--goal",JSON.stringify(goal)],
+      {cwd:project,encoding:"utf8",env,timeout:15000});
+    const foreign=execute();
+    assert.equal(foreign.status,0,foreign.stderr+foreign.stdout);
+    assert.equal(JSON.parse(foreign.stdout).status,"Achieved");
+    rmSync(join(stateDir,"share","nn-browser","driver.mjs"));
+    const missing=execute();
+    assert.equal(JSON.parse(missing.stdout).errorCode,"DRIVER_SPAWN_ERROR");
+    assert.ok(JSON.parse(missing.stdout).message.includes(join("share","nn-browser","driver.mjs")));
   } finally {
     sb.cleanup();
   }

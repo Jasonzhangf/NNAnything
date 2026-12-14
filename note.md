@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-13 [nn-browser 全局入口](docs/skills/nn-browser/SKILL.md#从任意项目检查真实页面)从实际可执行文件定位驱动，移除调用方工作目录查找。复现跨项目 DRIVER_SPAWN_ERROR 后，隔离安装与本机全局 symlink 均通过。Ego 独立档案验收本机首页 Session，回放只有 STOP_ACHIEVED。受限宿主禁止本地套接字时仍需报告环境错误。
+
 2026-12-13 [nn-code 静态证据查询](playground/cli/evidence/README.md)复用已安装模型，支持 debug 与 change 分段查阅。Codex CLI 的 gcm profile 在独立 tmux 中查到 compile 声明、两个错误位置和调用位置，选读调用证据。运行时归因保持未知。仅验证已有推理和查询组织，未训练新模型，未做新旧对比。新语义的拟合仍待研究员设计和 Alice 审计。
 
 2026-12-13 [浏览器搜索示范](docs/skills/nn-browser/SKILL.md#大模型发起搜索示范)可用 collect 预览和执行。八种站点已验目标编译。隔离本地表单的首屏、滚动、等待均取得五条，重复末项仅四条并报告未达成，风险页保留四条后暂停。仅为 dev 执行证据，未训练、未采用，未验真实媒体站连续两百条。

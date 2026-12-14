@@ -51,7 +51,7 @@ struct ResolvedPaths {
     home_dir: PathBuf,
     db_path: PathBuf,
     model_path: PathBuf,
-    driver_path: PathBuf,
+    driver_path: Result<PathBuf, String>,
 }
 
 fn default_nn_home() -> PathBuf {
@@ -72,35 +72,23 @@ fn default_nn_home() -> PathBuf {
     PathBuf::from(".nn-node")
 }
 
-fn resolve_driver_default() -> PathBuf {
+fn resolve_driver_default() -> Result<PathBuf, String> {
     if let Ok(v) = env::var("NN_BROWSER_DRIVER_PATH") {
         if !v.trim().is_empty() {
-            return PathBuf::from(v);
+            return Ok(PathBuf::from(v));
         }
     }
-    if let Ok(exe) = env::current_exe() {
-        // Check <repo>/dist/bin/nn-browser -> <repo>/application/browser-runner/driver.mjs
-        if let Some(repo_root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-            let candidate = repo_root
-                .join("application")
-                .join("browser-runner")
-                .join("driver.mjs");
-            if candidate.exists() {
-                return candidate;
-            }
-        }
-        // Check ~/.nn-node/bin/nn-browser -> ~/.nn-node/share/nn-browser/driver.mjs
-        if let Some(nn_root) = exe.parent().and_then(|p| p.parent()) {
-            let candidate = nn_root
-                .join("share")
-                .join("nn-browser")
-                .join("driver.mjs");
-            if candidate.exists() {
-                return candidate;
-            }
-        }
+    // macOS can return the launcher symlink. Resolve it before deriving the
+    // installation prefix. Never execute a driver relative to the caller's cwd.
+    let exe = env::current_exe().and_then(fs::canonicalize)
+        .map_err(|e| format!("cannot resolve nn-browser executable: {e}"))?;
+    let prefix = exe.ancestors().nth(2).ok_or("missing nn-browser prefix")?;
+    let shared = prefix.join("share/nn-browser/driver.mjs");
+    if prefix.ends_with("dist") && !shared.is_file() {
+        let repo = prefix.parent().ok_or("missing nn-browser repository")?;
+        return Ok(repo.join("application/browser-runner/driver.mjs"));
     }
-    PathBuf::from("application/browser-runner/driver.mjs")
+    Ok(shared)
 }
 
 fn resolve_paths(
@@ -129,6 +117,7 @@ fn resolve_paths(
         .unwrap_or_else(|| home_dir.join("models").join("nn-browser-policy.nnbin"));
     let driver_path = driver_flag
         .map(PathBuf::from)
+        .map(Ok)
         .unwrap_or_else(resolve_driver_default);
     ResolvedPaths {
         home_dir,
@@ -1619,7 +1608,7 @@ fn execute_episode(db:&BrowserDb, paths:&ResolvedPaths, goal:&ParsedGoalSpec,
             escape_json_str(&run_id), escape_json_str(code), escape_json_str(message), failure_json(phase,code));
         EXIT_UNACHIEVABLE_OR_PAUSED
     };
-    let mut driver = match BrowserDriverGuard::spawn(&paths.driver_path) {
+    let mut driver = match paths.driver_path.as_deref().map_err(Clone::clone).and_then(BrowserDriverGuard::spawn) {
         Ok(d) => d,
         Err(e) => return startup_failure("DRIVER_SPAWN","DRIVER_SPAWN_ERROR",&e),
     };
