@@ -734,3 +734,23 @@ test("sandbox preserves explicit decisions and rejects unsafe or unverified supe
     "EVIDENCE_MISSING",
   );
 });
+
+test("browser evidence projects safe causes and usage separates sources",t=>{
+  const {home,run}=setup(t);
+  const path=join(home,".nn-node","nn_browser_state.sqlite3");
+  const db=new DatabaseSync(path);
+  try{
+    db.exec(`CREATE TABLE observation_failures(run_id,phase,error_code);
+      INSERT INTO observation_failures VALUES('r1','OPEN','EGO_PROFILE_IS_DEFAULT');
+      ALTER TABLE episodes ADD goal_kind DEFAULT 'browser_goal';
+      ALTER TABLE episodes ADD bound_model_digest DEFAULT '0123456789abcdef01234567';
+      CREATE TABLE extracted_items(run_id,item_key);`);
+  }finally{db.close()}
+  run("scan browser");
+  const receipt=run("evidence browser r1");
+  assert.equal(receipt.errorCode,"EGO_PROFILE_IS_DEFAULT");
+  const usage=run("browser-usage "+path);
+  assert.equal(usage.sources[0].runs,3);
+  assert.equal(JSON.stringify([usage,receipt]).includes("SECRET"),false);
+  assert.equal(run("browser-usage "+path+" "+path,undefined,2).error,"DUPLICATE_SOURCE");
+});

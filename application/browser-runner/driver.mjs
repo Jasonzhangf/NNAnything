@@ -415,14 +415,44 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       // must neither complete a prompt nor mask a visible one.
       const requestedText = (goalSpec?.conditions ?? [])
         .filter(c => c.kind === "reach_text" && typeof c.expectedValue === "string" && c.expectedValue)
-        .map(c => c.expectedValue.toLowerCase());
+        .map(c => c.expectedValue.toLowerCase()).filter(q=>q.trim());
       const search = goalSpec.searchResults;
       const linkText = new Map();
       const triggerText=new Map();
       const cardText=new Map();
       const moreText=new Map();
+      const modalTexts=[];
+      // A node may span clipped lines. Only the requested glyphs can prove reach_text.
+      const witnessed=(node,needle)=>{
+        const text=node.data.toLowerCase(), range=document.createRange();
+        for(let at=text.indexOf(needle);at>=0;at=text.indexOf(needle,at+1)){
+          if(at+needle.length>node.length) continue;
+          let offset=at, complete=true;
+          for(const ch of node.data.slice(at,at+needle.length)){
+            range.setStart(node,offset);
+            offset+=ch.length;
+            range.setEnd(node,offset);
+            if(!ch.trim()) continue;
+            if(![...range.getClientRects()].some(r=>r.width>0 && r.height>0 &&
+                document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)===node.parentElement)){
+              complete=false;
+              break;
+            }
+          }
+          if(complete) return true;
+        }
+        return false;
+      };
       const foreground = await Promise.all([...blocks.values()].map(async parts => {
         const visible = await Promise.all(parts.map(visibleFragment));
+        if(!statusTo?.baseline && requestedText.length) parts.forEach((t,i)=>{
+          if(!visible[i]) return;
+          for(const q of requestedText){
+            if(!witnessed(t,q)) continue;
+            visibleTexts.push(q);
+            if(modalRoot?.contains(t)) modalTexts.push(q);
+          }
+        });
         if(statusTo?.baseline) parts.forEach((t,i)=>{
           if(!visible[i]) return;
           const article=t.parentElement.closest("article");
@@ -469,13 +499,6 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         recoveryWitness = {sameSite,count,documentId:String(performance.timeOrigin),
           foreground:document.visibilityState==="visible",revision:st.revision,
           observedMs:Math.floor(performance.now())};
-      }
-      // A goal may name plain text with no interactive ancestor. Keep only
-      // witnessed matching fragments and never create new action candidates.
-      if (requestedText.length) {
-        for (const block of foreground) for (const value of block) {
-          if (requestedText.some(needle => value.toLowerCase().includes(needle))) visibleTexts.push(value);
-        }
       }
 
       const currentUrl = new URL(location.href);
@@ -644,7 +667,6 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           if (surfaceKind === "payment") hasPaymentBarrier = true;
           if (surfaceKind === "auth") hasAuthBarrier = true;
           if (/(captcha|验证码|verify human)/i.test(label)) hasCaptchaBarrier = true;
-          if (label) visibleTexts.push(label);
         }
 
         const containerEl = el.closest("[data-card], article, li, tr, section");
@@ -896,7 +918,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         unassessedBlockingGap,
         unassessedRegions,
         proofOwner:observedOwner,
-        visibleTexts,
+        visibleTexts, modalTexts, hasForegroundText:foreground.some(parts=>parts.some(Boolean)),
         seenBeforeSubmit,
         elements,
       };
@@ -1474,6 +1496,7 @@ async function openHttpViewportEngine(profileId, url, goal) {
     let unassessedBlockingGap = false;
     const elements = [];
     const visibleTexts = [...extraVisibleTexts];
+    const modalTexts=[];
     let hasAuthBarrier = false;
     let hasCaptchaBarrier = false;
     let hasPaymentBarrier = false;
@@ -1540,6 +1563,7 @@ async function openHttpViewportEngine(profileId, url, goal) {
         if (surfaceKind === "auth") hasAuthBarrier = true;
         if (riskPrompt.test(n.visibleLabel.trim()) || /(captcha|验证码)/i.test(n.visibleLabel)) hasCaptchaBarrier = true;
         if (n.visibleLabel) visibleTexts.push(n.visibleLabel);
+        if (n.inModal && n.visibleLabel) modalTexts.push(n.visibleLabel);
       }
 
       const elemKey = nodeToKey.get(n);
@@ -1616,7 +1640,7 @@ async function openHttpViewportEngine(profileId, url, goal) {
       inflightMutations: visualLoadingSteps > 0 ? 1 : 0,
       unassessedBlockingGap,
       unassessedRegions,
-      visibleTexts,
+      visibleTexts, modalTexts,
       elements,
     };
   };
@@ -1967,7 +1991,7 @@ const SEARCH_ROUTES=new Map(searchRoutes);
 const SEARCH_READ_OPS=new Set(["OBSERVE_VIEWPORT","EXTRACT_VIEWPORT_BATCH","WHEEL_SCROLL","WAIT_VISUAL_SETTLE"]);
 const isWebSearch=goal=>(goal?.goalKind ?? goal?.goal_kind)==="web_search";
 
-async function egoSpace({profile,url,goal},bindings) {
+async function egoProfile({profile,url,goal},bindings) {
   let id=Object.hasOwn(bindings,profile) ? bindings[profile] : undefined;
   const media=profile==="media-default";
   const web=isWebSearch(goal);
@@ -1994,6 +2018,7 @@ async function egoSpace({profile,url,goal},bindings) {
   if (!media) {
     const matches=available.filter(p=>p.name==="nn-browser");
     if (!matches.length) throw new Error("EGO_PROFILE_NOT_FOUND");
+    if (matches.length===1 && matches[0].isDefault===true) throw new Error("EGO_PROFILE_IS_DEFAULT");
     if (matches.length!==1 || matches[0].isDefault!==false ||
         (matches[0].id!=="Profile 1" && !validateIsolatedProfile(matches[0].id).ok))
       throw new Error("INVALID_EGO_PROFILE");
@@ -2001,6 +2026,11 @@ async function egoSpace({profile,url,goal},bindings) {
   }
   if (available.filter(p=>p.id===id).length!==1 || !available.some(p=>p.id===id && p.isDefault===media))
     throw new Error("EGO_PROFILE_NOT_FOUND");
+  return {id,route};
+}
+
+async function egoSpace(options,bindings) {
+  const {id,route}=await egoProfile(options,bindings);
   const space=await globalThis.taskSpace("nn-browser "+randomUUID(),{profileId:id});
   try {
     return {media:route,
@@ -2086,6 +2116,7 @@ async function closeActiveSession() {
 
 async function runDriverLoop(input,output,pageHost) {
   const egoRuntime=pageHost===egoSpace;
+  let bindings;
   for (const sig of ["SIGINT", "SIGTERM"]) {
     process.once(sig, async () => {
       await closeActiveSession();
@@ -2097,7 +2128,7 @@ async function runDriverLoop(input,output,pageHost) {
   try {
     for await (const line of rl) {
       if (pageHost===egoSpace) {
-        const bindings=JSON.parse(line);
+        bindings=JSON.parse(line);
         pageHost=options=>egoSpace(options,bindings);
         continue;
       }
@@ -2117,7 +2148,7 @@ async function runDriverLoop(input,output,pageHost) {
         break;
       }
 
-      if (msg.cmd === "OPEN") {
+      if (msg.cmd === "OPEN" || msg.cmd === "DOCTOR") {
         const gate = validateIsolatedProfile(msg.profileId);
         if (!gate.ok) {
           writeJsonLine(gate);
@@ -2125,6 +2156,12 @@ async function runDriverLoop(input,output,pageHost) {
           break;
         }
         try {
+          if (msg.cmd==="DOCTOR") {
+            if (!egoRuntime) throw new Error("EGO_RUNTIME_REQUIRED");
+            await egoProfile({profile:gate.profileId},bindings);
+            writeJsonLine({ok:true});
+            continue;
+          }
           if ((gate.profileId==="media-default" || isWebSearch(msg.goal)) && !egoRuntime)
             throw new Error("EGO_RUNTIME_REQUIRED");
           if (Object.hasOwn(msg.goal ?? {}, "searchResults")) {

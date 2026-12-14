@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -53,7 +53,7 @@ const targets = [
     label: "Rust single-table nn-code CLI binary",
   },
   {
-    src: resolve(rootDir, "scripts/native/nn_browser.rs"),
+    manifest: resolve(nativeDir, "Cargo.toml"),
     bin: resolve(outDir, process.platform === "win32" ? "nn-browser.exe" : "nn-browser"),
     label: "Rust single-table nn-browser CLI binary",
   },
@@ -65,6 +65,14 @@ await mkdir(modelsOutDir, { recursive: true });
 const forceRebuild = env.NN_FORCE_NATIVE_BUILD === "1";
 
 for (const target of targets) {
+  if (target.manifest) {
+    const dir = resolve(rootDir, "dist/browser-target");
+    execFileSync(join(dirname(rustcBin), process.platform === "win32" ? "cargo.exe" : "cargo"),
+      ["build", "--release", "--locked", "--manifest-path", target.manifest, "--target-dir", dir],
+      {stdio:"inherit", env});
+    copyFileSync(join(dir,"release",process.platform === "win32" ? "nn-browser.exe" : "nn-browser"), target.bin);
+    continue;
+  }
   if (!forceRebuild && existsSync(target.bin) && statSync(target.bin).mtimeMs >= latestSrcMtime) {
     continue;
   }

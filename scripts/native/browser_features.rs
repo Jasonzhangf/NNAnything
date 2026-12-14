@@ -304,6 +304,11 @@ pub fn restrict_status(candidates: &mut [ActionCandidate], decision: crate::brow
     }
 }
 
+pub fn click_matches(label:&str,expected:&str,exact:bool)->bool {
+    if exact { return !expected.trim().is_empty() && label.trim().eq_ignore_ascii_case(expected.trim()); }
+    label.to_ascii_lowercase().contains(&expected.trim().to_ascii_lowercase())
+}
+
 pub fn enumerate_candidates(ctx: &DecisionContext) -> Vec<ActionCandidate> {
     candidates_with_timer(ctx,false)
 }
@@ -354,6 +359,20 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
     let all_required_satisfied = total_required > 0 && satisfied_required == total_required;
     let pending_extract_needed = extract_target_total > extract_current_total;
 
+    let named_target=|el:&ElementSnapshot,exact| el.in_modal && el.exposure_state=="exposed"
+        && ctx.ledger.iter().any(|c|c.required && c.cond_kind=="click_target"
+            && c.status!="satisfied" && !c.expected_value.trim().is_empty()
+            && click_matches(&el.visible_label,&c.expected_value,exact));
+    let mut matches=ctx.elements.iter().filter(|e|named_target(e,true)
+        && !matches!(e.container_match_state.as_str(),"excluded"|"unresolved"));
+    let target=matches.next().filter(|_|matches.next().is_none()).map(|e|&e.elem_key);
+    // A remaining observation alone grants no authority to dismiss or submit.
+    let pending_read_only=!all_required_satisfied && ctx.ledger.iter()
+        .filter(|c| c.required && c.status!="satisfied").all(|c|c.cond_kind=="reach_text");
+    let modal=crate::browser_tables::modal_policy(ctx.frame.has_blocking_modal,
+        pending_read_only || ctx.elements.iter().any(|e|named_target(e,false)),
+        ctx.ledger.iter().any(|c|c.required && c.cond_kind=="reach_text"
+            && c.status=="satisfied" && c.evidence.starts_with("modal_text_matched:")));
     let mut exposed_modal_dismiss = false;
     let mut uncollected_exposed_items = 0usize;
     let mut active_focus_slot_payload: Option<(String, String)> = None;
@@ -678,6 +697,8 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             (false, "stop_before_pay_barrier", 0.0)
         } else if ctx.frame.has_blocking_modal && !el.in_modal {
             (false, "blocked_by_modal", 0.0)
+        } else if modal.reserve_target && target!=Some(&el.elem_key) && !(el.editable && matches_pending_fill) {
+            (false, "reserved_modal_target", 0.0)
         } else if container_excluded {
             (false, "container_excluded", 0.0)
         } else if container_unresolved {
@@ -819,9 +840,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         let mut f = [0.0; BROWSER_FEATURE_DIM];
         f[BrowserOp::KeyPressCombo.index()] = 1.0;
         stamp_frame_slots(&mut f, breaker_by_refusal);
-        let combo = if ctx.frame.has_blocking_modal && !exposed_modal_dismiss {
+        let combo = if ctx.frame.has_blocking_modal && !exposed_modal_dismiss && !modal.reserve_target {
             "Escape"
-        } else if ctx.submit_on_enter
+        } else if ctx.submit_on_enter && !modal.reserve_target
             && ctx.frame.active_editable
             && pending_fill_count == 0
             && pending_click_count > 0
@@ -1042,7 +1063,7 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
     let achieved_ok = all_required_satisfied
         && !has_human_barrier
         && !ctx.frame.unassessed_blocking_gap
-        && !ctx.frame.has_blocking_modal;
+        && !modal.blocks_completion;
     {
         let mut f = [0.0; BROWSER_FEATURE_DIM];
         f[BrowserOp::StopAchieved.index()] = 1.0;
@@ -1156,6 +1177,8 @@ pub struct LabeledGroupForAudit {
     pub split_bucket: String,
     pub is_anchor: bool,
     pub gold_idx: usize,
+    pub eligible: bool,
+    pub legal: Vec<bool>,
     pub ops: Vec<String>,
     pub candidates: Vec<[f64; BROWSER_FEATURE_DIM]>,
 }

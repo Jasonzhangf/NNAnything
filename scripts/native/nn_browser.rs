@@ -608,6 +608,8 @@ struct ParsedDriverFrame {
     frame: FrameSnapshot,
     elements: Vec<ElementSnapshot>,
     visible_texts: Vec<String>,
+    modal_texts: Vec<String>,
+    has_foreground_text: bool,
 }
 
 struct EdgeObservation {
@@ -749,7 +751,7 @@ fn status_decision(rule: &StatusCondition, first: Option<&EdgeObservation>, curr
     Click
 }
 
-fn parse_driver_frame(frame_val: &JsonVal, scoped_proof: bool) -> Result<ParsedDriverFrame, String> {
+fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> {
     let doc_epoch = frame_val.field_i64("docEpoch").unwrap_or(1);
     let frame_rev = frame_val.field_i64("frameRev").unwrap_or(1);
     let dimension = |key| frame_val.field_f64(key).filter(|v| v.is_finite() && *v > 0.0)
@@ -822,10 +824,6 @@ fn parse_driver_frame(frame_val: &JsonVal, scoped_proof: bool) -> Result<ParsedD
                 continue;
             }
             let visible_label = ev.field_str("visibleLabel").unwrap_or("").to_string();
-            if !scoped_proof && !visible_label.trim().is_empty() && ev.field_str("exposureState") == Some("exposed")
-            {
-                visible_texts.push(visible_label.clone());
-            }
             elements.push(ElementSnapshot {
                 elem_key: ev.field_str("elemKey").unwrap_or("").to_string(),
                 container_elem_key: ev.field_str("containerElemKey").unwrap_or("").to_string(),
@@ -862,7 +860,11 @@ fn parse_driver_frame(frame_val: &JsonVal, scoped_proof: bool) -> Result<ParsedD
         }
     }
 
+    let modal_texts=frame_val.field("modalTexts").and_then(|v|v.as_arr()).into_iter()
+        .flatten().filter_map(|v|v.as_str().map(str::to_owned)).collect();
     Ok(ParsedDriverFrame {
+        modal_texts,
+        has_foreground_text:frame_val.field_bool("hasForegroundText")==Some(true),
         navigation: frame_val.field_str("pageUrl").map(|url| {
             let next = frame_val.field("nextPage");
             (url.to_owned(), next.and_then(|v| v.field_str("key")).unwrap_or("").to_owned(),
@@ -1016,7 +1018,7 @@ fn refresh_goal_ledger_from_observation(
     db: &BrowserDb,
     run_id: &str,
     parsed: &ParsedDriverFrame,
-    clicked_label_ok: Option<(&str, &str)>,
+    clicked_label_ok: Option<(&str, &str, bool)>,
 ) -> Result<Vec<LedgerCondition>, String> {
     let extracted_total = db.query_i64(
         "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1",
@@ -1066,6 +1068,12 @@ fn refresh_goal_ledger_from_observation(
                 }
             }
             "reach_text" => {
+                // A witness from a previous dialog cannot clear the current blocker.
+                if evidence.starts_with("modal_text_matched:") {
+                    evidence.clear();
+                    status="pending".into();
+                    current_count=0;
+                }
                 let needle = expected_value.to_ascii_lowercase();
                 if !needle.is_empty()
                     && parsed
@@ -1075,16 +1083,16 @@ fn refresh_goal_ledger_from_observation(
                 {
                     current_count = 1;
                     status = "satisfied".to_string();
-                    evidence = format!("visible_text_matched:{}", expected_value);
+                    let modal=parsed.frame.has_blocking_modal &&
+                        parsed.modal_texts.iter().any(|s|s.to_ascii_lowercase().contains(&needle));
+                    evidence = if modal { format!("modal_text_matched:{}",expected_value) }
+                        else { format!("visible_text_matched:{}", expected_value) };
                 }
             }
             "click_target" => {
                 if status != "satisfied" {
-                    if let Some((clicked_elem, clicked_label)) = clicked_label_ok {
-                        let needle = expected_value.to_ascii_lowercase();
-                        if needle.is_empty()
-                            || clicked_label.to_ascii_lowercase().contains(&needle)
-                        {
+                    if let Some((clicked_elem, clicked_label, modal)) = clicked_label_ok {
+                        if browser_features::click_matches(clicked_label,&expected_value,modal) {
                             current_count = 1;
                             status = "satisfied".to_string();
                             evidence = format!("clicked_live_target:{}", clicked_elem);
@@ -1207,6 +1215,38 @@ fn driver_error_code(code: &str) -> &str {
     if browser_tables::DRIVER_ERROR_CODES.contains(&code) { code } else { "UNKNOWN_DRIVER_ERROR" }
 }
 
+fn open_error(resp: &JsonVal) -> &str {
+    let code=resp.field_str("errorCode").unwrap_or("OPEN_FAILED");
+    let detail=resp.field_str("message").unwrap_or("");
+    if code=="SESSION_OPEN_ERROR" && browser_tables::DRIVER_ERROR_CODES.contains(&detail) {
+        return detail;
+    }
+    driver_error_code(code)
+}
+
+// Run the exact OPEN binding check without creating a TaskSpace, DB or model.
+fn cmd_doctor(args:&[String]) -> i32 {
+    let [flag,profile]=args else { print_help(); return EXIT_USAGE_OR_ERROR };
+    if flag!="--profile-id" { print_help(); return EXIT_USAGE_OR_ERROR }
+    if let Err(err)=validate_isolated_profile_id(profile) {
+        println!(r#"{{"ok":false,"errorCode":{}}}"#,escape_json_str(err.code()));
+        return EXIT_PROFILE_GATE_REFUSED;
+    }
+    let result=resolve_driver_default().and_then(|p| BrowserDriverGuard::spawn(&p))
+        .and_then(|mut driver| driver.request(&format!(r#"{{"cmd":"DOCTOR","profileId":{}}}"#,escape_json_str(profile))));
+    match result {
+        Ok(resp) if resp.field_bool("ok")==Some(true) => {
+            println!(r#"{{"ok":true,"check":"ego_isolated_profile"}}"#);
+            EXIT_OK
+        }
+        other => {
+            let code=other.as_ref().map(open_error).unwrap_or("DRIVER_IO_ERROR");
+            println!(r#"{{"ok":false,"errorCode":{}}}"#,escape_json_str(code));
+            EXIT_UNACHIEVABLE_OR_PAUSED
+        }
+    }
+}
+
 fn failure_json(phase: &str, code: &str) -> String {
     format!(r#"{{"phase":{},"errorCode":{}}}"#, escape_json_str(phase), escape_json_str(code))
 }
@@ -1272,8 +1312,10 @@ fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result
                 COALESCE(r.scroll_delta, 0.0),
                 COALESCE(r.dom_added_count, 0),
                 COALESCE(r.extracted_delta, 0),
-                COALESCE(r.no_effect, 0), pre.frame_id, r.receipt_id, post.frame_id
+                COALESCE(r.no_effect, 0), pre.frame_id, r.receipt_id, post.frame_id,
+                d.label_reason, p.progressed, d.decision_id, d.chosen_idx, d.candidates_json
          FROM decision_steps d
+         LEFT JOIN decision_progress p ON p.decision_id=d.decision_id
          LEFT JOIN viewport_frames pre ON pre.frame_id = d.frame_id
            AND pre.run_id = d.run_id AND pre.step_idx = d.step_idx
          LEFT JOIN receipts r ON r.run_id = d.run_id AND r.step_idx = d.step_idx
@@ -1302,8 +1344,12 @@ fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result
                 SqlParam::Int(n) => n.to_string(),
                 _ => "null".to_string(),
             };
+            let progress=match r[17] {SqlParam::Int(1)=>"true",SqlParam::Int(0)=>"false",_=>"null"};
+            let count=browser_flywheel::deserialize_candidates_json(r[20].as_str())
+                .map(|(_,g,_)|g.iter().filter(|x|**x).count().to_string()).unwrap_or_else(|_|"null".into());
             format!(
-                "{{\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{},\"beforeFrameId\":{},\"receiptId\":{},\"afterFrameId\":{}}}",
+                "{{\"decisionId\":{},\"chosenIndex\":{},\"legalCount\":{},\"labelReason\":{},\"goalProgress\":{},\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{},\"beforeFrameId\":{},\"receiptId\":{},\"afterFrameId\":{}}}",
+                r[18].as_i64(),r[19].as_i64(),count,escape_json_str(r[16].as_str()),progress,
                 r[0].as_i64(),
                 escape_json_str(r[1].as_str()),
                 escape_json_str(r[2].as_str()),
@@ -1379,17 +1425,18 @@ fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result
         "SELECT frame_id, step_idx, doc_epoch, frame_rev, vw, vh, scroll_x, scroll_y,
                 unassessed_count, unassessed_blocking_gap, has_captcha_barrier,
                 COALESCE(witness_json,'null'), has_auth_barrier, has_payment_barrier,
-                has_blocking_modal, visual_loading, inflight_mutations
+                has_blocking_modal, visual_loading, inflight_mutations,
+                (SELECT count(*) FROM viewport_elements e WHERE e.frame_id=viewport_frames.frame_id)
          FROM viewport_frames LEFT JOIN recovery_witnesses USING(frame_id)
          WHERE run_id = ?1 ORDER BY step_idx, frame_id",
         &[SqlParam::Text(run_id.to_string())],
     )?;
     let frame_json: Vec<_> = frames.iter().map(|f| format!(
-        r#"{{"frameId":{},"stepIdx":{},"docEpoch":{},"frameRev":{},"vw":{},"vh":{},"scrollX":{},"scrollY":{},"unassessedCount":{},"unassessedBlockingGap":{},"hasCaptchaBarrier":{},"recoveryWitness":{},"hasAuthBarrier":{},"hasPaymentBarrier":{},"hasBlockingModal":{},"visualLoading":{},"inflightMutations":{}}}"#,
+        r#"{{"frameId":{},"stepIdx":{},"docEpoch":{},"frameRev":{},"vw":{},"vh":{},"scrollX":{},"scrollY":{},"unassessedCount":{},"unassessedBlockingGap":{},"hasCaptchaBarrier":{},"recoveryWitness":{},"hasAuthBarrier":{},"hasPaymentBarrier":{},"hasBlockingModal":{},"visualLoading":{},"inflightMutations":{},"elementCount":{}}}"#,
         f[0].as_i64(), f[1].as_i64(), f[2].as_i64(), f[3].as_i64(),
         f[4].as_f64(), f[5].as_f64(), f[6].as_f64(), f[7].as_f64(),
         f[8].as_i64(), f[9].as_i64() != 0, f[10].as_i64() != 0, f[11].as_str(),
-        f[12].as_i64()!=0, f[13].as_i64()!=0, f[14].as_i64()!=0, f[15].as_i64()!=0, f[16].as_i64(),
+        f[12].as_i64()!=0, f[13].as_i64()!=0, f[14].as_i64()!=0, f[15].as_i64()!=0, f[16].as_i64(), f[17].as_i64(),
     )).collect();
 
     Ok(format!(
@@ -1636,7 +1683,7 @@ fn execute_episode(db:&BrowserDb, paths:&ResolvedPaths, goal:&ParsedGoalSpec,
                 );
                 return EXIT_PROFILE_GATE_REFUSED;
             }
-            return startup_failure("OPEN", driver_error_code(err_code), msg);
+            return startup_failure("OPEN", open_error(&resp), msg);
         }
         Err(e) => return startup_failure("OPEN", "DRIVER_IO_ERROR", &e),
     }
@@ -1661,7 +1708,10 @@ fn execute_episode(db:&BrowserDb, paths:&ResolvedPaths, goal:&ParsedGoalSpec,
             return EXIT_USAGE_OR_ERROR;
         }
     };
-    let _ = label_unlabeled_decisions(&db);
+    if let Err(err)=label_unlabeled_decisions(&db) {
+        eprintln!(r#"{{"errorCode":"LABEL_WRITE_ERROR","runId":{},"message":{}}}"#,escape_json_str(run_id),escape_json_str(&err));
+        return EXIT_USAGE_OR_ERROR;
+    }
     match build_trace_json(&db, &run_id, false) {
         Ok(json_out) => println!("{}", json_out),
         Err(e) => {
@@ -1692,7 +1742,7 @@ fn observe_risk_release(db: &BrowserDb, run_id: &str, step: i64, driver: &mut Br
             Ok(v) if v.field_bool("ok")==Some(true) => v,
             _ => return Ok(Unconfirmed),
         };
-        let Some(next) = response.field("frame").and_then(|v| parse_driver_frame(v,false).ok())
+        let Some(next) = response.field("frame").and_then(|v| parse_driver_frame(v).ok())
             else { return Ok(Unconfirmed) };
         persist_frame_and_elements(db,run_id,step,&next)?;
         let f = &next.frame;
@@ -1742,10 +1792,13 @@ fn run_steps(
             Ok(false)
         };
         // 1. OBSERVE_VIEWPORT (reuse post-action frame if already freshly sampled!)
-        let (before_frame_id, before_parsed) = if let Some(pair) = cached_after_frame.take() {
+        let mut retries=0;
+        let (before_frame_id, before_parsed) = loop {
+          let pair=if let Some(pair) = cached_after_frame.take() {
             pair
         } else {
-            let obs_resp = match driver.request("{\"cmd\":\"OBSERVE\"}") {
+            let request=if retries==0 { r#"{"cmd":"OBSERVE"}"# } else { r#"{"cmd":"OBSERVE","watchMs":1000}"# };
+            let obs_resp = match driver.request(request) {
                 Ok(v) if v.field_bool("ok") == Some(true) => v,
                 Ok(v) => {
                     let reason = v
@@ -1755,11 +1808,24 @@ fn run_steps(
                 }
                 Err(_) => return incomplete("OBSERVE","DRIVER_IO_ERROR", step_idx, refusal_count),
             };
-            let Some(parsed) = obs_resp.field("frame").and_then(|v| parse_driver_frame(v,trigger).ok()) else {
+            let Some(parsed) = obs_resp.field("frame").and_then(|v| parse_driver_frame(v).ok()) else {
                 return incomplete("FRAME_PARSE","INVALID_FRAME", step_idx, refusal_count);
             };
             let fid = persist_frame_and_elements(db, run_id, step_idx, &parsed)?;
             (fid, parsed)
+          };
+          let p=&pair.1;
+          let f=&p.frame;
+          let empty=p.elements.is_empty() && !p.has_foreground_text && p.visible_texts.is_empty()
+            && !f.has_blocking_modal && !f.has_auth_barrier && !f.has_payment_barrier
+            && !f.has_captcha_barrier && !f.visual_loading && f.inflight_mutations==0
+            && f.max_scroll_y==0.0 && !f.unassessed_blocking_gap && goal.status_condition.is_none();
+          match browser_tables::observation_plan(empty,retries>=browser_tables::MAX_CONSECUTIVE_WAITS)? {
+            "use" => break pair,
+            "watch" => retries+=1,
+            "unknown" => return incomplete("OBSERVE","EMPTY_VIEWPORT",step_idx,refusal_count),
+            _ => unreachable!(),
+          }
         };
 
         let obs_complete = !before_parsed.frame.unassessed_blocking_gap
@@ -1840,7 +1906,7 @@ fn run_steps(
         let chosen: ActionCandidate = candidates[chosen_idx].clone();
         let candidates_json = serialize_candidates_json(&candidates);
 
-        db.execute_one(
+        let decision_id=db.execute_one(
             "INSERT INTO decision_steps (
                 run_id, step_idx, frame_id, source_family, split_bucket, is_anchor,
                 bound_model_digest, chosen_idx, chosen_op, chosen_elem_key,
@@ -1928,7 +1994,7 @@ fn run_steps(
         let Some(act_status) = act_resp.field_str("actuationStatus").filter(|s| !s.is_empty()) else {
             return incomplete("ACT","MISSING_ACTUATION_STATUS", step_idx + 1, refusal_count + 1);
         };
-        let Some(after_parsed) = act_resp.field("frame").and_then(|v| parse_driver_frame(v,trigger).ok()) else {
+        let Some(after_parsed) = act_resp.field("frame").and_then(|v| parse_driver_frame(v).ok()) else {
             return incomplete("AFTER_FRAME_PARSE","INVALID_FRAME", step_idx + 1, refusal_count + 1);
         };
         let refusal_code = act_resp.field_str("refusalCode").unwrap_or("").to_string();
@@ -2012,7 +2078,7 @@ fn run_steps(
 
         let no_effect = act_status != "executed" || !physical_effect;
 
-        db.execute_one(
+        let receipt_id=db.execute_one(
             "INSERT INTO receipts (
                 run_id, step_idx, before_frame_id, after_frame_id, chosen_op, target_elem_key,
                 actuation_status, refusal_code, focus_acquired, echo_matched, popup_delta,
@@ -2054,11 +2120,17 @@ fn run_steps(
             Some((
                 chosen.target_elem_key.as_str(),
                 chosen.expected_label.as_str(),
+                before_parsed.frame.has_blocking_modal,
             ))
         } else {
             None
         };
-        refresh_goal_ledger_from_observation(db, run_id, &after_parsed, clicked_ok)?;
+        let post=refresh_goal_ledger_from_observation(db, run_id, &after_parsed, clicked_ok)?;
+        let progress=post.iter().any(|c|c.required && ctx.ledger.iter().any(|old|
+            old.cond_id==c.cond_id && old.status!="satisfied" && c.current_count>old.current_count)
+            && browser_tables::PROGRESS_LINKS.contains(&(chosen.op,c.cond_kind.as_str())));
+        db.execute_one("INSERT INTO decision_progress(decision_id,receipt_id,progressed) VALUES(?1,?2,?3)",
+            &[SqlParam::Int(decision_id),SqlParam::Int(receipt_id),SqlParam::Int(progress as i64)])?;
 
         step_idx += 1;
         set_episode_status(
@@ -2416,8 +2488,11 @@ fn cmd_flywheel(args: &[String]) -> i32 {
             let effective_promote = promote_local || sub == "train";
             match run_flywheel_tick(&db, &paths.model_path, effective_promote, !no_seed) {
                 Ok(rep) => {
+                    let count=match db.query_i64("SELECT COUNT(*) FROM cycle_members WHERE cycle_id=?1 AND is_anchor=0 AND split_bucket='verification' AND legal_count>1",&[SqlParam::Text(rep.cycle_id.clone())]){
+                        Ok(n)=>n,Err(e)=>{eprintln!("{}",e);return EXIT_USAGE_OR_ERROR}
+                    };
                     println!(
-                        "{{\"ok\":true,\"cycleId\":{},\"outcome\":{},\"reason\":{},\"priorDigest\":{},\"candidateDigest\":{},\"trainGroups\":{},\"devGroups\":{},\"verificationGroups\":{},\"collisionCount\":{},\"priorAnchorAcc\":{:.4},\"candAnchorAcc\":{:.4},\"priorVerifAcc\":{:.4},\"candVerifAcc\":{:.4},\"reloadParityOk\":{},\"casOk\":{}}}",
+                        "{{\"ok\":true,\"competitiveVerificationGroups\":{count},\"cycleId\":{},\"outcome\":{},\"reason\":{},\"priorDigest\":{},\"candidateDigest\":{},\"trainGroups\":{},\"devGroups\":{},\"verificationGroups\":{},\"collisionCount\":{},\"priorAnchorAcc\":{:.4},\"candAnchorAcc\":{:.4},\"priorVerifAcc\":{:.4},\"candVerifAcc\":{:.4},\"reloadParityOk\":{},\"casOk\":{}}}",
                         escape_json_str(&rep.cycle_id),
                         escape_json_str(&rep.outcome),
                         escape_json_str(&rep.reason),
@@ -2449,7 +2524,9 @@ fn cmd_flywheel(args: &[String]) -> i32 {
             let rows = db
                 .query(
                     "SELECT cycle_id, outcome, reason, prior_model_digest, candidate_model_digest,
-                            train_groups, verification_groups, collision_count, prior_verif_acc, cand_verif_acc
+                            train_groups, verification_groups, collision_count, prior_verif_acc, cand_verif_acc,
+                            (SELECT sum(is_anchor=0 AND split_bucket='verification' AND legal_count>1)
+                             FROM cycle_members m WHERE m.cycle_id=flywheel_cycles.cycle_id)
                      FROM flywheel_cycles ORDER BY started_at_ms DESC LIMIT 20",
                     &[],
                 )
@@ -2458,7 +2535,8 @@ fn cmd_flywheel(args: &[String]) -> i32 {
                 .iter()
                 .map(|r| {
                     format!(
-                        "{{\"cycleId\":{},\"outcome\":{},\"reason\":{},\"priorDigest\":{},\"candidateDigest\":{},\"trainGroups\":{},\"verificationGroups\":{},\"collisionCount\":{},\"priorVerifAcc\":{:.4},\"candVerifAcc\":{:.4}}}",
+                        "{{\"competitiveVerificationGroups\":{},\"cycleId\":{},\"outcome\":{},\"reason\":{},\"priorDigest\":{},\"candidateDigest\":{},\"trainGroups\":{},\"verificationGroups\":{},\"collisionCount\":{},\"priorVerifAcc\":{:.4},\"candVerifAcc\":{:.4}}}",
+                        match r[10]{SqlParam::Int(n)=>n.to_string(),_=>"null".into()},
                         escape_json_str(r[0].as_str()),
                         escape_json_str(r[1].as_str()),
                         escape_json_str(r[2].as_str()),
@@ -2555,6 +2633,7 @@ Usage:
   nn-browser run --goal <json-or-file> [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
   nn-browser trace --run-id <id> [--db-path <p>] [--items]
   nn-browser memory --split <train|dev|verification> [--db-path <p>] [--rebuild]
+  nn-browser doctor --profile-id <isolated-alias>
   nn-browser verify-features [--db-path <p>] [--model-path <p>] [--no-seed]
   nn-browser behavior-report --model-path <p>
   nn-browser table status [--db-path <p>] [--model-path <p>]
@@ -2571,6 +2650,7 @@ fn main() {
         std::process::exit(EXIT_USAGE_OR_ERROR);
     }
     let code = match argv[1].as_str() {
+        "doctor" => cmd_doctor(&argv[2..]),
         "run" => cmd_run(&argv[2..]),
         "trace" => cmd_trace(&argv[2..]),
         "memory" => match browser_memory::recall(&argv[2..]) {

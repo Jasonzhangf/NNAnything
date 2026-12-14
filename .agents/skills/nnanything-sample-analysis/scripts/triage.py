@@ -208,7 +208,9 @@ def proposal(db, key):
     return json.loads(row[0]) if row else None
 
 # Receipt fields for the model are restricted to public codes and step counts.
-PUBLIC_REASONS = {"STEP_BUDGET_EXHAUSTED", "OBSERVATION_INCOMPLETE", "mismatch"}
+PUBLIC_REASONS = {"STEP_BUDGET_EXHAUSTED", "OBSERVATION_INCOMPLETE", "mismatch",
+                  "no_sound_action_remaining","EMPTY_VIEWPORT","HUMAN_HANDOFF_REQUIRED",
+                  "RISK_CHALLENGE","BUDGET_EXHAUSTED","GOAL_ACHIEVED"}
 STEP_COLUMNS = {
     "cli":("op", "exit_code","truncated"),
     "browser":("chosen_op","focus_acquired","echo_matched","extracted_delta","no_effect"),
@@ -230,6 +232,71 @@ def steps(src,domain,run):
     op,*metrics=STEP_COLUMNS[domain]
     sql=f"SELECT step_idx,{op},{','.join(metrics)} FROM receipts WHERE run_id=? ORDER BY step_idx"
     return project_steps(src.execute(sql,(run,)),metrics)
+
+def browser_evidence(src,run,receipt):
+    tables={r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "observation_failures" in tables:
+        row=src.execute("SELECT phase,error_code FROM observation_failures WHERE run_id=?",(run,)).fetchone()
+        if row and row[0] in ("DRIVER_SPAWN","OPEN","OBSERVE","ACT","FRAME_PARSE","POST_FRAME_PARSE"):
+            receipt["failurePhase"]=row[0]
+            if row[1] in ("DRIVER_SPAWN_ERROR","DRIVER_IO_ERROR","OPEN_FAILED","SESSION_OPEN_ERROR",
+                          "EGO_PROFILE_IS_DEFAULT","INVALID_EGO_PROFILE","EGO_PROFILE_NOT_FOUND",
+                          "INVALID_WEB_SEARCH","INVALID_MEDIA_SEARCH","EGO_RUNTIME_REQUIRED",
+                          "EMPTY_VIEWPORT","INVALID_FRAME","OBSERVATION_INCOMPLETE","UNKNOWN_DRIVER_ERROR"):
+                receipt["errorCode"]=row[1]
+    if "goal_ledger" in tables:
+        receipt["goals"]=[{"kind":k if k in ("fill_slot","extract_items","reach_text","click_target","dismiss_modal")
+                          else "unknown","required":bool(req),"satisfied":status=="satisfied"}
+                          for k,req,status in src.execute("SELECT cond_kind,required,status FROM goal_ledger WHERE run_id=? ORDER BY cond_row_id",(run,))]
+    if "viewport_frames" in tables:
+        receipt["frames"]=[dict(zip(("elements","modal","loading","gap","captcha","auth","payment"),row))
+            for row in src.execute("""SELECT (SELECT COUNT(*) FROM viewport_elements e WHERE e.frame_id=f.frame_id),
+                has_blocking_modal,visual_loading,unassessed_blocking_gap,has_captcha_barrier,has_auth_barrier,has_payment_barrier
+                FROM viewport_frames f WHERE run_id=? ORDER BY frame_id""",(run,)) if all(type(n) is int for n in row)]
+    if "decision_steps" not in tables:
+        return
+    actions={s["ref"]:s for s in receipt.get("steps",[])}
+    progress=dict(src.execute("""SELECT d.decision_id,p.progressed FROM decision_steps d
+        JOIN decision_progress p USING(decision_id) WHERE d.run_id=?""",(run,))) if "decision_progress" in tables else {}
+    for did,i,op,idx,raw,label,popup in src.execute("""SELECT d.decision_id,d.step_idx,d.chosen_op,d.chosen_idx,
+        d.candidates_json,d.label_status,r.popup_delta FROM decision_steps d LEFT JOIN receipts r
+        ON r.run_id=d.run_id AND r.step_idx=d.step_idx AND r.before_frame_id=d.frame_id
+        AND r.chosen_op=d.chosen_op AND r.target_elem_key=d.chosen_elem_key WHERE d.run_id=? ORDER BY d.step_idx""",(run,)):
+        require(type(i) is int and i>=0 and type(idx) is int,"INVALID_STEP")
+        ref=f"step-{i+1}"
+        step=actions.setdefault(ref,{"ref":ref,"op":op if op in PUBLIC_OPS else "unknown"})
+        if type(popup) is int: step["popupDelta"]=popup
+        if did in progress: step["goalProgress"]=bool(progress[did])
+        step["labelStatus"]=label if label in ("labeled","incomplete","unlabeled","rule_proposed") else "unknown"
+        step["candidates"]=[]
+        for j,c in enumerate(json.loads(raw)):
+            # Frozen 64-wire browser v1. No labels, URLs, target identifiers or payloads.
+            v=c.get("features")
+            score=v[34] if isinstance(v,list) and len(v)==64 else None
+            step["candidates"].append({"op":c.get("op") if c.get("op") in PUBLIC_OPS else "unknown",
+                "selected":j==idx,"legal":c.get("gate") if type(c.get("gate")) is bool else None,
+                "goalMatch":score if type(score) in (int,float) and 0<=score<=1 else None})
+    receipt["steps"]=sorted(actions.values(),key=lambda s:int(s["ref"][5:]))
+    receipt["refs"]=["terminal"]+[s["ref"] for s in receipt["steps"]]
+
+def browser_usage(paths):
+    seen=set()
+    sources=[]
+    for index,path in enumerate(paths):
+        stat=path.stat()
+        identity=(stat.st_dev,stat.st_ino)
+        require(identity not in seen,"DUPLICATE_SOURCE")
+        seen.add(identity)
+        with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as src:
+            rows=src.execute("""SELECT bound_model_digest,status,count(*),
+                sum((SELECT count(distinct item_key) FROM extracted_items i WHERE i.run_id=e.run_id))
+                FROM episodes e WHERE goal_kind!='curriculum_anchor'
+                GROUP BY bound_model_digest,status ORDER BY bound_model_digest,status""")
+            groups=[{"model":m if re.fullmatch("[a-f0-9]{24}",m or "") else "unknown",
+                     "status":s if s in ("Achieved","Unachievable","PausedHuman","Rejected") else "unknown",
+                     "runs":n,"itemsAcrossRuns":items} for m,s,n,items in rows]
+            sources.append({"sourceIndex":index,"runs":sum(g["runs"] for g in groups),"groups":groups})
+    return {"sources":sources}
 
 def model_input(source,issue):
     domain = issue["domain"]
@@ -266,13 +333,8 @@ def model_input(source,issue):
             require(row,"EVIDENCE_MISSING")
             if all(type(n) is int and n>=0 for n in row):
                 receipt.update(stepsExecuted=row[0],maxSteps=row[1])
-        elif src.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observation_failures'").fetchone():
-            row=src.execute("SELECT phase,error_code FROM observation_failures WHERE run_id=?",
-                            (issue["runId"],)).fetchone()
-            if row and row[0] in ("DRIVER_SPAWN","OPEN"):
-                receipt["failurePhase"]=row[0]
-                if row[1] in ("DRIVER_SPAWN_ERROR","DRIVER_IO_ERROR","OPEN_FAILED"):
-                    receipt["errorCode"]=row[1]
+        elif source=="browser":
+            browser_evidence(src,issue["runId"],receipt)
     return receipt
 
 def infer(receipt):
@@ -530,8 +592,11 @@ def main():
     p=sub.add_parser("propose")
     p.add_argument("--limit",type=int,required=True)
     p.add_argument("--follow",action="store_true")
+    sub.add_parser("browser-usage").add_argument("paths",type=Path,nargs="+")
     sub.add_parser("contract")
     args=cli.parse_args()
+    if args.op=="browser-usage":
+        return browser_usage(args.paths)
     if args.op=="contract":
         return {"review":{**FIELDS,**DECISIONS,"step":"uint","revision":"uint","evidenceRefs":"ref[]"},
                 "sources":{key:name for key,(name,*_) in SOURCES.items()}}

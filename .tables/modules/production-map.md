@@ -85,6 +85,8 @@ source_paths:
   - scripts/native/table_policy.rs
   - scripts/native/flywheel.rs
   - scripts/native/browser_tables.rs
+  - scripts/native/Cargo.toml
+  - scripts/native/Cargo.lock
   - scripts/native/browser_schema.rs
   - scripts/native/browser_features.rs
   - scripts/native/browser_flywheel.rs
@@ -156,7 +158,7 @@ source_paths:
 | req_in | package export | nnanything/cli-search | CliSession + typed exact-name request | runCliEntrySearchGoal | lib/cli-search.ts |
 | req_in | package export | nnanything | GoalTask array and shared limits or reviewed LayeredSample partition | check; branch; scheduleGoals; appendSamples; readSamples; inspectSampleCatalog | lib/index.ts; lib/workflow/goal-schedule.ts; lib/training/layered-samples.ts |
 | req_in | sandbox consumer | playground/sandbox/layered.mjs | sample root and independent signed approvals | inventory; publish; read; recover | playground/sandbox/cases.mjs; playground/sandbox/layered.mjs; playground/sandbox/sample-inventory.mjs |
-| req_in | diagnosis | .agents/skills/nnanything-sample-analysis/scripts/triage.py | typed decision and reviewed sandbox revision | evidence, propose, review, reproduce, reassess | playground/sandbox/reproduce.mjs, playground/sandbox/cases.mjs, playground/sandbox/cli.mjs, playground/sandbox/browser.mjs |
+| req_in | diagnosis | .agents/skills/nnanything-sample-analysis/scripts/triage.py | typed decision and reviewed sandbox revision | browser-usage, evidence, propose, review, reproduce, reassess | playground/sandbox/reproduce.mjs, playground/sandbox/cases.mjs, playground/sandbox/cli.mjs, playground/sandbox/browser.mjs |
 | req_in | package export | nnanything/cli-content-search | CliSession + typed byte needle | runCliContentSearchGoal | package.json; workflows/cli-content-search.graph.json |
 | req_in | package export | nnanything/cli-command-search | CliSession + explicit model package and scopes | runCliCommandSearchGoal | package.json; lib/adapters/cli/command-search-recursive.ts |
 | req_in | package export | nnanything/cli-read | CliSession + exact child source/range | runCliReadCompositionGoal | lib/cli-read.ts |
@@ -167,6 +169,7 @@ source_paths:
 | req_in | local consumer | debug, change | scope, symbols or error literal, evidence budget | AppSDK Table Engine v1 plan, native nn-code, syntax observations, local sections | playground/cli/evidence/query.mjs, playground/cli/evidence/plans.json, playground/cli/evidence/syntax.mjs |
 | req_in | repository executable | nn-computer | one typed JSON request on stdin | AppSDK Table Engine v1 selects the operation, macOS AppKit and AX return a receipt | lib/adapters/computer-use/operations.json; lib/adapters/computer-use/main.swift |
 | req_in | repository executable | nn-browser | typed BrowserGoalSpec JSON + isolated profileId | nn_browser.rs single-table pure-viewport loop | scripts/native/nn_browser.rs; scripts/native/browser_tables.rs |
+| req_in | repository executable | nn-browser doctor | isolated logical profile | check binding without a TaskSpace | scripts/native/nn_browser.rs; application/browser-runner/driver.mjs |
 | req_in | repository executable | nn-browser behavior-report | explicit offline policy file | behavior catalog and gated curriculum replay | scripts/native/browser_tables.rs; scripts/native/browser_flywheel.rs; scripts/native/nn_browser.rs |
 | req_in | package export | nnanything/browser-classify | BrowserDocument + explicit file weight options | classifyBrowserBasicKinds | lib/browser-classify.ts; lib/adapters/browser/file-weight-classify.ts |
 | ui | extension activeTab injection | extension action | BrowserDocument + BrowserCapture | DOMInspectorController.mount/toggle | extension/manifest.json; extension/content.ts |

@@ -16,6 +16,7 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
   export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
   export NN_BROWSER_BACKEND=ego-browser NN_BROWSER_EGO_PROFILES='{"iso-search":"nn-browser"}'
   cli="$HOME/.local/bin/nn-browser"
+  "$cli" doctor --profile-id iso-search
   goal=$(node -e 'const [url,expectedValue]=process.argv.slice(1);console.log(JSON.stringify({profileId:"iso-search",url,maxSteps:3,conditions:[{id:"visible",kind:"reach_text",expectedValue,required:true}]}))' -- "${PAGE_URL:?set PAGE_URL}" "${VISIBLE_TEXT:?set VISIBLE_TEXT}")
   out=$(mktemp -d)
   echo "$out"
@@ -37,6 +38,8 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 | `DRIVER_SPAWN_ERROR` | 先查 `ls -l "$HOME/.local/bin/nn-browser" "$HOME/.nn-node/share/nn-browser/"` 和是否误设 `NN_BROWSER_DRIVER_PATH`。若旧版报仓库相对路径而安装目录有 driver.mjs 与 search-routes.mjs，保留原回执，用同一目标及绑定显式指定 `--driver-path "$HOME/.nn-node/share/nn-browser/driver.mjs"` 做一次启动诊断。 |
 | `DRIVER_IO_ERROR` / EOF / SyntaxError | 保留 stderr 和回执，核对安装版二进制、Node、驱动和路由表是否配套。不要直接用 ego-browser 执行 driver.mjs 文件路径。 |
 | stderr 含 `listen EPERM` 和 `/tmp/nn-ego-…/driver` | 桥接进程已启动，宿主拒绝本地套接字监听。记录环境权限限制，只有在已授权使用本机 IPC 的环境才可复测。不要重装驱动、改用个人档案或宣称页面不可用。 |
+| `EGO_PROFILE_IS_DEFAULT` | Ego 当前把独立档案标记为默认。停在启动前。由用户在 Ego 恢复非默认档案后重新执行 doctor。 |
+| `EMPTY_VIEWPORT` | 有限次数等待页面变化后仍无前景证据。保存 runId 和 trace，按观测不足处理，不标为目标不存在。 |
 | `INVALID_EGO_PROFILE` / `EGO_PROFILE_NOT_FOUND` | 检查目标逻辑名和映射，确认独立档案存在且唯一。禁止改用默认档案。 |
 
 引擎未能打开页面时，报告启动失败。其他工具的结果单独说明，不能代替 nn-browser 验收。以下标明仓库根目录的命令仅适用于 NNAnything 研发或对应场景。
@@ -85,7 +88,7 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 2. `click_target`：匹配前景暴露（`exposed`）且父容器不为 `excluded`/`unresolved` 的交互控件，执行贝塞尔轨迹点击并核验动作后增量。
 3. `extract_items`：通过 `EXTRACT_VIEWPORT_BATCH` 批量非变异读取当前视口暴露条目并按 `itemKey` 去重落库，配合 `WHEEL_SCROLL` 多屏推进。
 4. `dismiss_modal`：当前视口无阻断遮罩（`hasBlockingModal == false`）。
-5. `reach_text`：当前视口前景可见文本包含 `expectedValue`。
+5. `reach_text`：当前视口前景可见文本包含 `expectedValue`。只观察对话框时，仅填写要看到的文字。只有当前对话框内可见的目标文字能解除该阻挡。无需点确认。明确指定弹窗点击时，要求唯一精确名称。支付、登录和验证码仍须交接。
 
 ## 3. 两层语义与 12 个全局原子算子
 
@@ -96,6 +99,10 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 - 退出码：`0` 为 `Achieved`；`1` 为参数或目标 JSON 错误；`2` 为特征碰撞或门禁未达标；`3` 为 `PausedHuman`（登录/验证码/支付屏障交接人类）或 `Unachievable`；`4` 为 `Rejected`（`profileId` 缺失或禁用 `Default`）。
 - 双小时（7200s）自进化：由 macOS `launchd` `StartInterval = 7200` 定时单次触发 `nn-browser flywheel tick --promote-local`（无常驻 `sleep` 轮询）。执行当下冻结 1-step 64 维候选与客观 delta 回执（观测不全标 `incomplete` 绝不打标），按 5 条件门禁（独立 `verification` 非空、零特征碰撞、锚点零退化、`verification` 严格增益、重载前向一致 + 磁盘摘要 CAS）原子晋升。
+
+`doctor --profile-id iso-search` 与 OPEN 复用档案检查，使用示例中的环境变量。它不打开页面，不测试页面内容，也不创建任务库。若失败，先看 errorCode。若已经发起 run，则按同一 db-path 和 runId 查 trace。每步的 legalCount、goalProgress、labelReason 分别表示可选动作数、必需条件是否有对应进展、监督依据。历史缺证保留 null。
+
+只有完成目标且动作有对应必需条件进展时才产生自动正标签。旧的页面变化标签和终止标签保留在原库，排除出拟合。晋升要求独立验证中存在非课程、至少两个合法候选的决策，且其合法候选之间和整体验证都达到增益门槛。用 `nn-browser flywheel history` 查 competitiveVerificationGroups，历史未记录为 null。任务私有库与默认库分别统计。
 
 ## 5. 单次采集与风控中止
 

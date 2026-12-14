@@ -79,7 +79,7 @@ test("Ego transport opens p1 on the bound profile and closes after observation f
       const record=x=>require("node:fs").appendFileSync(${JSON.stringify(log)},x+"\\n");
       if(process.env.EGO_FAIL_START) process.exit(2);
       const mode=process.env.PROFILE_CASE;
-      const dedicated={id:"Profile 1",name:"nn-browser",isDefault:mode==="unknown"?undefined:false};
+      const dedicated={id:"Profile 1",name:"nn-browser",isDefault:mode==="unknown"?undefined:mode==="default"};
       globalThis.profiles=async()=>[{id:"iso-test"},{id:"work@example.test",isDefault:false},{id:"Default",isDefault:true},
         ...(mode==="missing"?[]:[dedicated]),...(mode==="duplicate"?[{...dedicated,id:"second"}]:[])];
       globalThis.taskSpace=async(name,{profileId})=>{
@@ -95,9 +95,18 @@ test("Ego transport opens p1 on the bound profile and closes after observation f
     const goal={profileId:"iso-test",url:"https://example.invalid/",conditions:[
       {id:"ready",kind:"reach_text",expectedValue:"ready"}]};
     const env={...process.env,PATH:sb.dir+":"+process.env.PATH,NN_BROWSER_BACKEND:"ego-browser"};
+    for(const [mode,code] of [["valid",0],["default",3],["missing",3],["duplicate",3]]) {
+      const check=runNnBrowser(["doctor","--profile-id","iso-test"],{...env,PROFILE_CASE:mode,
+        NN_BROWSER_EGO_PROFILES:JSON.stringify({"iso-test":"nn-browser"})});
+      assert.equal(check.status,code,check.stderr);
+      const result=JSON.parse(check.stdout);
+      assert.equal(result.ok,code===0);
+      if(mode==="default") assert.equal(result.errorCode,"EGO_PROFILE_IS_DEFAULT");
+      assert.equal(existsSync(log),false);
+    }
     for(const [id,message,mode] of [[undefined,"INVALID_EGO_PROFILE"],["Default","INVALID_EGO_PROFILE"],
       ["work@example.test","INVALID_EGO_PROFILE"],["Profile 1","INVALID_EGO_PROFILE"],
-      ["nn-browser","EGO_PROFILE_NOT_FOUND","missing"],["nn-browser","INVALID_EGO_PROFILE","unknown"],
+      ["nn-browser","EGO_PROFILE_IS_DEFAULT","default"],["nn-browser","EGO_PROFILE_NOT_FOUND","missing"],["nn-browser","INVALID_EGO_PROFILE","unknown"],
       ["nn-browser","INVALID_EGO_PROFILE","duplicate"],["nn-browser","P1_FAILED","broken"],["nn-browser",null]]){
       const run=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
         "--driver-path",DRIVER_PATH,"--goal",JSON.stringify(goal)],{
@@ -109,6 +118,11 @@ test("Ego transport opens p1 on the bound profile and closes after observation f
       const failure=report.observationFailure;
       assert.equal(failure.phase,message?"OPEN":"OBSERVE",run.stderr+JSON.stringify(failure));
       assert.notEqual(failure.errorCode,"DRIVER_IO_ERROR");
+      if(message?.includes("EGO_PROFILE")){
+        assert.equal(failure.errorCode,message);
+        const trace=runNnBrowser(["trace","--db-path",sb.dbPath,"--run-id",report.runId]);
+        assert.deepEqual(JSON.parse(trace.stdout).observationFailure,failure);
+      }
     }
     const eof=extra=>spawnSync(process.execPath,[DRIVER_PATH],{
       input:JSON.stringify({...goal,cmd:"OPEN",goal})+"\n",timeout:10000,encoding:"utf8",
@@ -1348,12 +1362,39 @@ test("8. feature collision verifier & 5-condition flywheel gate: holds on empty 
     assert.equal(JSON.parse(vfOk.stdout.trim()).collisionCount, 0);
 
     rmSync(sbPromote.modelPath, { force: true });
+    const seedFlags=["--db-path",sbPromote.dbPath,"--model-path",sbPromote.modelPath];
+    const seed=JSON.parse(runNnBrowser(["flywheel","tick",...seedFlags,"--promote-local"]).stdout);
+    assert.equal(seed.outcome,"HeldInsufficientEvidence");
+    const url=writeViewportFixture(sbPromote.dir,"competitive",{nodes:[
+      {tag:"button",label:"View",x:70,y:80,w:160,h:42,onClickEffect:{addTexts:["Viewed"]}},
+      {tag:"button",label:"Expand",x:70,y:180,w:160,h:42,onClickEffect:{addTexts:["Expanded"]}}
+    ]});
+    const probe=runNnBrowser(["run","--db-path",sbPromote.dbPath,"--model-path",BOOTSTRAP_MODEL,
+      "--goal",JSON.stringify({url,profileId:"iso-test",sourceFamily:"verif:dual-controls",conditions:[
+        {id:"view",kind:"click_target",expectedValue:"View"},
+        {id:"expand",kind:"click_target",expectedValue:"Expand"}]})]);
+    assert.equal(probe.status,0,probe.stdout);
+    assert.ok(JSON.parse(probe.stdout).steps.some(s=>s.legalCount>1 && s.goalProgress));
+    const hold=JSON.parse(runNnBrowser(["flywheel","tick",...seedFlags,"--promote-local"]).stdout);
+    assert.equal(hold.outcome,"RetainedConflict");
+    assert.match(hold.reason,/RETAINED_NO_VERIFICATION_GAIN/);
+    assert.ok(hold.candVerifAcc>hold.priorVerifAcc);
+    assert.equal(hold.competitiveVerificationGroups,1);
+    const scrollUrl=writeViewportFixture(sbPromote.dir,"scroll-or-click",{nodes:[
+      {tag:"button",label:"Details",x:70,y:80,w:160,h:42,onClickEffect:{addTexts:["Viewed"]}},
+      {tag:"p",label:"Footer",x:70,y:1380,w:160,h:42}
+    ]});
+    const scrollProbe=runNnBrowser(["run","--db-path",sbPromote.dbPath,"--model-path",BOOTSTRAP_MODEL,
+      "--goal",JSON.stringify({url:scrollUrl,profileId:"iso-test",sourceFamily:"verif:scroll-or-click",
+        conditions:[{id:"view",kind:"click_target",expectedValue:"Details"}]})]);
+    assert.equal(scrollProbe.status,0,scrollProbe.stdout);
+    assert.ok(JSON.parse(scrollProbe.stdout).steps.some(s=>s.legalCount>1 && s.goalProgress));
     const adoptTick = runNnBrowser([
       "flywheel", "tick", "--db-path", sbPromote.dbPath, "--model-path", sbPromote.modelPath, "--promote-local",
     ]);
     assert.equal(adoptTick.status, 0, adoptTick.stderr);
     const adoptReport = JSON.parse(adoptTick.stdout.trim());
-    assert.equal(adoptReport.outcome, "Adopted");
+    assert.equal(adoptReport.outcome, "Adopted",adoptTick.stdout);
     assert.equal(adoptReport.reloadParityOk, true);
     assert.equal(adoptReport.casOk, true);
     assert.ok(adoptReport.candVerifAcc > adoptReport.priorVerifAcc);
@@ -1390,4 +1431,133 @@ test("8. feature collision verifier & 5-condition flywheel gate: holds on empty 
   } finally {
     sbPromote.cleanup();
   }
+});
+
+test("empty foreground requests new evidence and never labels absence",()=>{
+  const sb=makeSandbox("empty");
+  try {
+    const driver=join(sb.dir,"driver.mjs");
+    writeFileSync(driver,`
+      import {createInterface} from "node:readline";
+      for await(const line of createInterface({input:process.stdin})){
+        const {cmd,watchMs}=JSON.parse(line);
+        const frame={vw:900,vh:924,docEpoch:1,frameRev:watchMs?2:1,elements:[],
+          visibleTexts:watchMs && process.env.APPEARS==="1"?["Ready"]:[]};
+        console.log(JSON.stringify({ok:true,frame}));
+        if(cmd==="CLOSE") break;
+      }`);
+    for(const appears of ["0","1"]){
+      const goal={profileId:"iso-test",url:"https://example.invalid/",maxSteps:3,
+        conditions:[{id:"ready",kind:"reach_text",expectedValue:"Ready",required:true}]};
+      const result=runNnBrowser(["run","--driver-path",driver,"--model-path",sb.modelPath,
+        "--db-path",sb.dbPath,"--goal",JSON.stringify(goal)],{APPEARS:appears});
+      const run=JSON.parse(result.stdout);
+      const trace=JSON.parse(runNnBrowser(["trace","--db-path",sb.dbPath,"--run-id",run.runId]).stdout);
+      if(appears==="0"){
+        assert.equal(trace.observationFailure?.errorCode,"EMPTY_VIEWPORT");
+        assert.equal(trace.observationComplete,false);
+        assert.deepEqual(trace.steps,[]);
+      }else assert.equal(trace.status,"Achieved");
+      assert.equal(trace.frames[0].elementCount,0);
+    }
+  }finally{sb.cleanup()}
+});
+
+test("a requested modal is evidence, cancel cannot replace the named click",()=>{
+  const sb=makeSandbox("modal-proof");
+  try{
+    for(const kind of ["observe","unrelated","click","duplicate"]){
+      const url=writeViewportFixture(sb.dir,kind,{vw:900,vh:600,
+        visibleTexts:kind==="unrelated"?["Review details"]:[],
+        nodes:[
+          {id:"modal",tag:"dialog",isModalBackdrop:true,inModal:true,x:0,y:0,w:900,h:600,z:50},
+          {id:"preview",tag:"button",role:"button",surfaceKind:"control",inModal:true,
+            label:kind==="unrelated"?"Other":"Review details",x:100,y:120,w:160,h:40,z:60,
+            onClickEffect:{closeModal:true,addTexts:["Preview opened"]}},
+          {id:"cancel",tag:"button",role:"button",surfaceKind:"dismiss",inModal:true,
+            label:kind==="duplicate"?"Review details":kind==="click"?"Cancel Review details":"Cancel",x:400,y:120,w:160,h:40,z:60}
+        ]});
+      const goal={url,profileId:"iso-test",conditions:[{id:"target",required:true,
+        kind:["click","duplicate"].includes(kind)?"click_target":"reach_text",expectedValue:"Review details"}]};
+      const run=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,"--goal",JSON.stringify(goal)]);
+      const trace=JSON.parse(run.stdout);
+      assert.equal(trace.status,["unrelated","duplicate"].includes(kind)?"Unachievable":"Achieved",run.stdout);
+      if(kind==="click") assert.equal(trace.steps[0].targetElemKey,"el-2");
+      else assert.equal(trace.steps.length,1);
+    }
+  }finally{sb.cleanup()}
+});
+
+test("physical changes without progress and old self-labels cannot train or promote",()=>{
+  const sb=makeSandbox("supervision");
+  try {
+    const url=writeViewportFixture(sb.dir,"promo",{nodes:[
+      {tag:"dialog",isModalBackdrop:true,inModal:true,x:0,y:0,w:900,h:600,z:50},
+      {tag:"button",surfaceKind:"dismiss",inModal:true,label:"Cancel",x:80,y:80,w:160,h:42,z:60},
+      {tag:"button",label:"Other",x:80,y:180,w:160,h:42,z:1}
+    ]});
+    const flags=["--db-path",sb.dbPath,"--model-path",sb.modelPath];
+    const run=runNnBrowser(["run",...flags,"--goal",JSON.stringify({profileId:"iso-test",url,
+      conditions:[{id:"open",kind:"click_target",expectedValue:"Open preview"}]})]);
+    const trace=JSON.parse(run.stdout);
+    assert.equal(trace.steps[0].popupDelta,-1);
+    assert.equal(trace.steps[0].labelStatus,"incomplete");
+    assert.equal(trace.steps[0].goalProgress,false);
+    assert.equal(trace.steps.at(-1).labelStatus,"incomplete");
+    const sql=query=>{
+      const p=spawnSync("sqlite3",[sb.dbPath,query],{encoding:"utf8"});
+      assert.equal(p.status,0,p.stderr);
+      return p.stdout.trim();
+    };
+    sql("UPDATE decision_steps SET gold_idx=chosen_idx,label_status='labeled',label_reason='causal_delta_confirmed' WHERE is_anchor=0");
+    const tick=JSON.parse(runNnBrowser(["flywheel","tick",...flags,"--promote-local"]).stdout);
+    assert.equal(tick.outcome,"HeldInsufficientEvidence");
+    assert.equal(tick.competitiveVerificationGroups,0);
+    assert.equal(sql("SELECT COUNT(*) FROM cycle_members WHERE is_anchor=0"),"0");
+    assert.ok(Number(sql("SELECT COUNT(*) FROM cycle_members"))>0);
+    assert.equal(sql("SELECT COUNT(*) FROM decision_steps WHERE label_reason='causal_delta_confirmed'"),"2");
+  }finally{sb.cleanup()}
+});
+
+test("only visible text can witness a requested dialog",{skip:!process.env.NN_TEST_PLAYWRIGHT},()=>{
+  const sb=makeSandbox("visible-dialog");
+  try{
+    for(const visible of [false,true]){
+      const path=join(sb.dir,"dialog.html");
+      writeFileSync(path,`<dialog open><button aria-label="Review details">?</button>${visible?"<p>Review details</p>":""}</dialog>`);
+      const result=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,"--goal",
+        JSON.stringify({url:pathToFileURL(path).href,profileId:"iso-test",conditions:[
+          {id:"notice",kind:"reach_text",expectedValue:"Review details"}]})],
+        {NN_BROWSER_PLAYWRIGHT:process.env.NN_TEST_PLAYWRIGHT});
+      const trace=JSON.parse(result.stdout);
+      assert.equal(trace.status,visible?"Achieved":"Unachievable",result.stdout);
+      assert.equal(trace.steps.length,1);
+    }
+  }finally{sb.cleanup()}
+});
+
+test("each modal condition needs painted text and duplicate actions block Enter",{
+  skip:!process.env.NN_TEST_PLAYWRIGHT
+},()=>{
+  const sb=makeSandbox("dialog-proof");
+  try{
+    const cases=[
+      ['<p style="white-space:pre;overflow:hidden;line-height:22px;height:22px">Notice\nApproved</p>',["Approved"]],
+      ['<p>Notice</p><button aria-label="Approved">?</button>',["Notice","Approved"]],
+      ['<form><input autofocus><button>Cancel</button><button>Confirm</button><button>Confirm</button></form>',[]]
+    ];
+    for(const [markup,texts] of cases){
+      const path=join(sb.dir,"dialog.html");
+      writeFileSync(path,`<dialog open>${markup}</dialog>`);
+      const conditions=texts.length?texts.map((expectedValue,i)=>({id:"text"+i,kind:"reach_text",expectedValue})):
+        [{id:"target",kind:"click_target",expectedValue:"Confirm"}];
+      const result=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
+        "--goal",JSON.stringify({url:pathToFileURL(path).href,profileId:"iso-test",submitOnEnter:true,conditions})],
+        {NN_BROWSER_PLAYWRIGHT:process.env.NN_TEST_PLAYWRIGHT});
+      const trace=JSON.parse(result.stdout);
+      assert.equal(trace.status,"Unachievable",result.stdout);
+      assert.equal(trace.goalLedger.at(-1).status,"pending");
+      assert.deepEqual(trace.steps.map(s=>s.op),["STOP_UNACHIEVABLE"]);
+    }
+  }finally{sb.cleanup()}
 });

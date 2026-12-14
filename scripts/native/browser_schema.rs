@@ -538,6 +538,12 @@ CREATE TABLE IF NOT EXISTS decision_steps (
 CREATE INDEX IF NOT EXISTS idx_decision_steps_label
     ON decision_steps(label_status, split_bucket);
 
+CREATE TABLE IF NOT EXISTS decision_progress (
+    decision_id INTEGER PRIMARY KEY REFERENCES decision_steps(decision_id) ON DELETE CASCADE,
+    receipt_id INTEGER NOT NULL UNIQUE REFERENCES receipts(receipt_id) ON DELETE CASCADE,
+    progressed INTEGER NOT NULL CHECK(progressed IN (0,1))
+);
+
 CREATE TABLE IF NOT EXISTS extracted_items (
     item_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -566,6 +572,16 @@ CREATE TABLE IF NOT EXISTS flywheel_cycles (
     cas_ok INTEGER NOT NULL,
     outcome TEXT NOT NULL,
     reason TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cycle_members (
+    cycle_id TEXT NOT NULL REFERENCES flywheel_cycles(cycle_id) ON DELETE CASCADE,
+    decision_id INTEGER NOT NULL,
+    split_bucket TEXT NOT NULL,
+    is_anchor INTEGER NOT NULL,
+    legal_count INTEGER NOT NULL,
+    gold_idx INTEGER NOT NULL,
+    PRIMARY KEY(cycle_id,decision_id)
 );
 
 CREATE TABLE IF NOT EXISTS conflict_records (

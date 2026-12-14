@@ -89,7 +89,7 @@ pub fn deserialize_candidates_json(
             .field_str("op")
             .ok_or_else(|| "candidate missing op".to_string())?
             .to_string();
-        let gate = item.field_bool("gate").unwrap_or(true);
+        let gate = item.field_bool("gate").ok_or("candidate missing gate")?;
         let f_arr = item
             .field("features")
             .and_then(|v| v.as_arr())
@@ -977,9 +977,13 @@ pub fn seed_curriculum_into_db(db: &BrowserDb, model_digest: &str) -> Result<usi
 
 pub fn load_labeled_groups(db: &BrowserDb) -> Result<Vec<LabeledGroupForAudit>, String> {
     let rows = db.query(
-        "SELECT decision_id, source_family, split_bucket, is_anchor, gold_idx, candidates_json
-         FROM decision_steps
+        "SELECT decision_id, source_family, split_bucket, is_anchor, gold_idx, candidates_json,
+                label_reason='required_progress_verified' AND EXISTS (
+                    SELECT 1 FROM decision_progress p WHERE p.decision_id=d.decision_id AND p.progressed=1
+                ) AND gold_idx=chosen_idx
+         FROM decision_steps d
          WHERE label_status = 'labeled' AND gold_idx >= 0
+           AND (is_anchor=1 OR label_reason NOT IN ('terminal_gate_verified','causal_delta_confirmed'))
          ORDER BY decision_id ASC",
         &[],
     )?;
@@ -990,7 +994,7 @@ pub fn load_labeled_groups(db: &BrowserDb) -> Result<Vec<LabeledGroupForAudit>, 
         let split_bucket = r[2].as_str().to_string();
         let is_anchor = r[3].as_i64() != 0;
         let gold_idx = r[4].as_i64() as usize;
-        let (ops, _gates, candidates) = deserialize_candidates_json(r[5].as_str())?;
+        let (ops, gates, candidates) = deserialize_candidates_json(r[5].as_str())?;
         if gold_idx < candidates.len() {
             out.push(LabeledGroupForAudit {
                 decision_id,
@@ -998,6 +1002,8 @@ pub fn load_labeled_groups(db: &BrowserDb) -> Result<Vec<LabeledGroupForAudit>, 
                 split_bucket,
                 is_anchor,
                 gold_idx,
+                eligible:is_anchor || (r[6].as_i64()==1 && gates[gold_idx]),
+                legal:gates,
                 ops,
                 candidates,
             });
@@ -1029,11 +1035,16 @@ fn to_train_group(g: &LabeledGroupForAudit) -> TrainGroup {
 pub fn label_unlabeled_decisions(db: &BrowserDb) -> Result<(usize, usize), String> {
     let rows = db.query(
         "SELECT d.decision_id, d.run_id, d.step_idx, d.chosen_idx, d.chosen_op,
-                d.candidates_json, e.observation_complete, f.unassessed_blocking_gap
+                d.candidates_json, e.observation_complete, f.unassessed_blocking_gap,
+                e.status, p.progressed, r.actuation_status, r.no_effect
          FROM decision_steps d
          JOIN episodes e ON e.run_id = d.run_id
          JOIN viewport_frames f ON f.frame_id = d.frame_id
-         WHERE d.label_status = 'unlabeled'
+         LEFT JOIN decision_progress p ON p.decision_id=d.decision_id
+         LEFT JOIN receipts r ON r.receipt_id=p.receipt_id AND r.run_id=d.run_id
+           AND r.step_idx=d.step_idx AND r.before_frame_id=d.frame_id
+           AND r.chosen_op=d.chosen_op AND r.target_elem_key=d.chosen_elem_key
+         WHERE d.label_status = 'unlabeled' AND e.stop_reason <> ''
          ORDER BY d.decision_id ASC",
         &[],
     )?;
@@ -1042,8 +1053,6 @@ pub fn label_unlabeled_decisions(db: &BrowserDb) -> Result<(usize, usize), Strin
 
     for r in rows {
         let decision_id = r[0].as_i64();
-        let run_id = r[1].as_str().to_string();
-        let step_idx = r[2].as_i64();
         let chosen_idx = r[3].as_i64();
         let chosen_op = r[4].as_str().to_string();
         let candidates_json = r[5].as_str().to_string();
@@ -1061,7 +1070,7 @@ pub fn label_unlabeled_decisions(db: &BrowserDb) -> Result<(usize, usize), Strin
             continue;
         }
 
-        let (_ops, gates, feats) = match deserialize_candidates_json(&candidates_json) {
+        let (ops, gates, feats) = match deserialize_candidates_json(&candidates_json) {
             Ok(v) => v,
             Err(_) => {
                 db.execute(
@@ -1086,84 +1095,14 @@ pub fn label_unlabeled_decisions(db: &BrowserDb) -> Result<(usize, usize), Strin
             continue;
         }
 
-        if let Some(op) = BrowserOp::from_str(&chosen_op) {
-            if op.is_terminal() {
-                if gates[chosen_idx as usize] {
-                    db.execute(
-                        "UPDATE decision_steps
-                         SET gold_idx = ?1, label_status = 'labeled', label_reason = 'terminal_gate_verified'
-                         WHERE decision_id = ?2",
-                        &[SqlParam::Int(chosen_idx), SqlParam::Int(decision_id)],
-                    )?;
-                    labeled_count += 1;
-                } else {
-                    db.execute(
-                        "UPDATE decision_steps
-                         SET label_status = 'incomplete', label_reason = 'TERMINAL_GATE_CLOSED'
-                         WHERE decision_id = ?1",
-                        &[SqlParam::Int(decision_id)],
-                    )?;
-                    incomplete_count += 1;
-                }
-                continue;
-            }
-        }
-
-        let receipt_rows = db.query(
-            "SELECT actuation_status, focus_acquired, echo_matched, popup_delta,
-                    scroll_delta, dom_added_count, extracted_delta, no_effect
-             FROM receipts
-             WHERE run_id = ?1 AND step_idx = ?2
-             ORDER BY receipt_id DESC LIMIT 1",
-            &[SqlParam::Text(run_id), SqlParam::Int(step_idx)],
-        )?;
-
-        let Some(rec) = receipt_rows.first() else {
+        // A terminal gate, scroll or disappearing dialog is not a teacher.
+        let idx=chosen_idx as usize;
+        if crate::browser_tables::supervise(gates[idx] && ops[idx]==chosen_op,
+            r[8].as_str()=="Achieved", r[9].as_i64()==1,
+            r[10].as_str()=="executed" && r[11].as_i64()==0)? {
             db.execute(
                 "UPDATE decision_steps
-                 SET label_status = 'incomplete', label_reason = 'MISSING_POST_ACTION_RECEIPT'
-                 WHERE decision_id = ?1",
-                &[SqlParam::Int(decision_id)],
-            )?;
-            incomplete_count += 1;
-            continue;
-        };
-
-        let act_status = rec[0].as_str();
-        if act_status == "transport_error" {
-            db.execute(
-                "UPDATE decision_steps
-                 SET label_status = 'incomplete', label_reason = 'OBSERVATION_INCOMPLETE'
-                 WHERE decision_id = ?1",
-                &[SqlParam::Int(decision_id)],
-            )?;
-            incomplete_count += 1;
-            continue;
-        }
-
-        let focus_acq = rec[1].as_i64() != 0;
-        let echo_ok = rec[2].as_i64() != 0;
-        let popup_delta = rec[3].as_i64();
-        let scroll_delta = rec[4].as_f64();
-        let dom_added = rec[5].as_i64();
-        let extracted_delta = rec[6].as_i64();
-        let no_effect = rec[7].as_i64() != 0;
-
-        let causal_ok = act_status == "executed"
-            && !no_effect
-            && (focus_acq
-                || echo_ok
-                || popup_delta != 0
-                || scroll_delta.abs() > 2.0
-                || dom_added > 0
-                || extracted_delta > 0
-                || chosen_op == "WAIT_VISUAL_SETTLE"
-                || chosen_op == "OBSERVE_VIEWPORT");
-
-        if causal_ok && gates[chosen_idx as usize] {
-            db.execute(
-                "UPDATE decision_steps
-                 SET gold_idx = ?1, label_status = 'labeled', label_reason = 'causal_delta_confirmed'
+                 SET gold_idx = ?1, label_status = 'labeled', label_reason = 'required_progress_verified'
                  WHERE decision_id = ?2",
                 &[SqlParam::Int(chosen_idx), SqlParam::Int(decision_id)],
             )?;
@@ -1305,8 +1244,9 @@ pub fn bootstrap_browser_model(
 ) -> Result<Model, String> {
     let seed = curriculum_seed()?;
     seed_curriculum_into_db(db, &seed.digest)?;
-    let all_groups = load_labeled_groups(db)?;
+    let mut all_groups = load_labeled_groups(db)?;
     let conflicts = detect_feature_collisions(&all_groups);
+    all_groups.retain(|g|g.is_anchor);
     if !conflicts.is_empty() {
         return Err(format!(
             "bootstrap curriculum contains {} feature collision(s): {}",
@@ -1389,8 +1329,30 @@ pub fn run_flywheel_tick(
     }
 
     let _ = label_unlabeled_decisions(db)?;
-    let all_groups = load_labeled_groups(db)?;
+    // Audit contradictory evidence before restricting membership to verified groups.
+    let mut all_groups = load_labeled_groups(db)?;
+    let collisions = detect_feature_collisions(&all_groups);
+    all_groups.retain(|g|g.eligible);
 
+    let competitive:Vec<_>=all_groups.iter().filter(|g| !g.is_anchor && g.split_bucket=="verification"
+        && g.legal[g.gold_idx] && g.legal.iter().filter(|v|**v).count()>1)
+        .map(|g|{
+            let mut group=to_train_group(g);
+            group.candidates=group.candidates.into_iter().zip(&g.legal)
+                .filter_map(|(candidate,legal)|legal.then_some(candidate)).collect();
+            group
+        }).collect();
+    let record_cycle=|db:&BrowserDb,started_ms:i64,rep:&FlywheelCycleReport| -> Result<(),String>{
+        db.exec_batch("BEGIN IMMEDIATE")?;
+        record_cycle(db,started_ms,rep)?;
+        for g in &all_groups {
+            db.execute_one("INSERT INTO cycle_members(cycle_id,decision_id,split_bucket,is_anchor,legal_count,gold_idx)
+                VALUES(?1,?2,?3,?4,?5,?6)",&[SqlParam::Text(rep.cycle_id.clone()),SqlParam::Int(g.decision_id),
+                SqlParam::Text(g.split_bucket.clone()),SqlParam::Int(g.is_anchor as i64),
+                SqlParam::Int(g.legal.iter().filter(|v|**v).count() as i64),SqlParam::Int(g.gold_idx as i64)])?;
+        }
+        db.exec_batch("COMMIT")
+    };
     // Check source_family disjointness across split buckets.
     let mut family_bucket: HashMap<String, String> = HashMap::new();
     let mut family_leak_detail: Option<String> = None;
@@ -1431,7 +1393,6 @@ pub fn run_flywheel_tick(
     let prior_verif = evaluate_groups(&prior_model, &verif_groups);
 
     // Gate 2 check up front: feature collisions or source_family cross-split leakage
-    let collisions = detect_feature_collisions(&all_groups);
     if !collisions.is_empty() || family_leak_detail.is_some() {
         persist_conflicts(db, &cycle_id, &collisions)?;
         let reason = if let Some(leak) = family_leak_detail {
@@ -1465,7 +1426,7 @@ pub fn run_flywheel_tick(
     }
 
     // Gate 1: Non-empty independent verification family
-    if verif_groups.is_empty() || train_groups.is_empty() {
+    if verif_groups.is_empty() || train_groups.is_empty() || competitive.is_empty() {
         let rep = FlywheelCycleReport {
             cycle_id,
             prior_digest: prior_digest.clone(),
@@ -1476,13 +1437,14 @@ pub fn run_flywheel_tick(
             collision_count: 0,
             prior_anchor_acc: prior_anchor.accuracy,
             cand_anchor_acc: prior_anchor.accuracy,
-            prior_verif_acc: 0.0,
-            cand_verif_acc: 0.0,
+            prior_verif_acc: prior_verif.accuracy,
+            cand_verif_acc: prior_verif.accuracy,
             reload_parity_ok: false,
             cas_ok: false,
             outcome: "HeldInsufficientEvidence".to_string(),
-            reason: "HELD_INSUFFICIENT_EVIDENCE: independent verification bucket is empty"
-                .to_string(),
+            reason: if verif_groups.is_empty() || train_groups.is_empty() {
+                "HELD_INSUFFICIENT_EVIDENCE: empty training or verification bucket"
+            } else { "HELD_INSUFFICIENT_EVIDENCE: no competitive non-anchor verification" }.into(),
         };
         record_cycle(db, started_ms, &rep)?;
         return Ok(rep);
@@ -1509,7 +1471,7 @@ pub fn run_flywheel_tick(
 
     // Gate 3: Zero per-item regression on curriculum anchors & prior passing verification items
     let mut item_regressed = false;
-    for g in anchor_groups.iter().chain(verif_groups.iter()) {
+    for g in anchor_groups.iter().chain(verif_groups.iter()).chain(competitive.iter()) {
         let prior_ok = evaluate_groups(&prior_model, std::slice::from_ref(g)).correct_groups == 1;
         let cand_ok = evaluate_groups(&cand_model, std::slice::from_ref(g)).correct_groups == 1;
         if prior_ok && !cand_ok {
@@ -1544,10 +1506,11 @@ pub fn run_flywheel_tick(
     }
 
     // Gate 4: Verification accuracy strictly improves, OR holds 100%/equal accuracy while strictly reducing verification group loss
-    let verif_improved = cand_verif.accuracy > prior_verif.accuracy + 1e-9
-        || (cand_verif.accuracy + 1e-9 >= prior_verif.accuracy
-            && cand_verif.loss + 1e-5 < prior_verif.loss);
-    if !verif_improved {
+    let prior_choices=evaluate_groups(&prior_model,&competitive);
+    let cand_choices=evaluate_groups(&cand_model,&competitive);
+    let improved=|prior:&crate::nnbin::EvalStats,cand:&crate::nnbin::EvalStats|
+        cand.accuracy>prior.accuracy+1e-9 || (cand.accuracy+1e-9>=prior.accuracy && cand.loss+1e-5<prior.loss);
+    if !improved(&prior_verif,&cand_verif) || !improved(&prior_choices,&cand_choices) {
         let rep = FlywheelCycleReport {
             cycle_id,
             prior_digest,
@@ -1560,12 +1523,13 @@ pub fn run_flywheel_tick(
             cand_anchor_acc: cand_anchor.accuracy,
             prior_verif_acc: prior_verif.accuracy,
             cand_verif_acc: cand_verif.accuracy,
-            reload_parity_ok: true,
-            cas_ok: true,
+            reload_parity_ok: false,
+            cas_ok: false,
             outcome: "RetainedConflict".to_string(),
             reason: format!(
-                "RETAINED_NO_VERIFICATION_GAIN: acc {:.4}->{:.4}, loss {:.6}->{:.6}",
-                prior_verif.accuracy, cand_verif.accuracy, prior_verif.loss, cand_verif.loss
+                "RETAINED_NO_VERIFICATION_GAIN: acc {:.4}->{:.4}, loss {:.6}->{:.6}, competitive acc {:.4}->{:.4}, loss {:.6}->{:.6}",
+                prior_verif.accuracy, cand_verif.accuracy, prior_verif.loss, cand_verif.loss,
+                prior_choices.accuracy,cand_choices.accuracy,prior_choices.loss,cand_choices.loss
             ),
         };
         record_cycle(db, started_ms, &rep)?;

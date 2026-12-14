@@ -1,0 +1,12 @@
+[package]
+name = "nn-browser"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "nn-browser"
+path = "nn_browser.rs"
+
+[dependencies]
+appsdk-table-engine = { git = "https://github.com/Jasonzhangf/routecodex.git", rev = "ae45194cbfd7a55b6878e9078e9730a4e0630902" }

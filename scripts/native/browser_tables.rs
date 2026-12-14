@@ -15,6 +15,8 @@ pub const MAX_TRIGGER_MS: u64 = 30_000;
 // Only protocol codes may enter persistent diagnostics, never driver text or URLs.
 pub const DRIVER_ERROR_CODES: &[&str] = &[
     "BAD_JSON", "INVALID_PROFILE_IDENTIFIER", "OPEN_FAILED", "SESSION_OPEN_ERROR",
+    "EGO_PROFILE_IS_DEFAULT", "INVALID_EGO_PROFILE", "EGO_PROFILE_NOT_FOUND",
+    "INVALID_WEB_SEARCH", "INVALID_MEDIA_SEARCH", "EGO_RUNTIME_REQUIRED",
     "NO_ACTIVE_SESSION", "OBSERVATION_INCOMPLETE", "UNKNOWN_CMD",
 ];
 
@@ -411,6 +413,22 @@ pub const BROWSER_OBJECTS: &[ObjectRow] = &[
         stateful: "no",
     },
     ObjectRow {
+        object: "DecisionProgress",
+        idfield: "decision_id",
+        authoritystore: "sqlite:decision_progress",
+        derivedviews: "goal_progress",
+        owner: "nn-browser",
+        stateful: "no",
+    },
+    ObjectRow {
+        object: "CycleMember",
+        idfield: "cycle_id+decision_id",
+        authoritystore: "sqlite:cycle_members",
+        derivedviews: "competitive_verification",
+        owner: "nn-browser-flywheel",
+        stateful: "no",
+    },
+    ObjectRow {
         object: "ExtractedItem",
         idfield: "item_row_id",
         authoritystore: "sqlite:extracted_items",
@@ -467,6 +485,22 @@ pub const BROWSER_RELATIONS: &[RelationRow] = &[
         from: "BrowserTask",
         relation: "evaluates",
         to: "DecisionStep",
+        cardinality: "1:N",
+        direction: "directed",
+        cascade: "cascade_delete",
+    },
+    RelationRow {
+        from: "DecisionStep",
+        relation: "measures",
+        to: "DecisionProgress",
+        cardinality: "1:1",
+        direction: "directed",
+        cascade: "cascade_delete",
+    },
+    RelationRow {
+        from: "BrowserModelCandidate",
+        relation: "evaluates",
+        to: "CycleMember",
         cardinality: "1:N",
         direction: "directed",
         cascade: "cascade_delete",
@@ -656,7 +690,7 @@ pub const BROWSER_ADOPTION_TRANSITIONS: &[TransitionRow] = &[
     TransitionRow {
         from: "Staged",
         op: "HOLD_EMPTY_VERIFICATION",
-        guard: "verification_family_empty",
+        guard: "missing_training_or_competitive_verification",
         to: "HeldInsufficientEvidence",
         emit: "HELD_INSUFFICIENT_EVIDENCE",
     },
@@ -784,7 +818,7 @@ pub const BROWSER_TASK_DECISIONS: &[DecisionRow] = &[
 pub const BROWSER_ADOPTION_DECISIONS: &[DecisionRow] = &[
     DecisionRow {
         state: "Staged",
-        fact: "verification_family_empty",
+        fact: "missing_training_or_competitive_verification",
         op: "HOLD_EMPTY_VERIFICATION",
         escalation: "keep_active_model_until_independent_family_arrives",
     },
@@ -896,3 +930,56 @@ pub const BROWSER_CONFIG: &[ConfigRow] = &[
     ),
 ];
 // @endtable
+
+// Empty foreground without a barrier or a progress signal needs new evidence.
+const OBSERVATION_RULES: &[(bool,Option<bool>,&str)] = &[
+    (false,None,"use"), (true,Some(false),"watch"), (true,Some(true),"unknown"),
+];
+pub fn observation_plan(empty:bool, exhausted:bool)->Result<&'static str,String> {
+    let plans=appsdk_table_engine::decide(OBSERVATION_RULES,appsdk_table_engine::Mode::Unique,
+        |r|r.0==empty && r.1.is_none_or(|v|v==exhausted),|r|Ok(r.2))?;
+    Ok(plans[0])
+}
+
+// A foreground prompt can itself be the requested evidence. A named target
+// inside a dialog reserves the interaction even while disabled.
+#[derive(Clone,Copy)]
+pub struct ModalPolicy {
+    pub blocks_completion: bool,
+    pub reserve_target: bool,
+}
+const MODAL_RULES: &[(bool,Option<bool>,Option<bool>,ModalPolicy)]=&[
+    (false,None,None,ModalPolicy{blocks_completion:false,reserve_target:false}),
+    (true,Some(true),None,ModalPolicy{blocks_completion:true,reserve_target:true}),
+    (true,Some(false),Some(true),ModalPolicy{blocks_completion:false,reserve_target:false}),
+    (true,Some(false),Some(false),ModalPolicy{blocks_completion:true,reserve_target:false}),
+];
+pub fn modal_policy(blocking:bool, named:bool, witnessed:bool)->ModalPolicy {
+    appsdk_table_engine::decide(MODAL_RULES,appsdk_table_engine::Mode::Unique,
+        |r| r.0==blocking && r.1.is_none_or(|v|v==named) && r.2.is_none_or(|v|v==witnessed),
+        |r|Ok(r.3)).expect("static modal policy must have one result")[0]
+}
+
+// Only the matching required condition can supervise a successful actuation.
+pub const PROGRESS_LINKS:&[(BrowserOp,&str)]=&[
+    (BrowserOp::MouseClickAt,"click_target"),
+    (BrowserOp::MouseClickAt,"dismiss_modal"),
+    (BrowserOp::KeyPressCombo,"dismiss_modal"),
+    (BrowserOp::KeyTypeText,"fill_slot"),
+    (BrowserOp::ExtractViewportBatch,"extract_items"),
+];
+
+// Only a complete causal witness admits automatic supervision.
+const SUPERVISION: &[([Option<bool>;4],bool)]=&[
+    ([Some(false),None,None,None],false),
+    ([Some(true),Some(false),None,None],false),
+    ([Some(true),Some(true),Some(false),None],false),
+    ([Some(true),Some(true),Some(true),Some(false)],false),
+    ([Some(true),Some(true),Some(true),Some(true)],true),
+];
+pub fn supervise(legal:bool, achieved:bool, progressed:bool, executed:bool)->Result<bool,String>{
+    let facts=[legal,achieved,progressed,executed];
+    let plans=appsdk_table_engine::decide(SUPERVISION,appsdk_table_engine::Mode::Unique,
+        |r|r.0.iter().zip(facts).all(|(need,value)|need.is_none_or(|v|v==value)),|r|Ok(r.1))?;
+    Ok(plans[0])
+}
