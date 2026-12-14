@@ -202,7 +202,7 @@ test("READ_SLICE preserves discovery provenance and cannot bless an edited file"
     // or adding any diagnostic path to the production CLI.
     const harness = join(dir, "slice.rs");
     writeFileSync(harness, "#![allow(dead_code)]\n" +
-      ["ast_verify", "encoder64", "json", "lexer", "rg_exec", "sha256", "sqlite"]
+      ["ast_verify", "cpp_call_verify", "encoder64", "json", "lexer", "rg_exec", "sha256", "sqlite"]
         .map(name => `#[path = ${JSON.stringify(join(ROOT, "scripts/native", name + ".rs"))}] mod ${name};\n`).join("") + `
 fn main() {
     let args: Vec<String> = std::env::args().collect();

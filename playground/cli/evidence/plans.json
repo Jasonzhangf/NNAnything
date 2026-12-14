@@ -1,6 +1,11 @@
 [
-  {"when":{"stage":"plan","goal":"change","literal":false},"plan":{"ops":["discover-verify"]}},
-  {"when":{"stage":"plan","goal":"debug","literal":true},"plan":{"ops":["search","discover-verify","calls"]}},
+  {"when":{"stage":"plan","goal":"change","literal":false,"bound":true},"plan":{"ops":["discover-verify"]}},
+  {"when":{"stage":"plan","goal":"debug","literal":true,"bound":true},"plan":{"ops":["search","discover-verify","follow"]}},
+  {"when":{"stage":"plan","goal":"debug","literal":true,"bound":false,"syntax":true},"plan":{"ops":["search","enclosing","discover-verify","follow"]}},
+  {"when":{"stage":"follow","verified":false},"plan":{"action":"calls"}},
+  {"when":{"stage":"follow","verified":true,"callReference":true},"plan":{"action":"calls"}},
+  {"when":{"stage":"follow","verified":true,"callReference":false,"constArray":false},"plan":{"action":"calls"}},
+  {"when":{"stage":"follow","verified":true,"callReference":false,"constArray":true},"plan":{"action":"data_only"}},
   {"when":{"stage":"result","gaps":true},"plan":{"status":"incomplete","exit":2}},
   {"when":{"stage":"result","gaps":false},"plan":{"status":"complete","exit":0}}
 ]

@@ -22,6 +22,43 @@ function run(args) {
   return { status: result.status, json: JSON.parse(result.stdout) };
 }
 
+test("JS and TS object method heads are declarations, not calls", () => {
+  const repo=mkdtempSync(join(tmpdir(),"nn-method-site-"));
+  try {
+    for(const language of ["js","ts"]){
+      const file="methods."+language;
+      writeFileSync(join(repo,file),[
+        "const handlers = {",
+        "  form(x = Math.abs(-1)) { return x; },",
+        "  idle() {}",
+        "};",
+        "handlers.form();",
+        "function ready() {}",
+        "ready()",
+        "{ const separateBlock = true; }",
+        language==="ts" ? "const obj = { hidden(): void {} };" : "const obj = { hidden()\n{} };",
+        "0, ready()",
+        "{ const separateBlock = true; }",
+        "const more = { first() {}, async later()" + (language==="ts"?": Promise<void>":""),
+        "{} };",
+        "label: {",
+        "  ready()",
+        "  { const separateBlock = true; }",
+        "}"
+      ].join("\n"));
+      const inspect=(op,symbol)=>run([op,"--repo",repo,"--scope",file,"--language",language,
+        "--symbol",symbol,"--db-path",join(repo,"trace.db")]).json.verifiedMatches;
+      assert.deepEqual(inspect("calls","form").map(x=>x.line),[5]);
+      assert.deepEqual(inspect("calls","idle"),[]);
+      assert.deepEqual(inspect("symbols","form").map(x=>x.kind),["declaration","call_reference"]);
+      assert.deepEqual(inspect("calls","ready").map(x=>x.line),language==="ts"?[7,10,15]:[7,11,16]);
+      assert.deepEqual(inspect("calls","hidden"),[]);
+      assert.deepEqual(inspect("calls","later"),[]);
+      assert.deepEqual(inspect("symbols","later").map(x=>x.kind),["declaration"]);
+    }
+  } finally { rmSync(repo,{recursive:true,force:true}); }
+});
+
 test("trace restores declaration filtering, anchor identity and query limits across processes", () => {
   const repo = mkdtempSync(join(tmpdir(), "nn-query-proof-"));
   try {

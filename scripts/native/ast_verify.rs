@@ -876,8 +876,50 @@ pub fn verify_prepared_site_ast(
     ) || (matches!(prev1, Some(TokKind::Ident(k)) if k == "mut")
         && matches!(prev2, Some(TokKind::Ident(k)) if k == "let"));
 
+    // A method can have nested parameter expressions. A newline after ')' can
+    // instead terminate an ordinary call before an independent statement block.
+    let method_head = matches!(lang, Lang::Js | Lang::Ts)
+        && matches!(next1, Some(TokKind::Punct('(')))
+        && {
+            let close = find_matching_delim(tokens, t_idx + 1, '(', ')');
+            // A comma can also be an expression separator. Require an enclosing
+            // object literal before treating a newline as part of a method.
+            let start = t_idx - usize::from(matches!(prev1, Some(TokKind::Ident(k))
+                if matches!(k.as_str(), "async" | "get" | "set")));
+            let member_position = (|| {
+                if !matches!(tokens[..start].last().map(|t| &t.kind), Some(TokKind::Punct('{' | ','))) {
+                    return false;
+                }
+                let mut depth = 0;
+                for i in (0..start).rev() {
+                    match tokens[i].kind {
+                        TokKind::Punct('}') => depth += 1,
+                        TokKind::Punct('{') if depth > 0 => depth -= 1,
+                        TokKind::Punct('{') => {
+                            let before = tokens[..i].last().map(|t| &t.kind);
+                            // A colon may introduce a labelled statement block.
+                            return matches!(before, Some(TokKind::Punct('=' | '(' | '[')))
+                                || matches!(before, Some(TokKind::Ident(k))
+                                    if k == "return" && tokens[i-1].line == tokens[i].line);
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            })();
+            let after = tokens.get(close + 1).map(|t| &t.kind);
+            let typed = matches!(lang, Lang::Ts) && member_position
+                && matches!(after, Some(TokKind::Punct(':')))
+                && matches!(tokens.get(close + 2).map(|t| &t.kind), Some(TokKind::Ident(_)));
+            let mut body_idx = close + if typed { 3 } else { 1 };
+            if typed && tokens.get(body_idx).is_some_and(|t| t.kind == TokKind::Punct('<')) {
+                body_idx = find_matching_delim(tokens, body_idx, '<', '>') + 1;
+            }
+            tokens.get(body_idx).is_some_and(|body|
+                body.kind == TokKind::Punct('{') && (member_position || body.line == tokens[close].line))
+        };
     let is_swift_enum_case = prepared.swift_enum_cases.contains(&t_idx);
-    let is_top_or_type_decl = is_swift_enum_case || (prev_is_decl_kw
+    let is_top_or_type_decl = method_head || is_swift_enum_case || (prev_is_decl_kw
         && (enclosing_fn.is_none()
             || enclosing_fn.map(|f| f.start_line == line && f.name == target_symbol).unwrap_or(false)))
         || (lang == Lang::Python && tokens[t_idx].indent == 0 && matches!(next1, Some(TokKind::Punct('='))))
@@ -918,7 +960,7 @@ pub fn verify_prepared_site_ast(
             .map(|f| f.start_line == line && f.params_and_locals.contains(target_symbol))
             .unwrap_or(false);
     // Compound assignment consumes the old value. A plain assignment target does not.
-    let is_pure_decl = (prev_is_decl_kw || is_swift_enum_case) && !is_call_expr;
+    let is_pure_decl = (prev_is_decl_kw || is_swift_enum_case || method_head) && !is_call_expr;
     let is_read_site = !is_pure_decl && !is_plain_assignment;
 
     let is_value_flow_site = match query_kind {

@@ -4,6 +4,7 @@ import {existsSync,mkdtempSync,readFileSync,realpathSync,statSync,renameSync,rmS
 import {homedir} from 'node:os';
 import {resolve,join,relative,isAbsolute,sep} from 'node:path';
 import {parseArgs} from 'node:util';
+import {inspectSource} from './syntax.mjs';
 
 const root=realpathSync(process.cwd());
 function check(ok,reason){
@@ -31,9 +32,9 @@ function validate(q){
     && typeof q.goal==='string' && typeof q.scope==='string' && q.scope.trim()
     && !isAbsolute(q.scope) && !q.scope.includes(',') && !q.scope.startsWith('-')
     && ['js','ts','python','rust','swift','cpp'].includes(q.language)
-    && Array.isArray(q.symbols) && q.symbols.length>0 && q.symbols.length<=32
+    && (q.symbols===undefined || (Array.isArray(q.symbols) && q.symbols.length>0 && q.symbols.length<=32
     && new Set(q.symbols).size===q.symbols.length
-    && q.symbols.every(s=>typeof s==='string' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s))
+    && q.symbols.every(s=>typeof s==='string' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s))))
     && (q.literal===undefined || (typeof q.literal==='string' && /^[a-zA-Z0-9_]+$/.test(q.literal)))
     && Number.isInteger(q.radius) && q.radius>=0 && q.radius<=100
     && Number.isInteger(q.maxLines) && q.maxLines>=1 && q.maxLines<=5000,'INVALID_REQUEST');
@@ -59,6 +60,71 @@ function query(q,op,out){
   return rows.map(x=>({op,target:x.symbol??x.pattern,runId:x.runId,status:x.status,
     gaps:x.gaps??[],matches:x.verifiedMatches??x.matches??[]}));
 }
+function sourcePath(scope,name){
+  const file=resolve(root,name);
+  check(inside(scope,file) && realpathSync(file)===file,'OUTSIDE_SCOPE');
+  return file;
+}
+function execute(q,scope,plan,out,rules){
+  const trees=new Map(), owners=[], followups=[], results=[], gaps=[];
+  let symbols=q.symbols;
+  function syntax(m){
+    const path=sourcePath(scope,m.file);
+    if(!trees.has(path)) trees.set(path,inspectSource(path,readFileSync(path,'utf8')));
+    return trees.get(path);
+  }
+  function enclosing(){
+    const literal=results.find(r=>r.op==='search');
+    check(literal,'MISSING_SEARCH');
+    for(const m of literal.matches){
+      const owner=syntax(m).owner(m,q.literal);
+      const evidence={runId:literal.runId,file:m.file,hit:m.line};
+      if(owner) owners.push({...evidence,...owner});
+      else gaps.push({...evidence,reason:'NO_NAMED_OWNER'});
+    }
+    symbols=[...new Set(owners.map(o=>o.name))];
+    if(symbols.length>32){
+      gaps.push({reason:'OWNER_LIMIT',count:symbols.length});
+      symbols=[];
+    }
+  }
+  function follow(){
+    const rows=results.filter(r=>r.op==='discover-verify');
+    check(rows.length===symbols.length,'MISSING_DISCOVERY');
+    const targets=[];
+    for(const row of rows){
+      const declarations=row.matches.filter(m=>m.kind==='declaration');
+      const facts={stage:'follow',verified:row.status==='achieved' && !row.gaps.length,
+        callReference:row.matches.some(m=>m.kind==='call_reference'),
+        constArray:['js','ts'].includes(q.language) && declarations.length===1 &&
+          syntax(declarations[0]).isConstArray(declarations[0],row.target)};
+      const {action}=decide(rules,facts);
+      check(['calls','data_only'].includes(action),'INVALID_FOLLOWUP');
+      followups.push({target:row.target,runId:row.runId,facts,action});
+      if(action==='calls') targets.push(row.target);
+    }
+    if(targets.length) results.push(...query({...q,symbols:targets},'calls',out));
+  }
+  const operations={
+    search:()=>results.push(...query(q,'search',out)), enclosing, follow,
+    'discover-verify':()=>results.push(...query({...q,symbols},'discover-verify',out)),
+    calls:()=>results.push(...query({...q,symbols},'calls',out))
+  };
+  check(plan.ops.every(op=>typeof op==='string' && Object.hasOwn(operations,op)),'INVALID_PLAN');
+  for(const op of plan.ops){
+    operations[op]();
+    if(symbols?.length===0) break;
+  }
+  for(const o of owners){
+    const row=results.find(r=>r.op==='discover-verify' && r.target===o.name);
+    const calls=results.find(r=>r.op==='calls' && r.target===o.name);
+    if(!row?.matches.some(m=>m.kind==='declaration' && m.file===o.file && m.line===o.line && m.col===o.col)
+      || !calls?.matches.some(m=>m.file===o.file && syntax(m).bindsCall(m,o)))
+      gaps.push({...o,reason:'OWNER_NOT_VERIFIED'});
+  }
+  check(results.length>0,'EMPTY_EVIDENCE_PLAN');
+  return {results,owners,followups,gaps};
+}
 function collect(q,scope,results,since){
   const files=new Map(),gaps=[],queries=[];
   for(const {matches,...row} of results){
@@ -66,8 +132,7 @@ function collect(q,scope,results,since){
     if(row.status!=='achieved'||row.gaps.length||!matches.length)
       gaps.push({runId:row.runId,status:row.status,missing:row.gaps});
     for(const m of matches){
-      const file=resolve(root,m.file);
-      check(inside(scope,file) && realpathSync(file)===file,'OUTSIDE_SCOPE');
+      const file=sourcePath(scope,m.file);
       if(!files.has(file)) files.set(file,[]);
       files.get(file).push({line:m.line,col:m.col,kind:m.kind??'literal',runId:row.runId,
         target:row.target,receiptId:m.receiptId??null});
@@ -113,9 +178,9 @@ function main(){
   const q=JSON.parse(readFileSync(0,'utf8'));
   const scope=validate(q);
   const rules=JSON.parse(readFileSync(new URL('plans.json',import.meta.url)));
-  const plan=decide(rules,{stage:'plan',goal:q.goal,literal:q.literal!==undefined});
-  check(Array.isArray(plan?.ops) && plan.ops.length>0 &&
-    plan.ops.every(op=>typeof op==='string' && Object.hasOwn(argumentsFor,op)),'INVALID_PLAN');
+  const plan=decide(rules,{stage:'plan',goal:q.goal,literal:q.literal!==undefined,
+    bound:q.symbols!==undefined,syntax:['js','ts'].includes(q.language)});
+  check(Array.isArray(plan?.ops) && plan.ops.length>0,'INVALID_PLAN');
   const destination=resolve(values.out);
   check(!existsSync(destination),'OUTPUT_EXISTS');
   const out=mkdtempSync(destination+'.work-');
@@ -131,8 +196,9 @@ function main(){
 }
 function build(q,scope,plan,out,rules){
   const since=Date.now();
-  const results=plan.ops.flatMap(op=>query(q,op,out));
+  const {results,owners,followups,gaps}=execute(q,scope,plan,out,rules);
   const {details,positions,...report}=collect(q,scope,results,since);
+  report.gaps.push(...gaps);
   const result=decide(rules,{stage:'result',gaps:report.gaps.length>0});
   check(['complete','incomplete'].includes(result?.status) && [0,2].includes(result.exit),'INVALID_RESULT_PLAN');
   const save=(name,obj)=>writeFileSync(join(out,name+'.json'),JSON.stringify(obj)+'\n',{flag:'wx',mode:0o600});
@@ -144,7 +210,7 @@ function build(q,scope,plan,out,rules){
   });
   save('positions',positions);
   const index={goal:q.goal,scope:q.scope,status:result.status,runtimeCause:'unknown',
-    positions:'positions.json',...report,sections};
+    positions:'positions.json',owners,followups,...report,sections};
   save('index',index);
   return {index,exit:result.exit};
 }
