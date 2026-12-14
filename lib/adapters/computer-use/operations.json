@@ -1,0 +1,18 @@
+[
+  {"when":{"op":"app.list"},"plan":{"action":"list"}},
+  {"when":{"op":"app.current"},"plan":{"action":"current"}},
+  {"when":{"op":"app.select"},"plan":{"action":"select"}},
+  {"when":{"op":"app.open"},"plan":{"action":"open"}},
+  {"when":{"op":"app.activate"},"plan":{"action":"activate"}},
+  {"when":{"op":"display.list"},"plan":{"action":"displays"}},
+  {"when":{"op":"window.list"},"plan":{"action":"windows"}},
+  {"when":{"op":"window.focus"},"plan":{"action":"focus"}},
+  {"when":{"op":"window.move"},"plan":{"action":"move"}},
+  {"when":{"op":"window.resize"},"plan":{"action":"resize"}},
+  {"when":{"op":"element.list"},"plan":{"action":"elements"}},
+  {"when":{"op":"element.find"},"plan":{"action":"find"}},
+  {"when":{"op":"element.read"},"plan":{"action":"read"}},
+  {"when":{"op":"element.press","role":"AXButton"},"plan":{"action":"press"}},
+  {"when":{"op":"text.set","role":"AXTextField"},"plan":{"action":"replace"}},
+  {"when":{"op":"text.set","role":"AXTextArea"},"plan":{"action":"replace"}}
+]

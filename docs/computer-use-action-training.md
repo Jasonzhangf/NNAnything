@@ -1,6 +1,6 @@
 # Computer Use Action & Coordinate Training Contract (Design)
 
-Status: **Design contract only** (no desktop adapter implementation, no OS permission hooks, and no trained `.nnbin` weights yet).
+Status: [macOS primitives](../lib/adapters/computer-use/README.md) are available. Coordinate policies, learned desktop actions and composite tasks remain design only.
 
 执行顺序由[桌面基础语义总体规划](computer-use-foundation-plan.md)统一维护。先对齐、分类、训练和独立验收基础能力。第 5 节应用任务留到二层，示例顺序不代表当前实施顺序。
 

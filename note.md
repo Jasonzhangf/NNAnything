@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-13 [nn-computer 基础指令](lib/adapters/computer-use/README.md)通过 macOS 临时 AppKit 窗口验证。列举、选择、打开、激活、窗口定位和调整、查控件、写入中文、按压及读取结果分开调用。同名控件与表冲突拒绝。仅为系统接口和工程基线，未验证实际应用泛化，未训练或采用权重。
+
 2026-12-13 [nn-code 调试证据](playground/cli/evidence/README.md)可从 JS/TS 错误字面量追到具名函数和调用处。UNSUPPORTED_COLLECT_FIELDS 实测定位 compile。混合请求对 searchRoutes 数组只取声明和引用。修正同一行方法头误判为调用的观测错误。动态调用仍须保留缺口，运行原因未知。本次复用已有模型，未训练或替换权重。
 
 2026-12-13 [nn-browser 全局入口](docs/skills/nn-browser/SKILL.md#从任意项目检查真实页面)从实际可执行文件定位驱动，移除调用方工作目录查找。复现跨项目 DRIVER_SPAWN_ERROR 后，隔离安装与本机全局 symlink 均通过。Ego 独立档案验收本机首页 Session，回放只有 STOP_ACHIEVED。受限宿主禁止本地套接字时仍需报告环境错误。
