@@ -1,14 +1,13 @@
 ---
 module: nn-browser
 mode: extracted
-updated_at: 2026-12-14T13:29:22Z
-verified_commit: fb9572d
+updated_at: 2026-12-14T13:37:13Z
+verified_commit: 91fcd26
 source_paths:
   - scripts/native/browser_tables.rs
 initial_states: Created,Staged
 terminal_states: Achieved,Adopted,HeldInsufficientEvidence,PausedHuman,Rejected,RetainedConflict,Unachievable
 ---
-
 # Module: nn-browser
 
 ## Objects
