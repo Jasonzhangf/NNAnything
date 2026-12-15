@@ -219,6 +219,8 @@ source_paths:
 
 ## Executable rule owners
 
+- [条件](../../lib/core/conditions.ts)保存读数并消费 LOGIC_GATE。[任务调度](../../lib/workflow/goal-schedule.ts)通过 WAIT_ACTION 判定派发、阻塞或终止，通过 GOAL_OUTCOME 判定任务证据是否可放行依赖。三个规则均由下列固定表编译。
+
 - [固定表](../../lib/core/static-tables.ts)定义递归停止与报告、任务调度、目录项和内容搜索终点。[构建脚本](../../scripts/build-tables.mjs)把每张完整表交给 AppSDK Table Engine 裁决，运行时只读取对应计划。[递归控制器](../../lib/workflow/recursive-goal/module.ts)负责帧调度、续接、规划恢复以及调用清理和采集。
 - [共享策略](../../scripts/native/policy.rs)负责 CLI 与浏览器候选的有限分数排序及动作与目标身份。两个领域分别维护合法性事实、执行回执和进展证据。
 - CLI 各入口从各自的证据生成终点回执。规则见[目录项搜索](../../lib/filters/cli-entry-search.ts)、[内容搜索](../../lib/cli-content-search.ts)和[命令搜索](../../lib/filters/cli-command-search.ts)。

@@ -7,3 +7,6 @@ type Decision<T extends {domain: Record<string, readonly unknown[]>; rows: reado
   (facts: { [K in keyof T["domain"]]: T["domain"][K][number] }) => Omit<T["rows"][number], "when"> | undefined;
 export const ENTRY_OUTCOMES: Decision<typeof Tables.ENTRY_OUTCOMES>;
 export const CONTENT_OUTCOMES: Decision<typeof Tables.CONTENT_OUTCOMES>;
+export const LOGIC_GATE: Decision<typeof Tables.LOGIC_GATE>;
+export const WAIT_ACTION: Decision<typeof Tables.WAIT_ACTION>;
+export const GOAL_OUTCOME: Decision<typeof Tables.GOAL_OUTCOME>;

@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-14 通用库 [条件与等待](docs/node-workflows.md#条件与等待)收敛到现有 AppSDK 编表路径。组合证据回放核验输入，订阅间隙读数进入版本检查，失效生产者不能释放操作，操作后证据无效时同资源停止派发。公开入口 [调度回归](tests/goal-schedule.test.mjs)和[改表回归](tests/compiled-tables.test.mjs)覆盖实际操作次数及结果。作用域为库内单次调度，原生 CLI 和浏览器运行时保持原接线。
+
 2026-12-14 CLI 和浏览器共用[候选排序与动作身份](scripts/native/policy.rs)。保留原索引及同分顺序，拒绝非有限分数。CLI 回放核对步骤、操作、目标及回执，浏览器标注和训练准入复用同一证据链。[固定表](lib/core/static-tables.ts)通过[构建脚本](scripts/build-tables.mjs)调用 AppSDK Table Engine，覆盖递归生命周期、调度及两种搜索结果。读取失败产生的 no_progress 保留 execution_failed。原生构建以原子替换发布本地产物。改表、冲突、篡改与并行构建回归见 [.appsdk](.appsdk/project.json) 及 [浏览器套件](tests/nn-browser-single-table.test.mjs)。额外的目录项和内容搜索回归需显式提供 NN_CLI_COMMAND_PROFILE。未更换权重或全局安装。
 
 2026-12-14 [nn-code 单步推理](scripts/native/code_chips.rs)接入 DAGPipe。每次查询批次绑定一次，依次执行边界观测、候选准入、模型排序、决策记录、原子操作和后验记录。停止资格由 [停止表](scripts/native/table_policy.rs) 和 AppSDK 的有序拒绝条件决定，字面搜索仍走固定操作。[改表、冲突与非有限分数回归](tests/nn-code-chips.test.mjs) 已纳入公开验收。六种语言的单符号查询和 12 组查询对照一致。旧 Python、TS/JS 套件中的 40 项失败在改造前同样复现。未部署全局，模型和训练配置不变。

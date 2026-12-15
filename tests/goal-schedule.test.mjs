@@ -352,3 +352,103 @@ test("reconciling a confirmed effect does not verify the task goal", async () =>
   assert.equal(r.get("independent").reason, "verified");
   assert.equal(r.get("write").receipt, "sent");
 });
+
+test("combined evidence cannot be forged or changed after CHECK", async () => {
+  const input = bit(0);
+  const condition = check("AND", [input, bit(1)]);
+  const forged = { ...condition, value: 1 };
+  let calls = 0;
+  const r = await schedule([{ id: "write", guard: () => forged, run() { calls++; return done(); } }]);
+  assert.equal(calls, 0);
+  assert.equal(r.get("write").reason, "error");
+  input.value = 1;
+  assert.equal(condition.inputs[0].value, 0);
+  assert.throws(() => branch({ ...condition, inputs: [] }, {then:1,else:0,unknown:null}));
+});
+
+test("a reused source object cannot rewrite a parked observation without a new version", async () => {
+  const s = source();
+  const shared = s.read();
+  let writes = 0;
+  const r = await schedule([
+    {id:"waiting",wait:wait(s,1000),run(){ writes++; return done(); }},
+    {id:"publisher",run(){
+      shared.value = 1;
+      for (const notify of s.listeners) notify(1);
+      return done();
+    }},
+  ]);
+  assert.equal(writes,0);
+  assert.equal(r.get("waiting").reason,"error");
+  assert.equal(r.get("waiting").observed.value,0);
+  assert.equal(s.listeners.size,0);
+});
+
+test("a failed producer cannot release a write with a cached positive observation", async () => {
+  const s = source(), failed = new AbortController();
+  s.failed = failed.signal;
+  s.publish(bit(1,1));
+  failed.abort("closed");
+  let writes = 0;
+  const r = await schedule([{id:"write",wait:wait(s),run(){ writes++; return done(); }}]);
+  assert.equal(writes,0);
+  assert.equal(r.get("write").reason,"producer_failed");
+  assert.equal(r.get("write").error,"closed");
+});
+
+test("a malformed result after dispatch leaves the resource uncertain", async () => {
+  let writes = 0;
+  const r = await schedule([
+    {id:"write",resource:"tab",run:()=>bit(0.5)},
+    {id:"again",resource:"tab",run(){ writes++; return done(); }},
+    {id:"other",resource:"other",run:done},
+  ]);
+  assert.equal(writes,0);
+  assert.equal(r.get("write").reason,"error");
+  assert.equal(r.get("again").reason,"uncertain_resource");
+  assert.equal(r.get("other").reason,"verified");
+});
+
+test("replayed nested evidence keeps unknown and rejects cycles", () => {
+  const routes = {then:1,else:0,unknown:null};
+  const nested = check("OR",[bit(0),check("NOT",[missing])]);
+  assert.equal(branch(structuredClone(nested),routes),null);
+  const forged = structuredClone(nested);
+  forged.inputs[1].value = 1;
+  assert.throws(() => branch(forged,routes),/inconsistent/);
+  const cycle = {...nested,inputs:[]};
+  cycle.inputs.push(cycle);
+  assert.throws(() => branch(cycle,routes),/cyclic/);
+});
+
+test("a subscription-gap read advances the version floor before a queued wake", async () => {
+  const s = source();
+  const subscribe = s.subscribe;
+  s.subscribe = fn => {
+    s.publish(bit(1,3));
+    return subscribe(fn);
+  };
+  let writes = 0;
+  const r = await schedule([
+    {id:"read",wait:wait(s),run(){ writes++; return done(); }},
+    {id:"other",run(){s.publish(bit(1,2));return done();}},
+  ]);
+  assert.equal(writes,0);
+  assert.match(r.get("read").error.message,/regressed observation/);
+  assert.equal(r.get("read").observed.version,3);
+  assert.equal(s.listeners.size,0);
+});
+
+test("synchronous results are captured before another slot mutates the producer's object", async () => {
+  const shared = bit(0);
+  let writes = 0;
+  const r = await schedule([
+    {id:"first",run:()=>shared},
+    {id:"other",run(){shared.value=1;return done();}},
+    {id:"write",after:{op:"AND",ids:["first"]},run(){writes++;return done();}},
+  ],{slots:2});
+  assert.equal(writes,0);
+  assert.equal(r.get("first").reason,"unsatisfied");
+  assert.equal(r.get("first").result.value,0);
+  assert.equal(r.get("write").reason,"dependency");
+});

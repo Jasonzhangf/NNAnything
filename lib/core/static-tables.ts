@@ -60,3 +60,50 @@ export const ENTRY_OUTCOMES = {
     { when: { budget: false, error: "other", root: "insufficient_evidence" }, op: "inconclusive", status: "unknown", resolution: "insufficient_evidence" },
   ],
 } as const;
+
+// Binary gates use null for unknown. NOT is the fixed unary inversion.
+const logic = [0, 1, null] as const;
+export const LOGIC_GATE = {
+  domain: { op: ["AND", "OR"], left: logic, right: logic },
+  rows: [
+    { when: { op: "AND", left: 0 }, value: 0 },
+    { when: { op: "OR", left: 1 }, value: 1 },
+    ...logic.flatMap(right => [
+      { when: { op: "AND", left: 1, right }, value: right },
+      { when: { op: "OR", left: 0, right }, value: right },
+    ]),
+    { when: { op: "AND", left: null, right: 0 }, value: 0 },
+    { when: { op: "AND", left: null, right: 1 }, value: null },
+    { when: { op: "OR", left: null, right: 0 }, value: null },
+    { when: { op: "OR", left: null, right: 1 }, value: 1 },
+    { when: { op: "AND", left: null, right: null }, value: null },
+    { when: { op: "OR", left: null, right: null }, value: null },
+  ],
+} as const;
+
+export const WAIT_ACTION = {
+  domain: { failed: bit, due: bit, positive: bit, timely: bit, budget: bit },
+  rows: [
+    { when: { failed: true }, action: "producer_failed" },
+    { when: { failed: false, due: true, positive: false }, action: "deadline" },
+    { when: { failed: false, due: true, positive: true, timely: false }, action: "deadline" },
+    { when: { failed: false, due: true, positive: true, timely: true }, action: "run" },
+    { when: { failed: false, due: false, positive: true }, action: "run" },
+    { when: { failed: false, due: false, positive: false, budget: false }, action: "budget" },
+    { when: { failed: false, due: false, positive: false, budget: true }, action: "park" },
+  ],
+} as const;
+
+export const GOAL_OUTCOME = {
+  domain: { kind: ["fixed","model","combined","missing","expired","conflict"], value: logic },
+  rows: [
+    { when: { kind: "fixed", value: 1 }, reason: "verified" },
+    { when: { kind: "fixed", value: 0 }, reason: "unsatisfied" },
+    { when: { kind: "fixed", value: null }, reason: "missing" },
+    { when: { kind: "model" }, reason: "unverified" },
+    { when: { kind: "combined" }, reason: "unverified" },
+    { when: { kind: "missing" }, reason: "missing" },
+    { when: { kind: "expired" }, reason: "expired" },
+    { when: { kind: "conflict" }, reason: "conflict" },
+  ],
+} as const;

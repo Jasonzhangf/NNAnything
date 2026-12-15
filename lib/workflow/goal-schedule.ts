@@ -1,7 +1,7 @@
-import { check, readBit, type Reading } from "../core/conditions.js";
+import { joinBits, readBit, snapshot, type Reading } from "../core/conditions.js";
 import { evaluateTableTransition } from "../core/table-engine.js";
 import type { SCHEDULE_TRANSITIONS as transitions } from "../core/static-tables.js";
-import { SCHEDULE_TRANSITIONS } from "../core/table-plans.js";
+import { SCHEDULE_TRANSITIONS, WAIT_ACTION, GOAL_OUTCOME } from "../core/table-plans.js";
 import { runRecursiveGoal } from "./recursive-goal/module.js";
 import type { RecursiveGoalDependencies } from "./recursive-goal/contracts.js";
 
@@ -13,6 +13,9 @@ type Context = {
 };
 type Uncertain = { kind: "uncertain"; receipt: unknown };
 type Result = Reading | Uncertain;
+function isPending<T extends object>(value: T | Promise<T>): value is Promise<T> {
+  return "then" in value && typeof value.then === "function";
+}
 type ContinueAt = {
   kind: "continue";
   wait: NonNullable<GoalTask["wait"]>;
@@ -72,7 +75,7 @@ export function recursiveStep<G, S, B, E, F, R, C>(
       evidence: response.requestId,
       report,
     };
-    if (root.state !== "evaluated" || report.control.outcome !== "completed")
+    if (root.state !== "evaluated" || root.result === "unknown" || report.control.outcome !== "completed")
       return { ...evidence, kind: "missing" };
     return {
       ...evidence,
@@ -87,10 +90,26 @@ interface Entry {
   task: GoalTask;
   phase: Phase;
   generation: number;
-  observed?: Reading;
+  observed?: ReturnType<Source["read"]>;
   close?: () => void;
   signal: AbortSignal;
   cancel: () => void;
+}
+
+function observe(e: Entry, source: Source) {
+  const fact: ReturnType<Source["read"]> = snapshot(source.read());
+  const previous = e.observed;
+  if (previous && fact.version < previous.version)
+    throw new Error("regressed observation");
+  if (previous && fact.version === previous.version &&
+      (fact.kind !== previous.kind || fact.value !== previous.value ||
+       fact.evidence !== previous.evidence || fact.observedAt !== previous.observedAt))
+    throw new Error("conflicting observation version");
+  const at = fact.observedAt;
+  if (at !== undefined && (!Number.isSafeInteger(at) || at < 0 || at > Date.now()))
+    throw new Error("invalid timestamp");
+  e.observed = fact;
+  return fact;
 }
 
 function validateWait({ source, deadline }: NonNullable<GoalTask["wait"]>) {
@@ -239,8 +258,7 @@ export async function scheduleGoals(
       source.failed?.removeEventListener("abort", wake);
       unsubscribe();
     };
-    const latest = source.read();
-    readBit(latest);
+    const latest = observe(e, source);
     if (latest.version > version || source.failed?.aborted) wake();
   }
 
@@ -249,31 +267,24 @@ export async function scheduleGoals(
     const ctx: Context = { effects: new Set(effects), signal, sharedBudget };
     if (task.wait) {
       const { source, deadline } = task.wait;
-      const fact = source.read();
-      const value = readBit(fact);
-      if (e.observed && fact.version < e.observed.version)
-        throw new Error("regressed observation");
-      e.observed = ctx.observed = fact;
+      const fact = observe(e, source);
+      ctx.observed = fact;
       if (signal.aborted) return finish(e, { reason: "cancelled" });
       const at = fact.observedAt;
-      if (
-        at !== undefined &&
-        (!Number.isSafeInteger(at) || at < 0 || at > Date.now())
-      )
-        throw new Error("invalid timestamp");
-      if (
-        Date.now() >= deadline &&
-        (value !== 1 || at === undefined || at > deadline)
-      )
-        return finish(e, { reason: "deadline" });
-      if (value !== 1) {
-        if (source.failed?.aborted)
-          return finish(e, {
-            reason: "producer_failed",
-            error: source.failed.reason,
-          });
-        if (!remaining) return finish(e, { reason: "budget" });
-        return park(e, source, deadline, fact.version);
+      const plan = WAIT_ACTION({
+        failed: source.failed?.aborted === true,
+        due: Date.now() >= deadline,
+        positive: fact.value === 1,
+        timely: at !== undefined && at <= deadline,
+        budget: remaining > 0,
+      });
+      if (!plan) throw new Error("missing wait plan");
+      switch (plan.action) {
+        case "producer_failed": return finish(e, { reason: plan.action, error: source.failed?.reason });
+        case "budget": case "deadline": return finish(e, { reason: plan.action });
+        case "park": return park(e, source, deadline, fact.version);
+        case "run": break;
+        default: throw new Error("invalid wait action");
       }
     }
     if (task.guard && readBit(task.guard(ctx)) !== 1)
@@ -281,16 +292,23 @@ export async function scheduleGoals(
     if (signal.aborted) return finish(e, { reason: "cancelled" });
     let result: Result | ContinueAt;
     try {
-      result = await task.run(ctx);
+      // Awaiting a synchronous reading would let another slot rewrite it first.
+      const output = task.run(ctx);
+      result = isPending(output) ? await output : output;
+      if (result.kind === "continue") {
+        validateWait(result.wait);
+        if (typeof result.resume !== "function") throw new Error("missing continuation");
+      } else if (result.kind === "uncertain") {
+        result = Object.freeze({kind: "uncertain", receipt: result.receipt});
+      } else {
+        result = snapshot(result);
+      }
     } catch (error) {
       if (task.resource) uncertain.add(task.resource);
       return finish(e, { reason: "error", error });
     }
     if (result.kind === "continue") {
       if (signal.aborted) return finish(e, { reason: "cancelled" });
-      validateWait(result.wait);
-      if (typeof result.resume !== "function")
-        throw new Error("missing continuation");
       e.task = { ...task, wait: result.wait, run: result.resume };
       delete e.observed;
       move(e, "continue");
@@ -304,12 +322,13 @@ export async function scheduleGoals(
       if (!task.reconcile || signal.aborted)
         return finish(e, { reason: "uncertain", result });
       try {
-        result = await task.reconcile({
+        const observation = task.reconcile({
           ...ctx,
           effects: new Set(),
           receipt: result.receipt,
         });
-        if (result.kind === "fixed" && readBit(result) !== null) {
+        result = snapshot(isPending(observation) ? await observation : observation);
+        if (result.kind === "fixed") {
           if (task.resource) uncertain.delete(task.resource);
           return finish(e, {
             reason: signal.aborted ? "cancelled" : "effect_reconciled",
@@ -321,17 +340,10 @@ export async function scheduleGoals(
         return finish(e, { reason: "reconciliation_failed", error, ...audit });
       }
     }
-    const value = readBit(result);
-    const reason =
-      result.kind === "model" || result.kind === "combined"
-        ? "unverified"
-        : value === 1
-          ? "verified"
-          : value === 0
-            ? "unsatisfied"
-            : result.kind;
+    const plan = GOAL_OUTCOME({kind: result.kind, value: result.value ?? null});
+    if (!plan) throw new Error("missing goal outcome");
     finish(e, {
-      reason: signal.aborted ? "cancelled" : reason,
+      reason: signal.aborted ? "cancelled" : plan.reason,
       result,
       ...audit,
     });
@@ -354,14 +366,11 @@ export async function scheduleGoals(
       }
       const { after } = e.task;
       if (after) {
-        const inputs = after.ids.map((id): Reading => {
-          const r = results.get(id),
-            ref = { version: 0, evidence: id };
-          return r
-            ? { ...ref, kind: "fixed", value: r.reason === "verified" ? 1 : 0 }
-            : { ...ref, kind: "missing" };
+        const inputs = after.ids.map(id => {
+          const result = results.get(id);
+          return result === undefined ? null : result.reason === "verified" ? 1 : 0;
         });
-        const joined = readBit(check(after.op, inputs));
+        const joined = joinBits(after.op, inputs);
         if (joined === null) continue;
         if (!joined) {
           finish(e, { reason: "dependency" });
