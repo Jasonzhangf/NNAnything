@@ -1,16 +1,21 @@
 import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
 import {
   lstat,
+  cp,
+  mkdir,
   mkdtemp,
   open,
   readFile,
   realpath,
   rm,
   symlink,
+  writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 const LIMITS = Object.freeze({
   maxTransitions: 40,
@@ -410,6 +415,38 @@ test("T10 a hard read error preserves errno and stays failed", async t => {
   assert.equal(d.bytesReadTotal, 0);
   assert.deepEqual(d.negatives, []);
   assert.match(JSON.stringify(result.response), /EACCES/);
+});
+
+test("T10 conflict priority follows the compiled plan through runCliContentSearchGoal", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "content-priority-"));
+  t.after(() => rm(dir, {recursive:true,force:true}));
+  for (const file of ["lib/core/table-plans.d.ts","scripts/build-tables.mjs","dist/cli-content-search.js"])
+    await cp(file, join(dir,file));
+  for (const name of ["adapters","filters","workflow","cli-goal.js"])
+    await symlink(resolve("dist",name),join(dir,"dist",name),name.endsWith(".js")?"file":"dir");
+  await writeFile(join(dir,"package.json"),'{"type":"module"}');
+  const tables = await import("../dist/core/static-tables.js");
+  const content = structuredClone(tables.CONTENT_OUTCOMES);
+  const failure = content.rows.find(row => row.when.failed === true);
+  failure.when.interrupted = false;
+  const interruption = content.rows.find(row => row.when.interrupted === true);
+  delete interruption.when.failed;
+  await mkdir(join(dir,"dist/core"));
+  await writeFile(join(dir,"dist/core/static-tables.js"),
+    Object.entries({...tables,CONTENT_OUTCOMES:content}).map(([name,table]) =>
+      `export const ${name} = ${JSON.stringify(table)};`).join("\n"));
+  execFileSync(process.execPath,["scripts/build-tables.mjs"],{cwd:dir});
+  const value = await fixture(t, {
+    scenarioId:"content-priority",
+    entries:[{path:"src/ingest.ts",kind:"file",contents:INGEST}],
+    fileReadIo:deniedReadIo("ingest.ts"),
+  });
+  value.module = await import(pathToFileURL(join(dir,"dist/cli-content-search.js")).href);
+  value.profile = await profile();
+  const directory = await value.sandbox.bindDirectory(value.session,".");
+  const result = await run(value,directory,request(directory,"traceToken","T10-table"));
+  assert.equal(result.domain.resolution,"interrupted");
+  assert.match(JSON.stringify(result.response),/EACCES/);
 });
 
 test("T11 an exhausted transition budget stops as budget_exhausted with zero IO", async t => {

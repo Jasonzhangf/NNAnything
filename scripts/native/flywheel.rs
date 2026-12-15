@@ -703,13 +703,44 @@ fn label_receipted_episode(
         let mut coverage = BTreeMap::new();
         let mut cpp_batches = BTreeMap::new();
         {
+            use nn_native::policy::Action;
+            let mismatch = || format!("LABEL_EVIDENCE_ACTION_MISMATCH run={run_id}");
+            let mut pending = BTreeMap::new();
+            let selected = db.prepare(
+                "SELECT step_idx, op, target_arg, receipt_id, gate_refused FROM decision_steps
+                 WHERE run_id=?1 AND is_selected=1 ORDER BY step_idx",
+            )?;
+            selected.bind_text(1, run_id)?;
+            let mut stopped = false;
+            while selected.step()? == SQLITE_ROW {
+                let op = selected.col_text(1);
+                if stopped || selected.col_opt_text(4).is_some() {
+                    return Err(mismatch());
+                }
+                stopped = AtomicOp::from_str(&op).ok_or_else(mismatch)?.is_terminal();
+                match (stopped, selected.col_opt_text(3)) {
+                    (true, None) if !pending.contains_key(&selected.col_i64(0)) => (),
+                    (false, Some(id)) => {
+                        if pending.insert(selected.col_i64(0), (id, op, selected.col_text(2))).is_some() {
+                            return Err(mismatch());
+                        }
+                    }
+                    _ => return Err(mismatch()),
+                }
+            }
             let st = db.prepare(
-                "SELECT op, target_arg, file_blake3, truncated, exit_code, raw_payload, receipt_id FROM receipts WHERE run_id = ?1 ORDER BY step_idx",
+                "SELECT op, target_arg, file_blake3, truncated, exit_code, raw_payload, receipt_id, step_idx FROM receipts WHERE run_id = ?1 ORDER BY step_idx",
             )?;
             st.bind_text(1, run_id)?;
             while st.step()? == SQLITE_ROW {
                 let op = st.col_text(0);
-                let arg = parse_json(&st.col_text(1)).map_err(|_| format!("LABEL_EVIDENCE_INVALID_RECEIPT run={run_id}"))?;
+                let target = st.col_text(1);
+                let (id, chosen, arg) = pending.remove(&st.col_i64(7)).ok_or_else(mismatch)?;
+                let decision = Action { op: &chosen, target: &arg };
+                if id != st.col_text(6) || decision != (Action { op: &op, target: &target }) {
+                    return Err(mismatch());
+                }
+                let arg = parse_json(&target).map_err(|_| format!("LABEL_EVIDENCE_INVALID_RECEIPT run={run_id}"))?;
                 let raw_payload = st.col_text(5);
                 let payload = parse_json(&raw_payload).map_err(|_| format!("LABEL_EVIDENCE_INVALID_RECEIPT run={run_id}"))?;
                 let mut observed = Vec::new();
@@ -784,9 +815,7 @@ fn label_receipted_episode(
                     let incomplete = || format!("LABEL_EVIDENCE_CPP_CALL_BATCH_MISSING run={run_id}");
                     let (wire, facts) = fields.get("cppCallEvidence").ok_or_else(incomplete)?;
                     let file = arg.field_str("file").ok_or_else(incomplete)?;
-                    let selected = db.prepare("SELECT 1 FROM decision_steps WHERE run_id=?1 AND receipt_id=?2 AND is_selected=1 AND op='VERIFY_CALL_AT'")?;
-                    selected.bind_text(1, run_id)?.bind_text(2, &st.col_text(6))?;
-                    if selected.step()? != SQLITE_ROW || facts.field("context").and_then(|value| value.as_obj()).is_none()
+                    if facts.field("context").and_then(|value| value.as_obj()).is_none()
                         || cpp_batches.insert(file.to_owned(), (*wire).to_owned()).is_some() {
                         return Err(incomplete());
                     }
@@ -796,6 +825,9 @@ fn label_receipted_episode(
                         if prior != version { return Err(format!("LABEL_EVIDENCE_VERSION_CONFLICT run={run_id} file={file}")); }
                     }
                 }
+            }
+            if !pending.is_empty() {
+                return Err(mismatch());
             }
         }
         if cpp_calls && *max_depth != 1 {

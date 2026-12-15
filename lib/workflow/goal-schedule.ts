@@ -1,5 +1,7 @@
 import { check, readBit, type Reading } from "../core/conditions.js";
 import { evaluateTableTransition } from "../core/table-engine.js";
+import type { SCHEDULE_TRANSITIONS as transitions } from "../core/static-tables.js";
+import { SCHEDULE_TRANSITIONS } from "../core/table-plans.js";
 import { runRecursiveGoal } from "./recursive-goal/module.js";
 import type { RecursiveGoalDependencies } from "./recursive-goal/contracts.js";
 
@@ -80,15 +82,6 @@ export function recursiveStep<G, S, B, E, F, R, C>(
   };
 }
 
-const transitions = [
-  { from: "ready", op: "start", to: "running" },
-  { from: "running", op: "wait", to: "waiting" },
-  { from: "running", op: "continue", to: "ready" },
-  { from: "waiting", op: "wake", to: "ready" },
-  { from: "running", op: "finish", to: "done" },
-  { from: "waiting", op: "finish", to: "done" },
-  { from: "ready", op: "finish", to: "done" },
-] as const;
 type Phase = (typeof transitions)[number]["from"] | "done";
 interface Entry {
   task: GoalTask;
@@ -178,7 +171,7 @@ export async function scheduleGoals(
       phase: "ready",
       generation: 0,
       cancel: () => {
-        if (entry.phase !== "running" && entry.phase !== "done")
+        if (entry.phase !== "task_running" && entry.phase !== "done")
           finish(entry, { reason: "cancelled" });
       },
     };
@@ -190,7 +183,7 @@ export async function scheduleGoals(
   });
 
   function move(e: Entry, op: (typeof transitions)[number]["op"]) {
-    const next = evaluateTableTransition(transitions, e.phase, op, undefined);
+    const next = evaluateTableTransition(SCHEDULE_TRANSITIONS, e.phase, op);
     if (!next.ok) throw new Error(next.reason);
     e.phase = next.next;
   }

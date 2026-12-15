@@ -37,7 +37,6 @@ use browser_tables::{
     ElementProperty, ELEMENT_PROPERTIES, ElementRelation, ELEMENT_RELATIONS,
 };
 use json::{escape_json_str, parse_json, JsonVal};
-use nnbin::forward_mlp64;
 use browser_flywheel::load_nnbin;
 use sha256::short_id_hex;
 
@@ -2211,19 +2210,9 @@ fn cmd_trace(args: &[String]) -> i32 {
     }
 }
 
-fn rank_allowed(model: &nnbin::Model, candidates: &[ActionCandidate]) -> Option<usize> {
-    let mut best = None;
-    let mut best_score = f64::NEG_INFINITY;
-    for (index, candidate) in candidates.iter().enumerate() {
-        if candidate.gate_allowed {
-            let score = forward_mlp64(model, &candidate.features);
-            if score > best_score {
-                best_score = score;
-                best = Some(index);
-            }
-        }
-    }
-    best
+fn rank_allowed(model: &nnbin::Model, candidates: &[ActionCandidate]) -> Result<usize, &'static str> {
+    let slots = candidates.iter().map(|c| c.gate_allowed.then_some(&c.features));
+    nn_native::policy::rank64(model, slots, |_, _| {})
 }
 
 fn cmd_verify_features(args: &[String]) -> i32 {

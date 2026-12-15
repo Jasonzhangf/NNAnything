@@ -72,3 +72,25 @@ test("non-finite inference rejects the episode before any action or supervision"
   assert.deepEqual(trace.receipts,[]);
   assert.deepEqual(trace.decisionPath,[]);
 });
+
+test("CLI replay rejects a selected target different from the recorded action", t => {
+  const dir = mkdtempSync(join(tmpdir(),"nn-bind-target-"));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  writeFileSync(join(dir,"sample.ts"),"export function seed() {}\n");
+  const db = join(dir,"state.db");
+  const cli = (...args) => {
+    const r = spawnSync(resolve("dist/bin/nn-code"),[...args,"--db-path",db],
+      {encoding:"utf8",env:{...process.env,NN_CODE_NO_AUTO_DAEMON:"1"}});
+    assert.ifError(r.error);
+    return {code:r.status,...JSON.parse(r.stdout)};
+  };
+  const q = cli("symbols","--repo",dir,"--scope","sample.ts","--symbol","seed","--max-steps","1",
+    "--model",resolve("dist/models/nn-code-policy.nnbin"));
+  assert.equal(q.code,2);
+  const change = spawnSync("sqlite3",[db,"UPDATE decision_steps SET target_arg='{}' WHERE is_selected=1; SELECT changes();"],{encoding:"utf8"});
+  assert.equal(change.stdout.trim(),"1");
+  const replay = cli("flywheel","label","--run-id",q.runId);
+  assert.equal(replay.code,4);
+  assert.match(replay.message,/LABEL_EVIDENCE_ACTION_MISMATCH/);
+  assert.equal(cli("flywheel","status").labeledCandidateRows,0);
+});

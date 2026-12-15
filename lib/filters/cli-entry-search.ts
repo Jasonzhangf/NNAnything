@@ -1,4 +1,5 @@
-import { findTableDecision } from "../core/table-engine.js";
+import type { ENTRY_OUTCOMES } from "../core/static-tables.js";
+import { ENTRY_OUTCOMES as entryPlans } from "../core/table-plans.js";
 import type {
   EntrySearchCandidate,
   EntrySearchCandidateFact,
@@ -296,43 +297,33 @@ function candidateFor(state: EntrySearchState, absolutePath: string): EntrySearc
   return candidatesOf(state).find(candidate => candidate.path === absolutePath) ?? null;
 }
 
-type EntryTerminalFact = "budget" | "rejected" | "failed" | "interrupted" | "inconclusive"
-  | "satisfied" | "unsatisfied" | "no_state_budget" | "no_state_rejected"
-  | "no_state_interrupted" | "no_state_failed";
+type EntryFacts = Parameters<typeof entryPlans>[0];
+type EntryOp = (typeof ENTRY_OUTCOMES)["rows"][number]["op"];
 
-// @table:decisions object=CliEntrySearch module=cli-entry-search
-const ENTRY_OUTCOMES = [
-  { state: "entry", fact: "budget", op: "budget", status: "unknown", resolution: "budget_exhausted" },
-  { state: "entry", fact: "rejected", op: "rejected", status: "rejected", resolution: "rejected" },
-  { state: "entry", fact: "failed", op: "failed", status: "failed", resolution: "failed" },
-  { state: "entry", fact: "interrupted", op: "interrupted", status: "unknown", resolution: "interrupted" },
-  { state: "entry", fact: "satisfied", op: "satisfied", status: "achieved", resolution: "matched" },
-  { state: "entry", fact: "unsatisfied", op: "unsatisfied", status: "unmet", resolution: "not_found" },
-  { state: "entry", fact: "inconclusive", op: "inconclusive", status: "unknown", resolution: "insufficient_evidence" },
-  { state: "entry", fact: "no_state_budget", op: "budget", status: "unknown", resolution: "budget_exhausted" },
-  { state: "entry", fact: "no_state_rejected", op: "rejected", status: "rejected", resolution: "rejected" },
-  { state: "entry", fact: "no_state_interrupted", op: "interrupted", status: "unknown", resolution: "interrupted" },
-  { state: "entry", fact: "no_state_failed", op: "failed", status: "failed", resolution: "failed" },
-] as const;
-
-function entryOutcome(fact: EntryTerminalFact) {
-  const row = findTableDecision(ENTRY_OUTCOMES, "entry", fact);
-  if (row === undefined) throw new TypeError(`missing entry search outcome: ${fact}`);
-  return row;
+function entryObservation(state: EntrySearchState | null): EntryFacts["root"] {
+  if (state === null) return "absent";
+  const decision = decideEntrySearchRoot(state);
+  if (decision.result === "satisfied") return "matched";
+  if (decision.result === "unsatisfied") return decision.reason;
+  if (verifiedMatches(state).length > 0) return "partial";
+  return candidatesOf(state).some(c => c.outcome === "stale_or_unverified")
+    ? "stale_or_unverified" : "insufficient_evidence";
 }
 
-function entryTerminalFact(primaryCode: string | null, hasState: boolean): EntryTerminalFact {
-  if (primaryCode === "budget_exceeded") return hasState ? "budget" : "no_state_budget";
-  if (primaryCode === "invalid_request" || primaryCode === "invalid_binding" ||
-      primaryCode === "effect_denied" || primaryCode === "capability_missing") {
-    return hasState ? "rejected" : "no_state_rejected";
+function entryError(code: string | null): EntryFacts["error"] {
+  switch (code) {
+    case "invalid_request": case "invalid_binding": case "effect_denied": case "capability_missing":
+      return "denied";
+    case "cancelled": case "no_progress": case "stalled": return "interruption";
+    case "policy_error": case "execution_failed": return code;
+    default: return "other";
   }
-  if (primaryCode === "policy_error") return hasState ? "failed" : "no_state_rejected";
-  if (primaryCode === "execution_failed" && hasState) return "failed";
-  if (primaryCode === "cancelled" || primaryCode === "no_progress" || primaryCode === "stalled") {
-    return hasState ? "interrupted" : "no_state_interrupted";
-  }
-  return hasState ? "inconclusive" : "no_state_failed";
+}
+
+function entryOutcome(state: EntrySearchState | null, code: string | null, budget: boolean) {
+  const plan = entryPlans({ budget, error: entryError(code), root: entryObservation(state) });
+  if (plan === undefined) throw new TypeError("missing entry search outcome");
+  return plan;
 }
 
 export function rootFact(
@@ -340,13 +331,17 @@ export function rootFact(
   state: EntrySearchState,
   primaryCode: string | null,
 ): EntrySearchRootFact {
+  const plan = entryOutcome(state, primaryCode, primaryCode === "budget_exceeded");
+  return entryEvidence(predicate, state, plan.op);
+}
+
+function entryEvidence(predicate: EntrySearchPredicate, state: EntrySearchState, op: EntryOp): EntrySearchRootFact {
   const directories = directoriesOf(state);
   const matches = verifiedMatches(state);
   const typeMismatches = typeMismatchFacts(state);
   const reasons = reasonsOf(state);
   const coverage = treeCoverage(state);
   const cardinality = state.cardinality ?? "one";
-  const terminal = entryOutcome(entryTerminalFact(primaryCode, true));
   const insufficient = (): EntrySearchRootFact => Object.freeze({
     kind: "insufficient_evidence",
     predicate,
@@ -366,7 +361,7 @@ export function rootFact(
     reasons,
   });
 
-  if (terminal.op === "budget") {
+  if (op === "budget") {
     if (matches.length > 0) {
       return Object.freeze({
         kind: "partial",
@@ -398,8 +393,8 @@ export function rootFact(
     return insufficient();
   }
 
-  if (terminal.op === "rejected" || terminal.op === "failed" || terminal.op === "interrupted") {
-    return Object.freeze({ kind: terminal.op });
+  if (op === "rejected" || op === "failed" || op === "interrupted") {
+    return Object.freeze({ kind: op });
   }
 
   if (matches.length > 0) {
@@ -515,125 +510,23 @@ export function projectDomain(
     || report?.control?.stopReason === "budget"
     || report?.control?.budget !== undefined;
   const predicate = request.goal.requirement.predicate;
-  const terminalCode = budgetStopped ? "budget_exceeded" : primaryCode;
-  const terminalFact = entryTerminalFact(terminalCode, state !== null);
-
-  if (state === null) {
-    const status = entryOutcome(terminalFact);
-    return Object.freeze({
-      status: status.status,
-      resolution: status.resolution,
-      satisfaction: null,
-      match: null,
-      matches: Object.freeze([]),
-      typeMismatches: Object.freeze([]),
-      denominators: emptyDenominators(),
-      coverage: null,
-      rootFact: noStateRootFact(status.op, predicate),
-      preserve: preserve(view),
-    });
+  const outcome = entryOutcome(state, primaryCode, budgetStopped);
+  const matches = state === null ? [] : verifiedMatches(state);
+  const fact = state === null ? noStateRootFact(outcome.op, predicate)
+    : entryEvidence(predicate, state, outcome.op);
+  if (outcome.op === "satisfied" && fact.kind !== "matched") {
+    throw new TypeError("satisfied entry search root lost its verified evidence");
   }
-
-  const coverage = treeCoverage(state);
-  const matches = verifiedMatches(state);
-  const typeMismatches = typeMismatchFacts(state);
-  const denominators = denominatorFields(state);
-  const decision = decideEntrySearchRoot(state);
-  const outcome = entryOutcome(terminalFact === "inconclusive"
-    ? decision.result === "unknown" ? "inconclusive" : decision.result
-    : terminalFact);
-
-  if (outcome.op === "budget") {
-    return Object.freeze({
-      status: outcome.status,
-      resolution: outcome.resolution,
-      satisfaction: null,
-      match: null,
-      matches,
-      typeMismatches,
-      denominators,
-      coverage,
-      rootFact: rootFact(predicate, state, "budget_exceeded"),
-      preserve: preserve(view),
-    });
-  }
-
-  if (outcome.op === "rejected" || outcome.op === "failed" || outcome.op === "interrupted") {
-    return unresolved(outcome.status, outcome.resolution, state, predicate, primaryCode, view);
-  }
-
-  if (outcome.op === "satisfied") {
-    const fact = rootFact(predicate, state, primaryCode);
-    if (fact.kind !== "matched") {
-      throw new TypeError("satisfied entry search root lost its verified evidence");
-    }
-    return Object.freeze({
-      status: outcome.status,
-      resolution: outcome.resolution,
-      satisfaction: 100,
-      match: matches[0] ?? null,
-      matches,
-      typeMismatches,
-      denominators,
-      coverage,
-      rootFact: fact,
-      preserve: preserve(view),
-    });
-  }
-
-  if (outcome.op === "unsatisfied" && decision.result === "unsatisfied") {
-    return Object.freeze({
-      status: outcome.status,
-      resolution: decision.reason === "type_mismatch" ? "type_mismatch" : outcome.resolution,
-      satisfaction: 0,
-      match: null,
-      matches,
-      typeMismatches,
-      denominators,
-      coverage,
-      rootFact: rootFact(predicate, state, primaryCode),
-      preserve: preserve(view),
-    });
-  }
-
-  const fact = rootFact(predicate, state, primaryCode);
-  const resolution = matches.length > 0 && (state.cardinality ?? "one") === "all"
-    ? "partial"
-    : fact.kind === "stale_or_unverified"
-      ? "stale_or_unverified"
-      : outcome.resolution;
   return Object.freeze({
     status: outcome.status,
-    resolution,
-    satisfaction: null,
-    match: null,
-    matches,
-    typeMismatches,
-    denominators,
-    coverage,
+    resolution: outcome.resolution,
+    satisfaction: outcome.op === "satisfied" ? 100 : outcome.op === "unsatisfied" ? 0 : null,
+    match: outcome.op === "satisfied" ? matches[0] ?? null : null,
+    matches: Object.freeze(matches),
+    typeMismatches: state === null ? Object.freeze([]) : typeMismatchFacts(state),
+    denominators: state === null ? emptyDenominators() : denominatorFields(state),
+    coverage: state === null ? null : treeCoverage(state),
     rootFact: fact,
-    preserve: preserve(view),
-  });
-}
-
-function unresolved(
-  status: EntrySearchDomainProjection["status"],
-  resolution: EntrySearchDomainProjection["resolution"],
-  state: EntrySearchState,
-  predicate: EntrySearchPredicate,
-  primaryCode: string | null,
-  view: TransitionView,
-): EntrySearchDomainProjection {
-  return Object.freeze({
-    status,
-    resolution,
-    satisfaction: null,
-    match: null,
-    matches: verifiedMatches(state),
-    typeMismatches: typeMismatchFacts(state),
-    denominators: denominatorFields(state),
-    coverage: treeCoverage(state),
-    rootFact: rootFact(predicate, state, primaryCode),
     preserve: preserve(view),
   });
 }
@@ -756,7 +649,7 @@ function primaryError(view: TransitionView): string | null {
 }
 
 function noStateRootFact(
-  op: (typeof ENTRY_OUTCOMES)[number]["op"],
+  op: EntryOp,
   predicate: EntrySearchPredicate,
 ): EntrySearchRootFact {
   if (op === "budget") {

@@ -22,7 +22,10 @@
 # 安装依赖
 npm ci
 
-# 构建 TypeScript 源码
+# 首次构建需要本机 ~/.cargo/bin/appsdk-table-engine
+cargo install --git https://github.com/Jasonzhangf/routecodex.git --rev ae45194cbfd7a55b6878e9078e9730a4e0630902 --locked appsdk-table-engine
+
+# 编译 TypeScript、固定规则表及原生入口
 npm run build
 
 # 类型检查

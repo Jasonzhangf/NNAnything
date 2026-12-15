@@ -1,6 +1,6 @@
 // Each pass consumes exactly one observed boundary. Only the caller advances the budget.
 use crate::encoder64::{encode_candidate_64, features_to_blob, AtomicOp, TableGlobalStats};
-use crate::nnbin::{forward_mlp64, Model};
+use crate::nnbin::Model;
 use crate::rg_exec::{execute_atomic_operator, CandidateAction, EpisodeMeta};
 use crate::sqlite::Db;
 use crate::table_policy::{enumerate_table_candidates, query_table_global_stats};
@@ -109,28 +109,18 @@ fn score(q: &Query, stage: Stage) -> Step {
         return Err("EXPECTED_ELIGIBLE".into());
     };
     let ep = &q.ep;
-    let mut best = 0;
-    let mut best_score = f64::NEG_INFINITY;
     let mut scores = Vec::with_capacity(options.candidates.len());
-    for (idx, cand) in options.candidates.iter().enumerate() {
-        let vector = encode_candidate_64(
+    let slots = options.candidates.iter().map(|cand| {
+        Some(encode_candidate_64(
             ep.query_kind,
             ep.result_mode_all,
             cand.op,
             ep.lang,
             &options.facts,
             &cand.target_features,
-        );
-        let value = forward_mlp64(q.model, &vector);
-        if !value.is_finite() {
-            return Err("NON_FINITE_MODEL_SCORE".into());
-        }
-        if value > best_score {
-            best = idx;
-            best_score = value;
-        }
-        scores.push((vector, value));
-    }
+        ))
+    });
+    let best = nn_native::policy::rank64(q.model, slots, |v, s| scores.push((v, s)))?;
     Ok(Continue(Stage::Ranked(options, scores, best)))
 }
 

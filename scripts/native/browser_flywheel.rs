@@ -76,7 +76,7 @@ pub fn serialize_candidates_json(candidates: &[ActionCandidate]) -> String {
 
 pub fn deserialize_candidates_json(
     raw: &str,
-) -> Result<(Vec<String>, Vec<bool>, Vec<[f64; BROWSER_FEATURE_DIM]>), String> {
+) -> Result<(Vec<(String, String)>, Vec<bool>, Vec<[f64; BROWSER_FEATURE_DIM]>), String> {
     let parsed = parse_json(raw).map_err(|_| "invalid candidates_json".to_string())?;
     let arr = parsed
         .as_arr()
@@ -103,9 +103,9 @@ pub fn deserialize_candidates_json(
         }
         let mut vec = [0.0f64; BROWSER_FEATURE_DIM];
         for (i, fv) in f_arr.iter().enumerate() {
-            vec[i] = fv.as_f64().unwrap_or(0.0);
+            vec[i] = fv.as_f64().filter(|v| v.is_finite()).ok_or("invalid candidate feature")?;
         }
-        ops.push(op);
+        ops.push((op, item.field_str("elem").ok_or("candidate missing elem")?.to_owned()));
         gates.push(gate);
         feats.push(vec);
     }
@@ -975,36 +975,50 @@ pub fn seed_curriculum_into_db(db: &BrowserDb, model_digest: &str) -> Result<usi
     Ok(inserted)
 }
 
+// Both initial labeling and subsequent training admission require the same live joins.
+const WITNESS_ROWS: &str =
+    "SELECT d.decision_id, d.source_family, d.split_bucket, d.chosen_idx, d.chosen_op,
+            d.candidates_json, e.observation_complete, f.unassessed_blocking_gap,
+            e.status, p.progressed, r.actuation_status, r.no_effect, d.chosen_elem_key,
+            d.is_anchor, d.gold_idx, d.label_reason
+     FROM decision_steps d
+     LEFT JOIN episodes e ON e.run_id=d.run_id
+     LEFT JOIN viewport_frames f ON f.frame_id=d.frame_id AND f.run_id=d.run_id
+     LEFT JOIN decision_progress p ON p.decision_id=d.decision_id
+     LEFT JOIN receipts r ON r.receipt_id=p.receipt_id AND r.run_id=d.run_id
+       AND r.step_idx=d.step_idx AND r.before_frame_id=d.frame_id
+       AND r.chosen_op=d.chosen_op AND r.target_elem_key=d.chosen_elem_key";
+
 pub fn load_labeled_groups(db: &BrowserDb) -> Result<Vec<LabeledGroupForAudit>, String> {
     let rows = db.query(
-        "SELECT decision_id, source_family, split_bucket, is_anchor, gold_idx, candidates_json,
-                label_reason='required_progress_verified' AND EXISTS (
-                    SELECT 1 FROM decision_progress p WHERE p.decision_id=d.decision_id AND p.progressed=1
-                ) AND gold_idx=chosen_idx
-         FROM decision_steps d
-         WHERE label_status = 'labeled' AND gold_idx >= 0
-           AND (is_anchor=1 OR label_reason NOT IN ('terminal_gate_verified','causal_delta_confirmed'))
-         ORDER BY decision_id ASC",
+        &format!("{WITNESS_ROWS}
+         WHERE d.label_status = 'labeled' AND d.gold_idx >= 0
+           AND (d.is_anchor=1 OR d.label_reason NOT IN ('terminal_gate_verified','causal_delta_confirmed'))
+         ORDER BY d.decision_id ASC"),
         &[],
     )?;
+    let policy = crate::browser_chips::supervision()?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let decision_id = r[0].as_i64();
         let source_family = r[1].as_str().to_string();
         let split_bucket = r[2].as_str().to_string();
-        let is_anchor = r[3].as_i64() != 0;
-        let gold_idx = r[4].as_i64() as usize;
+        let is_anchor = r[13].as_i64() != 0;
+        let gold_idx = r[14].as_i64() as usize;
         let (ops, gates, candidates) = deserialize_candidates_json(r[5].as_str())?;
         if gold_idx < candidates.len() {
+            let receipt = r.first_chunk().ok_or("INVALID_SUPERVISION_ROW")?;
             out.push(LabeledGroupForAudit {
                 decision_id,
                 source_family,
                 split_bucket,
                 is_anchor,
                 gold_idx,
-                eligible:is_anchor || (r[6].as_i64()==1 && gates[gold_idx]),
+                eligible: is_anchor || (r[15].as_str()=="required_progress_verified"
+                    && gold_idx == r[3].as_i64() as usize
+                    && policy.run(receipt, crate::browser_chips::witness(receipt, &ops, &gates))?.is_ok()),
                 legal:gates,
-                ops,
+                ops: ops.into_iter().map(|(op, _)| op).collect(),
                 candidates,
             });
         }
@@ -1034,26 +1048,21 @@ fn to_train_group(g: &LabeledGroupForAudit) -> TrainGroup {
 /// and objective post-action receipts without revisiting external webpages.
 pub fn label_unlabeled_decisions(db: &BrowserDb) -> Result<(usize, usize), String> {
     let rows = db.query(
-        "SELECT d.decision_id, d.run_id, d.step_idx, d.chosen_idx, d.chosen_op,
-                d.candidates_json, e.observation_complete, f.unassessed_blocking_gap,
-                e.status, p.progressed, r.actuation_status, r.no_effect
-         FROM decision_steps d
-         JOIN episodes e ON e.run_id = d.run_id
-         JOIN viewport_frames f ON f.frame_id = d.frame_id
-         LEFT JOIN decision_progress p ON p.decision_id=d.decision_id
-         LEFT JOIN receipts r ON r.receipt_id=p.receipt_id AND r.run_id=d.run_id
-           AND r.step_idx=d.step_idx AND r.before_frame_id=d.frame_id
-           AND r.chosen_op=d.chosen_op AND r.target_elem_key=d.chosen_elem_key
+        &format!("{WITNESS_ROWS}
          WHERE d.label_status = 'unlabeled' AND e.stop_reason <> ''
-         ORDER BY d.decision_id ASC",
+         ORDER BY d.decision_id ASC"),
         &[],
     )?;
     let policy = crate::browser_chips::supervision()?;
     let mut labeled_count = 0usize;
     let mut incomplete_count = 0usize;
     for row in rows {
-        let receipt = row.as_slice().try_into().map_err(|_| "INVALID_SUPERVISION_ROW")?;
-        match policy.run(receipt, crate::browser_chips::Witness::Receipt)? {
+        let receipt = row.first_chunk().ok_or("INVALID_SUPERVISION_ROW")?;
+        let label = match deserialize_candidates_json(row[5].as_str()) {
+            Ok((ops, gates, _)) => policy.run(receipt, crate::browser_chips::witness(receipt, &ops, &gates))?,
+            Err(_) => Err("CORRUPT_CANDIDATES_JSON"),
+        };
+        match label {
             Ok(()) => {
                 db.execute(
                     "UPDATE decision_steps
@@ -1065,7 +1074,7 @@ pub fn label_unlabeled_decisions(db: &BrowserDb) -> Result<(usize, usize), Strin
             }
             Err(reason) => {
                 db.execute(
-                    "UPDATE decision_steps SET label_status = 'incomplete', label_reason = ?1
+                    "UPDATE decision_steps SET gold_idx = -1, label_status = 'incomplete', label_reason = ?1
                      WHERE decision_id = ?2",
                     &[SqlParam::Text(reason.into()), SqlParam::Int(row[0].as_i64())],
                 )?;
@@ -1175,7 +1184,7 @@ pub fn behavior_report(path: &Path) -> Result<String, String> {
         };
         let predict = |weights: &Model| {
             crate::rank_allowed(weights, &candidates).map(describe)
-                .ok_or_else(|| format!("no ranked candidate for {}", spec.family()))
+                .map_err(|reason| format!("{reason} for {}", spec.family()))
         };
         rows.push(format!(
             concat!(r#"{{"family":{},"split":{},"lesson":{},"behavior":{},"allowed":{},"#,

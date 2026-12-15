@@ -1053,7 +1053,7 @@ class RecursiveGoalRuntime<G, S, B, E, F, R, C> {
   }
 
   private transitionRun(op: RunOperation): void {
-    const transition = evaluateTableTransition(RUN_TRANSITIONS, this.runPhase, op, undefined);
+    const transition = evaluateTableTransition(RUN_TRANSITIONS, this.runPhase, op);
     if (!transition.ok) throw new ModuleInvariantError(transition.reason);
     this.runPhase = transition.next;
   }

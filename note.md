@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-14 CLI 和浏览器共用[候选排序与动作身份](scripts/native/policy.rs)。保留原索引及同分顺序，拒绝非有限分数。CLI 回放核对步骤、操作、目标及回执，浏览器标注和训练准入复用同一证据链。[固定表](lib/core/static-tables.ts)通过[构建脚本](scripts/build-tables.mjs)调用 AppSDK Table Engine，覆盖递归生命周期、调度及两种搜索结果。读取失败产生的 no_progress 保留 execution_failed。原生构建以原子替换发布本地产物。改表、冲突、篡改与并行构建回归见 [.appsdk](.appsdk/project.json) 及 [浏览器套件](tests/nn-browser-single-table.test.mjs)。额外的目录项和内容搜索回归需显式提供 NN_CLI_COMMAND_PROFILE。未更换权重或全局安装。
+
 2026-12-14 [nn-code 单步推理](scripts/native/code_chips.rs)接入 DAGPipe。每次查询批次绑定一次，依次执行边界观测、候选准入、模型排序、决策记录、原子操作和后验记录。停止资格由 [停止表](scripts/native/table_policy.rs) 和 AppSDK 的有序拒绝条件决定，字面搜索仍走固定操作。[改表、冲突与非有限分数回归](tests/nn-code-chips.test.mjs) 已纳入公开验收。六种语言的单符号查询和 12 组查询对照一致。旧 Python、TS/JS 套件中的 40 项失败在改造前同样复现。未部署全局，模型和训练配置不变。
 
 2026-12-14 原生 Chip 试点。三个原生入口共用 [NNBIN 解析与前向](scripts/native/nnbin.rs)，策略入口核对模型与编码器。浏览器通过 [DAGPipe 0.4](scripts/native/browser_chips.rs) 执行前景观测、候选限制与排序、监督证据准入。隔离测试 [改表和冲突拒绝](tests/nn-browser-chips.test.mjs) 已过，Chrome 与独立 Ego 在受控本地页各回放 200 条唯一结果。未部署全局，未更改在用模型。AppSDK 布局检查仍报告既有 lib/adapters 冲突。

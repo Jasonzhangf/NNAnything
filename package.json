@@ -79,7 +79,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-kotlin-symbol-jvm.mjs && node scripts/build-java-symbol-jvm.mjs && node scripts/build-native-infer.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/build-tables.mjs && node scripts/build-kotlin-symbol-jvm.mjs && node scripts/build-java-symbol-jvm.mjs && node scripts/build-native-infer.mjs",
     "build:native": "node scripts/build-native-infer.mjs",
     "archive:nn-code-samples": "python3 -B scripts/archive-nn-code-samples.py",
     "build:swift-query": "node scripts/build-swift-query-syntax.mjs",

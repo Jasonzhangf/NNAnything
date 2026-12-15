@@ -1581,3 +1581,48 @@ test("each modal condition needs painted text and duplicate actions block Enter"
     }
   }finally{sb.cleanup()}
 });
+
+test("browser ranking rejects non-finite scores even with a valid policy header", () => {
+  const sb = makeSandbox("rank-overflow");
+  try {
+    const bytes = readFileSync(sb.modelPath);
+    for (const offset of [1,65,129]) bytes.writeDoubleLE(Number.MAX_VALUE, bytes.length-offset*8);
+    writeFileSync(sb.modelPath, bytes);
+    const result = runNnBrowser(["behavior-report","--model-path",sb.modelPath]);
+    assert.equal(result.status,2);
+    assert.match(result.stderr,/NON_FINITE_MODEL_SCORE/);
+  } finally { sb.cleanup(); }
+});
+
+test("browser supervision binds the chosen candidate to the witnessed element", () => {
+  const sb = makeSandbox("bind-supervision");
+  try {
+    const url = writeViewportFixture(sb.dir,"target",{vw:720,vh:400,nodes:[
+      {id:"button",tag:"button",role:"button",surfaceKind:"control",label:"Read",x:30,y:50,w:150,h:44,
+        onClickEffect:{addTexts:["Opened"]}},
+    ]});
+    const paths = ["--db-path",sb.dbPath,"--model-path",sb.modelPath];
+    const result = runNnBrowser(["run",...paths,"--goal",JSON.stringify({profileId:"iso-bind",url,
+      conditions:[{id:"click",kind:"click_target",expectedValue:"Read"},
+        {id:"proof",kind:"reach_text",expectedValue:"Opened"}]})]);
+    assert.equal(result.status,0,result.stderr || result.stdout);
+    const sql = query => {
+      const r = spawnSync("sqlite3",[sb.dbPath,query],{encoding:"utf8"});
+      assert.equal(r.status,0,r.stderr);
+      return r.stdout.trim();
+    };
+    const selected = "is_anchor=0 AND chosen_op='MOUSE_CLICK_AT'";
+    const status = "SELECT label_status FROM decision_steps WHERE " + selected;
+    assert.equal(sql(status),"labeled");
+    sql("UPDATE decision_steps SET candidates_json=" +
+      "json_set(candidates_json,'$['||chosen_idx||'].elem','different-element') WHERE " + selected);
+    const tick = runNnBrowser(["flywheel","tick",...paths]);
+    assert.equal(tick.status,0,tick.stderr || tick.stdout);
+    assert.equal(sql("SELECT COUNT(*) FROM cycle_members JOIN decision_steps USING(decision_id) WHERE decision_steps.is_anchor=0 AND chosen_op='MOUSE_CLICK_AT'"),"0");
+    sql("UPDATE decision_steps SET label_status='unlabeled',gold_idx=-1 WHERE " + selected);
+    const label = runNnBrowser(["flywheel","label",...paths]);
+    assert.equal(label.status,0,label.stderr);
+    assert.equal(sql(status),"incomplete");
+    assert.equal(sql("SELECT gold_idx FROM decision_steps WHERE "+selected),"-1");
+  } finally { sb.cleanup(); }
+});

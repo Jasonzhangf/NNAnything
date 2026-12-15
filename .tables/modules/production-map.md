@@ -7,6 +7,10 @@ source_paths:
   - package.json
   - lib/index.ts
   - lib/core/conditions.ts
+  - lib/core/static-tables.ts
+  - lib/core/table-engine.ts
+  - lib/core/table-plans.d.ts
+  - scripts/build-tables.mjs
   - lib/workflow/goal-schedule.ts
   - lib/workflow/recursive-goal/module.ts
   - lib/training/layered-samples.ts
@@ -77,6 +81,7 @@ source_paths:
   - application/browser-runner/install-global.mjs
   - scripts/build-native-infer.mjs
   - scripts/native/lib.rs
+  - scripts/native/policy.rs
   - scripts/native/nnbin.rs
   - scripts/native/nn_infer.rs
   - scripts/native/nn_code.rs
@@ -214,7 +219,8 @@ source_paths:
 
 ## Executable rule owners
 
-- 递归调用的停止和报告规则来自[运行迁移表](../../lib/workflow/recursive-goal/run-lifecycle.ts)。[递归控制器](../../lib/workflow/recursive-goal/module.ts)负责帧调度、续接、规划恢复以及调用清理和采集。
+- [固定表](../../lib/core/static-tables.ts)定义递归停止与报告、任务调度、目录项和内容搜索终点。[构建脚本](../../scripts/build-tables.mjs)把每张完整表交给 AppSDK Table Engine 裁决，运行时只读取对应计划。[递归控制器](../../lib/workflow/recursive-goal/module.ts)负责帧调度、续接、规划恢复以及调用清理和采集。
+- [共享策略](../../scripts/native/policy.rs)负责 CLI 与浏览器候选的有限分数排序及动作与目标身份。两个领域分别维护合法性事实、执行回执和进展证据。
 - CLI 各入口从各自的证据生成终点回执。规则见[目录项搜索](../../lib/filters/cli-entry-search.ts)、[内容搜索](../../lib/cli-content-search.ts)和[命令搜索](../../lib/filters/cli-command-search.ts)。
 - 浏览器操作的单一真值表、12 算子状态迁移、资源归属与晋升门禁来自 [browser_tables.rs](../../scripts/native/browser_tables.rs)，64 维纯视口特征编码与物理门禁来自 [browser_features.rs](../../scripts/native/browser_features.rs)，薄视口与拟人执行桥接器位于 [driver.mjs](../../application/browser-runner/driver.mjs)。
 

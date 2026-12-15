@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { findTableDecision } from "./core/table-engine.js";
+import { CONTENT_OUTCOMES as contentPlans } from "./core/table-plans.js";
 import { runRecursiveGoal } from "./workflow/recursive-goal/module.js";
 import {
   createContentSearchAdapter,
@@ -551,9 +551,15 @@ function projectionStatus(
   resolution: ContentSearchDomainProjection["resolution"];
   satisfaction: number | null;
 }> {
-  const fact = contentTerminalFact(root, interrupted, budgetStopped, primaryCode, hasMatches);
-  const row = findTableDecision(CONTENT_OUTCOMES, "content", fact);
-  if (row === undefined) throw new TypeError(`missing content search outcome: ${fact}`);
+  const row = contentPlans({
+    budget: budgetStopped || primaryCode === "budget_exceeded",
+    failed: primaryCode === "execution_failed",
+    interrupted: interrupted || (primaryCode !== null && INTERRUPT_CODES.has(primaryCode)),
+    root: root.kind === "evaluated" ? root.result : "unknown",
+    rejected: primaryCode !== null && REJECT_CODES.has(primaryCode),
+    hit: hasMatches,
+  });
+  if (row === undefined) throw new TypeError("missing content search outcome");
   return Object.freeze({
     status: row.status,
     resolution: row.resolution,
@@ -562,32 +568,7 @@ function projectionStatus(
   });
 }
 
-// @table:decisions object=CliContentSearch module=cli-content-search
-const CONTENT_OUTCOMES = [
-  { state: "content", fact: "budget", op: "project", status: "unknown", resolution: "budget_exhausted", satisfaction: null },
-  { state: "content", fact: "interrupted", op: "project", status: "unknown", resolution: "interrupted", satisfaction: null },
-  { state: "content", fact: "satisfied", op: "project", status: "achieved", resolution: "matched", satisfaction: 100 },
-  { state: "content", fact: "unsatisfied", op: "project", status: "unmet", resolution: "not_found", satisfaction: 0 },
-  { state: "content", fact: "rejected", op: "project", status: "rejected", resolution: "rejected", satisfaction: null },
-  { state: "content", fact: "execution_failed", op: "project", status: "failed", resolution: "failed", satisfaction: null },
-  { state: "content", fact: "partial_with_hit", op: "project", status: "unknown", resolution: "partial", satisfaction: null },
-  { state: "content", fact: "insufficient_evidence", op: "project", status: "unknown", resolution: "insufficient_evidence", satisfaction: null },
-] as const;
 
-function contentTerminalFact(
-  root: AuthoritativeRoot,
-  interrupted: boolean,
-  budgetStopped: boolean,
-  primaryCode: string | null,
-  hasMatches: boolean,
-): (typeof CONTENT_OUTCOMES)[number]["fact"] {
-  if (budgetStopped || primaryCode === "budget_exceeded") return "budget";
-  if (interrupted || (primaryCode !== null && INTERRUPT_CODES.has(primaryCode))) return "interrupted";
-  if (root.kind === "evaluated" && (root.result === "satisfied" || root.result === "unsatisfied")) return root.result;
-  if (primaryCode !== null && REJECT_CODES.has(primaryCode)) return "rejected";
-  if (primaryCode === "execution_failed") return "execution_failed";
-  return hasMatches ? "partial_with_hit" : "insufficient_evidence";
-}
 
 function budgetUsed(response: unknown): ContentSearchDomainProjection["budgetUsed"] {
   const report = (response as { report?: { budgetUsed?: { transitionsUsed?: number; derivedGoalsUsed?: number } } | null } | null)?.report;

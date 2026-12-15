@@ -116,7 +116,7 @@ pub fn decisions<'a>(
                 let Stage::Eligible(candidates) = state else {
                     return Err("EXPECTED_ELIGIBLE".into());
                 };
-                let index = rank_allowed(d.model, &candidates).ok_or("NO_ELIGIBLE_ACTION")?;
+                let index = rank_allowed(d.model, &candidates)?;
                 Ok(Break((candidates, index)))
             }),
         ],
@@ -127,7 +127,7 @@ pub fn decisions<'a>(
 // Keep evidence checks separate from the write. An incomplete witness never produces gold.
 use super::browser_schema::SqlParam;
 pub enum Witness {
-    Receipt,
+    Receipt(Option<((String, String), bool)>),
     Facts {
         legal: bool,
         achieved: bool,
@@ -136,8 +136,13 @@ pub enum Witness {
     },
 }
 pub type Label = Result<(), &'static str>;
-pub fn supervision() -> Result<CompiledChain<[SqlParam; 12], Witness, Label, 2>, String> {
-    bind_chips::<[SqlParam; 12], Witness, Label, 2>(
+pub fn witness(row: &[SqlParam; 13], actions: &[(String, String)], gates: &[bool]) -> Witness {
+    let index = row[3].as_i64() as usize;
+    Witness::Receipt(actions.get(index).cloned().zip(gates.get(index).copied()))
+}
+
+pub fn supervision() -> Result<CompiledChain<[SqlParam; 13], Witness, Label, 2>, String> {
+    bind_chips::<[SqlParam; 13], Witness, Label, 2>(
         "browser.supervise",
         "receipt",
         "label",
@@ -148,23 +153,20 @@ pub fn supervision() -> Result<CompiledChain<[SqlParam; 12], Witness, Label, 2>,
                 "facts",
                 Effect::Pure,
                 |r, state| {
-                    let Witness::Receipt = state else {
+                    let Witness::Receipt(selected) = state else {
                         return Err("EXPECTED_RECEIPT".into());
                     };
-                    if r[6].as_i64() == 0 || r[7].as_i64() != 0 {
+                    if !matches!(r[6], SqlParam::Int(1)) || !matches!(r[7], SqlParam::Int(0)) {
                         return Ok(Break(Err("OBSERVATION_INCOMPLETE")));
                     }
-                    let Ok((ops, gates, features)) =
-                        super::browser_flywheel::deserialize_candidates_json(r[5].as_str())
-                    else {
-                        return Ok(Break(Err("CORRUPT_CANDIDATES_JSON")));
-                    };
-                    let index = r[3].as_i64() as usize;
-                    if index >= features.len() {
+                    let Some(((op, target), allowed)) = selected else {
                         return Ok(Break(Err("INVALID_CHOSEN_IDX")));
-                    }
+                    };
+                    use nn_native::policy::Action;
+                    let chosen = Action { op: r[4].as_str(), target: r[12].as_str() };
+                    let candidate = Action { op: &op, target: &target };
                     Ok(Continue(Witness::Facts {
-                        legal: gates[index] && ops[index] == r[4].as_str(),
+                        legal: allowed && chosen == candidate,
                         achieved: r[8].as_str() == "Achieved",
                         progressed: r[9].as_i64() == 1,
                         executed: r[10].as_str() == "executed" && matches!(r[11], SqlParam::Int(0)),

@@ -3,5 +3,5 @@
   "skeleton": "lib/workflow",
   "operators": "lib/nodes",
   "config": "workflows",
-  "blackbox_test_command": "npm run build && node --test tests/cli-foundation.test.mjs tests/recursive-goal-completion.test.mjs tests/native-model-chips.test.mjs tests/binary-release-and-native-infer.test.mjs tests/nn-code-chips.test.mjs tests/nn-code-operation-spec.test.mjs tests/nn-code-single-table-flywheel.test.mjs tests/nn-browser-chips.test.mjs tests/nn-browser-single-table.test.mjs"
+  "blackbox_test_command": "npm run build && node --test tests/compiled-tables.test.mjs tests/recursive-goal-run-table.test.mjs tests/goal-schedule.test.mjs tests/cli-entry-search-projection.test.mjs tests/cli-foundation.test.mjs tests/recursive-goal-completion.test.mjs tests/native-model-chips.test.mjs tests/binary-release-and-native-infer.test.mjs tests/nn-code-chips.test.mjs tests/nn-code-operation-spec.test.mjs tests/nn-code-single-table-flywheel.test.mjs tests/nn-browser-chips.test.mjs tests/nn-browser-single-table.test.mjs"
 }

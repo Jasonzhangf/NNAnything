@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { copyFileSync, existsSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, renameSync, rmSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -42,7 +42,15 @@ execFileSync(existsSync(cargo) ? cargo : "cargo", [
 ], { stdio: "inherit", env });
 
 for (const name of ["nn-infer", "nn-code", "nn-browser"]) {
-  copyFileSync(join(targetDir, "release", exe(name)), join(outDir, exe(name)));
+  // Never overwrite an executable inode that a running session may still map.
+  const destination = join(outDir, exe(name));
+  const staging = destination + "." + process.pid;
+  try {
+    copyFileSync(join(targetDir, "release", exe(name)), staging);
+    renameSync(staging, destination);
+  } finally {
+    rmSync(staging, { force: true });
+  }
 }
 
 const nnCodeBin = join(outDir, exe("nn-code"));
