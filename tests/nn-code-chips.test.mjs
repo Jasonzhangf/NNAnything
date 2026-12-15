@@ -94,3 +94,20 @@ test("CLI replay rejects a selected target different from the recorded action", 
   assert.match(replay.message,/LABEL_EVIDENCE_ACTION_MISMATCH/);
   assert.equal(cli("flywheel","status").labeledCandidateRows,0);
 });
+
+test("a clean nn-code install includes the Skill and its linked query reference", t => {
+  const home = mkdtempSync(join(tmpdir(), "nn-skill-home-"));
+  t.after(() => rmSync(home, {recursive: true, force: true}));
+  const result = spawnSync(process.execPath, ["application/cli-runner/install-global.mjs",
+    "--skip-build", "--no-daemon", "--bin-dir", join(home, "bin"), "--nn-node-home", join(home, ".nn-node")],
+    {encoding: "utf8", env: {...process.env, HOME: home, USERPROFILE: home,
+      NN_CODE_USER_HOME: home, NN_CODE_NO_AUTO_DAEMON: "1"}});
+  assert.equal(result.status, 0, result.stderr);
+  const roots = [".agents", ".codex", ".gemini/config"];
+  for (const root of roots) {
+    for (const file of ["SKILL.md", "repository-table.md"]) {
+      assert.equal(readFileSync(join(home, root, "skills/nn-code", file), "utf8"),
+        readFileSync(join("docs/skills/nn-code", file), "utf8"));
+    }
+  }
+});

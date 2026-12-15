@@ -197,7 +197,7 @@ async function main() {
 
   const installedSkills = [];
   if (opts.installSkill) {
-    const skillSrc = join(REPO_ROOT, "docs", "skills", "nn-code", "SKILL.md");
+    const skillSrc = join(REPO_ROOT, "docs", "skills", "nn-code");
     const skillTargets = [
       join(USER_HOME, ".agents", "skills", "nn-code"),
       join(USER_HOME, ".codex", "skills", "nn-code"),
@@ -207,14 +207,13 @@ async function main() {
     for (const dir of skillTargets) {
       await mkdir(dir, { recursive: true });
       const realDir = await realpath(dir).catch(() => dir);
-      if (seenRealDirs.has(realDir)) {
-        installedSkills.push(join(dir, "SKILL.md"));
-        continue;
+      if (!seenRealDirs.has(realDir)) {
+        for (const file of ["repository-table.md", "SKILL.md"]) {
+          await copyFile(join(skillSrc, file), join(dir, file));
+        }
+        seenRealDirs.add(realDir);
       }
-      seenRealDirs.add(realDir);
-      const dest = join(dir, "SKILL.md");
-      await copyFile(skillSrc, dest);
-      installedSkills.push(dest);
+      installedSkills.push(join(dir, "SKILL.md"));
     }
   }
 
