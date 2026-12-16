@@ -36,19 +36,27 @@ export function demonstrationStore(action:"list"|"delete",record?:Demonstration)
 
 type Active={owner:string;epoch:number;revision:number;draft:Draft};
 type Request={type:"demo.status"|"demo.claim"|"demo.start"|"demo.write"|"demo.save"|"demo.discard";
-  id:string;epoch:number;revision:number;draft:Draft};
+  id:string;epoch:number;revision:number;draft:Draft;force?:boolean};
 export function updateDraft(message:Request,owner:string){
   return transaction<unknown>(message.type!=="demo.status",(tx,finish)=>{
     const store=tx.objectStore("draft");
     const read=store.get("current");
     read.onsuccess=()=>{
       const active:Active|undefined=read.result;
-      const {type,id,epoch,draft}=message;
+      const {type,id,epoch,draft,force}=message;
       const offer=active?{id:active.draft.id,epoch:active.epoch,revision:active.revision,
         state:active.draft.state,count:active.draft.steps.length}:null;
       if(type==="demo.status"){
         finish(offer);
         return;
+      }
+      if(type==="demo.discard"){
+        if(!active){finish({ok:true});return;}
+        if(active.draft.id===id || force){
+          store.delete("current");
+          finish({ok:true,previous:active.owner});return;
+        }
+        finish({ok:false,offer});return;
       }
       if(type==="demo.start" && !active){
         store.add({owner,epoch:1,revision:1,draft},"current");
@@ -63,13 +71,11 @@ export function updateDraft(message:Request,owner:string){
       if(active.owner!==owner){finish({ok:false});return;}
       if(type==="demo.write" && draft.id===id){
         store.put({...active,revision:active.revision+1,draft},"current");
-      }else if(type==="demo.save" || type==="demo.discard"){
-        if(type==="demo.save"){
-          if(!active.draft.steps.length || active.draft.state!=="review"){finish({ok:false});return;}
-          const {steps,task}=active.draft;
-          tx.objectStore("pending").add({schema:"nn-browser.demonstration.v1",actor:"human",origin:"extension",
-            id,task,createdAt:Date.now(),steps,userConfirmed:true,trainingApproved:false,truth:"unknown"} satisfies Demonstration);
-        }
+      }else if(type==="demo.save"){
+        if(!active.draft.steps.length || active.draft.state!=="review"){finish({ok:false});return;}
+        const {steps,task}=active.draft;
+        tx.objectStore("pending").add({schema:"nn-browser.demonstration.v1",actor:"human",origin:"extension",
+          id,task,createdAt:Date.now(),steps,userConfirmed:true,trainingApproved:false,truth:"unknown"} satisfies Demonstration);
         store.delete("current");
       }else{finish({ok:false});return;}
       finish({ok:true});

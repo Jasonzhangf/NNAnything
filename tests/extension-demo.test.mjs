@@ -416,6 +416,28 @@ test('isolated extension records only confirmed demonstration segments', {skip:!
   assert.match(await panelText(),/1 步/);
   await click('在此页继续示范');await waitRecording();
   await click('取消');await click('放弃并删除');
+  // Regression: offered banner can discard directly without claiming, and '关闭' stays dismissed on same page
+  await inject();await click('操作示范');await click('开始示范');
+  await page.locator('#ok').click();
+  await page.reload();
+  await page.locator('#nn-demonstration').waitFor({timeout:4000});
+  await click('关闭');
+  await page.locator('#nn-demonstration').waitFor({state:'detached',timeout:4000});
+  const blankTab=await context.newPage();
+  await blankTab.goto('about:blank');
+  await blankTab.bringToFront();
+  await page.bringToFront();
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator('#nn-demonstration').count(),0);
+  await blankTab.close();
+  await page.reload();
+  await page.locator('#nn-demonstration').waitFor({timeout:4000});
+  await click('放弃并删除');
+  assert.equal(await readDraft(worker),undefined);
+  await page.reload();
+  await page.waitForLoadState('load');
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator('#nn-demonstration').count(),0);
   await page.reload();
   await inject();await click('操作示范');await click('开始示范');
   await page.locator('input').click();

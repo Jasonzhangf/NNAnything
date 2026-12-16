@@ -52,8 +52,8 @@ function offerText(offer:Offer){
 }
 const controls = {
   binding:["确认是搜索框","返回草稿","取消"],
-  offered:["在此页继续示范","关闭"],
-  failed:["关闭"],
+  offered:["在此页继续示范","放弃并删除","关闭"],
+  failed:["放弃并删除","关闭"],
   receiving:[],
   ready:["开始示范","查看已保存示范","关闭"],
   recording:["暂停","撤销上一步","完成","取消"],
@@ -75,9 +75,9 @@ const titles:Record<Phase,string>={
 };
 const guidance:Record<Phase,string>={
   binding:"此文本框没有搜索标记。仅在确认用于公开搜索时继续，再点击原框并重新输入。此前的输入未记录。",
-  failed:"已停止记录，请关闭提示并点击扩展重新核对本地草稿。",
+  failed:"已停止记录，可点击「放弃并删除」清除本地草稿，或关闭提示。",
   ready:"开始后每步保存到本地，不保存输入原文。新标签页会提示接续。结束时点「完成」。",
-  offered:"确认后才在本页记录。关闭提示会保留本地草稿。",
+  offered:"确认后才在本页记录。点「放弃并删除」可立即结束录制；点「关闭」只在本页隐藏提示。",
   receiving:"正在读取本地草稿，请稍候。",
   recording:"操作逐步保存到本地。换页后请在新页确认接续。误点可撤销。",
   paused:"暂停期间不记录。请自行恢复网页，继续后将另起一段。",
@@ -120,7 +120,7 @@ function sensitive(){
 }
 
 declare global {
-  interface Window { __nnDemoActive?: (retire?:boolean)=>void }
+  interface Window { __nnDemoActive?: (retire?:boolean)=>void; __nnDemoDismissed?: string }
 }
 
 export async function checkDemo(){
@@ -128,6 +128,7 @@ export async function checkDemo(){
   const status=await chrome.runtime.sendMessage<Offer|null|{error:string}>({type:"demo.status"}).catch(()=>({error:"unavailable"}));
   if(status && !window.__nnDemoActive && !document.hidden){
     if("error" in status) return false;
+    if(window.__nnDemoDismissed===status.id) return false;
     mountDemo(status);
   }
   return !!window.__nnDemoActive;
@@ -135,6 +136,7 @@ export async function checkDemo(){
 
 export function mountDemo(offer?:Offer){
   if(window.__nnDemoActive) return;
+  delete window.__nnDemoDismissed;
   window.__nnDemoActive=openDemonstration(()=>{delete window.__nnDemoActive;},offer);
 }
 
@@ -253,11 +255,18 @@ function openDemonstration(disposed:()=>void,offer?:Offer){
   }
   async function finish(type:"demo.save"|"demo.discard"){
     show("saving",type==="demo.discard"?"正在删除本地草稿。":"");
-    const result=await chrome.runtime.sendMessage({type,id,epoch}).catch(()=>null);
+    const targetId=offer && !started ? offer.id : id;
+    const result=await chrome.runtime.sendMessage({
+      type,id:targetId,epoch,force:type==="demo.discard",
+    }).catch(()=>null);
     if(life.signal.aborted) return;
     if(!result?.ok){show("failed");return;}
-    if(type==="demo.discard") close();
+    if(type==="demo.discard"){delete window.__nnDemoDismissed;close();}
     else{steps.length=0;show("saved");}
+  }
+  function dismiss(){
+    if(phase==="offered" && offer) window.__nnDemoDismissed=offer.id;
+    close();
   }
   const actions:Record<Control,()=>void>={
     "确认是搜索框":()=>{
@@ -270,7 +279,7 @@ function openDemonstration(disposed:()=>void,offer?:Offer){
     "在此页继续示范":receive,
     "开始示范":resume,"继续示范":resume,"暂停":()=>pause(""),
     "撤销上一步":()=>truncate(steps.length-1),"完成":()=>show("review"),
-    "取消":()=>show("discard"),"放弃并删除":()=>finish("demo.discard"),"关闭":close,
+    "取消":()=>show("discard"),"放弃并删除":()=>finish("demo.discard"),"关闭":dismiss,
     "返回草稿":()=>pause(""),
     "查看已保存示范":async()=>{
       const ok=await chrome.runtime.sendMessage({type:"demo.library"}).catch(()=>null);
