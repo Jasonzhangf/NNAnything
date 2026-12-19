@@ -180,7 +180,18 @@ fn apply_rg_scope(cmd: &mut Command, lang: Lang, target_is_file: bool) {
         for g in lang_globs(lang) {
             cmd.arg("-g").arg(g);
         }
-        for g in ["!node_modules/**", "!.git/**", "!dist/**", "!target/**", "!__pycache__/**"] {
+        for g in [
+            "!node_modules/**",
+            "!.git/**",
+            "!dist/**",
+            "!target/**",
+            "!__pycache__/**",
+            "!artifacts/**",
+            "!build/**",
+            "!coverage/**",
+            "!*.sqlite*",
+            "!*.log",
+        ] {
             cmd.arg("-g").arg(g);
         }
     }

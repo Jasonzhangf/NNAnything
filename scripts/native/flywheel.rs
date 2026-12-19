@@ -1482,8 +1482,13 @@ pub fn run_flywheel_train_outcome(
     })
 }
 
+const FLYWHEEL_LOG_MAX_BYTES: u64 = 1_048_576;
+
 fn append_flywheel_log_line(db_path: &Path, line_json: &str) {
     let log_path = flywheel_log_path_for(db_path);
+    if fs::metadata(&log_path).map_or(false, |m| m.len() >= FLYWHEEL_LOG_MAX_BYTES) {
+        let _ = fs::rename(&log_path, log_path.with_extension("log.1"));
+    }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
         let _ = writeln!(f, "{line_json}");
     }
@@ -1512,6 +1517,12 @@ pub fn run_flywheel_tick(
     };
 
     let db = Db::open_unified(db_path)?;
+    if let Ok(stale) = db.prepare(
+        "UPDATE episodes SET status = 'incomplete', terminal_reason = 'ORPHANED_PROCESS_EXIT', flywheel_queued = 0
+         WHERE status = 'running' AND started_at_ms < ?1",
+    ) {
+        let _ = stale.bind_i64(1, started - 3_600_000).and_then(|s| s.exec_done());
+    }
     let (queued_before, ids) = replay_batch(&db, trigger)?;
     let initial_digest = load_nnbin(base_model_path)
         .map(|m| m.digest)
