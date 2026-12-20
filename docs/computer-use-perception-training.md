@@ -302,9 +302,9 @@ Head 4 显式控件状态（Rust 一致性最大误差 `5.33e-15`）：
 python3 playground/computer-use/training/verify/reproduce_all.py
 ```
 
-`reproduce_all.py` 依次核验：清单存在性与 train/val/blind 零重叠（含 `item2_manifest.json`、`item2_v2_manifest.json`、`slider_gt_manifest.json` 与 `slider_tasks_catalog.json`）、全量 25 个 `.nnbin` 的 `dist/bin/nn-infer --info` 元数据（`64/64/1`、`calibrated=false`、`candidateAdoption=not_applied`）、Track 3 布局基线（`windowRecall >= 14/15`、`meanWinFrameIoU >= 0.85`）、候选提议召回率、只读服务自测（S1–S4）、Item 1 + Item 2 离线端到端回归（E1–E4）、Stage 2 通用数据提取离线回归（A1–A6），以及 Track 6 标准 UI 滑块离线回归（SL1–SL5）。
+`reproduce_all.py` 依次核验：清单存在性与 train/val/blind 零重叠（含 `item2_manifest.json`、`item2_v2_manifest.json`、`slider_gt_manifest.json`、`slider_tasks_catalog.json` 与 `copy_icon_gt_manifest.json`）、全量 26 个 `.nnbin` 的 `dist/bin/nn-infer --info` 元数据（`64/64/1`、`calibrated=false`、`candidateAdoption=not_applied`）、Track 3 布局基线（`windowRecall >= 14/15`、`meanWinFrameIoU >= 0.85`）、候选提议召回率、只读服务自测（S1–S4）、Item 1 + Item 2 离线端到端回归（E1–E4）、Stage 2 通用数据提取离线回归（A1–A6）、Track 6 标准 UI 滑块离线回归（SL1–SL5），以及 Track 7 跨 App 复制-引用-发送离线回归（R1–R4）。
 
-Track 6 标准 UI 滑块单头 `mac-slider-v1.nnbin` 的设计与实测回执见 [computer-use-slider-design.md](computer-use-slider-design.md)。
+Track 6 标准 UI 滑块单头 `mac-slider-v1.nnbin` 的设计与实测回执见 [computer-use-slider-design.md](computer-use-slider-design.md)；Track 7 跨 App 复制-加前缀-发送闭环见 [computer-use-cross-app-relay.md](computer-use-cross-app-relay.md)。
 
 各轨独立命令：
 

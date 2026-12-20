@@ -10,6 +10,7 @@
 - `track4_item2/`（6 文件）：`item2-eval-report.json`、`item2-blind-viz.png`、`item2-gt-check.png`、`item2-v2-eval-report.json`、`item2-v2-blind-viz.png`、`item2-v2-gt-check.png`
 - `track5_data_extract/`（2 文件）：`stage2-extract-eval-report.json`、`stage2-extract-viz.png`
 - `track6_sliders/`（6 文件）：`slider-catalog-preview.png`、`slider-gt-check.png`、`slider-v1-eval-report.json`、`slider-v1-blind-viz.png`、`slider-closed-loop-report.json`、`slider-live-closed-loop-viz.png`
+- `track7_relay/`（5 文件）：`copy-gt-check.png`、`copy-icon-v1-eval-report.json`、`copy-icon-v1-blind-viz.png`、`relay-closed-loop-report.json`、`relay-live-closed-loop-viz.png`
 - `service_e2e/`（6 文件）：`nn-gui-ops-verification.json`、`nn-gui-service-verification.json`、`nn-gui-service-live-recovery.json`、`nn-gui-service-multiapp-viz.png`、`item1-service-verification.json`、`item1-item2-e2e-verification.json`
 
 ## Track 1（Flat 基线）核心指标
@@ -90,6 +91,11 @@
 
 - `track6_sliders/slider-v1-eval-report.json`：`mac-slider-v1.nnbin`（训练 `99.1 ms`，Rust 误差 `4.44e-15`），`val_slider` `8/8`（FP `0`，MAE `0.0312`），未见深色主题 `blind_slider` `12/12`（FP `0`，硬负例误报 `0/3`，MAE `0.0070`，禁用态准确率 `1.0000`）。
 - `track6_sliders/slider-closed-loop-report.json` 与 `slider-live-closed-loop-viz.png`：`SL1..SL6` 全部通过（虚拟机 Safari `系统音量 -> 0.73` 单次拖动到位 `actualRatio=0.733`，误差 `0.003`，读数 `74%`，`actuationsByService=0`，`portClosedCleanly=true`）。
+
+## Track 7（跨 App 复制-加前缀-发送闭环）
+
+- `track7_relay/copy-icon-v1-eval-report.json` 与 `copy-icon-v1-blind-viz.png`：`mac-copy-icon-v1.nnbin`（训练 `148.3 ms`，Rust 误差 `3.55e-15`），`val_copy`（`chatgpt_dark`）与盲测 `blind_copy`（未见 `clipboard_dark`）均达 `copy_idle 3/3`、`copy_success 1/1`、`0` FP、`0` 同栏误报。
+- `track7_relay/relay-closed-loop-report.json` 与 `relay-live-closed-loop-viz.png`：`R1..R5` 全部通过（虚拟机实时点击复制图标 -> 视觉确认 `copy_success` -> `pbpaste` 读取剪贴板 -> 拼接 `参考来源:` 前缀 -> 在 App B 粘贴发送并提取确认气泡，`actuationsByService=0`，`portClosedCleanly=true`）。
 
 ## 服务化端到端校验（`service_e2e/`）
 

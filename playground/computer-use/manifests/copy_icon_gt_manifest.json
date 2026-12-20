@@ -1,0 +1,1262 @@
+{
+  "schemaVersion": "nn-copy-icon-gt-manifest.v1",
+  "zeroSplitOverlap": true,
+  "targetAppRef": "training/samples/computer-use/raw/track7_relay/tgt_chat_light.png",
+  "counts": {
+    "frames": 10,
+    "bySplit": {
+      "blind_copy": 2,
+      "train_copy": 6,
+      "val_copy": 2
+    },
+    "copy_idle": 15,
+    "copy_success": 5,
+    "sibling_hard_neg": 72
+  },
+  "frames": [
+    {
+      "id": "src_chatgpt_light_idle",
+      "split": "train_copy",
+      "path": "training/samples/computer-use/raw/track7_relay/src_chatgpt_light_idle.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "light",
+      "style": "chatgpt_light",
+      "state": "idle",
+      "targets": [
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            202,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            242,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            283,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            323,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            363,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            202,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            242,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            283,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            323,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            363,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        }
+      ]
+    },
+    {
+      "id": "src_chatgpt_light_copied",
+      "split": "train_copy",
+      "path": "training/samples/computer-use/raw/track7_relay/src_chatgpt_light_copied.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "light",
+      "style": "chatgpt_light",
+      "state": "copied",
+      "targets": [
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            202,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            242,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            283,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            323,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            363,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "copy_success",
+          "bbox": [
+            202,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            242,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            283,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            323,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            363,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        }
+      ]
+    },
+    {
+      "id": "src_obsidian_code_light_idle",
+      "split": "train_copy",
+      "path": "training/samples/computer-use/raw/track7_relay/src_obsidian_code_light_idle.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "light",
+      "style": "obsidian_code_light",
+      "state": "idle",
+      "targets": [
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            994,
+            269,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "edit",
+          "bbox": [
+            1034,
+            269,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            994,
+            475,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "edit",
+          "bbox": [
+            1034,
+            475,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        }
+      ]
+    },
+    {
+      "id": "src_obsidian_code_light_copied",
+      "split": "train_copy",
+      "path": "training/samples/computer-use/raw/track7_relay/src_obsidian_code_light_copied.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "light",
+      "style": "obsidian_code_light",
+      "state": "copied",
+      "targets": [
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            994,
+            269,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "edit",
+          "bbox": [
+            1034,
+            269,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "copy_success",
+          "bbox": [
+            994,
+            475,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "edit",
+          "bbox": [
+            1034,
+            475,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        }
+      ]
+    },
+    {
+      "id": "src_antigravity_pill_light_idle",
+      "split": "train_copy",
+      "path": "training/samples/computer-use/raw/track7_relay/src_antigravity_pill_light_idle.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "light",
+      "style": "antigravity_pill_light",
+      "state": "idle",
+      "targets": [
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            202,
+            264,
+            76,
+            28
+          ],
+          "turn": "output_1",
+          "isPill": true
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            284,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            324,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            364,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            404,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            202,
+            399,
+            76,
+            28
+          ],
+          "turn": "latest",
+          "isPill": true
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            284,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            324,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            364,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            404,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        }
+      ]
+    },
+    {
+      "id": "src_antigravity_pill_light_copied",
+      "split": "train_copy",
+      "path": "training/samples/computer-use/raw/track7_relay/src_antigravity_pill_light_copied.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "light",
+      "style": "antigravity_pill_light",
+      "state": "copied",
+      "targets": [
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            202,
+            264,
+            76,
+            28
+          ],
+          "turn": "output_1",
+          "isPill": true
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            284,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            324,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            364,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            404,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "copy_success",
+          "bbox": [
+            200,
+            398,
+            86,
+            30
+          ],
+          "turn": "latest",
+          "isPill": true
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            296,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            336,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            376,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            416,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        }
+      ]
+    },
+    {
+      "id": "src_chatgpt_dark_idle",
+      "split": "val_copy",
+      "path": "training/samples/computer-use/raw/track7_relay/src_chatgpt_dark_idle.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "dark",
+      "style": "chatgpt_dark",
+      "state": "idle",
+      "targets": [
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            202,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            242,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            283,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            323,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            363,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            202,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            242,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            283,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            323,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            363,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        }
+      ]
+    },
+    {
+      "id": "src_chatgpt_dark_copied",
+      "split": "val_copy",
+      "path": "training/samples/computer-use/raw/track7_relay/src_chatgpt_dark_copied.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "dark",
+      "style": "chatgpt_dark",
+      "state": "copied",
+      "targets": [
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            202,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            242,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            283,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            323,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            363,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "copy_success",
+          "bbox": [
+            202,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            242,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            283,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            323,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            363,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        }
+      ]
+    },
+    {
+      "id": "src_clipboard_dark_idle",
+      "split": "blind_copy",
+      "path": "training/samples/computer-use/raw/track7_relay/src_clipboard_dark_idle.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "dark",
+      "style": "clipboard_dark",
+      "state": "idle",
+      "targets": [
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            203,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            242,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            283,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            323,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            363,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "edit",
+          "bbox": [
+            403,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            203,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            242,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            283,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            323,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            363,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "edit",
+          "bbox": [
+            403,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        }
+      ]
+    },
+    {
+      "id": "src_clipboard_dark_copied",
+      "split": "blind_copy",
+      "path": "training/samples/computer-use/raw/track7_relay/src_clipboard_dark_copied.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "dark",
+      "style": "clipboard_dark",
+      "state": "copied",
+      "targets": [
+        {
+          "cls": "copy_idle",
+          "bbox": [
+            203,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            242,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            283,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            323,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            363,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "edit",
+          "bbox": [
+            403,
+            263,
+            30,
+            30
+          ],
+          "turn": "output_1",
+          "isPill": false
+        },
+        {
+          "cls": "copy_success",
+          "bbox": [
+            203,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "up",
+          "bbox": [
+            242,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "down",
+          "bbox": [
+            283,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "refresh",
+          "bbox": [
+            323,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "share",
+          "bbox": [
+            363,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        },
+        {
+          "cls": "sibling_hard_neg",
+          "label": "edit",
+          "bbox": [
+            403,
+            398,
+            30,
+            30
+          ],
+          "turn": "latest",
+          "isPill": false
+        }
+      ]
+    }
+  ]
+}

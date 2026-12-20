@@ -187,6 +187,12 @@
       "requiresOcr": true,
       "requiresVit": true,
       "description": "Detect standard OS/form UI sliders (horizontal, vertical, tick-marked, dual-thumb, disabled) via 64-dim NNBIN001 + Rust dist/bin/nn-infer."
+    },
+    "copy_icons": {
+      "scope": "generic",
+      "requiresOcr": true,
+      "requiresVit": true,
+      "description": "Detect Copy action icons (copy_idle) and post-click checkmark feedback (copy_success) across light/dark action bars and pills via 64-dim NNBIN001 + Rust dist/bin/nn-infer."
     }
   },
   "intents": {
@@ -256,6 +262,31 @@
       "outputPrimitives": [
         "mouse.drag"
       ]
+    },
+    "relay.click_copy": {
+      "scope": "generic",
+      "mutatesTarget": false,
+      "requiresWritable": false,
+      "outputPrimitives": [
+        "mouse.click"
+      ]
+    },
+    "relay.verify_copy_success": {
+      "scope": "generic",
+      "mutatesTarget": false,
+      "requiresWritable": false,
+      "outputPrimitives": []
+    },
+    "relay.compose_and_send": {
+      "scope": "generic",
+      "mutatesTarget": true,
+      "requiresWritable": true,
+      "outputPrimitives": [
+        "mouse.click",
+        "key.combo",
+        "key.tap",
+        "text.input"
+      ]
     }
   },
   "eventTypes": [
@@ -314,5 +345,11 @@
     "pcaPath": "track2_hierarchical/pca/vit-pca-20d-v6.json",
     "sliderModel": "track6_sliders/mac-slider-v1.nnbin",
     "sliderThresholds": "track6_sliders/mac-slider-v1-thresholds.json"
+  },
+  "relayRouting": {
+    "policyPath": "nn_relay_table.json",
+    "pcaPath": "track2_hierarchical/pca/vit-pca-20d-v6.json",
+    "copyIconModel": "track7_relay/mac-copy-icon-v1.nnbin",
+    "copyIconThresholds": "track7_relay/mac-copy-icon-v1-thresholds.json"
   }
 }

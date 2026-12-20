@@ -66,6 +66,11 @@ HEAD_REGISTRY: dict[str, dict[str, str]] = {
         "retrainScript": "training/track6_sliders/train_slider_v1.py",
         "scope": "Head 5 (Track 6): standard OS/form UI slider detector (light/dark, h/v, ticks, dual-thumb, disabled)",
     },
+    "copy_icon": {
+        "currentWeight": "track7_relay/mac-copy-icon-v1.nnbin",
+        "retrainScript": "training/track7_relay/train_copy_icon_v1.py",
+        "scope": "Head 6 (Track 7): copy_idle / copy_success icon & pill detector vs sibling hard negatives",
+    },
 }
 
 

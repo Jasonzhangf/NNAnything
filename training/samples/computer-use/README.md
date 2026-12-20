@@ -18,10 +18,12 @@
 | `raw/track4_item2_frames/` | 14 | Track 4 扩展控件与状态已核验 13 帧 + `capture_item2_manifest.json`（已排除废弃帧 `ss_general.png` 与 `reminders_main.png`） |
 | `raw/track4_item2_v2_extra/` | 10 | Track 4 item2-v2 缺口收口新增 9 帧原生截图 + `capture_item2_v2_manifest.json`（已剔除重复帧） |
 | `raw/track6_sliders/` | 10 | Track 6 标准 UI 滑块样本（macOS 系统设置 5 帧 + 本地标准滑块工作台浅/深色 4 帧 + `capture_track6_sliders_manifest.json`，零验证码/风控滑块） |
+| `raw/track7_relay/` | 12 | Track 7 跨 App 复制-引用-发送样本（5 套风格 `idle`/`copied` 对 10 帧 + 目标 App B 1 帧 + `capture_track7_relay_manifest.json`） |
 | `crops/hierarchical_v1_v5/` | 583（565 PNG） | Track 2 分层感知切片（`input_field`、`button`、`list_item`、`_groups` 与 `manifest.json`） |
 | `crops/item2_widgets_states/` | 393（392 PNG） | Track 4 v1 扩展控件与状态切片（`dropdown_select`、`toggle_checkbox`、`tab_item`、`menu_popover`、`widget_state` 与 `item2_manifest.json`） |
 | `crops/item2_widgets_states_v2/` | 710 | Track 4 v2 扩展控件与状态切片（`dropdown_select` 24、`toggle_checkbox` 94、`tab_item` 56、`menu_popover` 97、`widget_state` 439） |
 | `crops/track6_sliders/` | 40 | Track 6 标准 UI 滑块切片（`horizontal` 23、`vertical` 6、`dual_thumb` 2、`disabled` 3、`hard_negatives` 6） |
+| `crops/track7_relay/` | 92 | Track 7 复制图标切片（`copy_idle` 15、`copy_success` 5、`sibling_hard_neg` 72） |
 | `caches/` | 3 | `ocr_cache.json`、`vit_cache.json` 与保留可执行位的 `ocr_frame` |
 
 ## 切片数量明细
@@ -57,6 +59,7 @@
 | Track 4 (`item2_manifest.json`) | `blind_item2` | 4 | 盲测留出集 |
 | Track 4 (`item2_v2_manifest.json`) | `train_item2_v2` / `val_item2_v2` / `blind_item2` | 13 / 5 / 4 | item2-v2 缺口收口拆分（`blind_item2` 4 帧未变动，零重叠） |
 | Track 6 (`slider_tasks_catalog.json`) | `train_slider` / `val_slider` / `blind_slider` | 4 / 3 / 2 | 标准 UI 滑块任务目录与 `slider_gt_manifest.json`（34 个滑块 + 6 个硬负例，零重叠） |
+| Track 7 (`copy_icon_gt_manifest.json`) | `train_copy` / `val_copy` / `blind_copy` | 6 / 2 / 2 | 跨 App 复制图标与成功态拆分（`blind_copy` 为未见 `clipboard_dark`，零重叠） |
 
 零泄漏使用规则：
 

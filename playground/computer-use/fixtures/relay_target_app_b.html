@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Relay Target App B</title>
+<style>
+  :root {
+    --bg: #f5f5f7;
+    --panel: #ffffff;
+    --border: #d1d5db;
+    --text: #111827;
+    --muted: #6b7280;
+    --bubble-bg: #007aff;
+    --bubble-fg: #ffffff;
+    --recv-bg: #e5e7eb;
+    --disabled-bg: #d1d5db;
+  }
+  body[data-theme="dark"] {
+    --bg: #1c1c1e;
+    --panel: #2c2c2e;
+    --border: #3a3a3c;
+    --text: #f5f5f7;
+    --muted: #98989d;
+    --bubble-bg: #0a84ff;
+    --bubble-fg: #ffffff;
+    --recv-bg: #3a3a3c;
+    --disabled-bg: #48484a;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+    font-size: 14px;
+  }
+  .app {
+    max-width: 900px; height: 100vh; margin: 0 auto;
+    display: flex; flex-direction: column;
+    padding: 16px 20px 20px;
+  }
+  header {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px 12px 0 0; padding: 12px 18px;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  header h1 { margin: 0; font-size: 16px; font-weight: 600; }
+  header span { font-size: 12px; color: var(--muted); }
+  .feed {
+    flex: 1; background: var(--panel);
+    border-left: 1px solid var(--border); border-right: 1px solid var(--border);
+    padding: 16px 18px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .bubble {
+    max-width: 82%; padding: 10px 14px; border-radius: 12px;
+    line-height: 1.45; white-space: pre-wrap; word-break: break-word;
+  }
+  .bubble.recv { background: var(--recv-bg); color: var(--text); align-self: flex-start; }
+  .bubble.sent { background: var(--bubble-bg); color: var(--bubble-fg); align-self: flex-end; }
+  .composer {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 0 0 12px 12px; padding: 12px 14px;
+    display: flex; gap: 10px; align-items: flex-end;
+  }
+  textarea {
+    flex: 1; min-height: 54px; max-height: 120px; resize: none;
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; font-size: 14px; font-family: inherit;
+    background: var(--bg); color: var(--text); outline: none;
+  }
+  textarea:focus { border-color: var(--bubble-bg); box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.16); }
+  button#sendBtn {
+    height: 40px; padding: 0 22px; border-radius: 10px;
+    border: none; background: var(--bubble-bg); color: #fff;
+    font-size: 14px; font-weight: 600; cursor: pointer;
+    flex-shrink: 0;
+  }
+  button#sendBtn:disabled { background: var(--disabled-bg); color: var(--muted); cursor: not-allowed; }
+</style>
+</head>
+<body data-theme="light">
+<div class="app">
+  <header>
+    <h1>Target App B · 接收会话</h1>
+    <span>Relay Destination (Local Sandbox)</span>
+  </header>
+  <section class="feed" id="feed">
+    <div class="bubble recv">等待接收来自 App A 的引用消息...</div>
+  </section>
+  <form class="composer" id="composer">
+    <textarea id="msgInput" placeholder="在此输入要发送的内容..." aria-label="消息输入框"></textarea>
+    <button id="sendBtn" type="submit" disabled>发送</button>
+  </form>
+</div>
+<script>
+const params = new URLSearchParams(location.search);
+if (params.get("theme") === "dark") document.body.dataset.theme = "dark";
+const input = document.getElementById("msgInput");
+const sendBtn = document.getElementById("sendBtn");
+const feed = document.getElementById("feed");
+function syncBtn() {
+  sendBtn.disabled = input.value.trim().length === 0;
+}
+input.addEventListener("input", syncBtn);
+document.getElementById("composer").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const txt = input.value.trim();
+  if (!txt) return;
+  const b = document.createElement("div");
+  b.className = "bubble sent";
+  b.textContent = txt;
+  feed.appendChild(b);
+  input.value = "";
+  syncBtn();
+  feed.scrollTop = feed.scrollHeight;
+});
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    if (!sendBtn.disabled) document.getElementById("composer").requestSubmit();
+  }
+});
+</script>
+</body>
+</html>

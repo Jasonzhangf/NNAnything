@@ -57,6 +57,7 @@ import gui_extractor
 import gui_layout
 import gui_pipeline
 import hier_infer
+import copy_icon_pipeline
 import item2_pipeline
 import slider_pipeline
 from gui_pipeline import (
@@ -132,6 +133,177 @@ SLIDER_THRESHOLD: float = float(
     if _SLIDER_THR_FILE.exists()
     else 0.0
 )
+
+_RELAY_CFG: dict[str, Any] = TABLE.get("relayRouting", {})
+RELAY_POLICY: dict[str, Any] = json.loads(paths.resolve_table(str(_RELAY_CFG.get("policyPath", "nn_relay_table.json"))).read_text(encoding="utf-8"))
+RELAY_PCA: dict[str, Any] = json.loads(paths.resolve_weight(str(_RELAY_CFG.get("pcaPath", "track2_hierarchical/pca/vit-pca-20d-v6.json"))).read_text(encoding="utf-8"))
+COPY_ICON_MODEL_PATH: Path = paths.resolve_weight(str(_RELAY_CFG.get("copyIconModel", "track7_relay/mac-copy-icon-v1.nnbin")))
+_COPY_THR_FILE: Path = paths.resolve_weight(str(_RELAY_CFG.get("copyIconThresholds", "track7_relay/mac-copy-icon-v1-thresholds.json")))
+COPY_ICON_THRESHOLDS: dict[str, float] = (
+    json.loads(_COPY_THR_FILE.read_text(encoding="utf-8")).get("thresholds", {})
+    if _COPY_THR_FILE.exists()
+    else {}
+)
+
+
+def score_copy_icons_in_window(
+    image_path: str,
+    img_rgb: np.ndarray,
+    win_frame: list[int],
+    max_workers: int = 1,
+    ocr_items: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Detect copy_idle and copy_success icons/pills via 64-dim NNBIN001 + Rust nn-infer."""
+    t0 = time.perf_counter()
+    if not COPY_ICON_MODEL_PATH.exists():
+        return {"engine": "track7-copy-v1", "modelUsed": None, "icons": {"copy_idle": [], "copy_success": []}, "candidateCount": 0, "vitCacheHits": 0, "vitCalls": 0, "ms": 0.0}
+    cands = copy_icon_pipeline.propose_copy_icons(image_path, win_frame, img_rgb=img_rgb, ocr_items=ocr_items)
+    if not cands:
+        return {"engine": "track7-copy-v1", "modelUsed": COPY_ICON_MODEL_PATH.name, "icons": {"copy_idle": [], "copy_success": []}, "candidateCount": 0, "vitCacheHits": 0, "vitCalls": 0, "ms": round((time.perf_counter() - t0) * 1000, 1)}
+    embs, hits, calls = batch_get_vit_embeddings(img_rgb, [c["bbox"] for c in cands], max_workers=max_workers)
+    projs = [project_pca(e, RELAY_PCA) for e in embs]
+    icons_out: dict[str, list[dict[str, Any]]] = {}
+    for ci, cls_name in enumerate(copy_icon_pipeline.COPY_CLASSES):
+        X = np.stack([
+            copy_icon_pipeline.encode_copy_icon_64d(c, cands, img_rgb, win_frame, ci, projs[i], ocr_items=ocr_items)
+            for i, c in enumerate(cands)
+        ], axis=0)
+        sc = rust_score_batch(COPY_ICON_MODEL_PATH, X)
+        thr = float(COPY_ICON_THRESHOLDS.get(cls_name, 0.0))
+        hits_list = []
+        for i, c in enumerate(cands):
+            if float(sc[i]) > thr:
+                bb = c["bbox"]
+                hits_list.append({
+                    "state": cls_name,
+                    "bbox": bb,
+                    "clickTarget": [int(bb[0] + bb[2] // 2), int(bb[1] + bb[3] // 2)],
+                    "isPill": bool(c.get("isPill", False)),
+                    "ocrText": str(c.get("ocrText", "")),
+                    "score": round(float(sc[i]), 4),
+                    "threshold": thr,
+                    "modelUsed": COPY_ICON_MODEL_PATH.name,
+                })
+        hits_list.sort(key=lambda h: (h["bbox"][1], h["bbox"][0]))
+        icons_out[cls_name] = hits_list
+    return {
+        "engine": "track7-copy-v1",
+        "modelUsed": COPY_ICON_MODEL_PATH.name,
+        "icons": icons_out,
+        "candidateCount": len(cands),
+        "vitCacheHits": hits,
+        "vitCalls": calls,
+        "ms": round((time.perf_counter() - t0) * 1000, 1),
+    }
+
+
+def verify_copy_bbox_state(
+    image_path: str,
+    img_rgb: np.ndarray,
+    win_frame: list[int],
+    icon_bbox: list[int],
+    max_workers: int = 1,
+    ocr_items: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Classify a specific clicked Copy icon bbox as copy_idle vs copy_success."""
+    if not COPY_ICON_MODEL_PATH.exists():
+        return {"ok": False, "copySucceeded": False, "iconState": "unknown", "scores": {}}
+    cands = copy_icon_pipeline.propose_copy_icons(image_path, win_frame, img_rgb=img_rgb, ocr_items=ocr_items)
+    target = {"bbox": [int(v) for v in icon_bbox], "isPill": bool(icon_bbox[2] >= 48), "ocrText": ""}
+    if cands:
+        matched = next((c for c in cands if copy_icon_pipeline._matches_copy(c["bbox"], icon_bbox)), None)
+        if matched is not None:
+            target = matched
+    embs, _, _ = batch_get_vit_embeddings(img_rgb, [target["bbox"]], max_workers=max_workers)
+    proj = project_pca(embs[0], RELAY_PCA)
+    X = np.stack([
+        copy_icon_pipeline.encode_copy_icon_64d(target, cands, img_rgb, win_frame, ci, proj, ocr_items=ocr_items)
+        for ci in range(len(copy_icon_pipeline.COPY_CLASSES))
+    ], axis=0)
+    sc = rust_score_batch(COPY_ICON_MODEL_PATH, X)
+    scores = {cls_name: round(float(sc[ci]), 4) for ci, cls_name in enumerate(copy_icon_pipeline.COPY_CLASSES)}
+    thr_ok = float(COPY_ICON_THRESHOLDS.get("copy_success", 0.0))
+    thr_idle = float(COPY_ICON_THRESHOLDS.get("copy_idle", 0.0))
+    # Confirm copy_success strictly when copy_success exceeds threshold and beats copy_idle
+    is_success = bool(scores["copy_success"] > thr_ok and scores["copy_success"] > scores["copy_idle"])
+    icon_state = "copy_success" if is_success else ("copy_idle" if scores["copy_idle"] > thr_idle else "unknown")
+    return {
+        "ok": True,
+        "copySucceeded": is_success,
+        "iconState": icon_state,
+        "matchedBbox": target["bbox"],
+        "scores": scores,
+        "thresholds": {"copy_idle": thr_idle, "copy_success": thr_ok},
+        "modelUsed": COPY_ICON_MODEL_PATH.name,
+    }
+
+
+def format_relay_message(
+    prefix: str,
+    copied_text: str,
+    separator: str | None = None,
+    quote_mode: str = "inline",
+    space_after_sep: bool | None = None,
+) -> str:
+    """Deterministically compose `<prefix><sep><copied_text>` from declarative nn_relay_table.json."""
+    fmt_cfg = RELAY_POLICY.get("formatPolicy", {})
+    sep = str(fmt_cfg.get("defaultSeparator", ":") if separator is None else separator)
+    sp_after = bool(fmt_cfg.get("spaceAfterSep", False) if space_after_sep is None else space_after_sep)
+    modes = fmt_cfg.get("quoteModes", {})
+    tmpl = str(modes.get(quote_mode, "{prefix}{sep}{space}{text}"))
+    pf = str(prefix or "").strip()
+    tx = str(copied_text or "").strip()
+    if not pf:
+        return tx
+    return tmpl.format(prefix=pf, sep=sep, space=(" " if sp_after else ""), text=tx)
+
+
+def _score_chat_composer_fallback(
+    image_path: str,
+    img_rgb: np.ndarray,
+    win_frame: list[int],
+    max_workers: int = 1,
+) -> dict[str, dict[str, Any] | None]:
+    """Declarative composerRouting fallback for bottom chat composers via existing Rust nn-infer."""
+    cfg = RELAY_POLICY.get("composerRouting", {})
+    model_p = paths.resolve_weight(str(cfg.get("fallbackModel", "track1_flat/mac-base-wechat-v2.nnbin")))
+    pca_p = paths.resolve_weight(str(cfg.get("fallbackPca", "track1_flat/vit-pca-20d-v2.json")))
+    thr_p = paths.resolve_weight(str(cfg.get("fallbackThresholds", "track1_flat/mac-base-v2-thresholds.json")))
+    max_h_ratio = float(cfg.get("maxInputHeightRatio", 0.45))
+    if not (model_p.exists() and pca_p.exists()):
+        return {"text_input": None, "btn_send": None}
+    pca_m = json.loads(pca_p.read_text(encoding="utf-8"))
+    thrs = json.loads(thr_p.read_text(encoding="utf-8")).get("thresholds", {}) if thr_p.exists() else {}
+    cands, _ = propose_candidates(image_path, win_frame)
+    if not cands:
+        return {"text_input": None, "btn_send": None}
+    embs, _, _ = batch_get_vit_embeddings(img_rgb, [c["bbox"] for c in cands], max_workers=max_workers)
+    projs = [project_pca(e, pca_m) for e in embs]
+    out: dict[str, dict[str, Any] | None] = {"text_input": None, "btn_send": None}
+    max_in_h = win_frame[3] * max_h_ratio
+    for role in ("text_input", "btn_send"):
+        ri = CLASSES.index(role)
+        thr = float(thrs.get(role, 0.0))
+        X = np.stack([encode_64d(c, cands, img_rgb, win_frame, ri, projs[i]) for i, c in enumerate(cands)], axis=0)
+        sc = rust_score_batch(model_p, X)
+        best_i, best_s = None, -1e9
+        for i, c in enumerate(cands):
+            if role == "text_input" and c["bbox"][3] > max_in_h:
+                continue
+            if float(sc[i]) > best_s:
+                best_s = float(sc[i])
+                best_i = i
+        if best_i is not None and best_s > thr:
+            bb = cands[best_i]["bbox"]
+            out[role] = {
+                "aboveThreshold": True,
+                "bbox": bb,
+                "clickTarget": [int(bb[0] + bb[2] // 2), int(bb[1] + bb[3] // 2)],
+                "score": round(best_s, 4),
+                "threshold": thr,
+                "modelUsed": model_p.name,
+            }
+    return out
 
 
 def score_sliders_in_window(
@@ -1527,6 +1699,143 @@ class PerceptionEngine:
                             "slider": chosen_sl,
                             "actions": actions_out,
                         })
+
+                elif intent == "relay.click_copy":
+                    cp_res = score_copy_icons_in_window(path, img_rgb, wf, max_workers=self.vit_workers, ocr_items=ocr_items)
+                    idle_hits = cp_res["icons"].get("copy_idle", [])
+                    which = str(req.get("which", "latest")).lower()
+                    if not idle_hits:
+                        results.append({
+                            "reqId": req_id,
+                            "app": app,
+                            "intent": intent,
+                            "ok": False,
+                            "code": RELAY_POLICY.get("sendVerifyPolicy", {}).get("copyNotFoundCode", "COPY_ICON_NOT_FOUND"),
+                            "actions": [],
+                        })
+                    else:
+                        chosen = idle_hits[-1] if which == "latest" else (idle_hits[0] if which == "first" else idle_hits[min(len(idle_hits) - 1, max(0, int(req.get("index", 0))))])
+                        cx, cy = chosen["clickTarget"]
+                        results.append({
+                            "reqId": req_id,
+                            "app": app,
+                            "intent": intent,
+                            "ok": True,
+                            "code": "PLANNED",
+                            "icon": chosen,
+                            "allIdleCount": len(idle_hits),
+                            "actions": [{
+                                "type": "mouse.click",
+                                "button": "left",
+                                "clicks": 1,
+                                "x": int(cx),
+                                "y": int(cy),
+                                "targetApp": app,
+                                "frameSeq": frame_seq,
+                                "role": "copy_idle",
+                                "modelUsed": chosen["modelUsed"],
+                            }],
+                        })
+
+                elif intent == "relay.verify_copy_success":
+                    ib = req.get("iconBbox")
+                    if not ib or len(ib) != 4:
+                        results.append({"reqId": req_id, "app": app, "intent": intent, "ok": False, "code": "MISSING_ICON_BBOX", "actions": []})
+                    else:
+                        vr = verify_copy_bbox_state(path, img_rgb, wf, [int(v) for v in ib], max_workers=self.vit_workers, ocr_items=ocr_items)
+                        results.append({
+                            "reqId": req_id,
+                            "app": app,
+                            "intent": intent,
+                            "ok": bool(vr["ok"]),
+                            "code": "COPY_CONFIRMED" if vr["copySucceeded"] else "COPY_NOT_CONFIRMED",
+                            **vr,
+                            "actions": [],
+                        })
+
+                elif intent == "relay.compose_and_send":
+                    # Safety guard: enforce WeChat read-only chat blocking identically to wechat.reply_message
+                    if app in ("微信", "WeChat"):
+                        pf = parse_single_frame(path, wf, f"plan_relay_{req_id}")
+                        if not (pf["writable"] and _is_allowlisted(str(pf["chatTitle"]))):
+                            results.append({
+                                "reqId": req_id,
+                                "app": app,
+                                "intent": intent,
+                                "ok": False,
+                                "code": BLOCKED_CODE,
+                                "chatMode": _detect_chat_mode(pf),
+                                "actions": [],
+                            })
+                            continue
+                    copied_text = str(req.get("copiedText", "") or "").strip()
+                    if not copied_text:
+                        results.append({
+                            "reqId": req_id,
+                            "app": app,
+                            "intent": intent,
+                            "ok": False,
+                            "code": RELAY_POLICY.get("sendVerifyPolicy", {}).get("emptyTextCode", "EMPTY_COPIED_TEXT"),
+                            "actions": [],
+                        })
+                        continue
+                    formatted = format_relay_message(
+                        prefix=str(req.get("prefix", "")),
+                        copied_text=copied_text,
+                        separator=req.get("separator"),
+                        quote_mode=str(req.get("quoteMode", "inline")),
+                        space_after_sep=req.get("spaceAfterSep"),
+                    )
+                    scored = score_roles_in_window(path, img_rgb, wf, ["text_input", "btn_send"], max_workers=self.vit_workers, app=app, regions=regions)
+                    ti_info = scored["roles"].get("text_input")
+                    bs_info = scored["roles"].get("btn_send")
+                    max_in_h = wf[3] * float(RELAY_POLICY.get("composerRouting", {}).get("maxInputHeightRatio", 0.45))
+                    if (not ti_info or not ti_info["aboveThreshold"] or ti_info["bbox"][3] > max_in_h):
+                        fb = _score_chat_composer_fallback(path, img_rgb, wf, max_workers=self.vit_workers)
+                        if fb.get("text_input") is not None:
+                            ti_info = fb["text_input"]
+                        if (not bs_info or not bs_info["aboveThreshold"]) and fb.get("btn_send") is not None:
+                            bs_info = fb["btn_send"]
+                    if not ti_info or not ti_info["aboveThreshold"] or ti_info.get("clickTarget") is None:
+                        results.append({
+                            "reqId": req_id,
+                            "app": app,
+                            "intent": intent,
+                            "ok": False,
+                            "code": RELAY_POLICY.get("sendVerifyPolicy", {}).get("targetInputNotFoundCode", "TARGET_INPUT_NOT_FOUND"),
+                            "actions": [],
+                        })
+                        continue
+                    bx, by, bw, bh = ti_info["bbox"]
+                    # Avoid hitting btn_send if a composer container box spans both input and send button
+                    tx, ty = ti_info["clickTarget"]
+                    if bs_info and bs_info["aboveThreshold"] and bs_info.get("bbox"):
+                        sb = bs_info["bbox"]
+                        if sb[0] < (bx + bw) and (sb[0] + sb[2]) > bx and abs((sb[1] + sb[3] / 2) - (by + bh / 2)) <= bh:
+                            tx = int(bx + min(bw // 3, 220))
+                            ty = int(by + bh // 2)
+                    actions_out = [
+                        {"type": "mouse.click", "button": "left", "clicks": 1, "x": int(tx), "y": int(ty), "targetApp": app, "frameSeq": frame_seq, "role": "text_input"},
+                        {"type": "key.combo", "keys": ["cmd", "a"], "targetApp": app, "frameSeq": frame_seq},
+                        {"type": "key.tap", "key": "backspace", "targetApp": app, "frameSeq": frame_seq},
+                        {"type": "text.input", "text": formatted, "mode": "clipboard_paste", "targetApp": app, "frameSeq": frame_seq},
+                    ]
+                    if bs_info and bs_info["aboveThreshold"] and bs_info.get("clickTarget") is not None:
+                        sx, sy = bs_info["clickTarget"]
+                        actions_out.append({"type": "mouse.click", "button": "left", "clicks": 1, "x": int(sx), "y": int(sy), "targetApp": app, "frameSeq": frame_seq, "role": "btn_send"})
+                    else:
+                        actions_out.append({"type": "key.tap", "key": "return", "targetApp": app, "frameSeq": frame_seq})
+                    results.append({
+                        "reqId": req_id,
+                        "app": app,
+                        "intent": intent,
+                        "ok": True,
+                        "code": "PLANNED",
+                        "formattedText": formatted,
+                        "textInputBbox": ti_info["bbox"],
+                        "sendBtnBbox": bs_info["bbox"] if (bs_info and bs_info["aboveThreshold"]) else None,
+                        "actions": actions_out,
+                    })
                 else:
                     results.append({"reqId": req_id, "app": app, "intent": intent, "ok": False, "code": "UNKNOWN_INTENT", "actions": []})
 

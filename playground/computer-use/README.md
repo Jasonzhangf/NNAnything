@@ -1,14 +1,14 @@
 # Computer Use 纯 GUI 感知工作区
 
-本目录存放 macOS 纯 GUI 桌面控件感知（Stage 1）与标准数据提取（Stage 2）的可复现代码、声明式策略表、脱敏清单与验证脚本。完整四头架构、64 维槽位契约、训练配方与实测指标见 [computer-use-perception-training.md](../../docs/computer-use-perception-training.md)，标准 UI 滑块设计与任务清单见 [computer-use-slider-design.md](../../docs/computer-use-slider-design.md)。
+本目录存放 macOS 纯 GUI 桌面控件感知（Stage 1）与标准数据提取（Stage 2）的可复现代码、声明式策略表、脱敏清单与验证脚本。完整四头架构、64 维槽位契约、训练配方与实测指标见 [computer-use-perception-training.md](../../docs/computer-use-perception-training.md)，标准 UI 滑块设计与任务清单见 [computer-use-slider-design.md](../../docs/computer-use-slider-design.md)，跨 App 复制-引用-发送闭环见 [computer-use-cross-app-relay.md](../../docs/computer-use-cross-app-relay.md)。
 
 ## 目录说明
 
-- `lib/`：唯一路径入口 `paths.py`、Vision OCR 源码、候选提议与 64 维编码器（`gui_pipeline.py`、`item2_pipeline.py`、`slider_pipeline.py`）、纯 GUI 多窗与区域切分（`gui_layout.py`）、有界回溯推理（`hier_infer.py`）、Stage 2 通用数据提取器（`gui_extractor.py`）、本地只读 HTTP 感知服务（`nn_gui_service.py`）与动作 JSON 规划层（`nn_gui_ops.py`）。
-- `tables/`：12 份声明式 JSON 策略表（布局、服务路由、动作规划、分层 v1–v5 策略、Item 2 v1/v2 策略、Stage 2 数据提取表 `nn_extract_table.json` 与滑块策略表 `nn_slider_policy_v1_table.json`）。
-- `manifests/`：仓库相对路径且已脱敏的评测清单（`layout_gt.json`、`item2_manifest.json`、`item2_v2_manifest.json`、`blind_full_listitem_gt.json`、`split_isolation_summary.json`、`slider_tasks_catalog.json`、`slider_gt_manifest.json`）。
-- `fixtures/`：本地无外网标准控件工作台（`standard_sliders_workbench.html`，覆盖 Apple HIG / WAI-ARIA APG / MiniWoB++ 标准滑块）。
-- `training/`：按训练轨组织的脚本（`track1_flat/`、`track2_hierarchical/`、`track3_layout/`、`track4_item2_widgets_states/`、`track5_data_extract/`、`track6_sliders/`）、模块化单头重训工具（`update_head.py`）与核验入口（`verify/`）。
+- `lib/`：唯一路径入口 `paths.py`、Vision OCR 源码、候选提议与 64 维编码器（`gui_pipeline.py`、`item2_pipeline.py`、`slider_pipeline.py`、`copy_icon_pipeline.py`）、纯 GUI 多窗与区域切分（`gui_layout.py`）、有界回溯推理（`hier_infer.py`）、Stage 2 通用数据提取器（`gui_extractor.py`）、本地只读 HTTP 感知服务（`nn_gui_service.py`）与动作 JSON 规划层（`nn_gui_ops.py`）。
+- `tables/`：13 份声明式 JSON 策略表（布局、服务路由、动作规划、分层 v1–v5 策略、Item 2 v1/v2 策略、`nn_extract_table.json`、`nn_slider_policy_v1_table.json` 与 `nn_relay_table.json`）。
+- `manifests/`：仓库相对路径且已脱敏的评测清单（`layout_gt.json`、`item2_manifest.json`、`item2_v2_manifest.json`、`blind_full_listitem_gt.json`、`split_isolation_summary.json`、`slider_tasks_catalog.json`、`slider_gt_manifest.json`、`copy_icon_gt_manifest.json`）。
+- `fixtures/`：本地无外网工作台（`standard_sliders_workbench.html`、`relay_source_app_a.html`、`relay_target_app_b.html`）。
+- `training/`：按训练轨组织的脚本（`track1_flat/`、`track2_hierarchical/`、`track3_layout/`、`track4_item2_widgets_states/`、`track5_data_extract/`、`track6_sliders/`、`track7_relay/`）、模块化单头重训工具（`update_head.py`）与核验入口（`verify/`）。
 - `capture/`：虚拟机截屏采集与宿主应用准备脚本。
 
 本地忽略的大体量资产位于仓库 `training/` 下：
@@ -37,5 +37,8 @@
 | Track 6 滑块标注切片与校验图 | `python3 playground/computer-use/training/track6_sliders/build_slider_dataset.py` |
 | Track 6 `mac-slider-v1` 训练与盲测 | `python3 playground/computer-use/training/track6_sliders/train_slider_v1.py` |
 | Track 6 滑块闭环评测（离线 / 实时） | `python3 playground/computer-use/training/track6_sliders/eval_slider_closed_loop.py --offline`（或 `--live`） |
+| Track 7 跨 App 复制图标采样与标注 | `python3 playground/computer-use/training/track7_relay/capture_relay_samples.py` / `build_copy_dataset.py` |
+| Track 7 `mac-copy-icon-v1` 训练与盲测 | `python3 playground/computer-use/training/track7_relay/train_copy_icon_v1.py` |
+| Track 7 跨 App 复制-引用-发送闭环（离线 / 实时） | `python3 playground/computer-use/training/track7_relay/eval_cross_app_relay.py --offline`（或 `--live`） |
 
 所有候选模型统一使用 64 维输入、两层 `NNBIN001` 与固定 Rust `dist/bin/nn-infer`，保持 `calibrated: false`、`candidateAdoption: not_applied`，零 AX 属性、零物理操作。
