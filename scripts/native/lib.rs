@@ -1,4 +1,7 @@
 pub mod chip_registry;
+pub mod gui_io;
+pub mod gui_l1_perceive;
+pub mod gui_l2_plan;
 pub mod gui_tables;
 pub mod json;
 pub mod l0_action;

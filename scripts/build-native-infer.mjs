@@ -41,7 +41,7 @@ execFileSync(existsSync(cargo) ? cargo : "cargo", [
   "--manifest-path", resolve(nativeDir, "Cargo.toml"), "--target-dir", targetDir,
 ], { stdio: "inherit", env });
 
-for (const name of ["nn-infer", "nn-code", "nn-browser"]) {
+for (const name of ["nn-infer", "nn-code", "nn-browser", "nn-gui"]) {
   // Never overwrite an executable inode that a running session may still map.
   const destination = join(outDir, exe(name));
   const staging = destination + "." + process.pid;
