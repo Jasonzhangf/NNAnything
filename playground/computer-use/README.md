@@ -1,13 +1,14 @@
 # Computer Use 纯 GUI 感知工作区
 
-本目录存放 macOS 纯 GUI 桌面控件感知（Stage 1）的可复现代码、声明式策略表、脱敏清单与验证脚本。完整四头架构、64 维槽位契约、训练配方与实测指标见 [computer-use-perception-training.md](../../docs/computer-use-perception-training.md)。
+本目录存放 macOS 纯 GUI 桌面控件感知（Stage 1）与标准数据提取（Stage 2）的可复现代码、声明式策略表、脱敏清单与验证脚本。完整四头架构、64 维槽位契约、训练配方与实测指标见 [computer-use-perception-training.md](../../docs/computer-use-perception-training.md)，标准 UI 滑块设计与任务清单见 [computer-use-slider-design.md](../../docs/computer-use-slider-design.md)。
 
 ## 目录说明
 
 - `lib/`：唯一路径入口 `paths.py`、Vision OCR 源码、候选提议与 64 维编码器（`gui_pipeline.py`、`item2_pipeline.py`）、纯 GUI 多窗与区域切分（`gui_layout.py`）、有界回溯推理（`hier_infer.py`）、Stage 2 通用数据提取器（`gui_extractor.py`）、本地只读 HTTP 感知服务（`nn_gui_service.py`）与动作 JSON 规划层（`nn_gui_ops.py`）。
 - `tables/`：11 份声明式 JSON 策略表（布局、服务路由、动作规划、分层 v1–v5 策略、Item 2 v1/v2 策略与 Stage 2 数据提取表 `nn_extract_table.json`）。
-- `manifests/`：仓库相对路径且已脱敏的评测清单（`layout_gt.json`、`item2_manifest.json`、`item2_v2_manifest.json`、`blind_full_listitem_gt.json`、`split_isolation_summary.json`）。
-- `training/`：按训练轨组织的脚本（`track1_flat/`、`track2_hierarchical/`、`track3_layout/`、`track4_item2_widgets_states/`、`track5_data_extract/`）、模块化单头重训工具（`update_head.py`）与核验入口（`verify/`）。
+- `manifests/`：仓库相对路径且已脱敏的评测清单（`layout_gt.json`、`item2_manifest.json`、`item2_v2_manifest.json`、`blind_full_listitem_gt.json`、`split_isolation_summary.json`、`slider_tasks_catalog.json`）。
+- `fixtures/`：本地无外网标准控件工作台（`standard_sliders_workbench.html`，覆盖 Apple HIG / WAI-ARIA APG / MiniWoB++ 标准滑块）。
+- `training/`：按训练轨组织的脚本（`track1_flat/`、`track2_hierarchical/`、`track3_layout/`、`track4_item2_widgets_states/`、`track5_data_extract/`、`track6_sliders/`）、模块化单头重训工具（`update_head.py`）与核验入口（`verify/`）。
 - `capture/`：虚拟机截屏采集与宿主应用准备脚本。
 
 本地忽略的大体量资产位于仓库 `training/` 下：
@@ -32,5 +33,6 @@
 | 只读感知服务自测（S1–S4） | `python3 playground/computer-use/lib/nn_gui_service.py --run-self-test` |
 | Item 1 + Item 2 离线端到端验证 | `python3 playground/computer-use/training/verify/verify_service_item1_and_item2.py --offline` |
 | Stage 2 通用数据提取评测（离线 / 实时） | `python3 playground/computer-use/training/track5_data_extract/eval_data_extract.py --offline`（或 `--live`） |
+| Track 6 标准 UI 滑块样本采集 | `python3 playground/computer-use/training/track6_sliders/capture_standard_sliders.py` |
 
 所有候选模型统一使用 64 维输入、两层 `NNBIN001` 与固定 Rust `dist/bin/nn-infer`，保持 `calibrated: false`、`candidateAdoption: not_applied`，零 AX 属性、零物理操作。

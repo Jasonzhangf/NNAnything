@@ -1,0 +1,628 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Standard UI Sliders Workbench</title>
+<style>
+  :root {
+    --bg: #f3f4f6;
+    --card: #ffffff;
+    --card-border: #e5e7eb;
+    --text: #111827;
+    --muted: #6b7280;
+    --track: #d1d5db;
+    --accent: #007aff;
+    --accent-soft: rgba(0, 122, 255, 0.14);
+    --thumb: #ffffff;
+    --thumb-border: rgba(0, 0, 0, 0.18);
+    --disabled: #cbd5e1;
+    --ok: #16a34a;
+    --ok-bg: #dcfce7;
+    --fail: #dc2626;
+    --fail-bg: #fee2e2;
+    --shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
+  }
+  body[data-theme="dark"] {
+    --bg: #1c1c1e;
+    --card: #2c2c2e;
+    --card-border: #3a3a3c;
+    --text: #f5f5f7;
+    --muted: #98989d;
+    --track: #48484a;
+    --accent: #0a84ff;
+    --accent-soft: rgba(10, 132, 255, 0.22);
+    --thumb: #f5f5f7;
+    --thumb-border: rgba(255, 255, 255, 0.25);
+    --disabled: #545458;
+    --ok: #30d158;
+    --ok-bg: rgba(48, 209, 88, 0.16);
+    --fail: #ff453a;
+    --fail-bg: rgba(255, 69, 58, 0.16);
+    --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .wrap {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 20px 24px 24px;
+  }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 16px;
+  }
+  header h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+  }
+  header .meta {
+    color: var(--muted);
+    font-size: 12px;
+    display: flex;
+    gap: 12px;
+    align-items: center;
+  }
+  .badge {
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+    font-size: 11px;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+  }
+  .card h2 {
+    margin: 0 0 4px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .card .sub {
+    margin: 0 0 14px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .row {
+    margin-bottom: 14px;
+  }
+  .row:last-child { margin-bottom: 0; }
+  .row-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 6px;
+  }
+  .row-head label { font-weight: 500; }
+  .readout {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .slider-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .end-label {
+    width: 34px;
+    color: var(--muted);
+    font-size: 11px;
+    text-align: center;
+    flex-shrink: 0;
+  }
+  input[type="range"].h-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: linear-gradient(to right, var(--accent) 0%, var(--accent) var(--pct, 50%), var(--track) var(--pct, 50%), var(--track) 100%);
+    outline: none;
+    margin: 8px 0;
+  }
+  input[type="range"].h-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--thumb);
+    border: 1px solid var(--thumb-border);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+    cursor: pointer;
+  }
+  input[type="range"].h-slider:focus-visible::-webkit-slider-thumb {
+    box-shadow: 0 0 0 3px var(--accent-soft), 0 1px 4px rgba(0, 0, 0, 0.22);
+  }
+  input[type="range"].h-slider:disabled {
+    background: linear-gradient(to right, var(--disabled) 0%, var(--disabled) var(--pct, 40%), var(--track) var(--pct, 40%), var(--track) 100%);
+    cursor: not-allowed;
+  }
+  input[type="range"].h-slider:disabled::-webkit-slider-thumb {
+    opacity: 0.72;
+    cursor: not-allowed;
+  }
+  .ticks {
+    display: flex;
+    justify-content: space-between;
+    padding: 0 4px;
+    margin-top: 2px;
+    color: var(--muted);
+    font-size: 10px;
+  }
+  .ticks span {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+  }
+  .ticks span::before {
+    content: "";
+    width: 1px;
+    height: 6px;
+    background: var(--track);
+  }
+  .actions {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    margin-top: 12px;
+  }
+  button {
+    border: 1px solid var(--card-border);
+    background: var(--card);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .status {
+    padding: 4px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .status.ok { color: var(--ok); background: var(--ok-bg); }
+  .status.fail { color: var(--fail); background: var(--fail-bg); }
+  .status.idle { color: var(--muted); background: var(--bg); }
+  /* Hard-negative determinate progress bar & divider */
+  .progress-track {
+    width: 100%;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--track);
+    overflow: hidden;
+  }
+  .progress-fill {
+    width: 62%;
+    height: 100%;
+    background: #34c759;
+    border-radius: 999px;
+  }
+  .divider {
+    height: 1px;
+    width: 100%;
+    background: var(--card-border);
+    margin: 12px 0;
+  }
+  /* Vertical mixer faders (S4) */
+  .fader-bank {
+    display: flex;
+    justify-content: space-around;
+    align-items: center;
+    padding: 12px 8px 6px;
+    height: 250px;
+  }
+  .fader-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+  .fader-box {
+    height: 170px;
+    width: 40px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+  }
+  input[type="range"].v-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 160px;
+    height: 6px;
+    border-radius: 999px;
+    background: linear-gradient(to right, var(--accent) 0%, var(--accent) var(--pct, 50%), var(--track) var(--pct, 50%), var(--track) 100%);
+    transform: rotate(-90deg);
+    outline: none;
+  }
+  input[type="range"].v-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--thumb);
+    border: 1px solid var(--thumb-border);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+    cursor: pointer;
+  }
+  /* Dual-thumb range slider (S5) */
+  .dual-range {
+    position: relative;
+    height: 32px;
+    display: flex;
+    align-items: center;
+  }
+  .dual-track {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--track);
+  }
+  .dual-fill {
+    position: absolute;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--accent);
+  }
+  .dual-range input[type="range"] {
+    position: absolute;
+    left: 0;
+    right: 0;
+    width: 100%;
+    margin: 0;
+    background: transparent;
+    -webkit-appearance: none;
+    appearance: none;
+    pointer-events: none;
+  }
+  .dual-range input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    pointer-events: auto;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--thumb);
+    border: 1px solid var(--thumb-border);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+    cursor: pointer;
+  }
+  /* Media timeline scrubber (S1 variant) */
+  .scrubber-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--bg);
+    border: 1px solid var(--card-border);
+  }
+  input[type="range"].scrubber {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(to right, var(--accent) 0%, var(--accent) var(--pct, 36%), var(--track) var(--pct, 36%), var(--track) 100%);
+  }
+  input[type="range"].scrubber::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 2px solid #fff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+    cursor: pointer;
+  }
+  .hidden { display: none !important; }
+  .span-2 { grid-column: 1 / span 2; }
+</style>
+</head>
+<body data-theme="light">
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Standard UI Sliders Workbench</h1>
+      <div class="meta">
+        <span>Apple HIG · WAI-ARIA APG · MiniWoB++</span>
+        <span class="badge" id="viewBadge">view=main</span>
+        <span class="badge" id="themeBadge">theme=light</span>
+      </div>
+    </div>
+    <div class="meta">
+      <span>仅标准桌面/表单滑块控件（无任何校验/验证码）</span>
+    </div>
+  </header>
+
+  <!-- VIEW: MAIN (S1, S2, S3, S6) -->
+  <section id="viewMain" class="grid">
+    <div class="card">
+      <h2>S1 水平连续滑块（use-slider）</h2>
+      <p class="sub">目标：将音量滑块拖到 73%（允许误差 ±3%）</p>
+      <div class="row">
+        <div class="row-head">
+          <label for="s1Vol">系统音量</label>
+          <output class="readout" id="s1VolOut">32%</output>
+        </div>
+        <div class="slider-wrap">
+          <span class="end-label">0%</span>
+          <input id="s1Vol" class="h-slider" type="range" min="0" max="100" value="32" aria-label="系统音量" />
+          <span class="end-label">100%</span>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="primary" id="s1Check" type="button">检查目标</button>
+        <button id="s1Reset" type="button">重置</button>
+        <span class="status idle" id="s1Status">等待操作</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>S2 离散刻度吸附滑块（Tick Marks）</h2>
+      <p class="sub">按固定档位吸附，覆盖 5 档与 7 档刻度标记</p>
+      <div class="row">
+        <div class="row-head">
+          <label for="s2Speed">指针速度（5 档）</label>
+          <output class="readout" id="s2SpeedOut">2 / 5</output>
+        </div>
+        <input id="s2Speed" class="h-slider" type="range" min="1" max="5" step="1" value="2" aria-label="指针速度" />
+        <div class="ticks"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span></div>
+      </div>
+      <div class="row">
+        <div class="row-head">
+          <label for="s2Zoom">显示缩放（7 档）</label>
+          <output class="readout" id="s2ZoomOut">档 4</output>
+        </div>
+        <input id="s2Zoom" class="h-slider" type="range" min="0" max="6" step="1" value="3" aria-label="显示缩放" />
+        <div class="ticks"><span>75%</span><span>90%</span><span>100%</span><span>110%</span><span>125%</span><span>150%</span><span>175%</span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>S3 多滑块耦合面板（use-slider-2）</h2>
+      <p class="sub">目标组合：[25, 60, 80]（每项允许误差 ±4）</p>
+      <div class="row">
+        <div class="row-head"><label for="s3Gain">Gain</label><output class="readout" id="s3GainOut">50</output></div>
+        <input id="s3Gain" class="h-slider" type="range" min="0" max="100" value="50" aria-label="Gain" />
+      </div>
+      <div class="row">
+        <div class="row-head"><label for="s3Bal">Balance</label><output class="readout" id="s3BalOut">40</output></div>
+        <input id="s3Bal" class="h-slider" type="range" min="0" max="100" value="40" aria-label="Balance" />
+      </div>
+      <div class="row">
+        <div class="row-head"><label for="s3Cut">Cutoff</label><output class="readout" id="s3CutOut">20</output></div>
+        <input id="s3Cut" class="h-slider" type="range" min="0" max="100" value="20" aria-label="Cutoff" />
+      </div>
+      <div class="actions">
+        <button class="primary" id="s3Submit" type="button">Submit</button>
+        <button id="s3Reset" type="button">重置</button>
+        <span class="status idle" id="s3Status">未提交</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>S6 禁用态滑块与硬负例干扰项</h2>
+      <p class="sub">用于区分不可拖滑块、进度条与静态分割线</p>
+      <div class="row">
+        <div class="row-head"><label for="s6Dis">输出音量（已禁用）</label><output class="readout">40%</output></div>
+        <input id="s6Dis" class="h-slider" type="range" min="0" max="100" value="40" disabled aria-label="输出音量 已禁用" />
+      </div>
+      <div class="divider" role="separator"></div>
+      <div class="row">
+        <div class="row-head"><span>任务完成进度（不可拖动进度条）</span><span class="readout">62%</span></div>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="62">
+          <div class="progress-fill"></div>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span>静态参考线（非控件）</span><span class="readout">separator</span></div>
+        <div class="divider" style="height:2px;margin:6px 0;" role="separator"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- VIEW: EXTRA (S4, S5, S1 media scrubber) -->
+  <section id="viewExtra" class="grid hidden">
+    <div class="card">
+      <h2>S4 竖向滑块（下小上大，WAI-ARIA vertical）</h2>
+      <p class="sub">目标：将 Ch 2 推子调到 80%（纵轴方向拖动）</p>
+      <div class="fader-bank">
+        <div class="fader-col">
+          <output class="readout" id="v1Out">35%</output>
+          <div class="fader-box"><input id="v1" class="v-slider" type="range" min="0" max="100" value="35" aria-orientation="vertical" aria-label="Channel 1" /></div>
+          <span>Ch 1</span>
+        </div>
+        <div class="fader-col">
+          <output class="readout" id="v2Out">20%</output>
+          <div class="fader-box"><input id="v2" class="v-slider" type="range" min="0" max="100" value="20" aria-orientation="vertical" aria-label="Channel 2" /></div>
+          <span>Ch 2</span>
+        </div>
+        <div class="fader-col">
+          <output class="readout" id="v3Out">70%</output>
+          <div class="fader-box"><input id="v3" class="v-slider" type="range" min="0" max="100" value="70" aria-orientation="vertical" aria-label="Master" /></div>
+          <span>Master</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>S5 双手柄区间滑块（Multi-Thumb Range）</h2>
+      <p class="sub">两个独立手柄互不交叉，目标区间：[20, 75]</p>
+      <div class="row" style="margin-top:26px;">
+        <div class="row-head">
+          <label>筛选区间</label>
+          <output class="readout" id="dualOut">[30, 65]</output>
+        </div>
+        <div class="dual-range">
+          <div class="dual-track"></div>
+          <div class="dual-fill" id="dualFill"></div>
+          <input id="dualMin" type="range" min="0" max="100" value="30" aria-label="区间最小值" />
+          <input id="dualMax" type="range" min="0" max="100" value="65" aria-label="区间最大值" />
+        </div>
+        <div class="ticks" style="margin-top:6px;"><span>0</span><span>25</span><span>50</span><span>75</span><span>100</span></div>
+      </div>
+      <div class="actions" style="margin-top:22px;">
+        <button class="primary" id="dualCheck" type="button">检查区间</button>
+        <span class="status idle" id="dualStatus">等待操作</span>
+      </div>
+    </div>
+
+    <div class="card span-2">
+      <h2>S1 变体：媒体播放时间轴（Timeline Scrubber）</h2>
+      <p class="sub">细轨道小手柄，范围 00:00 至 05:00（300 秒）</p>
+      <div class="scrubber-bar">
+        <div class="row-head">
+          <label for="mediaTime">当前播放位置</label>
+          <output class="readout" id="mediaTimeOut">01:48 / 05:00</output>
+        </div>
+        <input id="mediaTime" class="scrubber" type="range" min="0" max="300" value="108" aria-label="媒体播放进度" />
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+  const params = new URLSearchParams(location.search);
+  const theme = params.get("theme") === "dark" ? "dark" : "light";
+  const view = params.get("view") === "extra" ? "extra" : "main";
+  document.body.dataset.theme = theme;
+  document.getElementById("themeBadge").textContent = `theme=${theme}`;
+  document.getElementById("viewBadge").textContent = `view=${view}`;
+  document.getElementById("viewMain").classList.toggle("hidden", view !== "main");
+  document.getElementById("viewExtra").classList.toggle("hidden", view !== "extra");
+
+  function syncFill(el) {
+    const min = Number(el.min || 0);
+    const max = Number(el.max || 100);
+    const val = Number(el.value || 0);
+    const pct = max > min ? ((val - min) / (max - min)) * 100 : 0;
+    el.style.setProperty("--pct", `${pct}%`);
+  }
+
+  document.querySelectorAll('input[type="range"].h-slider, input[type="range"].v-slider, input[type="range"].scrubber').forEach((el) => {
+    syncFill(el);
+    el.addEventListener("input", () => syncFill(el));
+  });
+
+  // S1
+  const s1Vol = document.getElementById("s1Vol");
+  const s1VolOut = document.getElementById("s1VolOut");
+  const s1Status = document.getElementById("s1Status");
+  s1Vol.addEventListener("input", () => { s1VolOut.textContent = `${s1Vol.value}%`; });
+  document.getElementById("s1Check").addEventListener("click", () => {
+    const ok = Math.abs(Number(s1Vol.value) - 73) <= 3;
+    s1Status.className = `status ${ok ? "ok" : "fail"}`;
+    s1Status.textContent = ok ? `PASS (${s1Vol.value}%)` : `MISS (${s1Vol.value}% != 73%)`;
+  });
+  document.getElementById("s1Reset").addEventListener("click", () => {
+    s1Vol.value = 32; syncFill(s1Vol); s1VolOut.textContent = "32%";
+    s1Status.className = "status idle"; s1Status.textContent = "等待操作";
+  });
+
+  // S2
+  const s2Speed = document.getElementById("s2Speed");
+  s2Speed.addEventListener("input", () => { document.getElementById("s2SpeedOut").textContent = `${s2Speed.value} / 5`; });
+  const s2Zoom = document.getElementById("s2Zoom");
+  s2Zoom.addEventListener("input", () => { document.getElementById("s2ZoomOut").textContent = `档 ${Number(s2Zoom.value) + 1}`; });
+
+  // S3
+  const s3Gain = document.getElementById("s3Gain");
+  const s3Bal = document.getElementById("s3Bal");
+  const s3Cut = document.getElementById("s3Cut");
+  const s3Status = document.getElementById("s3Status");
+  [[s3Gain, "s3GainOut"], [s3Bal, "s3BalOut"], [s3Cut, "s3CutOut"]].forEach(([el, oid]) => {
+    el.addEventListener("input", () => { document.getElementById(oid).textContent = el.value; });
+  });
+  document.getElementById("s3Submit").addEventListener("click", () => {
+    const g = Number(s3Gain.value), b = Number(s3Bal.value), c = Number(s3Cut.value);
+    const ok = Math.abs(g - 25) <= 4 && Math.abs(b - 60) <= 4 && Math.abs(c - 80) <= 4;
+    s3Status.className = `status ${ok ? "ok" : "fail"}`;
+    s3Status.textContent = ok ? `PASS [${g}, ${b}, ${c}]` : `MISS [${g}, ${b}, ${c}]`;
+  });
+  document.getElementById("s3Reset").addEventListener("click", () => {
+    [[s3Gain, 50, "s3GainOut"], [s3Bal, 40, "s3BalOut"], [s3Cut, 20, "s3CutOut"]].forEach(([el, v, oid]) => {
+      el.value = v; syncFill(el); document.getElementById(oid).textContent = String(v);
+    });
+    s3Status.className = "status idle"; s3Status.textContent = "未提交";
+  });
+
+  // S4
+  [["v1", "v1Out"], ["v2", "v2Out"], ["v3", "v3Out"]].forEach(([id, oid]) => {
+    const el = document.getElementById(id);
+    el.addEventListener("input", () => { document.getElementById(oid).textContent = `${el.value}%`; });
+  });
+
+  // S5 dual-thumb non-crossing
+  const dMin = document.getElementById("dualMin");
+  const dMax = document.getElementById("dualMax");
+  const dFill = document.getElementById("dualFill");
+  const dOut = document.getElementById("dualOut");
+  const dStatus = document.getElementById("dualStatus");
+  function syncDual(changed) {
+    let lo = Number(dMin.value), hi = Number(dMax.value);
+    if (lo > hi - 2) {
+      if (changed === "min") { lo = hi - 2; dMin.value = lo; }
+      else { hi = lo + 2; dMax.value = hi; }
+    }
+    dFill.style.left = `${lo}%`;
+    dFill.style.width = `${hi - lo}%`;
+    dOut.textContent = `[${lo}, ${hi}]`;
+  }
+  syncDual("min");
+  dMin.addEventListener("input", () => syncDual("min"));
+  dMax.addEventListener("input", () => syncDual("max"));
+  document.getElementById("dualCheck").addEventListener("click", () => {
+    const lo = Number(dMin.value), hi = Number(dMax.value);
+    const ok = Math.abs(lo - 20) <= 3 && Math.abs(hi - 75) <= 3;
+    dStatus.className = `status ${ok ? "ok" : "fail"}`;
+    dStatus.textContent = ok ? `PASS [${lo}, ${hi}]` : `MISS [${lo}, ${hi}]`;
+  });
+
+  // S1 media scrubber
+  const mTime = document.getElementById("mediaTime");
+  const mOut = document.getElementById("mediaTimeOut");
+  function fmtSec(s) {
+    const n = Number(s);
+    return `${String(Math.floor(n / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}`;
+  }
+  mTime.addEventListener("input", () => { mOut.textContent = `${fmtSec(mTime.value)} / 05:00`; });
+</script>
+</body>
+</html>

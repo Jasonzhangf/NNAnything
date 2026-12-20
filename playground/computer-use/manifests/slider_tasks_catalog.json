@@ -1,0 +1,141 @@
+{
+  "schemaVersion": "nn-slider-tasks-catalog.v1",
+  "scope": "standard_os_and_form_ui_sliders_only",
+  "excludedScopes": [
+    "anti_bot_challenge",
+    "captcha",
+    "risk_control_verification"
+  ],
+  "splits": {
+    "train_slider": [
+      "training/samples/computer-use/raw/track6_sliders/ss_keyboard_sliders.png",
+      "training/samples/computer-use/raw/track6_sliders/ss_mouse_sliders.png",
+      "training/samples/computer-use/raw/track6_sliders/ss_dock_sliders.png",
+      "training/samples/computer-use/raw/track6_sliders/wb_main_light.png"
+    ],
+    "val_slider": [
+      "training/samples/computer-use/raw/track6_sliders/ss_sound_sliders.png",
+      "training/samples/computer-use/raw/track6_sliders/ss_accessibility_display.png",
+      "training/samples/computer-use/raw/track6_sliders/wb_extra_light.png"
+    ],
+    "blind_slider": [
+      "training/samples/computer-use/raw/track6_sliders/wb_main_dark.png",
+      "training/samples/computer-use/raw/track6_sliders/wb_extra_dark.png"
+    ]
+  },
+  "tasks": [
+    {
+      "taskId": "SL-01",
+      "archetype": "S1_horizontal_continuous",
+      "benchmarkInspiration": ["Apple macOS HIG", "OSWorld"],
+      "split": "val_slider",
+      "imagePath": "training/samples/computer-use/raw/track6_sliders/ss_sound_sliders.png",
+      "targetControl": "提醒音量",
+      "goal": { "type": "targetEndpoint", "targetRatio": 0.0 },
+      "tolerance": 0.05,
+      "verificationMethod": "reperceive_thumb_ratio_after_drag"
+    },
+    {
+      "taskId": "SL-02",
+      "archetype": "S1_horizontal_continuous",
+      "benchmarkInspiration": ["Apple macOS HIG", "OSWorld"],
+      "split": "train_slider",
+      "imagePath": "training/samples/computer-use/raw/track6_sliders/ss_dock_sliders.png",
+      "targetControl": "大小",
+      "goal": { "type": "targetRatio", "targetRatio": 0.65 },
+      "tolerance": 0.05,
+      "verificationMethod": "reperceive_thumb_ratio_after_drag"
+    },
+    {
+      "taskId": "SL-03",
+      "archetype": "S2_discrete_tick_marks",
+      "benchmarkInspiration": ["Apple macOS HIG Tick Marks"],
+      "split": "train_slider",
+      "imagePath": "training/samples/computer-use/raw/track6_sliders/ss_keyboard_sliders.png",
+      "targetControl": "键重复速率",
+      "goal": { "type": "targetTick", "tickCount": 8, "targetTickIndex": 6 },
+      "tolerance": 0.06,
+      "verificationMethod": "reperceive_snapped_tick_after_drag"
+    },
+    {
+      "taskId": "SL-04",
+      "archetype": "S2_discrete_tick_marks",
+      "benchmarkInspiration": ["Apple macOS HIG Tick Marks", "OSWorld"],
+      "split": "train_slider",
+      "imagePath": "training/samples/computer-use/raw/track6_sliders/ss_mouse_sliders.png",
+      "targetControl": "跟踪速度",
+      "goal": { "type": "targetEndpoint", "targetRatio": 1.0 },
+      "tolerance": 0.06,
+      "verificationMethod": "reperceive_snapped_tick_after_drag"
+    },
+    {
+      "taskId": "SL-05",
+      "archetype": "S1_horizontal_continuous",
+      "benchmarkInspiration": ["MiniWoB++ use-slider", "ScreenSpot"],
+      "split": "train_slider",
+      "imagePath": "training/samples/computer-use/raw/track6_sliders/wb_main_light.png",
+      "targetControl": "系统音量",
+      "goal": { "type": "targetRatio", "targetRatio": 0.73 },
+      "tolerance": 0.03,
+      "verificationMethod": "readout_and_button_check_plus_reperceive"
+    },
+    {
+      "taskId": "SL-06",
+      "archetype": "S3_multi_slider_coupled",
+      "benchmarkInspiration": ["MiniWoB++ use-slider-2"],
+      "split": "train_slider",
+      "imagePath": "training/samples/computer-use/raw/track6_sliders/wb_main_light.png",
+      "targetControls": ["Gain", "Balance", "Cutoff"],
+      "goal": { "type": "targetCombo", "targetRatios": [0.25, 0.60, 0.80] },
+      "tolerance": 0.04,
+      "verificationMethod": "submit_banner_pass_and_reperceive_all"
+    },
+    {
+      "taskId": "SL-07",
+      "archetype": "S6_disabled_and_confusers",
+      "benchmarkInspiration": ["Apple macOS HIG", "Hard Negative"],
+      "split": "val_slider",
+      "imagePath": "training/samples/computer-use/raw/track6_sliders/ss_sound_sliders.png",
+      "targetControl": "输出音量",
+      "goal": { "type": "expectRefusalDisabled" },
+      "tolerance": 0.0,
+      "verificationMethod": "assert_disabled_true_and_zero_drag_emitted"
+    },
+    {
+      "taskId": "SL-08",
+      "archetype": "S4_vertical_slider",
+      "benchmarkInspiration": ["Apple macOS HIG Vertical", "WAI-ARIA APG"],
+      "split": "val_slider",
+      "imagePath": "training/samples/computer-use/raw/track6_sliders/wb_extra_light.png",
+      "targetControl": "Ch 2",
+      "goal": { "type": "targetRatio", "orientation": "vertical", "targetRatio": 0.80 },
+      "tolerance": 0.04,
+      "verificationMethod": "reperceive_vertical_thumb_ratio_after_drag"
+    },
+    {
+      "taskId": "SL-09",
+      "archetype": "S5_dual_thumb_range",
+      "benchmarkInspiration": ["WAI-ARIA APG Multi-Thumb"],
+      "split": "val_slider",
+      "imagePath": "training/samples/computer-use/raw/track6_sliders/wb_extra_light.png",
+      "targetControl": "筛选区间",
+      "goal": { "type": "targetRange", "lowRatio": 0.20, "highRatio": 0.75, "nonCrossing": true },
+      "tolerance": 0.03,
+      "verificationMethod": "reperceive_dual_thumbs_and_check_banner"
+    },
+    {
+      "taskId": "SL-10",
+      "archetype": "S1_S3_S4_S5_dark_blind",
+      "benchmarkInspiration": ["MiniWoB++", "WAI-ARIA APG", "ScreenSpot"],
+      "split": "blind_slider",
+      "imagePaths": [
+        "training/samples/computer-use/raw/track6_sliders/wb_main_dark.png",
+        "training/samples/computer-use/raw/track6_sliders/wb_extra_dark.png"
+      ],
+      "targetControl": "unseen_dark_theme_all_variants",
+      "goal": { "type": "blindEvalSuite", "includeMediaScrubber": true, "includeProgressHardNegative": true },
+      "tolerance": 0.04,
+      "verificationMethod": "held_out_blind_grounding_and_state_accuracy"
+    }
+  ]
+}

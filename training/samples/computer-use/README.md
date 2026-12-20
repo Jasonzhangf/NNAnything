@@ -17,6 +17,7 @@
 | `raw/track3_layout_frames/` | 4 | Track 3 纯 GUI 多窗口布局评测帧（仅保留 `multi_finder_syssettings.png`、`multi_safari_iterm.png`、`modal_alert_over_finder.png` 与 `capture_layout_manifest.json`，已排除临时调试图） |
 | `raw/track4_item2_frames/` | 14 | Track 4 扩展控件与状态已核验 13 帧 + `capture_item2_manifest.json`（已排除废弃帧 `ss_general.png` 与 `reminders_main.png`） |
 | `raw/track4_item2_v2_extra/` | 10 | Track 4 item2-v2 缺口收口新增 9 帧原生截图 + `capture_item2_v2_manifest.json`（已剔除重复帧） |
+| `raw/track6_sliders/` | 10 | Track 6 标准 UI 滑块样本（macOS 系统设置 5 帧 + 本地标准滑块工作台浅/深色 4 帧 + `capture_track6_sliders_manifest.json`，零验证码/风控滑块） |
 | `crops/hierarchical_v1_v5/` | 583（565 PNG） | Track 2 分层感知切片（`input_field`、`button`、`list_item`、`_groups` 与 `manifest.json`） |
 | `crops/item2_widgets_states/` | 393（392 PNG） | Track 4 v1 扩展控件与状态切片（`dropdown_select`、`toggle_checkbox`、`tab_item`、`menu_popover`、`widget_state` 与 `item2_manifest.json`） |
 | `crops/item2_widgets_states_v2/` | 710 | Track 4 v2 扩展控件与状态切片（`dropdown_select` 24、`toggle_checkbox` 94、`tab_item` 56、`menu_popover` 97、`widget_state` 439） |
@@ -54,6 +55,7 @@
 | Track 4 (`item2_manifest.json`) | `val_item2` | 2 | 阈值校准验证集 |
 | Track 4 (`item2_manifest.json`) | `blind_item2` | 4 | 盲测留出集 |
 | Track 4 (`item2_v2_manifest.json`) | `train_item2_v2` / `val_item2_v2` / `blind_item2` | 13 / 5 / 4 | item2-v2 缺口收口拆分（`blind_item2` 4 帧未变动，零重叠） |
+| Track 6 (`slider_tasks_catalog.json`) | `train_slider` / `val_slider` / `blind_slider` | 4 / 3 / 2 | 标准 UI 滑块任务目录（仅设计与采集，尚未训练） |
 
 零泄漏使用规则：
 
