@@ -307,6 +307,79 @@ fn connected_components(mask: &[u8], w: usize, h: usize) -> Vec<(usize, usize, u
     out
 }
 
+/// Extract enclosed 4-connected background-hole bounding boxes (mirroring OpenCV
+/// `cv2.findContours(..., RETR_LIST)` inner contours on a binary edge mask).
+/// Each hole bbox is expanded by 1px on each side to include its surrounding ring.
+fn connected_hole_components(mask: &[u8], w: usize, h: usize) -> Vec<(usize, usize, usize, usize, usize)> {
+    let n = w * h;
+    if w < 3 || h < 3 {
+        return Vec::new();
+    }
+    let mut visited = vec![0u8; n];
+    let mut queue = VecDeque::new();
+    let mut out = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let start = y * w + x;
+            if mask[start] != 0 || visited[start] != 0 {
+                continue;
+            }
+            visited[start] = 1;
+            queue.clear();
+            queue.push_back((x, y));
+            let (mut x1, mut y1, mut x2, mut y2) = (x, y, x, y);
+            let mut touches_border = false;
+            let mut area = 0usize;
+            while let Some((cx, cy)) = queue.pop_front() {
+                area += 1;
+                if cx == 0 || cy == 0 || cx + 1 == w || cy + 1 == h {
+                    touches_border = true;
+                }
+                if cx < x1 { x1 = cx; }
+                if cy < y1 { y1 = cy; }
+                if cx > x2 { x2 = cx; }
+                if cy > y2 { y2 = cy; }
+                if cx > 0 {
+                    let ni = cy * w + (cx - 1);
+                    if mask[ni] == 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        queue.push_back((cx - 1, cy));
+                    }
+                }
+                if cx + 1 < w {
+                    let ni = cy * w + (cx + 1);
+                    if mask[ni] == 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        queue.push_back((cx + 1, cy));
+                    }
+                }
+                if cy > 0 {
+                    let ni = (cy - 1) * w + cx;
+                    if mask[ni] == 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        queue.push_back((cx, cy - 1));
+                    }
+                }
+                if cy + 1 < h {
+                    let ni = (cy + 1) * w + cx;
+                    if mask[ni] == 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        queue.push_back((cx, cy + 1));
+                    }
+                }
+            }
+            if !touches_border {
+                let bx1 = x1.saturating_sub(1);
+                let by1 = y1.saturating_sub(1);
+                let bx2 = (x2 + 1).min(w - 1);
+                let by2 = (y2 + 1).min(h - 1);
+                out.push((bx1, by1, bx2 - bx1 + 1, by2 - by1 + 1, area));
+            }
+        }
+    }
+    out
+}
+
 /// Fast separable rectangular dilation (`is_max = true`) or erosion (`is_max = false`) on `u8` plane.
 fn morph_1d_h(src: &[u8], w: usize, h: usize, kw: usize, is_max: bool) -> Vec<u8> {
     if kw <= 1 || w == 0 || h == 0 {
@@ -1853,11 +1926,13 @@ pub fn propose_base_cands(
             }
         }
     }
-    // 4. Canny edges for blank cards
+    // 4. Canny edges for blank cards (outer foreground + inner hole contours, matching OpenCV RETR_LIST)
     let edges = l0_pixel::canny_edges(&planes.gray, gw, gh, 20, 80);
     let dil = morph_rect(&edges, gw, gh, 3, 3, true);
     let win_area = (ww as i64 * wh as i64) as f64;
-    for (x, y, bw, bh, _) in connected_components(&dil, gw, gh) {
+    let mut contours = connected_components(&dil, gw, gh);
+    contours.extend(connected_hole_components(&dil, gw, gh));
+    for (x, y, bw, bh, _) in contours {
         let area = (bw * bh) as f64;
         if area < 900.0 || area > win_area * 0.85 {
             continue;
