@@ -28,7 +28,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-_CU_LIB = str(Path(__file__).resolve().parents[2] / "lib")
+_CU_LIB = str(Path(__file__).resolve().parents[1] / "common")
 if _CU_LIB not in sys.path:
     sys.path.insert(0, _CU_LIB)
 import paths
@@ -63,8 +63,8 @@ from train_hierarchical_v1 import (
 from train_universal_v2 import evaluate_via_rust, fit_pca_to_path, mirror_search_box_vec, train_adam
 
 HIER_MANIFEST = paths.HIER_CROPS_DIR / "manifest.json"
-POLICY_V1_PATH = paths.resolve_table("nn_hier_policy_table.json")
-POLICY_V2_PATH = paths.resolve_table("nn_hier_policy_v2_table.json")
+POLICY_V1_PATH = paths.resolve_manifest("hier_v1_training.json")
+POLICY_V2_PATH = paths.resolve_manifest("hier_v2_training.json")
 THR_V1_PATH = paths.resolve_weight("track2_hierarchical/v1/mac-hier-v1-thresholds.json")
 PCA_V3_PATH = paths.resolve_weight("track1_flat/vit-pca-20d-v3.json")
 UNIV_V3_BIN = paths.resolve_weight("track1_flat/mac-base-universal-v3.nnbin")

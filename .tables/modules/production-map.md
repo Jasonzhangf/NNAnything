@@ -105,6 +105,16 @@ source_paths:
   - scripts/native/nn_browser.rs
   - scripts/native/nn_gui.rs
   - scripts/native/gui_tables.rs
+  - scripts/native/l0_geom.rs
+  - scripts/native/l0_ocr.rs
+  - scripts/native/l0_pixel.rs
+  - scripts/native/l0_encode.rs
+  - scripts/native/l0_score.rs
+  - scripts/native/l0_safety.rs
+  - scripts/native/l0_action.rs
+  - scripts/native/gui_io.rs
+  - scripts/native/gui_l1_perceive.rs
+  - scripts/native/gui_l2_plan.rs
   - scripts/native/chip_registry.rs
   - lib/adapters/computer-use/main.swift
   - lib/adapters/computer-use/operations.json

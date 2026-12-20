@@ -28,7 +28,7 @@ from typing import Any
 import numpy as np
 
 CU_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(CU_ROOT / "lib"))
+sys.path.insert(0, str(CU_ROOT / "training" / "common"))
 
 import paths
 

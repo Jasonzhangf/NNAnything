@@ -18,7 +18,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-_CU_LIB = str(Path(__file__).resolve().parents[2] / "lib")
+_CU_LIB = str(Path(__file__).resolve().parents[1] / "common")
 if _CU_LIB not in sys.path:
     sys.path.insert(0, _CU_LIB)
 import paths
@@ -37,7 +37,7 @@ from item2_pipeline import (
 from nn_gui_service import batch_get_vit_embeddings
 from train_and_eval import clone_params, forward_batch, init_params, rust_info, rust_score_batch, serialize_nnbin
 
-POLICY = json.loads(paths.resolve_table("nn_item2_policy_table.json").read_text(encoding="utf-8"))
+POLICY = json.loads(paths.resolve_manifest("item2_v1_splits.json").read_text(encoding="utf-8"))
 MANIFEST = json.loads((paths.MANIFESTS_DIR / "item2_manifest.json").read_text(encoding="utf-8"))
 for _fr in MANIFEST.get("frames", []):
     _fr["path"] = str(paths.resolve_repo_path(_fr["path"]))

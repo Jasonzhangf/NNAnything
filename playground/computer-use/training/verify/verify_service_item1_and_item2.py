@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Unified E2E verification for Item 1 (auto-layout + hierarchical-v4) and Item 2 (ext_widgets + widget_state).
+"""Unified native E2E verification for Item 1 (auto-layout + hierarchical-v4)
+and Item 2 (ext_widgets + widget_state) against Rust `dist/bin/nn-gui`.
 
 Strictly read-only over real HTTP (port=0, zero actuation).
 Modes:
-  --offline (default): uses captured multi_safari_iterm.png for E2 (no VM dependency).
+  --offline (default): uses captured frames (no VM dependency).
   --live: captures a fresh read-only VM screenshot via terminal-mac for E2.
 """
 
@@ -14,30 +15,31 @@ import json
 import os
 import subprocess
 import sys
-import threading
 from pathlib import Path
 from typing import Any
 
-_CU_LIB = str(Path(__file__).resolve().parents[2] / "lib")
-if _CU_LIB not in sys.path:
-    sys.path.insert(0, _CU_LIB)
-import paths
+_CU_COMMON = str(Path(__file__).resolve().parents[1] / "common")
+if _CU_COMMON not in sys.path:
+    sys.path.insert(0, _CU_COMMON)
+import paths  # noqa: E402
 
 paths.ensure_sys_path()
 
-import nn_gui_service as svc
+_VERIFY_DIR = str(Path(__file__).resolve().parent)
+if _VERIFY_DIR not in sys.path:
+    sys.path.insert(0, _VERIFY_DIR)
+import eval_rust_parity as erp  # noqa: E402
 
 OUT_PATH = paths.resolve_result("service_e2e/item1-item2-e2e-verification.json")
 LIVE_SHOT = paths.RESULTS_ROOT / "_runtime_tmp" / "_e2e_final_live.png"
 
 
-def _has_state_fields(st: dict[str, Any] | None) -> bool:
-    if not isinstance(st, dict):
+def _vit_serving_up() -> bool:
+    try:
+        st, body = erp._http_json("http://127.0.0.1:8787/health", timeout=2.0)
+        return st == 200 and body.get("status") == "ok"
+    except Exception:
         return False
-    return all(
-        k in st
-        for k in ("focused", "disabled", "enabled", "selected", "checked", "scores", "modelUsed")
-    )
 
 
 def main() -> int:
@@ -69,144 +71,129 @@ def main() -> int:
     else:
         e2_frame = f_si
 
-    engine = svc.PerceptionEngine(cadence_ms=1000, diff_mad_threshold=1.5)
-    server = svc.make_http_server(engine, host="127.0.0.1", port=0)
-    port = int(server.server_address[1])
-    base = f"http://127.0.0.1:{port}"
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-
+    live_vit = _vit_serving_up()
+    srv = erp.RustServer(
+        offline=not live_vit,
+        vit_cache=paths.VIT_CACHE_PATH if (not live_vit and paths.VIT_CACHE_PATH.is_file()) else None,
+        ocr_cache=paths.OCR_CACHE_PATH if paths.OCR_CACHE_PATH.is_file() else None,
+    )
     try:
+        srv.start()
         report: dict[str, Any] = {
-            "servicePort": port,
+            "servicePort": srv.port,
             "mode": "live" if use_live else "offline",
+            "vitMode": "live_serving" if live_vit else "offline_cache",
             "readOnlyNoActuation": True,
             "actuationsPerformed": 0,
         }
 
         # 1. Auto multi-window + regions + hierarchical-v4 + ext_widgets + widget_state
-        svc._http_json(f"{base}/v1/subscriptions", "POST", {
-            "subId": "auto_front",
+        _, ms_resp = erp._http_json(f"{srv.base}/v1/perceive", "POST", {
+            "imagePath": f_ms,
             "app": "unknown",
-            "autoWindow": True,
-            "parsers": ["layout", "pixel_change", "base_controls", "ext_widgets"],
-            "roles": ["search_box", "text_input", "btn_confirm_agree"],
+            "windowFrame": "auto",
+            "includeExt": True,
         })
-        t_ms = svc._http_json(f"{base}/v1/tick", "POST", {"imagePath": f_ms, "force": True})
-        snap_ms = svc._http_json(f"{base}/v1/snapshot")
-        af_ms = snap_ms["subscriptions"]["auto_front"]
-        bc_ms = af_ms["parsers"]["base_controls"]
-        ew_ms = af_ms["parsers"]["ext_widgets"]
+        ms_perc = ms_resp.get("perception") or {}
+        ms_bc = ms_perc.get("baseControls") or {}
+        ms_ew = ms_perc.get("extWidgets") or {}
+        ms_sb_state = ((ms_bc.get("roles") or {}).get("search_box") or {}).get("state")
         t1_ok = (
-            len(snap_ms["windows"]) >= 3
-            and len(af_ms["regions"]) >= 2
-            and bc_ms["engine"] == "hierarchical-v4"
-            and ew_ms["engine"] == "item2-ext-v1"
-            and t_ms["actuationsPerformed"] == 0
-            and _has_state_fields(bc_ms["roles"]["search_box"].get("state"))
+            len((ms_perc.get("layout") or {}).get("windows", [])) >= 3
+            and len(ms_perc.get("regions") or []) >= 2
+            and ms_bc.get("engine") == "hierarchical-v4"
+            and ms_ew.get("engine") == "item2-ext-v1"
+            and ms_resp.get("actuationsPerformed") == 0
+            and erp._has_state_fields(ms_sb_state)
         )
-        report["actuationsPerformed"] += int(t_ms.get("actuationsPerformed", 0))
+        report["actuationsPerformed"] += int(ms_resp.get("actuationsPerformed", 0))
         report["E1_autoLayoutAndDualHeads"] = {
             "passed": t1_ok,
-            "windowCount": len(snap_ms["windows"]),
-            "regions": [r["type"] for r in af_ms["regions"]],
-            "baseEngine": bc_ms["engine"],
-            "extEngine": ew_ms["engine"],
-            "searchBoxState": bc_ms["roles"]["search_box"].get("state"),
-            "dropdownCountOnMulti": len(ew_ms["widgets"].get("dropdown_select", [])),
-            "layoutMs": t_ms["layoutMs"],
+            "windowCount": len((ms_perc.get("layout") or {}).get("windows", [])),
+            "regions": [r["type"] for r in ms_perc.get("regions") or []],
+            "baseEngine": ms_bc.get("engine"),
+            "extEngine": ms_ew.get("engine"),
+            "searchBoxState": ms_sb_state,
+            "dropdownCountOnMulti": len((ms_ew.get("widgets") or {}).get("dropdown_select", [])),
         }
 
         # 2. Live VM (or offline captured) auto-window + hierarchical-v4 + ext_widgets
-        t_lv = svc._http_json(f"{base}/v1/tick", "POST", {"imagePath": e2_frame, "force": True})
-        snap_lv = svc._http_json(f"{base}/v1/snapshot")
-        af_lv = snap_lv["subscriptions"]["auto_front"]
+        _, lv_resp = erp._http_json(f"{srv.base}/v1/perceive", "POST", {
+            "imagePath": e2_frame,
+            "app": "unknown",
+            "windowFrame": "auto",
+            "includeExt": True,
+        })
+        lv_perc = lv_resp.get("perception") or {}
+        lv_bc = lv_perc.get("baseControls") or {}
+        lv_ew = lv_perc.get("extWidgets") or {}
         t2_ok = (
-            len(snap_lv["windows"]) >= 1
-            and af_lv["parsers"]["base_controls"]["engine"] == "hierarchical-v4"
-            and af_lv["parsers"]["ext_widgets"]["engine"] == "item2-ext-v1"
-            and t_lv["actuationsPerformed"] == 0
+            len((lv_perc.get("layout") or {}).get("windows", [])) >= 1
+            and lv_bc.get("engine") == "hierarchical-v4"
+            and lv_ew.get("engine") == "item2-ext-v1"
+            and lv_resp.get("actuationsPerformed") == 0
         )
-        report["actuationsPerformed"] += int(t_lv.get("actuationsPerformed", 0))
+        report["actuationsPerformed"] += int(lv_resp.get("actuationsPerformed", 0))
         report["E2_liveVmFrame"] = {
             "passed": t2_ok,
             "sourceMode": "live" if use_live else "offline_captured",
-            "windowCount": len(snap_lv["windows"]),
-            "frontFrame": af_lv["windowFrame"],
-            "regions": [r["type"] for r in af_lv["regions"]],
-            "extCounts": {k: len(v) for k, v in af_lv["parsers"]["ext_widgets"]["widgets"].items()},
+            "windowCount": len((lv_perc.get("layout") or {}).get("windows", [])),
+            "frontFrame": lv_perc.get("windowFrame"),
+            "regions": [r["type"] for r in lv_perc.get("regions") or []],
+            "extCounts": {k: len(v) for k, v in (lv_ew.get("widgets") or {}).items()},
         }
 
-        # 3. Unseen blind_item2 frames via /v1/plan click_role for ext_widgets + explicit state JSON
-        p_cc_dd = svc._http_json(f"{base}/v1/plan", "POST", {
-            "imagePath": f_cc,
-            "requests": [{"reqId": "cc_dd", "app": "System Settings", "windowFrame": [284, 65, 717, 626], "intent": "click_role", "role": "dropdown_select"}],
-        })["results"][0]
-        p_cc_tg = svc._http_json(f"{base}/v1/plan", "POST", {
-            "imagePath": f_cc,
-            "requests": [{"reqId": "cc_tg", "app": "System Settings", "windowFrame": [284, 65, 717, 626], "intent": "click_role", "role": "toggle_checkbox"}],
-        })["results"][0]
-        p_it_tab = svc._http_json(f"{base}/v1/plan", "POST", {
-            "imagePath": f_it,
-            "requests": [{"reqId": "it_tab", "app": "iTerm", "windowFrame": [348, 174, 586, 464], "intent": "click_role", "role": "tab_item"}],
-        })["results"][0]
-        p_fm_menu = svc._http_json(f"{base}/v1/plan", "POST", {
-            "imagePath": f_fm,
-            "requests": [{"reqId": "fm_menu", "app": "Finder", "windowFrame": [179, 95, 918, 435], "intent": "click_role", "role": "menu_item"}],
-        })["results"][0]
-
-        p_cc_dd2 = svc._http_json(f"{base}/v1/plan", "POST", {
-            "imagePath": f_cc,
-            "requests": [{
-                "reqId": "cc_dd2",
-                "app": "System Settings",
-                "windowFrame": [284, 65, 717, 626],
-                "intent": "click_role",
-                "role": "dropdown_select",
-                "failedBboxes": [p_cc_dd["matchedBbox"]],
-            }],
-        })["results"][0]
-
+        # 3. Blind item2 frames via /v1/plan click_role + explicit state JSON
+        _, _, p_cc_dd = erp._plan_one(srv.base, Path(f_cc), {"reqId": "cc_dd", "app": "System Settings", "windowFrame": [284, 65, 717, 626], "intent": "click_role", "role": "dropdown_select"})
+        _, _, p_cc_tg = erp._plan_one(srv.base, Path(f_cc), {"reqId": "cc_tg", "app": "System Settings", "windowFrame": [284, 65, 717, 626], "intent": "click_role", "role": "toggle_checkbox"})
+        _, _, p_it_tab = erp._plan_one(srv.base, Path(f_it), {"reqId": "it_tab", "app": "iTerm", "windowFrame": [348, 174, 586, 464], "intent": "click_role", "role": "tab_item"})
+        _, _, p_fm_menu = erp._plan_one(srv.base, Path(f_fm), {"reqId": "fm_menu", "app": "Finder", "windowFrame": [179, 95, 918, 435], "intent": "click_role", "role": "menu_item"})
+        _, _, p_cc_dd2 = erp._plan_one(srv.base, Path(f_cc), {
+            "reqId": "cc_dd2",
+            "app": "System Settings",
+            "windowFrame": [284, 65, 717, 626],
+            "intent": "click_role",
+            "role": "dropdown_select",
+            "failedBboxes": [p_cc_dd["matchedBbox"]] if p_cc_dd.get("matchedBbox") else [],
+        })
         t3_ok = (
-            p_cc_dd["ok"] and _has_state_fields(p_cc_dd.get("state"))
-            and p_cc_tg["ok"] and _has_state_fields(p_cc_tg.get("state"))
-            and p_it_tab["ok"] and _has_state_fields(p_it_tab.get("state"))
-            and p_fm_menu["ok"] and _has_state_fields(p_fm_menu.get("state"))
-            and p_cc_dd2["ok"] and p_cc_dd2["matchedBbox"] != p_cc_dd["matchedBbox"]
+            p_cc_dd.get("ok") is True and erp._has_state_fields(p_cc_dd.get("state"))
+            and p_cc_tg.get("ok") is True and erp._has_state_fields(p_cc_tg.get("state"))
+            and p_it_tab.get("ok") is True and erp._has_state_fields(p_it_tab.get("state"))
+            and p_fm_menu.get("ok") is True and erp._has_state_fields(p_fm_menu.get("state"))
+            and p_cc_dd2.get("ok") is True and p_cc_dd2.get("matchedBbox") != p_cc_dd.get("matchedBbox")
         )
         report["E3_item2BlindPlanAndState"] = {
             "passed": t3_ok,
-            "dropdown": {"ok": p_cc_dd["ok"], "bbox": p_cc_dd.get("matchedBbox"), "state": p_cc_dd.get("state")},
-            "dropdownAfterExclude": {"ok": p_cc_dd2["ok"], "bbox": p_cc_dd2.get("matchedBbox")},
-            "toggle": {"ok": p_cc_tg["ok"], "bbox": p_cc_tg.get("matchedBbox"), "state": p_cc_tg.get("state")},
-            "tab": {"ok": p_it_tab["ok"], "bbox": p_it_tab.get("matchedBbox"), "state": p_it_tab.get("state")},
-            "menu": {"ok": p_fm_menu["ok"], "bbox": p_fm_menu.get("matchedBbox"), "state": p_fm_menu.get("state")},
+            "dropdown": {"ok": p_cc_dd.get("ok"), "bbox": p_cc_dd.get("matchedBbox"), "state": p_cc_dd.get("state")},
+            "dropdownAfterExclude": {"ok": p_cc_dd2.get("ok"), "bbox": p_cc_dd2.get("matchedBbox")},
+            "toggle": {"ok": p_cc_tg.get("ok"), "bbox": p_cc_tg.get("matchedBbox"), "state": p_cc_tg.get("state")},
+            "tab": {"ok": p_it_tab.get("ok"), "bbox": p_it_tab.get("matchedBbox"), "state": p_it_tab.get("state")},
+            "menu": {"ok": p_fm_menu.get("ok"), "bbox": p_fm_menu.get("matchedBbox"), "state": p_fm_menu.get("state")},
         }
 
         # 4. Hierarchical-v4 backtrack + WeChat flat override preserved
-        p_maps = svc._http_json(f"{base}/v1/plan", "POST", {
-            "imagePath": f_maps,
-            "requests": [{"reqId": "maps_ok", "app": "Maps", "windowFrame": "auto", "intent": "click_role", "role": "btn_confirm_agree"}],
-        })["results"][0]
-        p_maps_bt = svc._http_json(f"{base}/v1/plan", "POST", {
-            "imagePath": f_maps,
-            "requests": [{"reqId": "maps_bt", "app": "Maps", "windowFrame": "auto", "intent": "click_role", "role": "btn_confirm_agree", "failedBboxes": [p_maps["matchedBbox"]]}],
-        })["results"][0]
-        p_wc = svc._http_json(f"{base}/v1/plan", "POST", {
-            "imagePath": f_wc,
-            "requests": [{"reqId": "wc_s", "app": "微信", "windowFrame": [200, 80, 880, 640], "intent": "click_role", "role": "search_box"}],
-        })["results"][0]
-
+        _, _, p_maps = erp._plan_one(srv.base, Path(f_maps), {"reqId": "maps_ok", "app": "Maps", "windowFrame": "auto", "intent": "click_role", "role": "btn_confirm_agree"})
+        _, _, p_maps_bt = erp._plan_one(srv.base, Path(f_maps), {
+            "reqId": "maps_bt",
+            "app": "Maps",
+            "windowFrame": "auto",
+            "intent": "click_role",
+            "role": "btn_confirm_agree",
+            "failedBboxes": [p_maps["matchedBbox"]] if p_maps.get("matchedBbox") else [],
+        })
+        _, _, p_wc = erp._plan_one(srv.base, Path(f_wc), {"reqId": "wc_s", "app": "微信", "windowFrame": [200, 80, 880, 640], "intent": "click_role", "role": "search_box"})
         t4_ok = (
-            p_maps["ok"] and p_maps["engine"] == "hierarchical-v4" and _has_state_fields(p_maps.get("state"))
-            and (p_maps_bt["roleInfo"]["passUsed"] == 2)
-            and p_wc["ok"] and p_wc["engine"] == "flat-wechat-v2" and _has_state_fields(p_wc.get("state"))
+            p_maps.get("ok") is True and p_maps.get("engine") == "hierarchical-v4" and erp._has_state_fields(p_maps.get("state"))
+            and (p_maps_bt.get("roleInfo") or {}).get("passUsed") == 2
+            and p_wc.get("ok") is True and p_wc.get("engine") == "flat-wechat-v2" and erp._has_state_fields(p_wc.get("state"))
         )
         report["E4_hierBacktrackAndWechatOverride"] = {
             "passed": t4_ok,
             "mapsEngine": p_maps.get("engine"),
             "mapsRegion": p_maps.get("region"),
             "mapsState": p_maps.get("state"),
-            "mapsBacktrackPassUsed": p_maps_bt["roleInfo"].get("passUsed"),
+            "mapsBacktrackPassUsed": (p_maps_bt.get("roleInfo") or {}).get("passUsed"),
             "wechatEngine": p_wc.get("engine"),
             "wechatModel": p_wc.get("modelUsed"),
             "wechatState": p_wc.get("state"),
@@ -214,11 +201,10 @@ def main() -> int:
 
         report["overallPassed"] = bool(t1_ok and t2_ok and t3_ok and t4_ok)
     finally:
-        engine.stop_cadence()
-        server.shutdown()
-        server.server_close()
+        stop_info = srv.stop()
 
-    report["portClosedCleanly"] = svc._verify_port_closed(port)
+    report["portClosedCleanly"] = stop_info.get("portClosedCleanly")
+    report["exitCode"] = stop_info.get("exitCode")
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))

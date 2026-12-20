@@ -14,7 +14,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-_CU_LIB = str(Path(__file__).resolve().parents[2] / "lib")
+_CU_LIB = str(Path(__file__).resolve().parents[1] / "common")
 if _CU_LIB not in sys.path:
     sys.path.insert(0, _CU_LIB)
 import paths
@@ -24,7 +24,7 @@ paths.ensure_sys_path()
 from gui_pipeline import flush_caches, run_ocr
 
 FDIR = paths.TRACK4_ITEM2_FRAMES_DIR
-POLICY = json.loads(paths.resolve_table("nn_item2_policy_table.json").read_text(encoding="utf-8"))
+POLICY = json.loads(paths.resolve_manifest("item2_v1_splits.json").read_text(encoding="utf-8"))
 MANIFEST_OUT = paths.MANIFESTS_DIR / "item2_manifest.json"
 HSAMPLES = paths.ITEM2_CROPS_DIR
 HSAMPLES_MANIFEST = HSAMPLES / "item2_manifest.json"

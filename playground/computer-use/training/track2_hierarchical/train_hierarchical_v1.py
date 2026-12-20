@@ -28,7 +28,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-_CU_LIB = str(Path(__file__).resolve().parents[2] / "lib")
+_CU_LIB = str(Path(__file__).resolve().parents[1] / "common")
 if _CU_LIB not in sys.path:
     sys.path.insert(0, _CU_LIB)
 import paths

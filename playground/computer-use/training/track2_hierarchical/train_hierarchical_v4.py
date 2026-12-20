@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-_CU_LIB = str(Path(__file__).resolve().parents[2] / "lib")
+_CU_LIB = str(Path(__file__).resolve().parents[1] / "common")
 if _CU_LIB not in sys.path:
     sys.path.insert(0, _CU_LIB)
 import paths
@@ -75,7 +75,7 @@ from train_hierarchical_v3 import (
 from train_universal_v2 import evaluate_via_rust, fit_pca_to_path
 
 HIER_MANIFEST = paths.HIER_CROPS_DIR / "manifest.json"
-POLICY_V4_PATH = paths.resolve_table("nn_hier_policy_v4_table.json")
+POLICY_V4_PATH = paths.resolve_manifest("hier_v4_training.json")
 PCA_V6_PATH = paths.resolve_weight("track2_hierarchical/pca/vit-pca-20d-v6.json")
 COARSE_V4_BIN = paths.resolve_weight("track2_hierarchical/v4/mac-coarse-v4.nnbin")
 FINE_IN_V4_BIN = paths.resolve_weight("track2_hierarchical/v4/mac-fine-input-v4.nnbin")

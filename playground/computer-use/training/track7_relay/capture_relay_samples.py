@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-LIB_DIR = Path(__file__).resolve().parents[2] / "lib"
+LIB_DIR = Path(__file__).resolve().parents[1] / "common"
 sys.path.insert(0, str(LIB_DIR))
 
 import paths

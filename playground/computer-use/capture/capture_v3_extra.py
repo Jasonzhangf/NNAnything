@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import sys
-_CU_LIB = str(Path(__file__).resolve().parents[1] / "lib")
+_CU_LIB = str(Path(__file__).resolve().parents[1] / "training" / "common")
 if _CU_LIB not in sys.path:
     sys.path.insert(0, _CU_LIB)
 import paths

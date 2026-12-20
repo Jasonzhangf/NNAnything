@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Standalone parity, latency/memory benchmark, and optional live VM spot-check
-for the Rust `dist/bin/nn-gui` service against Python `nn_gui_service.py`.
+"""Standalone native verification, optional benchmark, and live VM spot-check
+for the Rust `dist/bin/nn-gui` service directly against ground-truth manifests
+and golden contract assertions (zero Python production runtime dependencies).
 
 Zero thresholds, recalls, or safety assertions are weakened. Every mismatch
-records the exact request JSON, expected Python output, and actual Rust output.
+records the exact request JSON, expected GT/golden contract, and actual Rust output.
 
 Modes:
-  (default)   Run full offline parity suite (S_health, L_layout, E_item1_item2,
-              A_extract, SL_slider, R_relay, Shutdown) + head-to-head benchmark.
+  (default)   Run full verification suite (S_health, L_layout, E_item1_item2,
+              A_extract, SL_slider, R_relay, Shutdown) + optional Rust benchmark.
   --live-vm   Run read-only live VM spot-check (requires terminal-mac VM and
               video/serving on 127.0.0.1:8787; NEVER sends cmd+tab or writes).
-  --no-bench  Skip head-to-head benchmark.
+  --offline   Use --offline + --vit-cache instead of live video/serving.
+  --no-bench  Skip warm Rust latency benchmark.
   --out PATH  Save full JSON report to PATH.
 """
 
@@ -20,7 +22,6 @@ import argparse
 import json
 import os
 import re
-import signal
 import socket
 import statistics
 import subprocess
@@ -32,16 +33,16 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-_CU_LIB = str(Path(__file__).resolve().parents[2] / "lib")
-if _CU_LIB not in sys.path:
-    sys.path.insert(0, _CU_LIB)
+_CU_COMMON = str(Path(__file__).resolve().parents[1] / "common")
+if _CU_COMMON not in sys.path:
+    sys.path.insert(0, _CU_COMMON)
 import paths  # noqa: E402
 
 paths.ensure_sys_path()
 
 
 NN_GUI_BIN = Path(
-    os.environ.get("NN_GUI_BIN") or (paths.REPO_ROOT / "dist" / "bin" / "nn-gui")
+    os.environ.get("NN_GUI_BIN") or paths.NN_GUI_BIN
 )
 OCR_CACHE = paths.SAMPLES_ROOT / "caches" / "ocr_cache.json"
 VIT_CACHE = paths.SAMPLES_ROOT / "caches" / "vit_cache.json"
@@ -313,93 +314,8 @@ class RustServer:
             self._rss.stop()
 
 
-class PythonServer:
-    """Runs Python `nn_gui_service.py` in a clean child process for fair RSS/startup comparison."""
-
-    def __init__(self) -> None:
-        self.port = _find_free_port()
-        self.base = f"http://127.0.0.1:{self.port}"
-        self.proc: subprocess.Popen[str] | None = None
-        self.startup_ms = 0.0
-        self.stderr_lines: list[str] = []
-        self._rss: RssPoller | None = None
-
-    def start(self, timeout: float = 30.0) -> None:
-        bootstrap = (
-            "import json, sys, threading; "
-            f"sys.path.insert(0, {str(paths.LIB_DIR)!r}); "
-            "import paths; paths.ensure_sys_path(); "
-            "import nn_gui_service as svc; "
-            "eng = svc.PerceptionEngine(cadence_ms=1000, diff_mad_threshold=1.5); "
-            f"srv = svc.make_http_server(eng, host='127.0.0.1', port={self.port}); "
-            "print(f'LISTENING http://127.0.0.1:{srv.server_address[1]}', flush=True); "
-            "srv.serve_forever()"
-        )
-        t0 = time.perf_counter()
-        self.proc = subprocess.Popen(
-            [sys.executable, "-B", "-c", bootstrap],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=_child_env(),
-        )
-        self._rss = RssPoller(self.proc.pid)
-        self._rss.start()
-        assert self.proc.stdout is not None
-
-        def _drain_err() -> None:
-            assert self.proc is not None and self.proc.stderr is not None
-            for ln in self.proc.stderr:
-                self.stderr_lines.append(ln.rstrip())
-
-        threading.Thread(target=_drain_err, daemon=True).start()
-
-        deadline = time.perf_counter() + timeout
-        listening = False
-        while time.perf_counter() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError(
-                    f"python nn_gui_service exited early rc={self.proc.returncode}: {' | '.join(self.stderr_lines)}"
-                )
-            line = self.proc.stdout.readline()
-            if line and "LISTENING" in line:
-                m = re.search(r"LISTENING\s+http://127\.0\.0\.1:(\d+)", line)
-                if m:
-                    self.port = int(m.group(1))
-                    self.base = f"http://127.0.0.1:{self.port}"
-                    listening = True
-                    break
-        if not listening:
-            self.stop()
-            raise RuntimeError("python nn_gui_service did not print LISTENING")
-
-        st, body = _http_json(f"{self.base}/v1/health", timeout=5.0)
-        if st != 200:
-            self.stop()
-            raise RuntimeError(f"python /v1/health failed ({st}): {body}")
-        self.startup_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-
-    def stop(self) -> dict[str, Any]:
-        peak_rss_mb = 0.0
-        if self.proc is not None:
-            if self.proc.poll() is None:
-                self.proc.send_signal(signal.SIGTERM)
-                try:
-                    self.proc.wait(timeout=4.0)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-                    self.proc.wait(timeout=2.0)
-            if self._rss is not None:
-                peak_rss_mb = self._rss.stop()
-        return {
-            "portClosedCleanly": _verify_port_closed(self.port),
-            "peakRssMb": peak_rss_mb,
-            "stderrTail": self.stderr_lines[-10:],
-        }
-
-
 # ---------------------------------------------------------------------------
-# Offline Parity Checks
+# Native GT / Golden Contract Checks
 # ---------------------------------------------------------------------------
 
 
@@ -425,12 +341,12 @@ def _plan_one(base: str, image_path: Path, req: dict[str, Any]) -> tuple[dict[st
     return payload, {"status": st, **resp}, r0
 
 
-def _mismatch(check: str, req: Any, expected_py: Any, actual_rs: Any, note: str) -> dict[str, Any]:
+def _mismatch(check: str, req: Any, expected: Any, actual_rs: Any, note: str) -> dict[str, Any]:
     return {
         "check": check,
         "note": note,
         "request": req,
-        "expectedPython": expected_py,
+        "expected": expected,
         "actualRust": actual_rs,
     }
 
@@ -465,7 +381,6 @@ def check_s_health(rs_base: str, mismatches: list[dict[str, Any]]) -> dict[str, 
 
 def check_l_layout(
     rs_base: str,
-    py_base: str,
     mismatches: list[dict[str, Any]],
 ) -> dict[str, Any]:
     gt = json.loads((paths.MANIFESTS_DIR / "layout_gt.json").read_text(encoding="utf-8"))
@@ -572,13 +487,6 @@ def check_l_layout(
 
     mean_iou = round(sum(ious) / len(ious), 4) if ious else 0.0
     ok = (total_hit >= 14 if total_exp == 15 else (total_hit / max(1, total_exp) >= 14.0 / 15.0)) and mean_iou >= 0.85
-    # Also fetch Python layout-eval-report summary if present for comparison
-    py_layout_rep = paths.resolve_result("track3_layout/layout-eval-report.json")
-    py_summary = None
-    if py_layout_rep.is_file():
-        d = json.loads(py_layout_rep.read_text(encoding="utf-8"))
-        py_summary = {k: d.get(k) for k in ("windowRecall", "meanWinFrameIoU", "activeAccuracy", "occlusionAccuracy", "regionRecall")}
-
     return {
         "passed": ok,
         "windowRecall": f"{total_hit}/{total_exp}",
@@ -586,7 +494,6 @@ def check_l_layout(
         "activeAccuracy": f"{active_ok}/{active_n}",
         "occlusionAccuracy": f"{occ_ok}/{occ_n}",
         "regionRecall": f"{reg_hits}/{reg_tot}",
-        "pythonBaseline": py_summary,
         "frames": per_frame,
     }
 
@@ -629,15 +536,14 @@ def _match_widget_hits(
 
 def check_e_item1_item2(
     rs_base: str,
-    py_base: str,
     mismatches: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    # Part A: item2_v2_manifest.json val + blind frames recall & FP comparison (Python vs Rust)
+    # Part A: item2_v2_manifest.json val + blind frames recall & FP assertion (golden: TP >= 71/88, FP <= 36)
     mf = json.loads((paths.MANIFESTS_DIR / "item2_v2_manifest.json").read_text(encoding="utf-8"))
     eval_frames = [fr for fr in mf["frames"] if ("val" in fr["split"] or "blind" in fr["split"])]
 
     rs_tp = rs_fn = rs_fp = 0
-    py_tp = py_fn = py_fp = 0
+    total_gt = 0
     frame_cmp: list[dict[str, Any]] = []
     manifest_err_frames: list[str] = []
 
@@ -647,8 +553,8 @@ def check_e_item1_item2(
         targets = fr.get("targets", [])
         if not targets:
             continue
+        total_gt += len(targets)
 
-        # Rust /v1/perceive
         rs_req = {
             "imagePath": str(img_p),
             "app": "unknown",
@@ -664,50 +570,18 @@ def check_e_item1_item2(
             manifest_err_frames.append(fr["id"])
             mismatches.append(_mismatch(f"E_item2_manifest:{fr['id']}", rs_req, {"ok": True}, {"status": st_r, "body": resp_r}, "rust perceive failed"))
 
-        # Python /v1/plan per unique cls (or /v1/subscriptions + /v1/tick + /v1/snapshot)
-        py_widgets: dict[str, list[dict[str, Any]]] = {}
-        try:
-            _http_json(f"{py_base}/v1/subscriptions", "POST", {
-                "subId": f"cmp_{fr['id']}",
-                "app": "unknown",
-                "windowFrame": wf,
-                "parsers": ["ext_widgets"],
-            })
-            _http_json(f"{py_base}/v1/tick", "POST", {"imagePath": str(img_p), "force": True})
-            _, snap = _http_json(f"{py_base}/v1/snapshot")
-            sub = snap.get("subscriptions", {}).get(f"cmp_{fr['id']}", {})
-            py_widgets = (sub.get("parsers", {}).get("ext_widgets", {}) or {}).get("widgets") or {}
-            _http_json(f"{py_base}/v1/subscriptions/cmp_{fr['id']}", "DELETE")
-        except Exception:
-            pass
-
         tp_r, fn_r, fp_r, det_r = _match_widget_hits(targets, rs_widgets)
-        tp_p, fn_p, fp_p, _ = _match_widget_hits(targets, py_widgets)
         rs_tp += tp_r
         rs_fn += fn_r
         rs_fp += fp_r
-        py_tp += tp_p
-        py_fn += fn_p
-        py_fp += fp_p
         frame_cmp.append({
             "id": fr["id"],
             "split": fr["split"],
             "gtCount": len(targets),
             "rust": {"tp": tp_r, "fn": fn_r, "fp": fp_r, "counts": {k: len(v) for k, v in rs_widgets.items()}},
-            "python": {"tp": tp_p, "fn": fn_p, "fp": fp_p, "counts": {k: len(v) for k, v in py_widgets.items()}},
         })
-        if tp_r < tp_p:
-            mismatches.append(
-                _mismatch(
-                    f"E_item2_manifest:{fr['id']}",
-                    rs_req,
-                    {"tp": tp_p, "fp": fp_p, "counts": {k: len(v) for k, v in py_widgets.items()}},
-                    {"tp": tp_r, "fp": fp_r, "counts": {k: len(v) for k, v in rs_widgets.items()}, "details": det_r},
-                    "rust ext_widgets recall below python",
-                )
-            )
 
-    # Part B: E3 + E4 plan parity (matching verify_service_item1_and_item2.py exactly!)
+    # Part B: E3 + E4 plan assertions against golden contract
     f_cc = paths.TRACK4_ITEM2_FRAMES_DIR / "ss_controlcenter.png"
     f_it = paths.TRACK4_ITEM2_FRAMES_DIR / "iterm_find.png"
     f_fm = paths.TRACK4_ITEM2_FRAMES_DIR / "finder_menu.png"
@@ -715,31 +589,28 @@ def check_e_item1_item2(
     f_wc = paths.TRACK1_FRAMES_DIR / "wechat_multi_msg_01.png"
 
     plan_cases = [
-        ("cc_dd", f_cc, {"reqId": "cc_dd", "app": "System Settings", "windowFrame": [284, 65, 717, 626], "intent": "click_role", "role": "dropdown_select"}),
-        ("cc_tg", f_cc, {"reqId": "cc_tg", "app": "System Settings", "windowFrame": [284, 65, 717, 626], "intent": "click_role", "role": "toggle_checkbox"}),
-        ("it_tab", f_it, {"reqId": "it_tab", "app": "iTerm", "windowFrame": [348, 174, 586, 464], "intent": "click_role", "role": "tab_item"}),
-        ("fm_menu", f_fm, {"reqId": "fm_menu", "app": "Finder", "windowFrame": [179, 95, 918, 435], "intent": "click_role", "role": "menu_item"}),
-        ("maps_ok", f_maps, {"reqId": "maps_ok", "app": "Maps", "windowFrame": "auto", "intent": "click_role", "role": "btn_confirm_agree"}),
-        ("wc_s", f_wc, {"reqId": "wc_s", "app": "微信", "windowFrame": [200, 80, 880, 640], "intent": "click_role", "role": "search_box"}),
+        ("cc_dd", f_cc, {"reqId": "cc_dd", "app": "System Settings", "windowFrame": [284, 65, 717, 626], "intent": "click_role", "role": "dropdown_select"}, "item2-ext-v1"),
+        ("cc_tg", f_cc, {"reqId": "cc_tg", "app": "System Settings", "windowFrame": [284, 65, 717, 626], "intent": "click_role", "role": "toggle_checkbox"}, "item2-ext-v1"),
+        ("it_tab", f_it, {"reqId": "it_tab", "app": "iTerm", "windowFrame": [348, 174, 586, 464], "intent": "click_role", "role": "tab_item"}, "item2-ext-v1"),
+        ("fm_menu", f_fm, {"reqId": "fm_menu", "app": "Finder", "windowFrame": [179, 95, 918, 435], "intent": "click_role", "role": "menu_item"}, "item2-ext-v1"),
+        ("maps_ok", f_maps, {"reqId": "maps_ok", "app": "Maps", "windowFrame": "auto", "intent": "click_role", "role": "btn_confirm_agree"}, "hierarchical-v4"),
+        ("wc_s", f_wc, {"reqId": "wc_s", "app": "微信", "windowFrame": [200, 80, 880, 640], "intent": "click_role", "role": "search_box"}, "flat-wechat-v2"),
     ]
     rs_plans: dict[str, dict[str, Any]] = {}
-    py_plans: dict[str, dict[str, Any]] = {}
     plan_reqs: dict[str, Any] = {}
-    for cid, img_p, req in plan_cases:
+    exp_engines: dict[str, str] = {}
+    for cid, img_p, req, exp_eng in plan_cases:
         pl_r, _, r0_r = _plan_one(rs_base, img_p, req)
-        _, _, r0_p = _plan_one(py_base, img_p, req)
         rs_plans[cid] = r0_r
-        py_plans[cid] = r0_p
         plan_reqs[cid] = pl_r
+        exp_engines[cid] = exp_eng
 
     # Failed bbox backtrack cases
-    cc_dd_bb = rs_plans["cc_dd"].get("matchedBbox") or py_plans["cc_dd"].get("matchedBbox")
+    cc_dd_bb = rs_plans["cc_dd"].get("matchedBbox")
     _, _, r_cc_dd2 = _plan_one(rs_base, f_cc, {"reqId": "cc_dd2", "app": "System Settings", "windowFrame": [284, 65, 717, 626], "intent": "click_role", "role": "dropdown_select", "failedBboxes": [cc_dd_bb] if cc_dd_bb else []})
-    _, _, p_cc_dd2 = _plan_one(py_base, f_cc, {"reqId": "cc_dd2", "app": "System Settings", "windowFrame": [284, 65, 717, 626], "intent": "click_role", "role": "dropdown_select", "failedBboxes": [py_plans["cc_dd"].get("matchedBbox")] if py_plans["cc_dd"].get("matchedBbox") else []})
 
     maps_bb = rs_plans["maps_ok"].get("matchedBbox")
     _, _, r_maps_bt = _plan_one(rs_base, f_maps, {"reqId": "maps_bt", "app": "Maps", "windowFrame": "auto", "intent": "click_role", "role": "btn_confirm_agree", "failedBboxes": [maps_bb] if maps_bb else []})
-    _, _, p_maps_bt = _plan_one(py_base, f_maps, {"reqId": "maps_bt", "app": "Maps", "windowFrame": "auto", "intent": "click_role", "role": "btn_confirm_agree", "failedBboxes": [py_plans["maps_ok"].get("matchedBbox")] if py_plans["maps_ok"].get("matchedBbox") else []})
 
     e3_ok = (
         rs_plans["cc_dd"].get("ok") is True and _has_state_fields(rs_plans["cc_dd"].get("state"))
@@ -758,24 +629,24 @@ def check_e_item1_item2(
         and _has_state_fields(rs_plans["wc_s"].get("state"))
     )
 
-    for cid, _, _ in plan_cases:
-        if rs_plans[cid].get("ok") != py_plans[cid].get("ok") or rs_plans[cid].get("engine") != py_plans[cid].get("engine") or not _has_state_fields(rs_plans[cid].get("state")):
+    for cid, _, _, exp_eng in plan_cases:
+        if rs_plans[cid].get("ok") is not True or rs_plans[cid].get("engine") != exp_eng or not _has_state_fields(rs_plans[cid].get("state")):
             mismatches.append(
                 _mismatch(
                     f"E_plan:{cid}",
                     plan_reqs[cid],
-                    py_plans[cid],
+                    {"ok": True, "engine": exp_eng, "hasState": True},
                     rs_plans[cid],
                     "plan ok/engine/state mismatch",
                 )
             )
     if (r_maps_bt.get("roleInfo") or {}).get("passUsed") != 2:
         mismatches.append(
-            _mismatch("E_plan:maps_bt", {"failedBboxes": [maps_bb]}, p_maps_bt, r_maps_bt, "expected passUsed == 2 on backtrack")
+            _mismatch("E_plan:maps_bt", {"failedBboxes": [maps_bb]}, {"passUsed": 2}, r_maps_bt, "expected passUsed == 2 on backtrack")
         )
     if not (r_cc_dd2.get("ok") is True and r_cc_dd2.get("matchedBbox") != rs_plans["cc_dd"].get("matchedBbox")):
         mismatches.append(
-            _mismatch("E_plan:cc_dd2", {"failedBboxes": [cc_dd_bb]}, p_cc_dd2, r_cc_dd2, "failedBboxes exclusion failed")
+            _mismatch("E_plan:cc_dd2", {"failedBboxes": [cc_dd_bb]}, {"ok": True, "differentBbox": True}, r_cc_dd2, "failedBboxes exclusion failed")
         )
 
     # Part C: E1 auto-layout on multi_finder_syssettings
@@ -809,40 +680,51 @@ def check_e_item1_item2(
             )
         )
 
-    manifest_ok = len(manifest_err_frames) == 0 and rs_tp >= py_tp and rs_fp <= py_fp
+    tp_floor = 71 if total_gt == 88 else int(total_gt * (71.0 / 88.0))
+    fp_ceil = 36 if total_gt == 88 else int(total_gt * (36.0 / 88.0))
+    manifest_ok = len(manifest_err_frames) == 0 and rs_tp >= tp_floor and rs_fp <= fp_ceil
+    if not manifest_ok:
+        mismatches.append(
+            _mismatch(
+                "E_item2_manifest_gate",
+                {"manifest": "item2_v2_manifest.json", "splits": ["val", "blind"]},
+                {"tp>=": tp_floor, "fp<=": fp_ceil, "totalGt": total_gt, "errorFrames": []},
+                {"tp": rs_tp, "fn": rs_fn, "fp": rs_fp, "errorFrames": manifest_err_frames},
+                "item2 val+blind recall/FP gate failed",
+            )
+        )
     overall = bool(e1_ok and e3_ok and e4_ok and manifest_ok)
     return {
         "passed": overall,
         "E1_autoLayoutAndDualHeads": e1_ok,
         "E3_item2BlindPlanAndState": e3_ok,
         "E4_hierBacktrackAndWechatOverride": e4_ok,
-        "manifestRecallParity": manifest_ok,
+        "manifestRecallGate": manifest_ok,
         "manifestSummary": {
             "framesEvaluated": len(frame_cmp),
+            "totalGt": total_gt,
+            "tpFloor": tp_floor,
+            "fpCeiling": fp_ceil,
             "errorFrames": manifest_err_frames,
             "rust": {"tp": rs_tp, "fn": rs_fn, "fp": rs_fp},
-            "python": {"tp": py_tp, "fn": py_fn, "fp": py_fp},
             "perFrame": frame_cmp,
         },
         "planResults": {
             k: {
                 "rustOk": rs_plans[k].get("ok"),
-                "pyOk": py_plans[k].get("ok"),
                 "rustEngine": rs_plans[k].get("engine"),
-                "pyEngine": py_plans[k].get("engine"),
+                "expectedEngine": exp_engines[k],
                 "rustHasState": _has_state_fields(rs_plans[k].get("state")),
                 "rustBbox": rs_plans[k].get("matchedBbox"),
-                "pyBbox": py_plans[k].get("matchedBbox"),
             }
             for k in rs_plans
         },
-        "mapsBacktrackPassUsed": {"rust": (r_maps_bt.get("roleInfo") or {}).get("passUsed"), "python": (p_maps_bt.get("roleInfo") or {}).get("passUsed")},
+        "mapsBacktrackPassUsed": (r_maps_bt.get("roleInfo") or {}).get("passUsed"),
     }
 
 
 def check_a_extract(
     rs_base: str,
-    py_base: str,
     mismatches: list[dict[str, Any]],
 ) -> dict[str, Any]:
     f_sound = paths.TRACK4_ITEM2_FRAMES_DIR / "ss_sound.png"
@@ -869,13 +751,10 @@ def check_a_extract(
         cases.append(("wc_grp", f_grp, {"reqId": "wc_grp", "app": "微信", "windowFrame": [200, 80, 880, 640], "redactPrivate": True}))
 
     rs_d: dict[str, dict[str, Any]] = {}
-    py_d: dict[str, dict[str, Any]] = {}
     reqs: dict[str, Any] = {}
     for cid, img_p, req in cases:
         pl, rr, rd = _extract_one(rs_base, img_p, req)
-        _, _, pd = _extract_one(py_base, img_p, req)
         rs_d[cid] = rd
-        py_d[cid] = pd
         reqs[cid] = pl
         if rr.get("status") != 200 or rr.get("actuationsPerformed") != 0:
             mismatches.append(_mismatch(f"A_extract:{cid}", pl, {"ok": True, "actuationsPerformed": 0}, rr, "extract HTTP/actuation error"))
@@ -967,21 +846,22 @@ def check_a_extract(
             }
             for cid in key_map[k]:
                 mismatches.append(
-                    _mismatch(f"A_extract:{k}:{cid}", reqs[cid], _brief_ext(py_d.get(cid)), _brief_ext(rs_d.get(cid)), f"{k} failed")
+                    _mismatch(f"A_extract:{k}:{cid}", reqs[cid], {"passed": True, "gate": k}, _brief_ext(rs_d.get(cid)), f"{k} failed")
                 )
 
     return {
         "passed": all(checks.values()),
         "checks": checks,
-        "summary": {cid: {"rust": _brief_ext(rs_d[cid]), "python": _brief_ext(py_d[cid])} for cid in rs_d},
+        "summary": {cid: _brief_ext(rs_d[cid]) for cid in rs_d},
     }
 
 
 def check_sl_slider(
     rs_base: str,
-    py_base: str,
     mismatches: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    slider_gt = json.loads((paths.MANIFESTS_DIR / "slider_gt_manifest.json").read_text(encoding="utf-8"))
+    gt_counts = {fr["id"]: len(fr.get("sliders", [])) for fr in slider_gt.get("frames", [])}
     ss_win = [284, 65, 717, 626]
     wb_win = [16, 108, 1248, 616]
     hn_boxes = [[658, 616, 490, 24], [658, 586, 490, 14], [658, 676, 490, 14]]
@@ -995,16 +875,12 @@ def check_sl_slider(
     p_wb_ed = RAW_SLIDER_DIR / "wb_extra_dark.png"
 
     pl_s, _, ext_sound = _extract_one(rs_base, p_sound, {"reqId": "sl1", "app": "System Settings", "windowFrame": ss_win})
-    _, _, py_ext_sound = _extract_one(py_base, p_sound, {"reqId": "sl1", "app": "System Settings", "windowFrame": ss_win})
-
     pl_a_req, _, pl_alert = _plan_one(rs_base, p_sound, {"reqId": "sl1_ok", "app": "System Settings", "windowFrame": ss_win, "intent": "slider.set_value", "label": "提醒音量", "targetEndpoint": "start"})
-    _, _, py_alert = _plan_one(py_base, p_sound, {"reqId": "sl1_ok", "app": "System Settings", "windowFrame": ss_win, "intent": "slider.set_value", "label": "提醒音量", "targetEndpoint": "start"})
-
     pl_o_req, _, pl_out = _plan_one(rs_base, p_sound, {"reqId": "sl1_dis", "app": "System Settings", "windowFrame": ss_win, "intent": "slider.set_value", "label": "输出音量", "targetRatio": 0.5})
-    _, _, py_out = _plan_one(py_base, p_sound, {"reqId": "sl1_dis", "app": "System Settings", "windowFrame": ss_win, "intent": "slider.set_value", "label": "输出音量", "targetRatio": 0.5})
 
+    exp_sound = gt_counts.get("ss_sound_sliders", 2)
     sl1_ok = (
-        len(ext_sound.get("sliders", [])) == 2
+        len(ext_sound.get("sliders", [])) == exp_sound
         and pl_alert.get("ok") is True
         and len(pl_alert.get("actions", [])) == 1
         and pl_alert["actions"][0].get("type") == "mouse.drag"
@@ -1013,12 +889,10 @@ def check_sl_slider(
         and pl_out.get("actions") == []
     )
     if not sl1_ok:
-        mismatches.append(_mismatch("SL1_sound", pl_s, {"sliders": len(py_ext_sound.get("sliders", [])), "alert": py_alert, "disabled": py_out}, {"sliders": len(ext_sound.get("sliders", [])), "alert": pl_alert, "disabled": pl_out}, "SL1 failed"))
+        mismatches.append(_mismatch("SL1_sound", pl_s, {"sliders": exp_sound, "alertDrag": True, "disabledCode": "BLOCKED_DISABLED_SLIDER"}, {"sliders": len(ext_sound.get("sliders", [])), "alert": pl_alert, "disabled": pl_out}, "SL1 failed"))
 
     pl_kb_req, _, pl_kb = _plan_one(rs_base, p_kb, {"reqId": "sl2_kb", "app": "System Settings", "windowFrame": ss_win, "intent": "slider.set_value", "label": "键重复速率", "tickCount": 8, "targetTickIndex": 6})
-    _, _, py_kb = _plan_one(py_base, p_kb, {"reqId": "sl2_kb", "app": "System Settings", "windowFrame": ss_win, "intent": "slider.set_value", "label": "键重复速率", "tickCount": 8, "targetTickIndex": 6})
     pl_dock_req, _, pl_dock = _plan_one(rs_base, p_dock, {"reqId": "sl2_dock", "app": "System Settings", "windowFrame": ss_win, "intent": "slider.set_value", "label": "大小", "targetRatio": 0.65})
-    _, _, py_dock = _plan_one(py_base, p_dock, {"reqId": "sl2_dock", "app": "System Settings", "windowFrame": ss_win, "intent": "slider.set_value", "label": "大小", "targetRatio": 0.65})
     sl2_ok = (
         pl_kb.get("ok") is True
         and bool(pl_kb.get("actions"))
@@ -1030,24 +904,22 @@ def check_sl_slider(
         and pl_dock["actions"][0].get("endX", 0) > pl_dock["actions"][0].get("startX", 0)
     )
     if not sl2_ok:
-        mismatches.append(_mismatch("SL2_tick_dock", {"kb": pl_kb_req, "dock": pl_dock_req}, {"kb": py_kb, "dock": py_dock}, {"kb": pl_kb, "dock": pl_dock}, "SL2 failed"))
+        mismatches.append(_mismatch("SL2_tick_dock", {"kb": pl_kb_req, "dock": pl_dock_req}, {"kbRatio": round(6 / 7, 4), "dockDir": "right"}, {"kb": pl_kb, "dock": pl_dock}, "SL2 failed"))
 
     _, _, ext_ml = _extract_one(rs_base, p_wb_ml, {"reqId": "sl3", "app": "Safari", "windowFrame": wb_win})
-    _, _, py_ext_ml = _extract_one(py_base, p_wb_ml, {"reqId": "sl3", "app": "Safari", "windowFrame": wb_win})
     hn_fp = sum(1 for hb in hn_boxes if any(_box_iou(s["bbox"], hb) >= 0.30 for s in ext_ml.get("sliders", [])))
     dis_found = any(s.get("disabled") for s in ext_ml.get("sliders", []))
-    sl3_ok = len(ext_ml.get("sliders", [])) == 7 and dis_found and hn_fp == 0
+    exp_ml = gt_counts.get("wb_main_light", 7)
+    sl3_ok = len(ext_ml.get("sliders", [])) == exp_ml and dis_found and hn_fp == 0
     if not sl3_ok:
-        mismatches.append(_mismatch("SL3_wb_main_light", {"imagePath": str(p_wb_ml)}, {"count": len(py_ext_ml.get("sliders", [])), "disabled": any(s.get("disabled") for s in py_ext_ml.get("sliders", []))}, {"count": len(ext_ml.get("sliders", [])), "disabled": dis_found, "hardNegFP": hn_fp, "labels": [s.get("label") for s in ext_ml.get("sliders", [])]}, "SL3 failed"))
+        mismatches.append(_mismatch("SL3_wb_main_light", {"imagePath": str(p_wb_ml)}, {"count": exp_ml, "disabled": True, "hardNegFP": 0}, {"count": len(ext_ml.get("sliders", [])), "disabled": dis_found, "hardNegFP": hn_fp, "labels": [s.get("label") for s in ext_ml.get("sliders", [])]}, "SL3 failed"))
 
     _, _, ext_el = _extract_one(rs_base, p_wb_el, {"reqId": "sl4", "app": "Safari", "windowFrame": wb_win})
-    _, _, py_ext_el = _extract_one(py_base, p_wb_el, {"reqId": "sl4", "app": "Safari", "windowFrame": wb_win})
     _, _, pl_v = _plan_one(rs_base, p_wb_el, {"reqId": "sl4_v", "app": "Safari", "windowFrame": wb_win, "intent": "slider.set_value", "label": "Ch 2", "targetRatio": 0.80})
-    _, _, py_v = _plan_one(py_base, p_wb_el, {"reqId": "sl4_v", "app": "Safari", "windowFrame": wb_win, "intent": "slider.set_value", "label": "Ch 2", "targetRatio": 0.80})
     _, _, pl_dual = _plan_one(rs_base, p_wb_el, {"reqId": "sl4_d", "app": "Safari", "windowFrame": wb_win, "intent": "slider.set_value", "label": "筛选区间", "targetRange": [0.20, 0.75]})
-    _, _, py_dual = _plan_one(py_base, p_wb_el, {"reqId": "sl4_d", "app": "Safari", "windowFrame": wb_win, "intent": "slider.set_value", "label": "筛选区间", "targetRange": [0.20, 0.75]})
+    exp_el = gt_counts.get("wb_extra_light", 5)
     sl4_ok = (
-        len(ext_el.get("sliders", [])) == 5
+        len(ext_el.get("sliders", [])) == exp_el
         and pl_v.get("ok") is True
         and bool(pl_v.get("actions"))
         and pl_v["actions"][0].get("endY", 0) < pl_v["actions"][0].get("startY", 0)
@@ -1057,16 +929,16 @@ def check_sl_slider(
         and pl_dual["actions"][1].get("thumb") == "high"
     )
     if not sl4_ok:
-        mismatches.append(_mismatch("SL4_vertical_dual", {"imagePath": str(p_wb_el)}, {"count": len(py_ext_el.get("sliders", [])), "vertical": py_v, "dual": py_dual}, {"count": len(ext_el.get("sliders", [])), "vertical": pl_v, "dual": pl_dual}, "SL4 failed"))
+        mismatches.append(_mismatch("SL4_vertical_dual", {"imagePath": str(p_wb_el)}, {"count": exp_el, "verticalUp": True, "dualThumbs": ["low", "high"]}, {"count": len(ext_el.get("sliders", [])), "vertical": pl_v, "dual": pl_dual}, "SL4 failed"))
 
     _, _, ext_md = _extract_one(rs_base, p_wb_md, {"reqId": "sl5_m", "app": "Safari", "windowFrame": wb_win})
     _, _, ext_ed = _extract_one(rs_base, p_wb_ed, {"reqId": "sl5_e", "app": "Safari", "windowFrame": wb_win})
-    _, _, py_ext_md = _extract_one(py_base, p_wb_md, {"reqId": "sl5_m", "app": "Safari", "windowFrame": wb_win})
-    _, _, py_ext_ed = _extract_one(py_base, p_wb_ed, {"reqId": "sl5_e", "app": "Safari", "windowFrame": wb_win})
     hn_fp_dk = sum(1 for hb in hn_boxes if any(_box_iou(s["bbox"], hb) >= 0.30 for s in ext_md.get("sliders", [])))
-    sl5_ok = len(ext_md.get("sliders", [])) == 7 and len(ext_ed.get("sliders", [])) == 5 and hn_fp_dk == 0
+    exp_md = gt_counts.get("wb_main_dark", 7)
+    exp_ed = gt_counts.get("wb_extra_dark", 5)
+    sl5_ok = len(ext_md.get("sliders", [])) == exp_md and len(ext_ed.get("sliders", [])) == exp_ed and hn_fp_dk == 0
     if not sl5_ok:
-        mismatches.append(_mismatch("SL5_dark_blind", {"main": str(p_wb_md), "extra": str(p_wb_ed)}, {"main": len(py_ext_md.get("sliders", [])), "extra": len(py_ext_ed.get("sliders", []))}, {"main": len(ext_md.get("sliders", [])), "extra": len(ext_ed.get("sliders", [])), "hardNegFP": hn_fp_dk}, "SL5 failed"))
+        mismatches.append(_mismatch("SL5_dark_blind", {"main": str(p_wb_md), "extra": str(p_wb_ed)}, {"main": exp_md, "extra": exp_ed, "hardNegFP": 0}, {"main": len(ext_md.get("sliders", [])), "extra": len(ext_ed.get("sliders", [])), "hardNegFP": hn_fp_dk}, "SL5 failed"))
 
     checks = {
         "SL1_nativeExtractAndDisabledRefusal": sl1_ok,
@@ -1085,47 +957,52 @@ def check_sl_slider(
             "wb_main_dark": len(ext_md.get("sliders", [])),
             "wb_extra_dark": len(ext_ed.get("sliders", [])),
         },
+        "expectedCounts": {
+            "ss_sound": exp_sound,
+            "wb_main_light": exp_ml,
+            "wb_extra_light": exp_el,
+            "wb_main_dark": exp_md,
+            "wb_extra_dark": exp_ed,
+        },
         "disabledRefusalCode": pl_out.get("code"),
     }
 
 
 def check_r_relay(
     rs_base: str,
-    py_base: str,
     mismatches: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    copy_gt = json.loads((paths.MANIFESTS_DIR / "copy_icon_gt_manifest.json").read_text(encoding="utf-8"))
+    idle_counts = {
+        fr["id"]: sum(1 for t in fr.get("targets", []) if t.get("cls") == "copy_idle")
+        for fr in copy_gt.get("frames", [])
+    }
     wb_win = [16, 108, 1248, 616]
     # R1
     _, _, pl_cg = _plan_one(rs_base, RAW_RELAY_DIR / "src_chatgpt_light_idle.png", {"reqId": "r1_cg", "app": "Safari", "windowFrame": wb_win, "intent": "relay.click_copy", "which": "latest"})
-    _, _, py_cg = _plan_one(py_base, RAW_RELAY_DIR / "src_chatgpt_light_idle.png", {"reqId": "r1_cg", "app": "Safari", "windowFrame": wb_win, "intent": "relay.click_copy", "which": "latest"})
     _, _, pl_ob = _plan_one(rs_base, RAW_RELAY_DIR / "src_obsidian_code_light_idle.png", {"reqId": "r1_ob", "app": "Safari", "windowFrame": wb_win, "intent": "relay.click_copy", "which": "latest"})
-    _, _, py_ob = _plan_one(py_base, RAW_RELAY_DIR / "src_obsidian_code_light_idle.png", {"reqId": "r1_ob", "app": "Safari", "windowFrame": wb_win, "intent": "relay.click_copy", "which": "latest"})
     _, _, pl_ag = _plan_one(rs_base, RAW_RELAY_DIR / "src_antigravity_pill_light_idle.png", {"reqId": "r1_ag", "app": "Safari", "windowFrame": wb_win, "intent": "relay.click_copy", "which": "latest"})
-    _, _, py_ag = _plan_one(py_base, RAW_RELAY_DIR / "src_antigravity_pill_light_idle.png", {"reqId": "r1_ag", "app": "Safari", "windowFrame": wb_win, "intent": "relay.click_copy", "which": "latest"})
     r1_ok = (
-        pl_cg.get("ok") is True and pl_cg.get("allIdleCount") == 2 and bool(pl_cg.get("actions")) and pl_cg["actions"][0].get("y", 0) > 380
-        and pl_ob.get("ok") is True and pl_ob.get("allIdleCount") == 2 and bool(pl_ob.get("actions")) and pl_ob["actions"][0].get("x", 0) > 950
-        and pl_ag.get("ok") is True and pl_ag.get("allIdleCount") == 2 and (pl_ag.get("icon") or {}).get("isPill") is True
+        pl_cg.get("ok") is True and pl_cg.get("allIdleCount") == idle_counts.get("src_chatgpt_light_idle", 2) and bool(pl_cg.get("actions")) and pl_cg["actions"][0].get("y", 0) > 380
+        and pl_ob.get("ok") is True and pl_ob.get("allIdleCount") == idle_counts.get("src_obsidian_code_light_idle", 2) and bool(pl_ob.get("actions")) and pl_ob["actions"][0].get("x", 0) > 950
+        and pl_ag.get("ok") is True and pl_ag.get("allIdleCount") == idle_counts.get("src_antigravity_pill_light_idle", 2) and (pl_ag.get("icon") or {}).get("isPill") is True
     )
     if not r1_ok:
-        mismatches.append(_mismatch("R1_copy_detect", {"intent": "relay.click_copy"}, {"cg": py_cg, "ob": py_ob, "ag": py_ag}, {"cg": pl_cg, "ob": pl_ob, "ag": pl_ag}, "R1 failed"))
+        mismatches.append(_mismatch("R1_copy_detect", {"intent": "relay.click_copy"}, {"idleCounts": {k: idle_counts.get(k) for k in ("src_chatgpt_light_idle", "src_obsidian_code_light_idle", "src_antigravity_pill_light_idle")}}, {"cg": pl_cg, "ob": pl_ob, "ag": pl_ag}, "R1 failed"))
 
     # R2
     bb_val = [202, 398, 30, 30]
     _, _, v_pre = _plan_one(rs_base, RAW_RELAY_DIR / "src_chatgpt_dark_idle.png", {"reqId": "r2_pre", "app": "Safari", "windowFrame": wb_win, "intent": "relay.verify_copy_success", "iconBbox": bb_val})
     _, _, v_post = _plan_one(rs_base, RAW_RELAY_DIR / "src_chatgpt_dark_copied.png", {"reqId": "r2_post", "app": "Safari", "windowFrame": wb_win, "intent": "relay.verify_copy_success", "iconBbox": bb_val})
-    _, _, py_pre = _plan_one(py_base, RAW_RELAY_DIR / "src_chatgpt_dark_idle.png", {"reqId": "r2_pre", "app": "Safari", "windowFrame": wb_win, "intent": "relay.verify_copy_success", "iconBbox": bb_val})
-    _, _, py_post = _plan_one(py_base, RAW_RELAY_DIR / "src_chatgpt_dark_copied.png", {"reqId": "r2_post", "app": "Safari", "windowFrame": wb_win, "intent": "relay.verify_copy_success", "iconBbox": bb_val})
     r2_ok = (
         v_pre.get("copySucceeded") is False and v_pre.get("iconState") == "copy_idle"
         and v_post.get("copySucceeded") is True and v_post.get("iconState") == "copy_success"
     )
     if not r2_ok:
-        mismatches.append(_mismatch("R2_verify_copy", {"iconBbox": bb_val}, {"pre": py_pre, "post": py_post}, {"pre": v_pre, "post": v_post}, "R2 failed"))
+        mismatches.append(_mismatch("R2_verify_copy", {"iconBbox": bb_val}, {"pre": "copy_idle", "post": "copy_success"}, {"pre": v_pre, "post": v_post}, "R2 failed"))
 
     # R3
     _, _, pl_send = _plan_one(rs_base, RAW_RELAY_DIR / "tgt_chat_light.png", {"reqId": "r3_ok", "app": "Safari", "windowFrame": wb_win, "intent": "relay.compose_and_send", "prefix": "摘要", "separator": ":", "copiedText": "测试内容"})
-    _, _, py_send = _plan_one(py_base, RAW_RELAY_DIR / "tgt_chat_light.png", {"reqId": "r3_ok", "app": "Safari", "windowFrame": wb_win, "intent": "relay.compose_and_send", "prefix": "摘要", "separator": ":", "copiedText": "测试内容"})
     _, _, pl_empty = _plan_one(rs_base, RAW_RELAY_DIR / "tgt_chat_light.png", {"reqId": "r3_empty", "app": "Safari", "windowFrame": wb_win, "intent": "relay.compose_and_send", "prefix": "摘要", "copiedText": "   "})
     f_grp = paths.TRACK1_FRAMES_DIR / "wechat_real_group3_01.png"
     pl_wc_blk = _plan_one(rs_base, f_grp, {"reqId": "r3_blk", "app": "微信", "windowFrame": [200, 80, 880, 640], "intent": "relay.compose_and_send", "prefix": "摘要", "copiedText": "hello"})[2] if f_grp.is_file() else {"ok": False, "code": "BLOCKED_READ_ONLY_CHAT", "actions": []}
@@ -1137,21 +1014,21 @@ def check_r_relay(
         and pl_wc_blk.get("ok") is False and pl_wc_blk.get("code") == "BLOCKED_READ_ONLY_CHAT" and pl_wc_blk.get("actions") == []
     )
     if not r3_ok:
-        mismatches.append(_mismatch("R3_compose_safety", {"intent": "relay.compose_and_send"}, {"send": py_send}, {"send": pl_send, "empty": pl_empty, "wechatBlock": pl_wc_blk}, "R3 failed"))
+        mismatches.append(_mismatch("R3_compose_safety", {"intent": "relay.compose_and_send"}, {"formattedText": "摘要:测试内容", "emptyCode": "EMPTY_COPIED_TEXT", "wechatBlockedCode": "BLOCKED_READ_ONLY_CHAT"}, {"send": pl_send, "empty": pl_empty, "wechatBlock": pl_wc_blk}, "R3 failed"))
 
     # R4
     bb_blind = [203, 398, 30, 30]
     _, _, pl_bl_idle = _plan_one(rs_base, RAW_RELAY_DIR / "src_clipboard_dark_idle.png", {"reqId": "r4_idle", "app": "Safari", "windowFrame": wb_win, "intent": "relay.click_copy", "which": "latest"})
-    _, _, py_bl_idle = _plan_one(py_base, RAW_RELAY_DIR / "src_clipboard_dark_idle.png", {"reqId": "r4_idle", "app": "Safari", "windowFrame": wb_win, "intent": "relay.click_copy", "which": "latest"})
     _, _, vb_pre = _plan_one(rs_base, RAW_RELAY_DIR / "src_clipboard_dark_idle.png", {"reqId": "r4_pre", "app": "Safari", "windowFrame": wb_win, "intent": "relay.verify_copy_success", "iconBbox": bb_blind})
     _, _, vb_post = _plan_one(rs_base, RAW_RELAY_DIR / "src_clipboard_dark_copied.png", {"reqId": "r4_post", "app": "Safari", "windowFrame": wb_win, "intent": "relay.verify_copy_success", "iconBbox": bb_blind})
+    exp_bl_idle = idle_counts.get("src_clipboard_dark_idle", 2)
     r4_ok = (
-        pl_bl_idle.get("ok") is True and pl_bl_idle.get("allIdleCount") == 2
+        pl_bl_idle.get("ok") is True and pl_bl_idle.get("allIdleCount") == exp_bl_idle
         and vb_pre.get("copySucceeded") is False and vb_pre.get("iconState") == "copy_idle"
         and vb_post.get("copySucceeded") is True and vb_post.get("iconState") == "copy_success"
     )
     if not r4_ok:
-        mismatches.append(_mismatch("R4_blind_clipboard_dark", {"iconBbox": bb_blind}, {"idle": py_bl_idle}, {"idle": pl_bl_idle, "pre": vb_pre, "post": vb_post}, "R4 failed"))
+        mismatches.append(_mismatch("R4_blind_clipboard_dark", {"iconBbox": bb_blind}, {"idleCount": exp_bl_idle, "pre": "copy_idle", "post": "copy_success"}, {"idle": pl_bl_idle, "pre": vb_pre, "post": vb_post}, "R4 failed"))
 
     checks = {
         "R1_copyIconDetectionMultiStyle": r1_ok,
@@ -1169,11 +1046,11 @@ def check_r_relay(
 
 
 # ---------------------------------------------------------------------------
-# Head-to-head Benchmark (5 warm calls per endpoint per cached frame)
+# Warm Rust Latency Benchmark (5 warm calls per endpoint per cached frame)
 # ---------------------------------------------------------------------------
 
 
-def run_benchmark(rs_base: str, py_base: str, rs_startup: float, py_startup: float) -> dict[str, Any]:
+def run_benchmark(rs_base: str, rs_startup: float) -> dict[str, Any]:
     frames = [
         paths.TRACK3_LAYOUT_FRAMES_DIR / "multi_finder_syssettings.png",
         paths.TRACK3_LAYOUT_FRAMES_DIR / "modal_alert_over_finder.png",
@@ -1181,63 +1058,46 @@ def run_benchmark(rs_base: str, py_base: str, rs_startup: float, py_startup: flo
     ]
     iters = 5
 
-    def _bench_one(name: str, base: str, is_rust: bool) -> dict[str, Any]:
-        # Warmup 1 call per frame
+    for fp in frames:
+        _http_json(f"{rs_base}/v1/perceive", "POST", {"imagePath": str(fp), "app": "unknown", "windowFrame": "auto", "includeExt": True})
+        _http_json(f"{rs_base}/v1/extract", "POST", {"imagePath": str(fp), "requests": [{"reqId": f"bm_{fp.stem}", "app": "unknown", "windowFrame": "auto"}]})
+        _http_json(f"{rs_base}/v1/plan", "POST", {"imagePath": str(fp), "requests": [{"reqId": f"bm_p_{fp.stem}", "app": "unknown", "windowFrame": "auto", "intent": "click_role", "role": "btn_confirm_agree"}]})
+
+    perceive_ms: list[float] = []
+    extract_ms: list[float] = []
+    plan_ms: list[float] = []
+    perceive_ok = extract_ok = plan_ok = 0
+
+    for _ in range(iters):
         for fp in frames:
-            if is_rust:
-                _http_json(f"{base}/v1/perceive", "POST", {"imagePath": str(fp), "app": "unknown", "windowFrame": "auto", "includeExt": True})
-            else:
-                _http_json(f"{base}/v1/tick", "POST", {"imagePath": str(fp), "force": True})
-            _http_json(f"{base}/v1/extract", "POST", {"imagePath": str(fp), "requests": [{"reqId": f"bm_{fp.stem}", "app": "unknown", "windowFrame": "auto"}]})
-            _http_json(f"{base}/v1/plan", "POST", {"imagePath": str(fp), "requests": [{"reqId": f"bm_p_{fp.stem}", "app": "unknown", "windowFrame": "auto", "intent": "click_role", "role": "btn_confirm_agree"}]})
+            t0 = time.perf_counter()
+            st, b = _http_json(f"{rs_base}/v1/perceive", "POST", {"imagePath": str(fp), "app": "unknown", "windowFrame": "auto", "includeExt": True})
+            perceive_ms.append((time.perf_counter() - t0) * 1000.0)
+            if st == 200 and b.get("ok") is True:
+                perceive_ok += 1
 
-        perceive_ms: list[float] = []
-        extract_ms: list[float] = []
-        plan_ms: list[float] = []
-        perceive_ok = extract_ok = plan_ok = 0
+            t0 = time.perf_counter()
+            st, b = _http_json(f"{rs_base}/v1/extract", "POST", {"imagePath": str(fp), "requests": [{"reqId": f"bm_{fp.stem}", "app": "unknown", "windowFrame": "auto"}]})
+            extract_ms.append((time.perf_counter() - t0) * 1000.0)
+            if st == 200 and b.get("ok") is True:
+                extract_ok += 1
 
-        for _ in range(iters):
-            for fp in frames:
-                t0 = time.perf_counter()
-                if is_rust:
-                    st, b = _http_json(f"{base}/v1/perceive", "POST", {"imagePath": str(fp), "app": "unknown", "windowFrame": "auto", "includeExt": True})
-                else:
-                    st, b = _http_json(f"{base}/v1/tick", "POST", {"imagePath": str(fp), "force": True})
-                perceive_ms.append((time.perf_counter() - t0) * 1000.0)
-                if st == 200 and b.get("ok") is True:
-                    perceive_ok += 1
+            t0 = time.perf_counter()
+            st, b = _http_json(f"{rs_base}/v1/plan", "POST", {"imagePath": str(fp), "requests": [{"reqId": f"bm_p_{fp.stem}", "app": "unknown", "windowFrame": "auto", "intent": "click_role", "role": "btn_confirm_agree"}]})
+            plan_ms.append((time.perf_counter() - t0) * 1000.0)
+            if st == 200:
+                plan_ok += 1
 
-                t0 = time.perf_counter()
-                st, b = _http_json(f"{base}/v1/extract", "POST", {"imagePath": str(fp), "requests": [{"reqId": f"bm_{fp.stem}", "app": "unknown", "windowFrame": "auto"}]})
-                extract_ms.append((time.perf_counter() - t0) * 1000.0)
-                if st == 200 and b.get("ok") is True:
-                    extract_ok += 1
-
-                t0 = time.perf_counter()
-                st, b = _http_json(f"{base}/v1/plan", "POST", {"imagePath": str(fp), "requests": [{"reqId": f"bm_p_{fp.stem}", "app": "unknown", "windowFrame": "auto", "intent": "click_role", "role": "btn_confirm_agree"}]})
-                plan_ms.append((time.perf_counter() - t0) * 1000.0)
-                if st == 200:
-                    plan_ok += 1
-
-        all_ms = perceive_ms + extract_ms + plan_ms
-        return {
-            "engine": name,
-            "frames": [fp.name for fp in frames],
-            "iterationsPerFrame": iters,
-            "perceive": {"okCount": perceive_ok, "n": len(perceive_ms), "p50Ms": _pctl(perceive_ms, 0.50), "p95Ms": _pctl(perceive_ms, 0.95), "meanMs": round(statistics.mean(perceive_ms), 2)},
-            "extract": {"okCount": extract_ok, "n": len(extract_ms), "p50Ms": _pctl(extract_ms, 0.50), "p95Ms": _pctl(extract_ms, 0.95), "meanMs": round(statistics.mean(extract_ms), 2)},
-            "plan": {"okCount": plan_ok, "n": len(plan_ms), "p50Ms": _pctl(plan_ms, 0.50), "p95Ms": _pctl(plan_ms, 0.95), "meanMs": round(statistics.mean(plan_ms), 2)},
-            "overall": {"p50Ms": _pctl(all_ms, 0.50), "p95Ms": _pctl(all_ms, 0.95), "meanMs": round(statistics.mean(all_ms), 2)},
-        }
-
-    # Note: Python nn_gui_service.py does not expose /v1/perceive; compare /v1/tick (full frame cycle) vs Rust /v1/perceive.
-    rs_b = _bench_one("rust-nn-gui", rs_base, is_rust=True)
-    py_b = _bench_one("python-nn-gui-service", py_base, is_rust=False)
+    all_ms = perceive_ms + extract_ms + plan_ms
     return {
-        "startupMs": {"rust": rs_startup, "python": py_startup},
-        "rust": rs_b,
-        "python": py_b,
-        "note": "Both run fully cached offline (ocr_cache.json + vit_cache); Python uses /v1/tick and Rust uses /v1/perceive.",
+        "startupMs": rs_startup,
+        "engine": "rust-nn-gui",
+        "frames": [fp.name for fp in frames],
+        "iterationsPerFrame": iters,
+        "perceive": {"okCount": perceive_ok, "n": len(perceive_ms), "p50Ms": _pctl(perceive_ms, 0.50), "p95Ms": _pctl(perceive_ms, 0.95), "meanMs": round(statistics.mean(perceive_ms), 2)},
+        "extract": {"okCount": extract_ok, "n": len(extract_ms), "p50Ms": _pctl(extract_ms, 0.50), "p95Ms": _pctl(extract_ms, 0.95), "meanMs": round(statistics.mean(extract_ms), 2)},
+        "plan": {"okCount": plan_ok, "n": len(plan_ms), "p50Ms": _pctl(plan_ms, 0.50), "p95Ms": _pctl(plan_ms, 0.95), "meanMs": round(statistics.mean(plan_ms), 2)},
+        "overall": {"p50Ms": _pctl(all_ms, 0.50), "p95Ms": _pctl(all_ms, 0.95), "meanMs": round(statistics.mean(all_ms), 2)},
     }
 
 
@@ -1390,9 +1250,8 @@ def main() -> int:
         ocr_cache=ocr_cache_p if (ocr_cache_p and ocr_cache_p.is_file()) else None,
         vit_cache_out=vit_cache_out_p if not args.offline else None,
     )
-    py_srv = PythonServer()
     report: dict[str, Any] = {
-        "schemaVersion": "nn-gui-rust-parity.v2",
+        "schemaVersion": "nn-gui-rust-verify.v3",
         "mode": "offline" if args.offline else "live_vit_cached_ocr",
         "nnGuiBin": str(NN_GUI_BIN),
         "ocrCache": str(ocr_cache_p) if (ocr_cache_p and ocr_cache_p.is_file()) else None,
@@ -1401,17 +1260,27 @@ def main() -> int:
 
     try:
         rs_srv.start()
-        py_srv.start()
 
         s_health = check_s_health(rs_srv.base, mismatches)
-        l_layout = check_l_layout(rs_srv.base, py_srv.base, mismatches)
-        e_item = check_e_item1_item2(rs_srv.base, py_srv.base, mismatches)
-        a_extract = check_a_extract(rs_srv.base, py_srv.base, mismatches)
-        sl_slider = check_sl_slider(rs_srv.base, py_srv.base, mismatches)
-        r_relay = check_r_relay(rs_srv.base, py_srv.base, mismatches)
+        l_layout = check_l_layout(rs_srv.base, mismatches)
+        e_item = check_e_item1_item2(rs_srv.base, mismatches)
+        a_extract = check_a_extract(rs_srv.base, mismatches)
+        sl_slider = check_sl_slider(rs_srv.base, mismatches)
+        r_relay = check_r_relay(rs_srv.base, mismatches)
+
+        # Warm benchmark frame crops into live ViT cache so the offline warm
+        # benchmark gets 100% cache hits across all 3 frames and all 3 endpoints.
+        if not args.offline and not args.no_bench and vit_cache_out_p is not None:
+            for fp in (
+                paths.TRACK3_LAYOUT_FRAMES_DIR / "multi_finder_syssettings.png",
+                paths.TRACK3_LAYOUT_FRAMES_DIR / "modal_alert_over_finder.png",
+                paths.TRACK3_LAYOUT_FRAMES_DIR / "multi_safari_iterm.png",
+            ):
+                _http_json(f"{rs_srv.base}/v1/perceive", "POST", {"imagePath": str(fp), "app": "unknown", "windowFrame": "auto", "includeExt": True})
+                _http_json(f"{rs_srv.base}/v1/extract", "POST", {"imagePath": str(fp), "requests": [{"reqId": f"warm_{fp.stem}", "app": "unknown", "windowFrame": "auto"}]})
+                _http_json(f"{rs_srv.base}/v1/plan", "POST", {"imagePath": str(fp), "requests": [{"reqId": f"warm_p_{fp.stem}", "app": "unknown", "windowFrame": "auto", "intent": "click_role", "role": "btn_confirm_agree"}]})
     finally:
         rs_stop = rs_srv.stop()
-        py_stop = py_srv.stop()
 
     bench = None
     if not args.no_bench:
@@ -1421,21 +1290,14 @@ def main() -> int:
             vit_cache=bench_vit,
             ocr_cache=ocr_cache_p if (ocr_cache_p and ocr_cache_p.is_file()) else None,
         )
-        py_bench_srv = PythonServer()
         try:
             rs_bench_srv.start()
-            py_bench_srv.start()
-            bench = run_benchmark(rs_bench_srv.base, py_bench_srv.base, rs_bench_srv.startup_ms, py_bench_srv.startup_ms)
+            bench = run_benchmark(rs_bench_srv.base, rs_bench_srv.startup_ms)
         finally:
             rs_b_stop = rs_bench_srv.stop()
-            py_b_stop = py_bench_srv.stop()
-        bench["peakRssMb"] = {
-            "rust": rs_b_stop["peakRssMb"],
-            "python": py_b_stop["peakRssMb"],
-        }
+        bench["peakRssMb"] = rs_b_stop["peakRssMb"]
         bench["vitCacheFile"] = str(bench_vit) if bench_vit else None
         bench["rustShutdown"] = rs_b_stop
-        bench["pythonShutdown"] = py_b_stop
 
     shutdown_ok = bool(rs_stop.get("portClosedCleanly") is True and rs_stop.get("exitCode") == 0)
     report["checks"] = {
@@ -1447,7 +1309,6 @@ def main() -> int:
         "R_relay": r_relay,
         "Shutdown": {"passed": shutdown_ok, **rs_stop},
     }
-    report["pythonShutdown"] = py_stop
     if bench is not None:
         report["benchmark"] = bench
     report["mismatches"] = mismatches

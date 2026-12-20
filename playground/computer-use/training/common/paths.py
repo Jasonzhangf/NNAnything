@@ -7,6 +7,7 @@ environment overrides for external/relocated data directories:
   - NN_CU_WEIGHTS_ROOT
   - NN_CU_RESULTS_ROOT
   - NN_INFER_BIN
+  - NN_GUI_BIN
   - NN_CU_HOST_IP
   - TERMINAL_MAC_HOME
   - TERMINAL_MAC_BIN
@@ -19,11 +20,12 @@ import shutil
 import sys
 from pathlib import Path
 
-LIB_DIR: Path = Path(__file__).resolve().parent
-CU_ROOT: Path = LIB_DIR.parent
+COMMON_DIR: Path = Path(__file__).resolve().parent
+TRAINING_DIR: Path = COMMON_DIR.parent
+CU_ROOT: Path = TRAINING_DIR.parent
 REPO_ROOT: Path = CU_ROOT.parent.parent
+LIB_DIR: Path = COMMON_DIR  # backward alias for offline training scripts
 
-TABLES_DIR: Path = CU_ROOT / "tables"
 MANIFESTS_DIR: Path = CU_ROOT / "manifests"
 
 SAMPLES_ROOT: Path = Path(
@@ -38,6 +40,9 @@ RESULTS_ROOT: Path = Path(
 
 NN_INFER_BIN: Path = Path(
     os.environ.get("NN_INFER_BIN", str(REPO_ROOT / "dist" / "bin" / "nn-infer"))
+).resolve()
+NN_GUI_BIN: Path = Path(
+    os.environ.get("NN_GUI_BIN", str(REPO_ROOT / "dist" / "bin" / "nn-gui"))
 ).resolve()
 
 CACHES_DIR: Path = SAMPLES_ROOT / "caches"
@@ -94,10 +99,10 @@ def resolve_sample(rel: str | Path) -> Path:
     return p if p.is_absolute() else (SAMPLES_ROOT / p).resolve()
 
 
-def resolve_table(rel: str | Path) -> Path:
-    """Resolve a declarative JSON table relative to TABLES_DIR if not absolute."""
+def resolve_manifest(rel: str | Path) -> Path:
+    """Resolve a ground-truth or training-split manifest relative to MANIFESTS_DIR."""
     p = Path(rel)
-    return p if p.is_absolute() else (TABLES_DIR / p).resolve()
+    return p if p.is_absolute() else (MANIFESTS_DIR / p).resolve()
 
 
 def resolve_result(rel: str | Path) -> Path:
@@ -107,13 +112,13 @@ def resolve_result(rel: str | Path) -> Path:
 
 
 def ensure_sys_path() -> None:
-    """Ensure playground/computer-use/lib and training track dirs are importable."""
+    """Ensure playground/computer-use/training/common and track dirs are importable."""
     ordered = [
-        LIB_DIR,
-        CU_ROOT / "training" / "track1_flat",
-        CU_ROOT / "training" / "track2_hierarchical",
-        CU_ROOT / "training" / "track3_layout",
-        CU_ROOT / "training" / "track4_item2_widgets_states",
+        COMMON_DIR,
+        TRAINING_DIR / "track1_flat",
+        TRAINING_DIR / "track2_hierarchical",
+        TRAINING_DIR / "track3_layout",
+        TRAINING_DIR / "track4_item2_widgets_states",
     ]
     for d in reversed(ordered):
         ds = str(d)
