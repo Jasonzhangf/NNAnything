@@ -5,7 +5,7 @@ use crate::rg_exec::{execute_atomic_operator, CandidateAction, EpisodeMeta};
 use crate::sqlite::Db;
 use crate::table_policy::{enumerate_table_candidates, query_table_global_stats};
 use crate::{now_ms, save_policy_state};
-use pipeline_runtime::ontology::{bind_chips, Chip, CompiledChain, Effect};
+use pipeline_runtime::ontology::{Chip, Effect, StaticChain};
 use std::ops::ControlFlow::{self, Break, Continue};
 
 pub struct Query<'a> {
@@ -36,14 +36,18 @@ enum Stage {
 }
 
 type Step = Result<ControlFlow<Outcome, Stage>, String>;
-type Plan<'a> = CompiledChain<Query<'a>, Stage, Outcome, 6>;
+type Plan<'a> = StaticChain<Query<'a>, Stage, Outcome, 6>;
+
+const _: () = {
+    nn_native::chip_registry::assert_port_size::<Outcome>();
+};
 
 pub struct Inference<'a>(Plan<'a>);
 
 impl<'a> Inference<'a> {
     pub fn bind() -> Result<Self, String> {
         crate::table_policy::validate_stops()?;
-        bind_chips::<Query, Stage, Outcome, 6>(
+        Ok(Self(StaticChain::bind_chips(
             "nn-code.step",
             "boundary",
             "result",
@@ -61,9 +65,7 @@ impl<'a> Inference<'a> {
                 ),
                 Chip::new("post", "receipt", "result", Effect::Write, post),
             ],
-        )
-        .map(Self)
-        .map_err(|e| e.to_string())
+        )))
     }
 
     pub fn run(

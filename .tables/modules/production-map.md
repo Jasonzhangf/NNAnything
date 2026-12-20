@@ -2,7 +2,7 @@
 module: production-map
 mode: manual
 updated_at: 2026-12-15T07:08:45Z
-verified_commit: 4c9a4a5
+verified_commit: 5adc31a
 source_paths:
   - package.json
   - lib/index.ts
@@ -103,6 +103,9 @@ source_paths:
   - scripts/native/browser_flywheel.rs
   - scripts/native/browser_memory.rs
   - scripts/native/nn_browser.rs
+  - scripts/native/nn_gui.rs
+  - scripts/native/gui_tables.rs
+  - scripts/native/chip_registry.rs
   - lib/adapters/computer-use/main.swift
   - lib/adapters/computer-use/operations.json
 ---
@@ -179,6 +182,7 @@ source_paths:
 | req_in | repository executable | nn-code | typed CLI args and single-table SQLite WAL | DAGPipe observation, eligible candidates, scoring, decision log, dispatch and post-state. Literal search uses its own fixed operation | scripts/native/nn_code.rs; scripts/native/code_chips.rs; scripts/native/table_policy.rs |
 | req_in | local consumer | debug, change | scope, symbols or error literal, evidence budget | AppSDK Table Engine v1 plan, native nn-code, syntax observations, local sections | playground/cli/evidence/query.mjs, playground/cli/evidence/plans.json, playground/cli/evidence/syntax.mjs |
 | req_in | repository executable | nn-computer | one typed JSON request on stdin | AppSDK Table Engine v1 selects the operation, macOS AppKit and AX return a receipt | lib/adapters/computer-use/operations.json; lib/adapters/computer-use/main.swift |
+| req_in | repository executable | nn-gui | typed HTTP/CLI frame, perceive, extract and plan requests | AppSDK Table Engine v1 single-table gui_tables policy and locked chip registry | scripts/native/nn_gui.rs; scripts/native/gui_tables.rs; scripts/native/chip_registry.rs |
 | req_in | repository executable | nn-infer | NNBIN001 and 64 input features | shared NNBIN decoder and forward computation | scripts/native/nn_infer.rs; scripts/native/nnbin.rs |
 | req_in | repository executable | nn-browser | typed BrowserGoalSpec JSON + isolated profileId | DAGPipe observation, gated action ranking and receipt supervision | scripts/native/nn_browser.rs; scripts/native/browser_tables.rs; scripts/native/browser_chips.rs |
 | req_in | repository executable | nn-browser doctor | isolated logical profile | check binding without a TaskSpace | scripts/native/nn_browser.rs; application/browser-runner/driver.mjs |

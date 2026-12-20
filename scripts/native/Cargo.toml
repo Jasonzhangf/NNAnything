@@ -20,8 +20,13 @@ path = "nn_infer.rs"
 name = "nn-browser"
 path = "nn_browser.rs"
 
+[[bin]]
+name = "nn-gui"
+path = "nn_gui.rs"
+
 [dependencies]
-pipeline_runtime = { git = "https://github.com/Jasonzhangf/appsdk.git", rev = "ade9028721b0482885c81ec1706033751b50e2e6" }
+pipeline_runtime = { git = "https://github.com/Jasonzhangf/appsdk.git", rev = "c553ed2b2489c0f9f5ae3fde929b6b48402f2f5c" }
+png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 appsdk-table-engine = { git = "https://github.com/Jasonzhangf/routecodex.git", rev = "ae45194cbfd7a55b6878e9078e9730a4e0630902" }
