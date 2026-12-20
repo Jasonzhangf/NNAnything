@@ -974,7 +974,7 @@ pub const HIER_POLICY_V1: HierPolicySpec = HierPolicySpec {
 };
 
 pub const HIER_POLICY_V4: HierPolicySpec = HierPolicySpec {
-    schema_version: "nn-hier-policy-v4",
+    schema_version: "hierarchical-v4",
     route: "computer-use-hierarchical-base-elements-v4",
     button_group_relational: true,
     button_group_coarse_thr: -0.5,
@@ -992,6 +992,7 @@ pub const HIER_POLICY_V4: HierPolicySpec = HierPolicySpec {
 };
 
 pub const DEFAULT_MODEL_ENGINE: &str = "hierarchical-v4";
+pub const FLAT_WECHAT_ENGINE: &str = "flat-wechat-v2";
 pub const FLAT_DEFAULT_MODEL: &str = "track1_flat/mac-base-universal-v2.nnbin";
 pub const FLAT_DEFAULT_PCA: &str = "track1_flat/vit-pca-20d-v2.json";
 pub const FLAT_DEFAULT_THRESHOLDS: &str = "track1_flat/mac-base-v2-thresholds.json";
@@ -999,6 +1000,16 @@ pub const FLAT_WECHAT_MODEL: &str = "track1_flat/mac-base-wechat-v2.nnbin";
 pub const FLAT_APP_OVERRIDES: &[(&str, &str)] = &[
     ("微信", FLAT_WECHAT_MODEL),
     ("WeChat", FLAT_WECHAT_MODEL),
+];
+pub const FLAT_BASE_CLASSES: &[&str] = &[
+    "search_box",
+    "text_input",
+    "btn_confirm_agree",
+    "btn_cancel",
+    "btn_deny_reject",
+    "btn_send",
+    "btn_close",
+    "list_item",
 ];
 
 // --- Item2 extended widgets & states (`nn_item2_policy_v2_table.json`) ---
@@ -1394,6 +1405,25 @@ pub fn lookup_http_route(wire_key: &str) -> Result<Option<&'static ProtocolRow>,
     find_rule(GUI_HTTP_ROUTES, |r| r.wire == wire_key)
 }
 
+/// Look up whether an app routes to a flat model override strictly through `appsdk_table_engine::find_rule`.
+pub fn lookup_flat_app_override(
+    app: &str,
+) -> Result<Option<&'static (&'static str, &'static str)>, &'static str> {
+    let key = app.trim();
+    find_rule(FLAT_APP_OVERRIDES, |r| r.0 == key)
+}
+
+/// True when `app` matches `FLAT_APP_OVERRIDES`.
+pub fn is_flat_override_app(app: &str) -> bool {
+    matches!(lookup_flat_app_override(app), Ok(Some(_)))
+}
+
+/// True when `app` matches `REDACTED_APPS` strictly through `appsdk_table_engine::find_rule`.
+pub fn is_redacted_app(app: &str) -> bool {
+    let key = app.trim();
+    matches!(find_rule(REDACTED_APPS, |r| *r == key), Ok(Some(_)))
+}
+
 /// Look up a WeChat login dispatch row strictly through `appsdk_table_engine::decide`.
 pub fn lookup_wechat_login_dispatch(
     state: &str,
@@ -1728,6 +1758,16 @@ mod tests {
         assert_eq!(
             lookup_http_route("POST /v1/plan").unwrap().unwrap().op,
             "service.plan"
+        );
+        assert_eq!(HIER_POLICY_V4.schema_version, "hierarchical-v4");
+        assert!(is_flat_override_app("微信"));
+        assert!(is_flat_override_app("WeChat"));
+        assert!(!is_flat_override_app("Safari"));
+        assert!(is_redacted_app("微信"));
+        assert!(!is_redacted_app("Safari"));
+        assert_eq!(
+            lookup_flat_app_override("WeChat").unwrap().unwrap().1,
+            FLAT_WECHAT_MODEL
         );
     }
 }

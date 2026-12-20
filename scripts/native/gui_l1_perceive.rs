@@ -3069,6 +3069,61 @@ pub fn propose_ext_cands(
             }
         }
     }
+    // Unchecked gray square checkboxes aligned vertically with checked checkboxes (14..18px)
+    let mut checked_xs: Vec<i32> = raw
+        .iter()
+        .filter(|c| c.hint == "toggle_checkbox" && c.bbox.w <= 24)
+        .map(|c| c.bbox.x)
+        .collect();
+    checked_xs.sort_unstable();
+    checked_xs.dedup();
+    for ref_x in checked_xs {
+        if ref_x < 0 {
+            continue;
+        }
+        let rx_u = ref_x as usize;
+        let y_start = wy1 + 10;
+        let y_end = wy2.saturating_sub(20);
+        for yy in (y_start..y_end).step_by(2) {
+            let mut matched_sz: Option<usize> = None;
+            for sz in [14usize, 16, 18] {
+                if yy + sz >= full.h || rx_u + sz >= full.w {
+                    continue;
+                }
+                let mut hits = 0usize;
+                for dy in 0..sz {
+                    let row = (yy + dy) * full.w;
+                    for dx in 0..sz {
+                        let idx = row + rx_u + dx;
+                        let g = full.gray[idx];
+                        let s = full.hsv_s[idx];
+                        if (204..=238).contains(&g) && s < 18 {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits as f64 / (sz * sz) as f64 >= 0.58 {
+                    let lx = ref_x.saturating_sub(5) as usize;
+                    let rx_bg = (rx_u + sz + 4).min(full.w.saturating_sub(1));
+                    let l_bg = col_median_u8(&full.gray, full.w, yy + 2, yy + sz - 2, lx);
+                    let r_bg = col_median_u8(&full.gray, full.w, yy + 2, yy + sz - 2, rx_bg);
+                    if l_bg >= 236.0 && r_bg >= 236.0 {
+                        matched_sz = Some(sz);
+                        break;
+                    }
+                }
+            }
+            if let Some(sz) = matched_sz {
+                let yy_i = yy as i32;
+                if !raw
+                    .iter()
+                    .any(|c| (c.bbox.x - ref_x).abs() <= 6 && (c.bbox.y - yy_i).abs() <= 10)
+                {
+                    push!(ref_x, yy_i, sz as i32, sz as i32, "toggle_checkbox", String::new(), false, 0);
+                }
+            }
+        }
+    }
     // Standalone pale gray square checkboxes immediately left of short OCR labels
     for it in ocr_items {
         let txt = it.text.trim();
@@ -3255,12 +3310,14 @@ pub fn propose_ext_cands(
             }
         }
     }
-    for (x, y, w, h, _) in connected_components(&m_seg, cw, ch) {
-        let asp = w as f64 / h.max(1) as f64;
-        if (74..=175).contains(&w) && (18..=44).contains(&h) && (2.6..=6.5).contains(&asp) && y <= 160 {
-            let sw = (w / 4) as i32;
-            for gi in 0..4i32 {
-                push!(wx1 as i32 + x as i32 + gi * sw, wy1 as i32 + y as i32, sw, h as i32, "tab_item", String::new(), false, 4);
+    for (src, src_h) in [(&m_seg[..], ch), (&dil_tb[..], tb_h)] {
+        for (x, y, w, h, _) in connected_components(src, cw, src_h) {
+            let asp = w as f64 / h.max(1) as f64;
+            if (74..=175).contains(&w) && (18..=44).contains(&h) && (2.6..=6.5).contains(&asp) && y <= 160 {
+                let sw = (w / 4) as i32;
+                for gi in 0..4i32 {
+                    push!(wx1 as i32 + x as i32 + gi * sw, wy1 as i32 + y as i32, sw, h as i32, "tab_item", String::new(), false, 4);
+                }
             }
         }
     }
@@ -3590,7 +3647,7 @@ fn ext_chip_score(
             widgets.insert(t.to_string(), Vec::new());
         }
         return Ok(Break(ExtWidgetsOutput {
-            engine: "item2-ext-v2".to_string(),
+            engine: "item2-ext-v1".to_string(),
             model_used: ctx.ext_model_name.to_string(),
             state_model_used: ctx.state_model_name.to_string(),
             widgets,
@@ -3699,7 +3756,7 @@ fn ext_chip_score(
     }
 
     Ok(Break(ExtWidgetsOutput {
-        engine: "item2-ext-v2".to_string(),
+        engine: "item2-ext-v1".to_string(),
         model_used: ctx.ext_model_name.to_string(),
         state_model_used: ctx.state_model_name.to_string(),
         widgets: widgets_out,
@@ -4355,7 +4412,156 @@ fn scan_1d_bars(planes: &GrayHsvPlanes, win_frame: BBox, orientation: &'static s
             if tall_blue as f64 / w.max(1) as f64 >= 0.35 {
                 continue;
             }
-            let bb = BBox::new(bx1, by1, bx2 - bx1, (by2 - by1).max(16));
+            // Also bridge end-seated white circular thumbs (e.g. ratio=0.0 or 1.0) right past either track end
+            let mut bb = BBox::new(bx1, by1, bx2 - bx1, (by2 - by1).max(16));
+            let ry_lo = ym.saturating_sub(3);
+            let ry_hi = (ym + 4).min(rh);
+            let col_any: Vec<bool> = (x..x + w)
+                .map(|cx| (ry_lo..ry_hi).any(|cy| bar[cy * rw + cx] != 0))
+                .collect();
+            let seg_len = col_any.len();
+            if seg_len >= 160 {
+                let mut left_gap: Option<usize> = None;
+                let max_gx = 22usize.min(seg_len.saturating_sub(100));
+                for gx in 6..max_gx {
+                    if !col_any[gx..(gx + 3).min(seg_len)].iter().any(|&v| v) {
+                        left_gap = Some(gx + 3);
+                    }
+                }
+                if let Some(mut lg) = left_gap {
+                    while lg < seg_len && !col_any[lg] {
+                        lg += 1;
+                    }
+                    if seg_len.saturating_sub(lg) >= 110 {
+                        bb.x += lg as i32;
+                        bb.w -= lg as i32;
+                    }
+                }
+            }
+            // Extend up to 24px past left/right track ends ONLY if a genuine white circular knob sits right at the endpoint
+            let bb_x1 = bb.x.clamp(0, iw) as usize;
+            let bb_x2 = bb.x2().clamp(0, iw) as usize;
+            let bb_y1 = bb.y.clamp(0, ih.saturating_sub(1)) as usize;
+            let bb_y2 = bb.y2().saturating_sub(1).clamp(0, ih.saturating_sub(1)) as usize;
+            let mut bg_samples = Vec::with_capacity((bb_x2 - bb_x1) * 2);
+            if bb_x2 > bb_x1 {
+                bg_samples.extend_from_slice(&planes.gray[bb_y1 * planes.w + bb_x1..bb_y1 * planes.w + bb_x2]);
+                bg_samples.extend_from_slice(&planes.gray[bb_y2 * planes.w + bb_x1..bb_y2 * planes.w + bb_x2]);
+            }
+            let bg_est = if bg_samples.is_empty() { 240.0 } else { median_u8(&bg_samples) };
+            let is_dk = bg_est < 120.0;
+            let ep_d_thr = if is_dk { 35.0 } else { 5.0 };
+            let ep_inner_thr = if is_dk { 210.0 } else { 252.0 };
+            let wx1_i = wx1 as i32;
+            let wx2_i = wx2 as i32;
+            for is_left in [true, false] {
+                let ex1 = if is_left {
+                    (bb.x - 24).max(wx1_i)
+                } else {
+                    (bb.x + bb.w - 2).min(wx2_i)
+                };
+                let ex2 = if is_left {
+                    (bb.x + 2).max(wx1_i)
+                } else {
+                    (bb.x + bb.w + 24).min(wx2_i)
+                };
+                if ex2 - ex1 >= 14 && bb.h >= 18 {
+                    let ey1 = bb.y.clamp(0, ih) as usize;
+                    let ey2 = bb.y2().clamp(0, ih) as usize;
+                    let ep_h = ey2.saturating_sub(ey1);
+                    let ex1_u = ex1 as usize;
+                    let ex2_u = ex2 as usize;
+                    let ep_w = ex2_u.saturating_sub(ex1_u);
+                    if ep_h >= 18 && ep_w >= 14 {
+                        let cy_e = ep_h / 2;
+                        let ab_lo = cy_e.saturating_sub(10);
+                        let ab_hi = cy_e.saturating_sub(5).max(1).min(ep_h);
+                        let bl_lo = (cy_e + 6).min(ep_h.saturating_sub(1));
+                        let bl_hi = (cy_e + 11).min(ep_h);
+                        let mut hit_cols: Vec<usize> = Vec::new();
+                        for c in 0..ep_w {
+                            let gx = ex1_u + c;
+                            let ab_cnt = (ab_lo..ab_hi)
+                                .filter(|&r| (planes.gray[(ey1 + r) * planes.w + gx] as f64 - bg_est).abs() >= ep_d_thr)
+                                .count();
+                            let bl_cnt = (bl_lo..bl_hi)
+                                .filter(|&r| (planes.gray[(ey1 + r) * planes.w + gx] as f64 - bg_est).abs() >= ep_d_thr)
+                                .count();
+                            if ab_cnt.min(bl_cnt) >= 2 {
+                                hit_cols.push(c);
+                            }
+                        }
+                        if (8..=22).contains(&hit_cols.len()) {
+                            let outer_gx = if is_left { ex1_u } else { ex2_u - 1 };
+                            let outer_max = (0..ep_h)
+                                .map(|r| (planes.gray[(ey1 + r) * planes.w + outer_gx] as f64 - bg_est).abs())
+                                .fold(0.0_f64, f64::max);
+                            let in_r_lo = cy_e.saturating_sub(6);
+                            let in_r_hi = (cy_e + 7).min(ep_h);
+                            let mut inner_vals: Vec<f32> = Vec::with_capacity((in_r_hi - in_r_lo) * hit_cols.len());
+                            for r in in_r_lo..in_r_hi {
+                                let row_off = (ey1 + r) * planes.w;
+                                for &c in &hit_cols {
+                                    inner_vals.push(planes.gray[row_off + ex1_u + c] as f32);
+                                }
+                            }
+                            if outer_max <= 18.0
+                                && !inner_vals.is_empty()
+                                && percentile_f32(&mut inner_vals, 90.0) as f64 >= ep_inner_thr
+                            {
+                                if is_left {
+                                    let new_x1 = ex1 + hit_cols[0] as i32 - 2;
+                                    if new_x1 < bb.x {
+                                        let clamped = new_x1.max(wx1_i);
+                                        bb.w += bb.x - clamped;
+                                        bb.x = clamped;
+                                    }
+                                } else {
+                                    let new_x2 = ex1 + *hit_cols.last().unwrap() as i32 + 3;
+                                    if new_x2 > bb.x + bb.w {
+                                        bb.w = new_x2.min(wx2_i) - bb.x;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Stop right edge before a trailing % label if separated by >=6px blank gap inside rightmost 48px
+            if bb.w >= 220 {
+                let ty1 = (bb.y + 5).max(0) as usize;
+                let ty2 = (bb.y + bb.h - 5).min(ih).max(ty1 as i32) as usize;
+                let tx1 = (bb.x + bb.w - 48).max(0) as usize;
+                let tx2 = (bb.x + bb.w).min(iw).max(tx1 as i32) as usize;
+                if ty2 > ty1 && tx2 > tx1 {
+                    let tb_x1 = bb.x.clamp(0, iw) as usize;
+                    let tb_x2 = bb.x2().clamp(0, iw) as usize;
+                    let tb_y1 = bb.y.clamp(0, ih.saturating_sub(1)) as usize;
+                    let tb_y2 = bb.y2().saturating_sub(1).clamp(0, ih.saturating_sub(1)) as usize;
+                    let mut t_bg_s = Vec::with_capacity((tb_x2 - tb_x1) * 2);
+                    if tb_x2 > tb_x1 {
+                        t_bg_s.extend_from_slice(&planes.gray[tb_y1 * planes.w + tb_x1..tb_y1 * planes.w + tb_x2]);
+                        t_bg_s.extend_from_slice(&planes.gray[tb_y2 * planes.w + tb_x1..tb_y2 * planes.w + tb_x2]);
+                    }
+                    let t_bg = if t_bg_s.is_empty() { bg_est } else { median_u8(&t_bg_s) };
+                    let t_thr = if t_bg < 120.0 { 25.0 } else { 10.0 };
+                    let t_len = tx2 - tx1;
+                    let t_col: Vec<bool> = (0..t_len)
+                        .map(|c| {
+                            let gx = tx1 + c;
+                            (ty1..ty2).any(|gy| (planes.gray[gy * planes.w + gx] as f64 - t_bg).abs() >= t_thr)
+                        })
+                        .collect();
+                    if t_len > 12 {
+                        for gx in (5..=t_len - 8).rev() {
+                            if !t_col[gx..gx + 6].iter().any(|&v| v) {
+                                bb.w = (bb.w - 48) + gx as i32 + 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             let geom = measure_slider_geom(planes, bb, "horizontal");
             let blue_band = mask_fill_ratio(&blue_m, rw, x, ym.saturating_sub(3), w, ((ym + 4).min(rh)).saturating_sub(ym.saturating_sub(3)));
             out.push(SliderCand {
@@ -6697,5 +6903,145 @@ mod tests {
             );
             assert!(parse_json(&out.to_json()).is_ok());
         }
+    }
+
+    #[test]
+    fn stage3c_parity_fixes_on_real_fixtures() {
+        let root = std::env::var("NN_CU_SAMPLES_ROOT")
+            .unwrap_or_else(|_| "/Volumes/extension/code/NNAnything/training/samples/computer-use".to_string());
+        let root_path = std::path::Path::new(&root);
+        if !root_path.exists() {
+            return;
+        }
+        let load = |rel: &str| -> Option<l0_pixel::OwnedRgbImage> {
+            let p = root_path.join(rel);
+            let bytes = std::fs::read(&p).ok()?;
+            l0_pixel::decode_png_rgb(&bytes).ok()
+        };
+
+        // 1. SL1: disabled slider on ss_sound_sliders.png
+        if let Some(img) = load("raw/track6_sliders/ss_sound_sliders.png") {
+            let cands = propose_slider_cands(img.as_view(), BBox::new(284, 65, 717, 626), &[]);
+            let disabled = cands.iter().find(|c| {
+                c.orientation == "horizontal"
+                    && l0_geom::box_iou(c.bbox, BBox::new(747, 529, 196, 24)) >= 0.80
+            });
+            let d = disabled.unwrap_or_else(|| {
+                panic!(
+                    "expected disabled slider [747,529,196,24], got: {:?}",
+                    cands.iter().map(|c| (c.bbox, c.geom.disabled_cue, c.geom.thumbs.len(), c.geom.ratio_low)).collect::<Vec<_>>()
+                )
+            });
+            assert!(d.geom.disabled_cue, "expected disabled_cue=true on 输出音量");
+            assert_eq!(d.geom.thumbs.len(), 1, "expected 1 thumb on 输出音量");
+            assert!((d.geom.ratio_low - 1.0).abs() <= 0.05, "expected ratio~1.0, got {}", d.geom.ratio_low);
+            eprintln!("SL1_DISABLED_OK: bbox={:?} ratio={} disabled={}", d.bbox, d.geom.ratio_low, d.geom.disabled_cue);
+        }
+
+        // SL2..SL5 proposer sanity: verify non-regression on all slider val/blind frames
+        for (rel, win, expected_min) in [
+            ("raw/track6_sliders/ss_accessibility_display.png", BBox::new(284, 65, 717, 626), 1usize),
+            ("raw/track6_sliders/wb_main_light.png", BBox::new(16, 108, 1248, 616), 7usize),
+            ("raw/track6_sliders/wb_extra_light.png", BBox::new(16, 108, 1248, 616), 5usize),
+            ("raw/track6_sliders/wb_main_dark.png", BBox::new(16, 108, 1248, 616), 7usize),
+            ("raw/track6_sliders/wb_extra_dark.png", BBox::new(16, 108, 1248, 616), 5usize),
+        ] {
+            if let Some(img) = load(rel) {
+                let cands = propose_slider_cands(img.as_view(), win, &[]);
+                assert!(
+                    cands.len() >= expected_min,
+                    "{rel}: expected >= {expected_min} slider cands, got {}",
+                    cands.len()
+                );
+                eprintln!("SL_CANDS {rel}: count={}", cands.len());
+            }
+        }
+
+        // 2a. ss_controlcenter: vertically aligned unchecked gray square checkboxes
+        if let Some(img) = load("raw/track4_item2_frames/ss_controlcenter.png") {
+            let cands = propose_ext_cands(img.as_view(), BBox::new(284, 65, 717, 626), &[]);
+            for gt_y in [476, 519, 562] {
+                let hit = cands.iter().any(|c| {
+                    c.hint == "toggle_checkbox"
+                        && (c.bbox.x - 533).abs() <= 4
+                        && (c.bbox.y - gt_y).abs() <= 8
+                });
+                assert!(
+                    hit,
+                    "ss_controlcenter missing unchecked checkbox near [533, {gt_y}]; got {:?}",
+                    cands.iter().filter(|c| c.hint == "toggle_checkbox" && (c.bbox.x - 533).abs() <= 6).map(|c| c.bbox).collect::<Vec<_>>()
+                );
+            }
+            eprintln!("ITEM2_SS_CC_OK: total_ext={}", cands.len());
+        }
+
+        // 2b. textedit_settings_opensave: vertically aligned unchecked gray square checkboxes
+        if let Some(img) = load("raw/track4_item2_v2_extra/textedit_settings_opensave.png") {
+            let cands = propose_ext_cands(img.as_view(), BBox::new(146, 66, 444, 672), &[]);
+            for gt_y in [177, 198] {
+                let hit = cands.iter().any(|c| {
+                    c.hint == "toggle_checkbox"
+                        && (c.bbox.x - 193).abs() <= 4
+                        && (c.bbox.y - gt_y).abs() <= 8
+                });
+                assert!(
+                    hit,
+                    "textedit_settings_opensave missing unchecked checkbox near [193, {gt_y}]; got {:?}",
+                    cands.iter().filter(|c| c.hint == "toggle_checkbox").map(|c| c.bbox).collect::<Vec<_>>()
+                );
+            }
+            eprintln!("ITEM2_TE_OS_OK: total_ext={}", cands.len());
+        }
+
+        // 2c. finder_main: toolbar 4-icon segmented tab_item group from dil_tb
+        if let Some(img) = load("raw/track4_item2_frames/finder_main.png") {
+            let cands = propose_ext_cands(img.as_view(), BBox::new(179, 95, 918, 435), &[]);
+            let segs: Vec<BBox> = cands
+                .iter()
+                .filter(|c| c.hint == "tab_item" && c.tab_peers == 4 && c.bbox.x >= 680 && c.bbox.x <= 840)
+                .map(|c| c.bbox)
+                .collect();
+            assert_eq!(segs.len(), 4, "finder_main expected 4 toolbar tab_item segments, got {segs:?}");
+            let tgs: Vec<BBox> = cands
+                .iter()
+                .filter(|c| c.hint == "toggle_checkbox")
+                .map(|c| c.bbox)
+                .collect();
+            eprintln!("ITEM2_FINDER_OK: segs={segs:?} toggles={tgs:?}");
+        }
+
+        // 3. Engine label string == "item2-ext-v1" (both empty and non-empty branches)
+        let buf = make_solid_rgb(640, 480, [240, 240, 240]);
+        let img = RgbImage::new(&buf, 640, 480);
+        let win = BBox::new(0, 28, 640, 420);
+        let regions = segment_regions_for_window(img, win, &[], false, &LAYOUT_POLICY);
+        let pca = sample_pca();
+        let mut model = create_xavier_model(11, "test-l1", "v1");
+        model.bout = 1.2;
+        let f_thr = l0_score::parse_thresholds_json(
+            r#"{"thresholds":{"dropdown_select":0.5,"toggle_checkbox":0.5,"tab_item":0.5,"menu_item":0.5,"focused":0.5,"disabled":0.5,"selected":0.5,"checked":0.5}}"#,
+        )
+        .unwrap();
+        let empty_ctx = ExtWidgetsCtx {
+            img, win_frame: win, ocr_items: &[], cands: &[], embeddings: &[], pca: &pca,
+            ext_model: &model, ext_thresholds: &f_thr, state_model: &model, state_thresholds: &f_thr,
+            types: EXT_WIDGET_CLASSES, regions: &regions, failed_bboxes: &[],
+            ext_model_name: "test-ext", state_model_name: "test-state",
+        };
+        let empty_out = ext_widgets_state_chain().run(&empty_ctx, ExtStage::Window).unwrap();
+        assert_eq!(empty_out.engine, "item2-ext-v1");
+        let one_cand = [ExtCand {
+            bbox: BBox::new(320, 140, 44, 24),
+            hint: "toggle_checkbox",
+            ocr_text: String::new(),
+            in_popover: false,
+            tab_peers: 0,
+        }];
+        let one_emb = [[0.0; 384]];
+        let non_empty_ctx = ExtWidgetsCtx {
+            cands: &one_cand, embeddings: &one_emb, ..empty_ctx
+        };
+        let non_empty_out = ext_widgets_state_chain().run(&non_empty_ctx, ExtStage::Window).unwrap();
+        assert_eq!(non_empty_out.engine, "item2-ext-v1");
     }
 }

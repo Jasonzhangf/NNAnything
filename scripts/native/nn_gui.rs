@@ -21,12 +21,12 @@ use nn_native::gui_io::{
     DEFAULT_VIT_PAD, VIT_DIM,
 };
 use nn_native::gui_l1_perceive::{
-    self, copy_icon_perceive_chain, ext_widgets_state_chain, hier_controls_chain,
-    layout_segment_chain, propose_base_cands, propose_copy_icon_cands, propose_ext_cands,
-    propose_slider_cands, slider_perceive_chain, CopyIconCtx, CopyIconOutput, CopyStage,
-    DataExtractOutput, ExtStage, ExtWidgetsCtx, ExtWidgetsOutput, HierControlsCtx,
-    HierControlsOutput, HierStage, LayoutCtx, LayoutStage, RegionInfo, SliderCtx, SliderOutput,
-    SliderStage,
+    self, assign_region_for_bbox, copy_icon_perceive_chain, ext_widgets_state_chain,
+    hier_controls_chain, layout_segment_chain, propose_base_cands, propose_copy_icon_cands,
+    propose_ext_cands, propose_slider_cands, slider_perceive_chain, BaseCand, CopyIconCtx,
+    CopyIconOutput, CopyStage, DataExtractOutput, ExtStage, ExtWidgetsCtx, ExtWidgetsOutput,
+    HierControlsCtx, HierControlsOutput, HierStage, LayoutCtx, LayoutStage, RegionInfo,
+    RolePrediction, SliderCtx, SliderOutput, SliderStage, WidgetStateInfo,
 };
 use nn_native::gui_l2_plan::{
     dispatch_intent, format_extract_response, format_plan_response,
@@ -37,13 +37,17 @@ use nn_native::gui_l2_plan::{
     VerifyCopyInputs, WechatOpsCtx, WechatOpsPolicy, WechatOpsStage,
 };
 use nn_native::gui_tables::{
-    self, EXT_WIDGET_CLASSES, HIER_POLICY_V4, RELAY_POLICY_V1, SLIDER_POLICY_V1,
+    self, EXT_WIDGET_CLASSES, FLAT_BASE_CLASSES, FLAT_WECHAT_ENGINE, FLAT_WECHAT_MODEL,
+    HIER_POLICY_V4, RELAY_POLICY_V1, SLIDER_POLICY_V1, WIDGET_STATES,
 };
 use nn_native::json::escape_json_str;
 use nn_native::l0_action::ActionFormatPolicy;
+use nn_native::l0_encode::{self, OcrFeat16};
 use nn_native::l0_geom::{BBox, Point};
-use nn_native::l0_pixel::{square_pad_png_bytes, OwnedRgbImage, RgbImage};
-use nn_native::l0_safety::SafetyPolicyTable;
+use nn_native::l0_ocr::OcrSpatialPolicy;
+use nn_native::l0_pixel::{self, square_pad_png_bytes, LumaStats, OwnedRgbImage, PixelStatsPolicy, RgbImage};
+use nn_native::l0_safety::{self, SafetyPolicyTable};
+use nn_native::l0_score;
 use serde_json::{json, Value};
 
 const BASE_EXTRACT_ROLES: &[&str] = &[
@@ -175,6 +179,273 @@ fn load_ocr_cache_file(path: &Path) -> Result<BTreeMap<String, Vec<OcrToken>>, S
         }
     }
     Ok(map)
+}
+
+fn compute_flat_src_flags(cands: &[BaseCand], idx: usize, win: BBox) -> [f64; 8] {
+    let bb = cands[idx].bbox;
+    let ww = win.w.max(1) as f64;
+    let wh = win.h.max(1) as f64;
+    let rcx = (bb.x - win.x) as f64 / ww + bb.w as f64 / (2.0 * ww);
+    let rcy = (bb.y - win.y) as f64 / wh + bb.h as f64 / (2.0 * wh);
+    let is_dialog = if win.w <= 480 && win.h <= 340 { 1.0 } else { 0.0 };
+    let (_, bcy) = bb.center_f64();
+    let mut sib_left = 0.0;
+    let mut sib_right = 0.0;
+    let mut strip_below = 0.0;
+    for (j, o) in cands.iter().enumerate() {
+        if j == idx || o.bbox == bb {
+            continue;
+        }
+        let ob = o.bbox;
+        let (ocx, ocy) = ob.center_f64();
+        if (ocy - bcy).abs() <= (bb.h as f64 * 0.8).max(18.0)
+            && (28..=150).contains(&ob.w)
+            && (16..=42).contains(&ob.h)
+        {
+            if ob.x2() <= bb.x + 12 && bb.x - ob.x2() <= 180 {
+                sib_left = 1.0;
+            }
+            if ob.x >= bb.x2() - 12 && ob.x - bb.x2() <= 180 {
+                sib_right = 1.0;
+            }
+        }
+        if ocy >= (bb.y2() - 4) as f64
+            && ocy <= (bb.y2() + 44) as f64
+            && ocx >= (bb.x - 10) as f64
+            && ocx <= (bb.x2() + 10) as f64
+            && ob.w <= 120
+        {
+            strip_below = 1.0;
+        }
+    }
+    [
+        is_dialog,
+        sib_left,
+        sib_right,
+        strip_below,
+        if rcx > 0.65 && rcy > 0.72 { 1.0 } else { 0.0 },
+        if rcy < 0.22 { 1.0 } else { 0.0 },
+        if rcy > 0.72 { 1.0 } else { 0.0 },
+        if rcx < 0.35 { 1.0 } else { 0.0 },
+    ]
+}
+
+fn compute_bbox_focus_sig(img: RgbImage<'_>, bb: BBox) -> f64 {
+    let iw = img.width as i32;
+    let ih = img.height as i32;
+    let x1 = bb.x.clamp(0, iw) as usize;
+    let y1 = bb.y.clamp(0, ih) as usize;
+    let x2 = bb.x2().clamp(0, iw) as usize;
+    let y2 = bb.y2().clamp(0, ih) as usize;
+    let ch = y2.saturating_sub(y1);
+    let cw = x2.saturating_sub(x1);
+    if ch < 12 || cw < 12 {
+        return 0.0;
+    }
+    let is_blue = |x: usize, y: usize| -> bool {
+        let [r, g, b] = img.pixel(x as u32, y as u32);
+        let (h, s, _) = l0_pixel::rgb_to_hsv_opencv(r, g, b);
+        (92..=130).contains(&h) && s >= 45
+    };
+    let mut top = 0usize;
+    let mut bot = 0usize;
+    for y in 0..4.min(ch) {
+        for x in 0..cw {
+            if is_blue(x1 + x, y1 + y) { top += 1; }
+            if is_blue(x1 + x, y2 - 1 - y) { bot += 1; }
+        }
+    }
+    let mut left = 0usize;
+    let mut right = 0usize;
+    for y in 0..ch {
+        for x in 0..4.min(cw) {
+            if is_blue(x1 + x, y1 + y) { left += 1; }
+            if is_blue(x2 - 1 - x, y1 + y) { right += 1; }
+        }
+    }
+    let band_h = (4 * cw).max(1) as f64;
+    let band_v = (4 * ch).max(1) as f64;
+    if (top as f64 / band_h) >= 0.35
+        && (bot as f64 / band_h) >= 0.35
+        && (left as f64 / band_v) >= 0.25
+        && (right as f64 / band_v) >= 0.25
+    {
+        return 1.0;
+    }
+    let mut max_col = 0usize;
+    let mut inner_hits = 0usize;
+    let mut inner_tot = 0usize;
+    for x in 2..cw.saturating_sub(2) {
+        let mut col = 0usize;
+        for y in 2..ch.saturating_sub(2) {
+            inner_tot += 1;
+            if is_blue(x1 + x, y1 + y) {
+                col += 1;
+                inner_hits += 1;
+            }
+        }
+        if col > max_col { max_col = col; }
+    }
+    if inner_tot > 0 && max_col >= 11 && (inner_hits as f64 / inner_tot as f64) <= 0.06 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+fn compute_bbox_chk_on(img: RgbImage<'_>, bb: BBox, accent: f64) -> f64 {
+    if (12..=56).contains(&bb.w) && (12..=28).contains(&bb.h) {
+        return if accent >= 0.25 { 1.0 } else { 0.0 };
+    }
+    if bb.w >= 120 && bb.h <= 30 {
+        let iw = img.width as i32;
+        let ih = img.height as i32;
+        let x1 = bb.x.clamp(0, iw) as usize;
+        let y1 = bb.y.clamp(0, ih) as usize;
+        let x2 = bb.x2().clamp(0, iw).min(x1 as i32 + 22) as usize;
+        let y2 = bb.y2().clamp(0, ih) as usize;
+        let mut dark = 0usize;
+        let mut tot = 0usize;
+        for y in y1..y2 {
+            for x in x1..x2 {
+                let [r, g, b] = img.pixel(x as u32, y as u32);
+                if l0_pixel::rgb_to_gray_luma(r, g, b) <= 110 { dark += 1; }
+                tot += 1;
+            }
+        }
+        let dr = dark as f64 / tot.max(1) as f64;
+        if tot > 0 && (0.02..=0.22).contains(&dr) {
+            return 0.65;
+        }
+    }
+    0.0
+}
+
+fn predict_flat_widget_state(
+    img: RgbImage<'_>,
+    win_frame: BBox,
+    cands: &[BaseCand],
+    stats: &[LumaStats],
+    ocr_text: &str,
+    emb: &[f64; VIT_DIM],
+    idx: usize,
+    it2: &gui_io::Item2ModelSet,
+) -> Result<WidgetStateInfo, String> {
+    let bb = cands[idx].bbox;
+    let st = stats[idx];
+    let (_, bcy) = bb.center_f64();
+    let mut sum_l = 0.0f64;
+    let mut sum_a = 0.0f64;
+    let mut sum_c = 0.0f64;
+    let mut cnt = 0usize;
+    for (j, o) in cands.iter().enumerate() {
+        if j == idx {
+            continue;
+        }
+        let ob = o.bbox;
+        let (_, ocy) = ob.center_f64();
+        let same_h = (ob.h - bb.h).abs() <= 10;
+        let same_w = (ob.w - bb.w).abs() as f64 <= (bb.w as f64 * 0.4).max(24.0);
+        let aligned_h = (ocy - bcy).abs() <= 12.0;
+        let aligned_v = (ob.x - bb.x).abs() <= 24 && (ocy - bcy).abs() <= 180.0;
+        if same_h && (aligned_h || (aligned_v && same_w)) {
+            sum_l += stats[j].mean as f64;
+            sum_a += stats[j].accent as f64;
+            sum_c += stats[j].contrast as f64;
+            cnt += 1;
+        }
+    }
+    let (has_peers, dm_l, dm_a, dm_c) = if cnt == 0 {
+        (false, 0.0, 0.0, 0.0)
+    } else {
+        let cf = cnt as f64;
+        (
+            true,
+            st.mean as f64 - sum_l / cf,
+            st.accent as f64 - sum_a / cf,
+            st.contrast as f64 - sum_c / cf,
+        )
+    };
+    let proj = l0_encode::try_project_pca_20(emb, &it2.pca).map_err(|e| e.to_string())?;
+    let ocr_f = OcrFeat16::from_text(ocr_text);
+    let focus_sig = compute_bbox_focus_sig(img, bb);
+    let chk_on = compute_bbox_chk_on(img, bb, st.accent as f64);
+    let state_cues4 = [focus_sig, st.contrast as f64, dm_l + dm_a * 2.0, chk_on];
+    let mut geom12 = nn_native::l0_geom::normalize_bbox_rel_f64(bb, win_frame);
+    geom12[6] = (bb.w as f64 / bb.h.max(1) as f64).min(16.0) / 16.0;
+    let vis8 = [
+        st.p10 as f64,
+        st.p50 as f64,
+        st.p90 as f64,
+        st.mean_sat as f64,
+        st.accent as f64,
+        st.edge as f64,
+        st.left_l as f64,
+        st.right_l as f64,
+    ];
+    let ctx8 = [
+        (st.mean - st.ring_l) as f64,
+        (st.mean_sat - st.ring_s) as f64,
+        dm_l,
+        dm_a,
+        dm_c,
+        if has_peers { 1.0 } else { 0.0 },
+        if (12..=56).contains(&bb.w) && (12..=28).contains(&bb.h) { 1.0 } else { 0.0 },
+        if bb.w >= 100 && bb.h <= 40 { 1.0 } else { 0.0 },
+    ];
+    let vis_tail6 = [
+        if st.p10 >= 0.48 { 1.0 } else { 0.0 },
+        if st.p10 <= 0.25 { 1.0 } else { 0.0 },
+        if st.accent >= 0.30 && bb.w >= 20 { 1.0 } else { 0.0 },
+        if st.mean >= 0.96 && has_peers && dm_l >= 0.06 { 1.0 } else { 0.0 },
+        if (0.78..=0.945).contains(&st.mean)
+            && ((st.mean - st.ring_l) <= -0.020 || (has_peers && dm_l <= -0.020))
+        {
+            1.0
+        } else {
+            0.0
+        },
+        0.0,
+    ];
+    let rows: Vec<[f64; 64]> = (0..WIDGET_STATES.len())
+        .map(|s_idx| {
+            l0_encode::encode_widget_state_64(
+                s_idx,
+                state_cues4,
+                geom12,
+                vis8,
+                ctx8,
+                &ocr_f,
+                vis_tail6,
+                proj,
+            )
+        })
+        .collect();
+    let scores = l0_score::score_batch_64(&it2.widget_state, &rows).map_err(|e| e.to_string())?;
+    let mut sc_map = BTreeMap::new();
+    let mut flags = [false; 4];
+    for (j, &sname) in WIDGET_STATES.iter().enumerate() {
+        let sc = scores[j];
+        let thr = it2.state_thresholds.get_flat(sname).unwrap_or(0.0);
+        flags[j] = sc > thr;
+        sc_map.insert(sname.to_string(), (sc * 10000.0).round() / 10000.0);
+    }
+    Ok(WidgetStateInfo {
+        focused: flags[0],
+        disabled: flags[1],
+        enabled: !flags[1],
+        unfocused: !flags[0],
+        selected: flags[2],
+        unselected: !flags[2],
+        checked: flags[3],
+        unchecked: !flags[3],
+        scores: sc_map,
+        model_used: "mac-widget-state-v2.nnbin".to_string(),
+    })
+}
+
+fn format_parse_err(err: &str) -> String {
+    err.to_string()
 }
 
 impl GuiEngine {
@@ -323,30 +594,10 @@ impl GuiEngine {
         regions: &[RegionInfo],
         roles: &[&str],
         failed_bboxes: &[BBox],
-        use_flat_wechat: bool,
     ) -> Result<HierControlsOutput, String> {
         let cands = propose_base_cands(img, wf, ocr_items, 80);
         let boxes: Vec<BBox> = cands.iter().map(|c| c.bbox).collect();
         let embs = self.fetch_embeddings(img, &boxes)?;
-        let (pca, coarse, fine_in, fine_btn, thr, label) = if use_flat_wechat {
-            (
-                &self.bundle.flat.pca,
-                &self.bundle.flat.wechat,
-                &self.bundle.flat.wechat,
-                &self.bundle.flat.wechat,
-                &self.bundle.flat.thresholds,
-                "mac-base-wechat-v2.nnbin",
-            )
-        } else {
-            (
-                &self.bundle.hier_v4.pca,
-                &self.bundle.hier_v4.coarse,
-                &self.bundle.hier_v4.fine_input,
-                &self.bundle.hier_v4.fine_button,
-                &self.bundle.hier_v4.thresholds,
-                "hierarchical-v4",
-            )
-        };
         let (st_model, st_pca, st_thr, st_name) = match &self.bundle.item2 {
             Some(it2) => (
                 Some(&it2.widget_state),
@@ -362,22 +613,241 @@ impl GuiEngine {
             ocr_items,
             cands: &cands,
             embeddings: &embs,
-            pca,
-            coarse_model: coarse,
-            fine_input_model: fine_in,
-            fine_button_model: fine_btn,
-            thresholds: thr,
+            pca: &self.bundle.hier_v4.pca,
+            coarse_model: &self.bundle.hier_v4.coarse,
+            fine_input_model: &self.bundle.hier_v4.fine_input,
+            fine_button_model: &self.bundle.hier_v4.fine_button,
+            thresholds: &self.bundle.hier_v4.thresholds,
             policy_spec: &HIER_POLICY_V4,
             roles,
             regions,
             failed_bboxes,
-            model_label: label,
+            model_label: HIER_POLICY_V4.schema_version,
             state_model: st_model,
             state_pca: st_pca,
             state_thresholds: st_thr,
             state_model_name: st_name,
         };
         hier_controls_chain().run(&ctx, HierStage::Window)
+    }
+
+    fn run_flat_roles(
+        &self,
+        img: RgbImage<'_>,
+        wf: BBox,
+        ocr_items: &[nn_native::l0_ocr::OcrItem<'_>],
+        regions: &[RegionInfo],
+        roles: &[&str],
+        failed_bboxes: &[BBox],
+        app: &str,
+        max_input_height_ratio: Option<f64>,
+    ) -> Result<HierControlsOutput, String> {
+        let override_row = gui_tables::lookup_flat_app_override(app).map_err(format_parse_err)?;
+        let (model, model_label, engine_label) = match override_row {
+            Some(&(_, path)) => {
+                let m = if path == FLAT_WECHAT_MODEL {
+                    &self.bundle.flat.wechat
+                } else {
+                    &self.bundle.flat.universal
+                };
+                let name = Path::new(path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path);
+                (m, name, FLAT_WECHAT_ENGINE)
+            }
+            None => (
+                &self.bundle.flat.universal,
+                "mac-base-universal-v2.nnbin",
+                "flat-universal-v2",
+            ),
+        };
+
+        let cands = propose_base_cands(img, wf, ocr_items, 80);
+        if cands.is_empty() {
+            return Ok(HierControlsOutput {
+                engine: engine_label.to_string(),
+                model_used: model_label.to_string(),
+                roles: BTreeMap::new(),
+                candidate_count: 0,
+                button_groups_count: 0,
+            });
+        }
+        let boxes: Vec<BBox> = cands.iter().map(|c| c.bbox).collect();
+        let embs = self.fetch_embeddings(img, &boxes)?;
+        let pca_pol = PixelStatsPolicy::default();
+        let ocr_pol = OcrSpatialPolicy::default();
+
+        let mut projs = Vec::with_capacity(cands.len());
+        let mut vis8 = Vec::with_capacity(cands.len());
+        let mut ocr_feats = Vec::with_capacity(cands.len());
+        let mut ocr_texts = Vec::with_capacity(cands.len());
+        let mut src_flags = Vec::with_capacity(cands.len());
+        let mut geom12 = Vec::with_capacity(cands.len());
+        for (i, c) in cands.iter().enumerate() {
+            projs.push(l0_encode::try_project_pca_20(&embs[i], &self.bundle.flat.pca).map_err(|e| e.to_string())?);
+            vis8.push(l0_pixel::crop_visual_stats8(img, c.bbox, &pca_pol));
+            let txt = if c.ocr_text.is_empty() {
+                nn_native::l0_ocr::attach_ocr_text(c.bbox, ocr_items, &ocr_pol)
+            } else {
+                c.ocr_text.clone()
+            };
+            ocr_feats.push(OcrFeat16::from_text(&txt));
+            ocr_texts.push(txt);
+            src_flags.push(compute_flat_src_flags(&cands, i, wf));
+            geom12.push(nn_native::l0_geom::normalize_bbox_rel_f64(c.bbox, wf));
+        }
+        let luma_cache: Option<Vec<LumaStats>> = self
+            .bundle
+            .item2
+            .as_ref()
+            .map(|_| cands.iter().map(|c| l0_pixel::luma_stats(img, c.bbox)).collect());
+
+        let mut roles_out = BTreeMap::new();
+        let wh = wf.h.max(1) as f64;
+        for &role in roles {
+            let Some(role_idx) = FLAT_BASE_CLASSES.iter().position(|&r| r == role) else {
+                continue;
+            };
+            let thr = self.bundle.flat.thresholds.get_flat(role).unwrap_or(0.0);
+            let avail_idxs: Vec<usize> = (0..cands.len())
+                .filter(|&i| {
+                    if failed_bboxes.contains(&cands[i].bbox) {
+                        return false;
+                    }
+                    if role == "text_input" {
+                        if let Some(max_ratio) = max_input_height_ratio {
+                            if cands[i].bbox.h as f64 > wh * max_ratio {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                })
+                .collect();
+            if avail_idxs.is_empty() {
+                roles_out.insert(
+                    role.to_string(),
+                    RolePrediction {
+                        engine: engine_label.to_string(),
+                        role: role.to_string(),
+                        bbox: None,
+                        click_target: None,
+                        score: -99.0,
+                        threshold: thr,
+                        above_threshold: false,
+                        model_used: model_label.to_string(),
+                        src: None,
+                        coarse_family: None,
+                        coarse_score: None,
+                        fine_score: None,
+                        pass_used: 0,
+                        status: "FLAT_ABSENT".to_string(),
+                        region: "main_content".to_string(),
+                        ocr_text: String::new(),
+                        state: None,
+                    },
+                );
+                continue;
+            }
+            let vecs: Vec<[f64; 64]> = avail_idxs
+                .iter()
+                .map(|&i| {
+                    l0_encode::encode_base_64(
+                        role_idx,
+                        geom12[i],
+                        vis8[i],
+                        &ocr_feats[i],
+                        src_flags[i],
+                        projs[i],
+                    )
+                })
+                .collect();
+            let hit = l0_score::rank_and_gate(model, &vecs, thr).map_err(|e| e.to_string())?;
+            let (orig_idx, best_score, accepted) = match hit {
+                Some(h) => (avail_idxs[h.index], h.score, true),
+                None => {
+                    let scores = l0_score::score_batch_64(model, &vecs).map_err(|e| e.to_string())?;
+                    let mut best_pos = 0usize;
+                    let mut best_val = f64::NEG_INFINITY;
+                    for (pos, &sc) in scores.iter().enumerate() {
+                        if sc > best_val {
+                            best_val = sc;
+                            best_pos = pos;
+                        }
+                    }
+                    (avail_idxs[best_pos], best_val, false)
+                }
+            };
+            let c = &cands[orig_idx];
+            let state = match (&self.bundle.item2, &luma_cache) {
+                (Some(it2), Some(stats)) => Some(predict_flat_widget_state(
+                    img,
+                    wf,
+                    &cands,
+                    stats,
+                    &ocr_texts[orig_idx],
+                    &embs[orig_idx],
+                    orig_idx,
+                    it2,
+                )?),
+                _ => None,
+            };
+            roles_out.insert(
+                role.to_string(),
+                RolePrediction {
+                    engine: engine_label.to_string(),
+                    role: role.to_string(),
+                    bbox: Some(c.bbox),
+                    click_target: if accepted {
+                        Some(nn_native::l0_geom::resolve_click_target(c.bbox))
+                    } else {
+                        None
+                    },
+                    score: best_score,
+                    threshold: thr,
+                    above_threshold: accepted,
+                    model_used: model_label.to_string(),
+                    src: Some(c.src.to_string()),
+                    coarse_family: None,
+                    coarse_score: None,
+                    fine_score: None,
+                    pass_used: 0,
+                    status: if accepted {
+                        "FLAT_HIT".to_string()
+                    } else {
+                        "FLAT_BELOW_THRESHOLD".to_string()
+                    },
+                    region: assign_region_for_bbox(c.bbox, regions).to_string(),
+                    ocr_text: ocr_texts[orig_idx].clone(),
+                    state,
+                },
+            );
+        }
+        Ok(HierControlsOutput {
+            engine: engine_label.to_string(),
+            model_used: model_label.to_string(),
+            roles: roles_out,
+            candidate_count: cands.len(),
+            button_groups_count: 0,
+        })
+    }
+
+    fn run_base_roles_for_app(
+        &self,
+        img: RgbImage<'_>,
+        wf: BBox,
+        ocr_items: &[nn_native::l0_ocr::OcrItem<'_>],
+        regions: &[RegionInfo],
+        roles: &[&str],
+        failed_bboxes: &[BBox],
+        app: &str,
+    ) -> Result<HierControlsOutput, String> {
+        if gui_tables::is_flat_override_app(app) {
+            self.run_flat_roles(img, wf, ocr_items, regions, roles, failed_bboxes, app, None)
+        } else {
+            self.run_hier(img, wf, ocr_items, regions, roles, failed_bboxes)
+        }
     }
 
     fn run_ext(
@@ -637,7 +1107,15 @@ impl GuiEngine {
                 .unwrap_or(gui_tables::SERVICE_DEFAULTS.default_redact_private);
             let (wf, _is_modal, regions) =
                 self.resolve_window(img, &ocr_items, explicit_win, app, win_idx)?;
-            let bc = self.run_hier(img, wf, &ocr_items, &regions, BASE_EXTRACT_ROLES, &[], false)?;
+            let bc = self.run_base_roles_for_app(
+                img,
+                wf,
+                &ocr_items,
+                &regions,
+                BASE_EXTRACT_ROLES,
+                &[],
+                app,
+            )?;
             let ew = self.run_ext(img, wf, &ocr_items, &regions, EXT_WIDGET_CLASSES, &[])?;
             let sl = self.run_sliders(img, wf, &ocr_items, &regions)?;
             let prev = self.prev_extractions.get(&req_id);
@@ -735,7 +1213,15 @@ impl GuiEngine {
                         .unwrap_or_default();
                     let role = req.get("role").and_then(Value::as_str);
                     let base_out = if row.fact == "click_role" {
-                        Some(self.run_hier(img, wf, &ocr_items, &regions, ALL_BASE_ROLES, &failed, false)?)
+                        Some(self.run_base_roles_for_app(
+                            img,
+                            wf,
+                            &ocr_items,
+                            &regions,
+                            ALL_BASE_ROLES,
+                            &failed,
+                            app,
+                        )?)
                     } else {
                         None
                     };
@@ -825,15 +1311,79 @@ impl GuiEngine {
                     } else {
                         None
                     };
-                    let prim = if row.fact == "relay.compose_and_send" {
-                        Some(self.run_hier(img, wf, &ocr_items, &regions, RELAY_ROLES, &[], false)?)
+                    let chat_title = req.get("chatTitle").and_then(Value::as_str).unwrap_or("");
+                    let writable = req.get("writable").and_then(Value::as_bool).unwrap_or(false);
+                    let copied_text = req.get("copiedText").and_then(Value::as_str).unwrap_or("");
+                    let wechat_blocked = gui_tables::is_redacted_app(app)
+                        && !l0_safety::check_wechat_write(
+                            chat_title,
+                            writable,
+                            &SafetyPolicyTable::DEFAULT,
+                        )
+                        .allowed;
+                    let text_empty = !l0_safety::check_relay_text(
+                        copied_text,
+                        &SafetyPolicyTable::DEFAULT,
+                    )
+                    .allowed;
+                    let (prim, fb) = if row.fact == "relay.compose_and_send"
+                        && !wechat_blocked
+                        && !text_empty
+                    {
+                        if gui_tables::is_flat_override_app(app) {
+                            let flat = self.run_flat_roles(
+                                img,
+                                wf,
+                                &ocr_items,
+                                &regions,
+                                RELAY_ROLES,
+                                &[],
+                                app,
+                                None,
+                            )?;
+                            (Some(flat), None)
+                        } else {
+                            let primary = self.run_hier(
+                                img,
+                                wf,
+                                &ocr_items,
+                                &regions,
+                                RELAY_ROLES,
+                                &[],
+                            )?;
+                            let primary_ti = primary
+                                .roles
+                                .get("text_input")
+                                .filter(|r| r.above_threshold && r.bbox.is_some());
+                            let height_ratio = primary_ti
+                                .and_then(|r| r.bbox)
+                                .map_or(f64::INFINITY, |b| b.h as f64 / wf.h.max(1) as f64);
+                            let need_fallback = gui_tables::eval_composer_routing_with_table(
+                                gui_tables::COMPOSER_ROUTING_DECISIONS,
+                                primary_ti.is_some(),
+                                height_ratio,
+                                RELAY_POLICY_V1.max_input_height_ratio,
+                            )
+                            .map(|d| d.op == "FALLBACK_FLAT_WECHAT_V2")
+                            .unwrap_or(false);
+                            let fallback = if need_fallback {
+                                Some(self.run_flat_roles(
+                                    img,
+                                    wf,
+                                    &ocr_items,
+                                    &regions,
+                                    RELAY_ROLES,
+                                    &[],
+                                    gui_tables::WECHAT_DISPLAY_NAME,
+                                    Some(RELAY_POLICY_V1.max_input_height_ratio),
+                                )?)
+                            } else {
+                                None
+                            };
+                            (Some(primary), fallback)
+                        }
                     } else {
-                        None
-                    };
-                    let fb = if row.fact == "relay.compose_and_send" {
-                        Some(self.run_hier(img, wf, &ocr_items, &regions, RELAY_ROLES, &[], true)?)
-                    } else {
-                        None
+                        (None, None)
                     };
                     let rctx = RelayPlanCtx {
                         req_id: &req_id,
@@ -865,8 +1415,25 @@ impl GuiEngine {
                     plan_cross_app_relay_chain().run(&rctx, RelayPlanStage::Request)?
                 }
                 IntentCircuit::WechatOps => {
-                    let ctrls = if row.fact == "wechat.reply_message" {
-                        Some(self.run_hier(img, wf, &ocr_items, &regions, RELAY_ROLES, &[], true)?)
+                    let chat_title = req.get("chatTitle").and_then(Value::as_str).unwrap_or("");
+                    let header_writable = req.get("writable").and_then(Value::as_bool).unwrap_or(false);
+                    let reply_allowed = l0_safety::check_wechat_write(
+                        chat_title,
+                        header_writable,
+                        &SafetyPolicyTable::DEFAULT,
+                    )
+                    .allowed;
+                    let ctrls = if row.fact == "wechat.reply_message" && reply_allowed {
+                        Some(self.run_flat_roles(
+                            img,
+                            wf,
+                            &ocr_items,
+                            &regions,
+                            RELAY_ROLES,
+                            &[],
+                            gui_tables::WECHAT_DISPLAY_NAME,
+                            None,
+                        )?)
                     } else {
                         None
                     };
