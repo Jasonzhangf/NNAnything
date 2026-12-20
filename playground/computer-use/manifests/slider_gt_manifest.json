@@ -1,0 +1,1074 @@
+{
+  "schemaVersion": "nn-slider-gt-manifest.v1",
+  "scope": "standard_os_and_form_ui_sliders_only",
+  "zeroSplitOverlap": true,
+  "counts": {
+    "frames": 9,
+    "sliders": 34,
+    "hardNegatives": 6,
+    "bySplit": {
+      "blind_slider": 2,
+      "train_slider": 4,
+      "val_slider": 3
+    }
+  },
+  "frames": [
+    {
+      "id": "ss_keyboard_sliders",
+      "split": "train_slider",
+      "path": "training/samples/computer-use/raw/track6_sliders/ss_keyboard_sliders.png",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "theme": "light",
+      "sliders": [
+        {
+          "label": "键重复速率",
+          "orientation": "horizontal",
+          "bbox": [
+            530,
+            147,
+            209,
+            22
+          ],
+          "trackRange": [
+            530,
+            739
+          ],
+          "thumbs": [
+            {
+              "x": 703,
+              "y": 158,
+              "ratio": 0.828
+            }
+          ],
+          "ratio": 0.828,
+          "isDualThumb": false,
+          "hasTicks": true,
+          "disabled": false
+        },
+        {
+          "label": "重复前延迟",
+          "orientation": "horizontal",
+          "bbox": [
+            760,
+            148,
+            210,
+            22
+          ],
+          "trackRange": [
+            760,
+            970
+          ],
+          "thumbs": [
+            {
+              "x": 884,
+              "y": 159,
+              "ratio": 0.59
+            }
+          ],
+          "ratio": 0.59,
+          "isDualThumb": false,
+          "hasTicks": true,
+          "disabled": false
+        }
+      ],
+      "hardNegatives": []
+    },
+    {
+      "id": "ss_mouse_sliders",
+      "split": "train_slider",
+      "path": "training/samples/computer-use/raw/track6_sliders/ss_mouse_sliders.png",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "theme": "light",
+      "sliders": [
+        {
+          "label": "跟踪速度",
+          "orientation": "horizontal",
+          "bbox": [
+            728,
+            124,
+            243,
+            22
+          ],
+          "trackRange": [
+            728,
+            971
+          ],
+          "thumbs": [
+            {
+              "x": 811,
+              "y": 135,
+              "ratio": 0.342
+            }
+          ],
+          "ratio": 0.342,
+          "isDualThumb": false,
+          "hasTicks": true,
+          "disabled": false
+        },
+        {
+          "label": "连按速度",
+          "orientation": "horizontal",
+          "bbox": [
+            728,
+            265,
+            242,
+            22
+          ],
+          "trackRange": [
+            728,
+            970
+          ],
+          "thumbs": [
+            {
+              "x": 916,
+              "y": 276,
+              "ratio": 0.777
+            }
+          ],
+          "ratio": 0.777,
+          "isDualThumb": false,
+          "hasTicks": true,
+          "disabled": false
+        },
+        {
+          "label": "滚动速度",
+          "orientation": "horizontal",
+          "bbox": [
+            728,
+            316,
+            242,
+            22
+          ],
+          "trackRange": [
+            728,
+            970
+          ],
+          "thumbs": [
+            {
+              "x": 833,
+              "y": 327,
+              "ratio": 0.434
+            }
+          ],
+          "ratio": 0.434,
+          "isDualThumb": false,
+          "hasTicks": true,
+          "disabled": false
+        }
+      ],
+      "hardNegatives": []
+    },
+    {
+      "id": "ss_dock_sliders",
+      "split": "train_slider",
+      "path": "training/samples/computer-use/raw/track6_sliders/ss_dock_sliders.png",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "theme": "light",
+      "sliders": [
+        {
+          "label": "大小",
+          "orientation": "horizontal",
+          "bbox": [
+            530,
+            171,
+            196,
+            22
+          ],
+          "trackRange": [
+            530,
+            726
+          ],
+          "thumbs": [
+            {
+              "x": 597,
+              "y": 182,
+              "ratio": 0.342
+            }
+          ],
+          "ratio": 0.342,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "放大",
+          "orientation": "horizontal",
+          "bbox": [
+            753,
+            171,
+            217,
+            22
+          ],
+          "trackRange": [
+            753,
+            970
+          ],
+          "thumbs": [
+            {
+              "x": 766,
+              "y": 182,
+              "ratio": 0.0
+            }
+          ],
+          "ratio": 0.0,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        }
+      ],
+      "hardNegatives": []
+    },
+    {
+      "id": "wb_main_light",
+      "split": "train_slider",
+      "path": "training/samples/computer-use/raw/track6_sliders/wb_main_light.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "light",
+      "sliders": [
+        {
+          "label": "系统音量",
+          "orientation": "horizontal",
+          "bbox": [
+            158,
+            294,
+            402,
+            22
+          ],
+          "trackRange": [
+            158,
+            560
+          ],
+          "thumbs": [
+            {
+              "x": 293,
+              "y": 305,
+              "ratio": 0.32
+            }
+          ],
+          "ratio": 0.32,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "指针速度",
+          "orientation": "horizontal",
+          "bbox": [
+            658,
+            294,
+            490,
+            22
+          ],
+          "trackRange": [
+            658,
+            1148
+          ],
+          "thumbs": [
+            {
+              "x": 786,
+              "y": 305,
+              "ratio": 0.25
+            }
+          ],
+          "ratio": 0.25,
+          "isDualThumb": false,
+          "hasTicks": true,
+          "disabled": false
+        },
+        {
+          "label": "显示缩放",
+          "orientation": "horizontal",
+          "bbox": [
+            658,
+            378,
+            490,
+            22
+          ],
+          "trackRange": [
+            658,
+            1148
+          ],
+          "thumbs": [
+            {
+              "x": 903,
+              "y": 389,
+              "ratio": 0.5
+            }
+          ],
+          "ratio": 0.5,
+          "isDualThumb": false,
+          "hasTicks": true,
+          "disabled": false
+        },
+        {
+          "label": "Gain",
+          "orientation": "horizontal",
+          "bbox": [
+            114,
+            551,
+            489,
+            22
+          ],
+          "trackRange": [
+            114,
+            603
+          ],
+          "thumbs": [
+            {
+              "x": 359,
+              "y": 562,
+              "ratio": 0.5
+            }
+          ],
+          "ratio": 0.5,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "Balance",
+          "orientation": "horizontal",
+          "bbox": [
+            114,
+            611,
+            489,
+            22
+          ],
+          "trackRange": [
+            114,
+            603
+          ],
+          "thumbs": [
+            {
+              "x": 312,
+              "y": 622,
+              "ratio": 0.4
+            }
+          ],
+          "ratio": 0.4,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "Cutoff",
+          "orientation": "horizontal",
+          "bbox": [
+            114,
+            671,
+            489,
+            22
+          ],
+          "trackRange": [
+            114,
+            603
+          ],
+          "thumbs": [
+            {
+              "x": 218,
+              "y": 682,
+              "ratio": 0.2
+            }
+          ],
+          "ratio": 0.2,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "输出音量（已禁用）",
+          "orientation": "horizontal",
+          "bbox": [
+            658,
+            551,
+            490,
+            22
+          ],
+          "trackRange": [
+            658,
+            1148
+          ],
+          "thumbs": [
+            {
+              "x": 856,
+              "y": 562,
+              "ratio": 0.4
+            }
+          ],
+          "ratio": 0.4,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": true
+        }
+      ],
+      "hardNegatives": [
+        {
+          "label": "progress_bar",
+          "bbox": [
+            658,
+            616,
+            490,
+            24
+          ]
+        },
+        {
+          "label": "separator_top",
+          "bbox": [
+            658,
+            586,
+            490,
+            14
+          ]
+        },
+        {
+          "label": "separator_bot",
+          "bbox": [
+            658,
+            676,
+            490,
+            14
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ss_sound_sliders",
+      "split": "val_slider",
+      "path": "training/samples/computer-use/raw/track6_sliders/ss_sound_sliders.png",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "theme": "light",
+      "sliders": [
+        {
+          "label": "提醒音量",
+          "orientation": "horizontal",
+          "bbox": [
+            746,
+            234,
+            213,
+            22
+          ],
+          "trackRange": [
+            746,
+            959
+          ],
+          "thumbs": [
+            {
+              "x": 936,
+              "y": 245,
+              "ratio": 0.892
+            }
+          ],
+          "ratio": 0.892,
+          "isDualThumb": false,
+          "hasTicks": true,
+          "disabled": false
+        },
+        {
+          "label": "输出音量",
+          "orientation": "horizontal",
+          "bbox": [
+            746,
+            534,
+            213,
+            22
+          ],
+          "trackRange": [
+            746,
+            959
+          ],
+          "thumbs": [
+            {
+              "x": 936,
+              "y": 545,
+              "ratio": 0.892
+            }
+          ],
+          "ratio": 0.892,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": true
+        }
+      ],
+      "hardNegatives": []
+    },
+    {
+      "id": "ss_accessibility_display",
+      "split": "val_slider",
+      "path": "training/samples/computer-use/raw/track6_sliders/ss_accessibility_display.png",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "theme": "light",
+      "sliders": [
+        {
+          "label": "显示对比度",
+          "orientation": "horizontal",
+          "bbox": [
+            729,
+            439,
+            241,
+            22
+          ],
+          "trackRange": [
+            729,
+            970
+          ],
+          "thumbs": [
+            {
+              "x": 738,
+              "y": 450,
+              "ratio": 0.0
+            }
+          ],
+          "ratio": 0.0,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        }
+      ],
+      "hardNegatives": []
+    },
+    {
+      "id": "wb_extra_light",
+      "split": "val_slider",
+      "path": "training/samples/computer-use/raw/track6_sliders/wb_extra_light.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "light",
+      "sliders": [
+        {
+          "label": "Ch 1",
+          "orientation": "vertical",
+          "bbox": [
+            188,
+            334,
+            24,
+            129
+          ],
+          "trackRange": [
+            334,
+            463
+          ],
+          "thumbs": [
+            {
+              "x": 200,
+              "y": 414,
+              "ratio": 0.35
+            }
+          ],
+          "ratio": 0.35,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "Ch 2",
+          "orientation": "vertical",
+          "bbox": [
+            346,
+            334,
+            24,
+            129
+          ],
+          "trackRange": [
+            334,
+            463
+          ],
+          "thumbs": [
+            {
+              "x": 358,
+              "y": 431,
+              "ratio": 0.2
+            }
+          ],
+          "ratio": 0.2,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "Master",
+          "orientation": "vertical",
+          "bbox": [
+            504,
+            334,
+            24,
+            129
+          ],
+          "trackRange": [
+            334,
+            463
+          ],
+          "thumbs": [
+            {
+              "x": 516,
+              "y": 377,
+              "ratio": 0.7
+            }
+          ],
+          "ratio": 0.7,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "筛选区间",
+          "orientation": "horizontal",
+          "bbox": [
+            658,
+            310,
+            490,
+            24
+          ],
+          "trackRange": [
+            658,
+            1148
+          ],
+          "thumbs": [
+            {
+              "x": 809,
+              "y": 322,
+              "ratio": 0.3
+            },
+            {
+              "x": 974,
+              "y": 322,
+              "ratio": 0.65
+            }
+          ],
+          "ratio": [
+            0.3,
+            0.65
+          ],
+          "isDualThumb": true,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "当前播放位置",
+          "orientation": "horizontal",
+          "bbox": [
+            130,
+            665,
+            1005,
+            22
+          ],
+          "trackRange": [
+            130,
+            1135
+          ],
+          "thumbs": [
+            {
+              "x": 494,
+              "y": 676,
+              "ratio": 0.36
+            }
+          ],
+          "ratio": 0.36,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        }
+      ],
+      "hardNegatives": []
+    },
+    {
+      "id": "wb_main_dark",
+      "split": "blind_slider",
+      "path": "training/samples/computer-use/raw/track6_sliders/wb_main_dark.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "dark",
+      "sliders": [
+        {
+          "label": "系统音量",
+          "orientation": "horizontal",
+          "bbox": [
+            158,
+            294,
+            402,
+            22
+          ],
+          "trackRange": [
+            158,
+            560
+          ],
+          "thumbs": [
+            {
+              "x": 293,
+              "y": 305,
+              "ratio": 0.32
+            }
+          ],
+          "ratio": 0.32,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "指针速度",
+          "orientation": "horizontal",
+          "bbox": [
+            658,
+            294,
+            490,
+            22
+          ],
+          "trackRange": [
+            658,
+            1148
+          ],
+          "thumbs": [
+            {
+              "x": 786,
+              "y": 305,
+              "ratio": 0.25
+            }
+          ],
+          "ratio": 0.25,
+          "isDualThumb": false,
+          "hasTicks": true,
+          "disabled": false
+        },
+        {
+          "label": "显示缩放",
+          "orientation": "horizontal",
+          "bbox": [
+            658,
+            378,
+            490,
+            22
+          ],
+          "trackRange": [
+            658,
+            1148
+          ],
+          "thumbs": [
+            {
+              "x": 903,
+              "y": 389,
+              "ratio": 0.5
+            }
+          ],
+          "ratio": 0.5,
+          "isDualThumb": false,
+          "hasTicks": true,
+          "disabled": false
+        },
+        {
+          "label": "Gain",
+          "orientation": "horizontal",
+          "bbox": [
+            114,
+            551,
+            489,
+            22
+          ],
+          "trackRange": [
+            114,
+            603
+          ],
+          "thumbs": [
+            {
+              "x": 359,
+              "y": 562,
+              "ratio": 0.5
+            }
+          ],
+          "ratio": 0.5,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "Balance",
+          "orientation": "horizontal",
+          "bbox": [
+            114,
+            611,
+            489,
+            22
+          ],
+          "trackRange": [
+            114,
+            603
+          ],
+          "thumbs": [
+            {
+              "x": 312,
+              "y": 622,
+              "ratio": 0.4
+            }
+          ],
+          "ratio": 0.4,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "Cutoff",
+          "orientation": "horizontal",
+          "bbox": [
+            114,
+            671,
+            489,
+            22
+          ],
+          "trackRange": [
+            114,
+            603
+          ],
+          "thumbs": [
+            {
+              "x": 218,
+              "y": 682,
+              "ratio": 0.2
+            }
+          ],
+          "ratio": 0.2,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "输出音量（已禁用）",
+          "orientation": "horizontal",
+          "bbox": [
+            658,
+            551,
+            490,
+            22
+          ],
+          "trackRange": [
+            658,
+            1148
+          ],
+          "thumbs": [
+            {
+              "x": 856,
+              "y": 562,
+              "ratio": 0.4
+            }
+          ],
+          "ratio": 0.4,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": true
+        }
+      ],
+      "hardNegatives": [
+        {
+          "label": "progress_bar",
+          "bbox": [
+            658,
+            616,
+            490,
+            24
+          ]
+        },
+        {
+          "label": "separator_top",
+          "bbox": [
+            658,
+            586,
+            490,
+            14
+          ]
+        },
+        {
+          "label": "separator_bot",
+          "bbox": [
+            658,
+            676,
+            490,
+            14
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wb_extra_dark",
+      "split": "blind_slider",
+      "path": "training/samples/computer-use/raw/track6_sliders/wb_extra_dark.png",
+      "winFrame": [
+        16,
+        108,
+        1248,
+        616
+      ],
+      "theme": "dark",
+      "sliders": [
+        {
+          "label": "Ch 1",
+          "orientation": "vertical",
+          "bbox": [
+            188,
+            334,
+            24,
+            129
+          ],
+          "trackRange": [
+            334,
+            463
+          ],
+          "thumbs": [
+            {
+              "x": 200,
+              "y": 414,
+              "ratio": 0.35
+            }
+          ],
+          "ratio": 0.35,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "Ch 2",
+          "orientation": "vertical",
+          "bbox": [
+            346,
+            334,
+            24,
+            129
+          ],
+          "trackRange": [
+            334,
+            463
+          ],
+          "thumbs": [
+            {
+              "x": 358,
+              "y": 431,
+              "ratio": 0.2
+            }
+          ],
+          "ratio": 0.2,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "Master",
+          "orientation": "vertical",
+          "bbox": [
+            504,
+            334,
+            24,
+            129
+          ],
+          "trackRange": [
+            334,
+            463
+          ],
+          "thumbs": [
+            {
+              "x": 516,
+              "y": 377,
+              "ratio": 0.7
+            }
+          ],
+          "ratio": 0.7,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "筛选区间",
+          "orientation": "horizontal",
+          "bbox": [
+            658,
+            310,
+            490,
+            24
+          ],
+          "trackRange": [
+            658,
+            1148
+          ],
+          "thumbs": [
+            {
+              "x": 809,
+              "y": 322,
+              "ratio": 0.3
+            },
+            {
+              "x": 974,
+              "y": 322,
+              "ratio": 0.65
+            }
+          ],
+          "ratio": [
+            0.3,
+            0.65
+          ],
+          "isDualThumb": true,
+          "hasTicks": false,
+          "disabled": false
+        },
+        {
+          "label": "当前播放位置",
+          "orientation": "horizontal",
+          "bbox": [
+            130,
+            665,
+            1005,
+            22
+          ],
+          "trackRange": [
+            130,
+            1135
+          ],
+          "thumbs": [
+            {
+              "x": 494,
+              "y": 676,
+              "ratio": 0.36
+            }
+          ],
+          "ratio": 0.36,
+          "isDualThumb": false,
+          "hasTicks": false,
+          "disabled": false
+        }
+      ],
+      "hardNegatives": []
+    }
+  ]
+}

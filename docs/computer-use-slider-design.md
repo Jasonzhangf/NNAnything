@@ -94,7 +94,41 @@
 | `SL-09` | `S5` | WAI-ARIA APG（Multi-Thumb） | 在工作台浅色视图将双滑块区间设为 `[20, 75]` 且不交叉 | `val_slider` |
 | `SL-10` | `S1/S3/S4/S5` | MiniWoB++ / WAI-ARIA APG / ScreenSpot | 在工作台深色视图盲测全变体（含时间轴与进度条干扰项） | `blind_slider` |
 
-## 6. 分区隔离与下一步
+## 6. 分区隔离与已落地实现（Track 6）
 
-- `train_slider` / `val_slider` / `blind_slider` 按帧 ID 严格互斥，零重叠。
-- 后续启动训练阶段时，按 `track6_sliders` 独立构建标注清单与 64 维滑块编码器，只新增 `mac-slider-v1.nnbin` 单头，不动现有 Head 1–4。
+- `train_slider` / `val_slider` / `blind_slider` 按帧 ID 严格互斥，零重叠（详见 [slider_gt_manifest.json](../playground/computer-use/manifests/slider_gt_manifest.json)：9 帧、34 个标准滑块与 6 个硬负例）。
+- 提议器、纯线性轨道与圆形手柄几何测量器、以及 64 维主题无关编码器已实现于 [slider_pipeline.py](../playground/computer-use/lib/slider_pipeline.py)（不含任何拼图缺口或边缘形状匹配逻辑）。
+
+## 7. `mac-slider-v1.nnbin` 训练指标与实时闭环回执
+
+### 7.1 单头训练与盲测指标
+
+已通过 [train_slider_v1.py](../playground/computer-use/training/track6_sliders/train_slider_v1.py) 复用冻结 `dinov2-small` 与 `vit-pca-20d-v6.json` 单独训练 `mac-slider-v1.nnbin`（67281 B，64/64/1 `NNBIN001`，`calibrated: false`，`candidateAdoption: not_applied`），其余 24 个 `.nnbin` 零改动。数据源：`training/results/computer-use/track6_sliders/slider-v1-eval-report.json`。
+
+| 指标 | 结果 |
+| --- | --- |
+| 提议器召回（`train_slider` / `val_slider`） | `14/14`（100.0%） / `8/8`（100.0%） |
+| 单头训练耗时（CPU） | `99.1 ms` |
+| Rust `dist/bin/nn-infer` 数值一致性误差 | `4.44e-15` |
+| `val_slider` 校准阈值 / F1 / 命中 | `-0.9` / `1.0000` / `8/8`（FP `0`） |
+| `val_slider` 比例 MAE / 禁用判别准确率 | `0.0312` / `0.875` |
+| `blind_slider`（未见深色主题）命中 | `12/12`（100.0%，FP `0`） |
+| `blind_slider` 硬负例误报（进度条/分割线） | `0/3` |
+| `blind_slider` 比例 MAE / 禁用判别准确率 | `0.0070` / `1.0000` |
+
+### 7.2 服务接线与 `SL1..SL6` 端到端闭环验证
+
+- 策略表：[nn_slider_policy_v1_table.json](../playground/computer-use/tables/nn_slider_policy_v1_table.json)，已接入 [nn_gui_service_table.json](../playground/computer-use/tables/nn_gui_service_table.json)（`mouse.drag`、`sliders`、`slider.set_value`、`sliderRouting`）。
+- Stage 2 数据提取（[gui_extractor.py](../playground/computer-use/lib/gui_extractor.py)）：顶层输出 `sliders` 并在 `forms` 中补充 `valueType: "slider"`。
+- 端到端验证（[eval_slider_closed_loop.py](../playground/computer-use/training/track6_sliders/eval_slider_closed_loop.py)，报告 `training/results/computer-use/track6_sliders/slider-closed-loop-report.json`）：
+
+| 检查项 | 结果 | 关键回执 |
+| --- | --- | --- |
+| `SL1_nativeExtractAndDisabledRefusal` | PASS | `ss_sound_sliders`：`提醒音量 -> 0.0` 生成 `mouse.drag (924, 243) -> (755, 243)`；禁用 `输出音量` 返回 `BLOCKED_DISABLED_SLIDER` |
+| `SL2_tickAndDockExtractPlan` | PASS | `ss_keyboard_sliders`（`692 -> 666`）与 `ss_dock_sliders` `大小 -> 0.65`（`598 -> 656`）均生成合法拖动 |
+| `SL3_workbenchMultiAndHardNeg` | PASS | `wb_main_light` 检出 `7/7`，禁用态正确，进度条/分割线 `0` 误报 |
+| `SL4_verticalAndDualThumb` | PASS | `wb_extra_light` 检出 `5/5`，竖向 `Ch 2` 上拖（`endY=367 < startY=434`），双滑块输出两条不交叉拖动 |
+| `SL5_darkThemeBlind` | PASS | 未见深色 `wb_main_dark` `7/7` + `wb_extra_dark` `5/5`，硬负例 `0` 误报 |
+| `SL6_liveVmDragClosedLoop` | PASS | 虚拟机 Safari 实测 `系统音量 -> 0.73`：单次拖动 `(297, 307) -> (453, 307)` 后二次感知 `actualRatio = 0.733`（误差 `0.003`），页面读数 `74%` |
+
+全过程 `actuationsByService: 0`、`portClosedCleanly: true`。后续如需扩展到更多桌面应用（如媒体播放器、图表参数条），仅需补充截图并通过 `update_head.py --head slider` 执行单头局部重训。

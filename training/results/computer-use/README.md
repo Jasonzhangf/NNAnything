@@ -9,7 +9,7 @@
 - `track3_layout/`（2 文件）：`layout-eval-report.json`、`layout-eval-viz.png`
 - `track4_item2/`（6 文件）：`item2-eval-report.json`、`item2-blind-viz.png`、`item2-gt-check.png`、`item2-v2-eval-report.json`、`item2-v2-blind-viz.png`、`item2-v2-gt-check.png`
 - `track5_data_extract/`（2 文件）：`stage2-extract-eval-report.json`、`stage2-extract-viz.png`
-- `track6_sliders/`（1 文件）：`slider-catalog-preview.png`（9 帧标准 UI 滑块预览图）
+- `track6_sliders/`（6 文件）：`slider-catalog-preview.png`、`slider-gt-check.png`、`slider-v1-eval-report.json`、`slider-v1-blind-viz.png`、`slider-closed-loop-report.json`、`slider-live-closed-loop-viz.png`
 - `service_e2e/`（6 文件）：`nn-gui-ops-verification.json`、`nn-gui-service-verification.json`、`nn-gui-service-live-recovery.json`、`nn-gui-service-multiapp-viz.png`、`item1-service-verification.json`、`item1-item2-e2e-verification.json`
 
 ## Track 1（Flat 基线）核心指标
@@ -86,9 +86,10 @@
 
 数据来源：`track5_data_extract/stage2-extract-eval-report.json`。6 类原型检查（`A1..A6`）与实时虚拟机帧（`liveVmExtraction`）全部通过，`overallPassed=true`、`readOnlyNoActuation=true`、`portClosedCleanly=true`。
 
-## Track 6（标准 UI 滑块设计与采集预览）
+## Track 6（标准 UI 滑块训练与闭环验证）
 
-- `track6_sliders/slider-catalog-preview.png`：macOS 原生系统设置 5 帧与本地标准滑块工作台浅/深色 4 帧拼图（仅标准 UI 滑块，无验证码/风控滑块；当前未训练新权重）。
+- `track6_sliders/slider-v1-eval-report.json`：`mac-slider-v1.nnbin`（训练 `99.1 ms`，Rust 误差 `4.44e-15`），`val_slider` `8/8`（FP `0`，MAE `0.0312`），未见深色主题 `blind_slider` `12/12`（FP `0`，硬负例误报 `0/3`，MAE `0.0070`，禁用态准确率 `1.0000`）。
+- `track6_sliders/slider-closed-loop-report.json` 与 `slider-live-closed-loop-viz.png`：`SL1..SL6` 全部通过（虚拟机 Safari `系统音量 -> 0.73` 单次拖动到位 `actualRatio=0.733`，误差 `0.003`，读数 `74%`，`actuationsByService=0`，`portClosedCleanly=true`）。
 
 ## 服务化端到端校验（`service_e2e/`）
 

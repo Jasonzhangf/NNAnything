@@ -421,6 +421,7 @@ def _compute_fingerprint(payload: dict[str, Any]) -> str:
         "tabs": [(t["text"], t["selected"]) for t in payload.get("tabs", [])],
         "menuOptions": [(m["text"], m["disabled"], m["checked"]) for m in payload.get("menuOptions", [])],
         "forms": [(f["label"], f["valueType"], f["value"], f["checked"]) for f in payload.get("forms", [])],
+    "sliders": [(s.get("label", ""), s.get("ratio"), s.get("disabled", False)) for s in payload.get("sliders", [])],
         "tables": payload.get("tables", []),
         "textBlocks": [(b["region"], b["lines"]) for b in payload.get("textBlocks", [])],
     }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -455,6 +456,7 @@ def extract_window_data(
     app: str | None = None,
     redact_private: bool = True,
     prev_extraction: dict[str, Any] | None = None,
+    sliders: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Extract structured JSON data purely from Stage 1 outputs + OCR (ZERO AX, ZERO actuation)."""
     if ocr_items is None:
@@ -483,11 +485,49 @@ def extract_window_data(
     sidebar_items = _extract_sidebar_items(regions, scoped_ocr, redact_wechat, img_rgb)
     forms = _extract_forms(ext_widgets, base_controls, scoped_ocr, regions, win_frame, redact_wechat)
     tables = _extract_tables(regions, scoped_ocr, img_rgb, redact_wechat)
+    sliders_list: list[dict[str, Any]] = []
+    for sl in (sliders or {}).get("sliders", []):
+        sl_lbl = "[redacted]" if (redact_wechat and sl.get("label")) else str(sl.get("label", ""))
+        ratio_val = sl.get("ratio")
+        val_fmt = (
+            f"[{ratio_val[0]:.3f}, {ratio_val[1]:.3f}]"
+            if isinstance(ratio_val, list)
+            else (f"{float(ratio_val):.3f}" if ratio_val is not None else "0.000")
+        )
+        sl_entry = {
+            "label": sl_lbl,
+            "orientation": sl.get("orientation", "horizontal"),
+            "bbox": sl["bbox"],
+            "trackRange": sl.get("trackRange"),
+            "thumbs": sl.get("thumbs", []),
+            "ratio": ratio_val,
+            "isDualThumb": bool(sl.get("isDualThumb", False)),
+            "hasTicks": bool(sl.get("hasTicks", False)),
+            "disabled": bool(sl.get("disabled", False)),
+            "score": sl.get("score"),
+            "modelUsed": sl.get("modelUsed"),
+        }
+        sliders_list.append(sl_entry)
+        forms.append({
+            "label": sl_lbl,
+            "valueType": "slider",
+            "value": val_fmt,
+            "checked": None,
+            "disabled": bool(sl.get("disabled", False)),
+            "focused": False,
+            "orientation": sl.get("orientation", "horizontal"),
+            "ratio": ratio_val,
+            "thumbs": sl.get("thumbs", []),
+            "trackRange": sl.get("trackRange"),
+            "hasTicks": bool(sl.get("hasTicks", False)),
+            "labelBbox": None,
+            "valueBbox": sl["bbox"],
+        })
 
     scroll_regs = [r["parentRegion"] for r in regions if r["type"] == "scroll_area" and r.get("parentRegion")]
     widget_cnt = sum(len(v) for v in (ext_widgets or {}).get("widgets", {}).values()) + len(
         [r for r in (base_controls or {}).get("roles", {}).values() if isinstance(r, dict) and r.get("aboveThreshold")]
-    )
+    ) + len(sliders_list)
 
     out: dict[str, Any] = {
         "schemaVersion": "nn-gui-extract.v1",
@@ -505,6 +545,7 @@ def extract_window_data(
         "menuOptions": menu_options,
         "sidebarItems": sidebar_items,
         "forms": forms,
+        "sliders": sliders_list,
         "tables": tables,
         "textBlocks": text_blocks,
     }

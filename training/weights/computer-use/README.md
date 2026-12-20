@@ -2,14 +2,14 @@
 
 本目录存放所有纯 GUI Stage 1 感知候选权重（`.nnbin`）、ViT PCA 投影矩阵与阈值配置。依据 `.gitignore` 规则，仅本 `README.md` 纳入 Git 跟踪，其余二进制与 JSON 文件保持本地忽略。
 
-全部 24 个 `.nnbin` 模型已通过 `dist/bin/nn-infer --info <path>` 核验：
+全部 25 个 `.nnbin` 模型已通过 `dist/bin/nn-infer --info <path>` 核验：
 
 - `formatVersion`: `1`（`NNBIN001`）
 - 结构维度：`inputDim=64`、`hiddenDim=64`、`outputDim=1`
 - 编码器版本：`gui-64d-v1-sqvit20`
 - 校准与采用状态：`calibrated=false`、`candidateAdoption=not_applied`（全部保持未校准候选，未正式接入主线）
 
-## `.nnbin` 权重清单（共 24 个）
+## `.nnbin` 权重清单（共 25 个）
 
 | 相对路径 | 字节数 | 维度 | `modelId` | `version` | `calibrated` | `candidateAdoption` |
 | --- | ---: | --- | --- | --- | --- | --- |
@@ -37,6 +37,7 @@
 | `track4_item2/mac-widget-state-v1.nnbin` | 67287 | 64x64x1 | `mac-widget-state-v1` | `1.0.0` | `false` | `not_applied` |
 | `track4_item2/mac-ext-widgets-v2.nnbin` | 67286 | 64x64x1 | `mac-ext-widgets-v2` | `2.0.0` | `false` | `not_applied` |
 | `track4_item2/mac-widget-state-v2.nnbin` | 67287 | 64x64x1 | `mac-widget-state-v2` | `2.0.0` | `false` | `not_applied` |
+| `track6_sliders/mac-slider-v1.nnbin` | 67281 | 64x64x1 | `mac-slider-v1` | `1.0.0` | `false` | `not_applied` |
 
 ## PCA 与阈值配置清单
 
@@ -50,6 +51,8 @@
 - `track4_item2/`：
   - `mac-ext-widgets-v1-thresholds.json`（756 B）、`mac-widget-state-v1-thresholds.json`（813 B）
   - `mac-ext-widgets-v2-thresholds.json`（852 B）、`mac-widget-state-v2-thresholds.json`（825 B）
+- `track6_sliders/`：
+  - `mac-slider-v1-thresholds.json`（174 B）
 
 ## 校验命令
 

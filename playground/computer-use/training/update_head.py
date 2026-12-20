@@ -61,6 +61,11 @@ HEAD_REGISTRY: dict[str, dict[str, str]] = {
         "retrainScript": "training/track4_item2_widgets_states/train_item2_v2.py",
         "scope": "Head 4: focused / disabled(enabled) / selected / checked",
     },
+    "slider": {
+        "currentWeight": "track6_sliders/mac-slider-v1.nnbin",
+        "retrainScript": "training/track6_sliders/train_slider_v1.py",
+        "scope": "Head 5 (Track 6): standard OS/form UI slider detector (light/dark, h/v, ticks, dual-thumb, disabled)",
+    },
 }
 
 

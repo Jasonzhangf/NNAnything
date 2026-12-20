@@ -15,6 +15,8 @@ Checks:
      E1..E4 pass, portClosedCleanly=true, actuationsPerformed=0.
   7. `training/track5_data_extract/eval_data_extract.py --offline` asserting
      A1..A6 pass, portClosedCleanly=true, readOnlyNoActuation=true.
+  8. `training/track6_sliders/eval_slider_closed_loop.py --offline` asserting
+     SL1..SL5 pass, portClosedCleanly=true, actuationsByService=0.
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ paths.ensure_sys_path()
 
 
 def _check_manifests_and_splits() -> dict[str, Any]:
-    required = ["layout_gt.json", "item2_manifest.json", "item2_v2_manifest.json", "blind_full_listitem_gt.json", "split_isolation_summary.json"]
+    required = ["layout_gt.json", "item2_manifest.json", "item2_v2_manifest.json", "slider_gt_manifest.json", "slider_tasks_catalog.json", "blind_full_listitem_gt.json", "split_isolation_summary.json"]
     missing = [m for m in required if not (paths.MANIFESTS_DIR / m).is_file()]
     if missing:
         return {"passed": False, "error": f"missing manifests: {missing}"}
@@ -55,6 +57,7 @@ def _check_manifests_and_splits() -> dict[str, Any]:
 
     item2_overlaps = _manifest_overlaps("item2_manifest.json")
     item2_v2_overlaps = _manifest_overlaps("item2_v2_manifest.json")
+    slider_gt_overlaps = _manifest_overlaps("slider_gt_manifest.json")
 
     iso = json.loads((paths.MANIFESTS_DIR / "split_isolation_summary.json").read_text(encoding="utf-8"))
     overlaps_found: list[str] = []
@@ -76,12 +79,13 @@ def _check_manifests_and_splits() -> dict[str, Any]:
                 _scan_overlaps(item, f"{prefix}[{idx}].")
 
     _scan_overlaps(iso)
-    passed = not item2_overlaps and not item2_v2_overlaps and not overlaps_found
+    passed = not item2_overlaps and not item2_v2_overlaps and not slider_gt_overlaps and not overlaps_found
     return {
         "passed": passed,
         "manifestsChecked": required,
         "item2Overlaps": item2_overlaps,
         "item2V2Overlaps": item2_v2_overlaps,
+        "sliderGtOverlaps": slider_gt_overlaps,
         "summaryOverlaps": overlaps_found,
     }
 
@@ -234,6 +238,34 @@ def _check_stage2_data_extract_offline() -> dict[str, Any]:
     }
 
 
+def _check_track6_slider_offline() -> dict[str, Any]:
+    rc, out, err = _run_step([
+        sys.executable,
+        str(paths.CU_ROOT / "training/track6_sliders/eval_slider_closed_loop.py"),
+        "--offline",
+    ])
+    rep_path = paths.resolve_result("track6_sliders/slider-closed-loop-report.json")
+    if rc != 0 or not rep_path.is_file():
+        return {"passed": False, "returncode": rc, "stderr": err[-1000:], "stdout": out[-1000:]}
+    rep = json.loads(rep_path.read_text(encoding="utf-8"))
+    s_keys = (
+        "SL1_nativeExtractAndDisabledRefusal",
+        "SL2_tickAndDockExtractPlan",
+        "SL3_workbenchMultiAndHardNeg",
+        "SL4_verticalAndDualThumb",
+        "SL5_darkThemeBlind",
+    )
+    s_ok = all(rep.get(k, {}).get("passed") is True for k in s_keys)
+    port_ok = rep.get("portClosedCleanly") is True
+    act_ok = rep.get("actuationsByService") == 0
+    return {
+        "passed": bool(s_ok and port_ok and act_ok and rep.get("overallPassed") is True),
+        "checks": {k: rep.get(k, {}).get("passed") for k in s_keys},
+        "portClosedCleanly": rep.get("portClosedCleanly"),
+        "actuationsByService": rep.get("actuationsByService"),
+    }
+
+
 def main() -> int:
     results = {
         "1_manifestsAndSplits": _check_manifests_and_splits(),
@@ -243,6 +275,7 @@ def main() -> int:
         "5_serviceSelfTest": _check_service_self_test(),
         "6_item1Item2Offline": _check_item1_item2_offline(),
         "7_stage2DataExtractOffline": _check_stage2_data_extract_offline(),
+        "8_track6SliderOffline": _check_track6_slider_offline(),
     }
     overall = all(v.get("passed") is True for v in results.values())
     payload = {"overallPassed": overall, "steps": results}

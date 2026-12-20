@@ -21,6 +21,7 @@
 | `crops/hierarchical_v1_v5/` | 583（565 PNG） | Track 2 分层感知切片（`input_field`、`button`、`list_item`、`_groups` 与 `manifest.json`） |
 | `crops/item2_widgets_states/` | 393（392 PNG） | Track 4 v1 扩展控件与状态切片（`dropdown_select`、`toggle_checkbox`、`tab_item`、`menu_popover`、`widget_state` 与 `item2_manifest.json`） |
 | `crops/item2_widgets_states_v2/` | 710 | Track 4 v2 扩展控件与状态切片（`dropdown_select` 24、`toggle_checkbox` 94、`tab_item` 56、`menu_popover` 97、`widget_state` 439） |
+| `crops/track6_sliders/` | 40 | Track 6 标准 UI 滑块切片（`horizontal` 23、`vertical` 6、`dual_thumb` 2、`disabled` 3、`hard_negatives` 6） |
 | `caches/` | 3 | `ocr_cache.json`、`vit_cache.json` 与保留可执行位的 `ocr_frame` |
 
 ## 切片数量明细
@@ -55,7 +56,7 @@
 | Track 4 (`item2_manifest.json`) | `val_item2` | 2 | 阈值校准验证集 |
 | Track 4 (`item2_manifest.json`) | `blind_item2` | 4 | 盲测留出集 |
 | Track 4 (`item2_v2_manifest.json`) | `train_item2_v2` / `val_item2_v2` / `blind_item2` | 13 / 5 / 4 | item2-v2 缺口收口拆分（`blind_item2` 4 帧未变动，零重叠） |
-| Track 6 (`slider_tasks_catalog.json`) | `train_slider` / `val_slider` / `blind_slider` | 4 / 3 / 2 | 标准 UI 滑块任务目录（仅设计与采集，尚未训练） |
+| Track 6 (`slider_tasks_catalog.json`) | `train_slider` / `val_slider` / `blind_slider` | 4 / 3 / 2 | 标准 UI 滑块任务目录与 `slider_gt_manifest.json`（34 个滑块 + 6 个硬负例，零重叠） |
 
 零泄漏使用规则：
 

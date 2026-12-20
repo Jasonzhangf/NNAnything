@@ -35,6 +35,22 @@
         "frameSeq"
       ]
     },
+    "mouse.drag": {
+      "fields": [
+        "type",
+        "button",
+        "startX",
+        "startY",
+        "endX",
+        "endY",
+        "steps",
+        "targetApp",
+        "frameSeq"
+      ],
+      "buttons": [
+        "left"
+      ]
+    },
     "mouse.scroll": {
       "fields": [
         "type",
@@ -164,7 +180,13 @@
       "scope": "generic",
       "requiresOcr": true,
       "requiresVit": true,
-      "description": "Stage 2 universal pure-GUI desktop data extraction (tabs, menuOptions, sidebarItems, forms, tables, textBlocks, fingerprint, diff)."
+      "description": "Stage 2 universal pure-GUI desktop data extraction (tabs, menuOptions, sidebarItems, forms, tables, sliders, textBlocks, fingerprint, diff)."
+    },
+    "sliders": {
+      "scope": "generic",
+      "requiresOcr": true,
+      "requiresVit": true,
+      "description": "Detect standard OS/form UI sliders (horizontal, vertical, tick-marked, dual-thumb, disabled) via 64-dim NNBIN001 + Rust dist/bin/nn-infer."
     }
   },
   "intents": {
@@ -226,6 +248,14 @@
       "outputPrimitives": [
         "mouse.click"
       ]
+    },
+    "slider.set_value": {
+      "scope": "generic",
+      "mutatesTarget": true,
+      "requiresWritable": false,
+      "outputPrimitives": [
+        "mouse.drag"
+      ]
     }
   },
   "eventTypes": [
@@ -278,5 +308,11 @@
     "extWidgetsThresholds": "track4_item2/mac-ext-widgets-v2-thresholds.json",
     "widgetStateModel": "track4_item2/mac-widget-state-v2.nnbin",
     "widgetStateThresholds": "track4_item2/mac-widget-state-v2-thresholds.json"
+  },
+  "sliderRouting": {
+    "policyPath": "nn_slider_policy_v1_table.json",
+    "pcaPath": "track2_hierarchical/pca/vit-pca-20d-v6.json",
+    "sliderModel": "track6_sliders/mac-slider-v1.nnbin",
+    "sliderThresholds": "track6_sliders/mac-slider-v1-thresholds.json"
   }
 }

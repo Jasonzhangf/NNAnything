@@ -58,6 +58,7 @@ import gui_layout
 import gui_pipeline
 import hier_infer
 import item2_pipeline
+import slider_pipeline
 from gui_pipeline import (
     CLASSES,
     INFER_URL,
@@ -120,6 +121,84 @@ EXT_MODEL_PATH: Path = paths.resolve_weight(str(_ITEM2_CFG.get("extWidgetsModel"
 EXT_THRESHOLDS: dict[str, float] = json.loads(paths.resolve_weight(str(_ITEM2_CFG.get("extWidgetsThresholds", "track4_item2/mac-ext-widgets-v1-thresholds.json"))).read_text(encoding="utf-8")).get("thresholds", {})
 STATE_MODEL_PATH: Path = paths.resolve_weight(str(_ITEM2_CFG.get("widgetStateModel", "track4_item2/mac-widget-state-v1.nnbin")))
 STATE_THRESHOLDS: dict[str, float] = json.loads(paths.resolve_weight(str(_ITEM2_CFG.get("widgetStateThresholds", "track4_item2/mac-widget-state-v1-thresholds.json"))).read_text(encoding="utf-8")).get("thresholds", {})
+
+_SLIDER_CFG: dict[str, Any] = TABLE.get("sliderRouting", {})
+SLIDER_POLICY: dict[str, Any] = json.loads(paths.resolve_table(str(_SLIDER_CFG.get("policyPath", "nn_slider_policy_v1_table.json"))).read_text(encoding="utf-8"))
+SLIDER_PCA: dict[str, Any] = json.loads(paths.resolve_weight(str(_SLIDER_CFG.get("pcaPath", "track2_hierarchical/pca/vit-pca-20d-v6.json"))).read_text(encoding="utf-8"))
+SLIDER_MODEL_PATH: Path = paths.resolve_weight(str(_SLIDER_CFG.get("sliderModel", "track6_sliders/mac-slider-v1.nnbin")))
+_SLIDER_THR_FILE: Path = paths.resolve_weight(str(_SLIDER_CFG.get("sliderThresholds", "track6_sliders/mac-slider-v1-thresholds.json")))
+SLIDER_THRESHOLD: float = float(
+    json.loads(_SLIDER_THR_FILE.read_text(encoding="utf-8")).get("thresholds", {}).get("slider", 0.0)
+    if _SLIDER_THR_FILE.exists()
+    else 0.0
+)
+
+
+def score_sliders_in_window(
+    image_path: str,
+    img_rgb: np.ndarray,
+    win_frame: list[int],
+    max_workers: int = 1,
+    regions: list[dict[str, Any]] | None = None,
+    ocr_items: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Detect standard OS/form UI sliders + linear thumb geometry via 64-dim NNBIN001 + Rust nn-infer."""
+    t0 = time.perf_counter()
+    if not SLIDER_MODEL_PATH.exists():
+        return {"engine": "track6-slider-v1", "modelUsed": None, "sliders": [], "candidateCount": 0, "vitCacheHits": 0, "vitCalls": 0, "ms": 0.0}
+    cands = slider_pipeline.propose_sliders(image_path, win_frame, img_rgb=img_rgb, ocr_items=ocr_items)
+    if not cands:
+        return {"engine": "track6-slider-v1", "modelUsed": SLIDER_MODEL_PATH.name, "sliders": [], "candidateCount": 0, "vitCacheHits": 0, "vitCalls": 0, "ms": round((time.perf_counter() - t0) * 1000, 1)}
+    embs, hits, calls = batch_get_vit_embeddings(img_rgb, [c["bbox"] for c in cands], max_workers=max_workers)
+    projs = [project_pca(e, SLIDER_PCA) for e in embs]
+    X = np.stack([slider_pipeline.encode_slider_64d(c, cands, img_rgb, win_frame, projs[i], ocr_items=ocr_items) for i, c in enumerate(cands)], axis=0)
+    scores = rust_score_batch(SLIDER_MODEL_PATH, X)
+    sliders_out: list[dict[str, Any]] = []
+    for i, c in enumerate(cands):
+        sc_val = float(scores[i])
+        if sc_val <= SLIDER_THRESHOLD:
+            continue
+        geom = c["geom"]
+        sliders_out.append({
+            "bbox": c["bbox"],
+            "orientation": geom["orientation"],
+            "trackRange": geom["trackRange"],
+            "thumbs": geom["thumbs"],
+            "ratio": geom["ratio"],
+            "isDualThumb": bool(geom["isDualThumb"]),
+            "hasTicks": bool(geom["hasTicks"]),
+            "disabled": bool(geom["disabledCue"]),
+            "enabled": not bool(geom["disabledCue"]),
+            "label": str(c.get("label", "")),
+            "region": gui_layout.assign_region_for_bbox(c["bbox"], regions or []),
+            "score": round(sc_val, 4),
+            "threshold": SLIDER_THRESHOLD,
+            "modelUsed": SLIDER_MODEL_PATH.name,
+        })
+    sliders_out.sort(key=lambda s: (s["bbox"][1], s["bbox"][0]))
+    return {
+        "engine": "track6-slider-v1",
+        "modelUsed": SLIDER_MODEL_PATH.name,
+        "sliders": sliders_out,
+        "candidateCount": len(cands),
+        "vitCacheHits": hits,
+        "vitCalls": calls,
+        "ms": round((time.perf_counter() - t0) * 1000, 1),
+    }
+
+
+def _ratio_to_coord(slider: dict[str, Any], target_ratio: float) -> tuple[int, int]:
+    """Map normalized ratio [0..1] onto linear track coordinates (vertical: bottom=0, top=1)."""
+    r = float(max(0.0, min(1.0, target_ratio)))
+    bx, by, bw, bh = slider["bbox"]
+    t_start, t_end = slider["trackRange"]
+    if slider["orientation"] == "horizontal":
+        pad = 9 if (t_end - t_start) >= 150 else 8
+        lo, hi = t_start + pad, t_end - pad
+        return int(round(lo + r * max(1, hi - lo))), int(round(by + bh / 2.0))
+    pad = 10
+    lo, hi = t_start + pad, t_end - pad
+    return int(round(bx + bw / 2.0)), int(round(hi - r * max(1, hi - lo)))
 
 
 def predict_widget_states_rust(
@@ -1037,6 +1116,7 @@ class PerceptionEngine:
                 redact = bool(req.get("redactPrivate", DEFAULTS["defaultRedactPrivate"]))
                 bc = score_roles_in_window(path, img_rgb, wf, ["search_box", "text_input", "btn_confirm_agree", "btn_cancel", "btn_deny_reject", "btn_send"], max_workers=self.vit_workers, app=app, regions=regions)
                 ew = score_ext_widgets_in_window(path, img_rgb, wf, max_workers=self.vit_workers, regions=regions, ocr_items=ocr_items)
+                sl_res = score_sliders_in_window(path, img_rgb, wf, max_workers=self.vit_workers, regions=regions, ocr_items=ocr_items)
                 prev_ext = req.get("prevExtraction")
                 if prev_ext is None:
                     with self._lock:
@@ -1052,6 +1132,7 @@ class PerceptionEngine:
                     app=app,
                     redact_private=redact,
                     prev_extraction=prev_ext,
+                    sliders=sl_res,
                 )
                 with self._lock:
                     self._latest_extractions[req_id] = ext
@@ -1365,6 +1446,86 @@ class PerceptionEngine:
                             "code": "PLANNED",
                             "bubbleBbox": msgs[-1]["bbox"],
                             "actions": [{"type": "mouse.click", "button": "right", "clicks": 1, "x": cx, "y": cy, "targetApp": app, "frameSeq": frame_seq}],
+                        })
+
+                elif intent == "slider.set_value":
+                    sl_res = score_sliders_in_window(path, img_rgb, wf, max_workers=self.vit_workers, regions=regions, ocr_items=ocr_items)
+                    cands_sl = sl_res["sliders"]
+                    match_lbl = str(req.get("label", "") or req.get("matchText", "") or "").strip()
+                    idx_sel = req.get("index")
+                    chosen_sl = None
+                    if match_lbl:
+                        chosen_sl = next((s for s in cands_sl if match_lbl.lower() in s["label"].lower()), None)
+                    elif idx_sel is not None and 0 <= int(idx_sel) < len(cands_sl):
+                        chosen_sl = cands_sl[int(idx_sel)]
+                    elif cands_sl:
+                        chosen_sl = cands_sl[0]
+                    if chosen_sl is None:
+                        results.append({"reqId": req_id, "app": app, "intent": intent, "ok": False, "code": SLIDER_POLICY.get("notFoundCode", "SLIDER_NOT_FOUND"), "actions": []})
+                    elif chosen_sl["disabled"]:
+                        results.append({
+                            "reqId": req_id,
+                            "app": app,
+                            "intent": intent,
+                            "ok": False,
+                            "code": SLIDER_POLICY.get("disabledBlockedCode", "BLOCKED_DISABLED_SLIDER"),
+                            "slider": chosen_sl,
+                            "actions": [],
+                        })
+                    else:
+                        drag_cfg = SLIDER_POLICY.get("dragDefaults", {})
+                        steps = int(req.get("steps", drag_cfg.get("steps", 12)))
+                        drag_btn = str(drag_cfg.get("button", "left"))
+                        actions_out: list[dict[str, Any]] = []
+                        if chosen_sl["isDualThumb"] and isinstance(req.get("targetRange"), list) and len(req["targetRange"]) == 2 and len(chosen_sl["thumbs"]) >= 2:
+                            t_lo, t_hi = float(req["targetRange"][0]), float(req["targetRange"][1])
+                            if t_lo > t_hi:
+                                t_lo, t_hi = t_hi, t_lo
+                            cur_lo = chosen_sl["thumbs"][0]
+                            cur_hi = chosen_sl["thumbs"][1]
+                            ex_lo, ey_lo = _ratio_to_coord(chosen_sl, t_lo)
+                            ex_hi, ey_hi = _ratio_to_coord(chosen_sl, t_hi)
+                            # Move thumbs in non-crossing order
+                            pair_lo = {"type": "mouse.drag", "button": drag_btn, "startX": int(cur_lo["x"]), "startY": int(cur_lo["y"]), "endX": ex_lo, "endY": ey_lo, "steps": steps, "targetApp": app, "frameSeq": frame_seq, "thumb": "low", "targetRatio": round(t_lo, 3)}
+                            pair_hi = {"type": "mouse.drag", "button": drag_btn, "startX": int(cur_hi["x"]), "startY": int(cur_hi["y"]), "endX": ex_hi, "endY": ey_hi, "steps": steps, "targetApp": app, "frameSeq": frame_seq, "thumb": "high", "targetRatio": round(t_hi, 3)}
+                            actions_out = [pair_hi, pair_lo] if t_lo >= float(cur_hi["ratio"]) else [pair_lo, pair_hi]
+                        else:
+                            if req.get("targetEndpoint") is not None:
+                                ep = str(req["targetEndpoint"]).lower()
+                                target_r = 0.0 if ep in ("start", "min", "left", "bottom", "0", "0.0") else 1.0
+                            elif req.get("targetTickIndex") is not None and req.get("tickCount") is not None:
+                                tc = max(2, int(req["tickCount"]))
+                                ti_idx = max(0, min(tc - 1, int(req["targetTickIndex"])))
+                                target_r = ti_idx / float(tc - 1)
+                            else:
+                                target_r = float(req.get("targetRatio", 0.5))
+                            target_r = max(0.0, min(1.0, target_r))
+                            if chosen_sl["thumbs"]:
+                                sx, sy = int(chosen_sl["thumbs"][0]["x"]), int(chosen_sl["thumbs"][0]["y"])
+                            else:
+                                sx, sy = _ratio_to_coord(chosen_sl, float(chosen_sl["ratio"]) if not isinstance(chosen_sl["ratio"], list) else 0.5)
+                            ex, ey = _ratio_to_coord(chosen_sl, target_r)
+                            actions_out.append({
+                                "type": "mouse.drag",
+                                "button": drag_btn,
+                                "startX": sx,
+                                "startY": sy,
+                                "endX": ex,
+                                "endY": ey,
+                                "steps": steps,
+                                "targetApp": app,
+                                "frameSeq": frame_seq,
+                                "targetRatio": round(target_r, 3),
+                                "modelUsed": chosen_sl["modelUsed"],
+                            })
+                        results.append({
+                            "reqId": req_id,
+                            "app": app,
+                            "intent": intent,
+                            "ok": True,
+                            "code": "PLANNED",
+                            "slider": chosen_sl,
+                            "actions": actions_out,
                         })
                 else:
                     results.append({"reqId": req_id, "app": app, "intent": intent, "ok": False, "code": "UNKNOWN_INTENT", "actions": []})
