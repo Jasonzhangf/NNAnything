@@ -1,0 +1,257 @@
+{
+  "schemaVersion": "nn-layout-gt.v1",
+  "frames": [
+    {
+      "id": "multi_finder_syssettings",
+      "path": "training/samples/computer-use/raw/track3_layout_frames/multi_finder_syssettings.png",
+      "expectedWindows": [
+        {
+          "label": "System Settings",
+          "winFrame": [
+            284,
+            65,
+            717,
+            626
+          ],
+          "active": true,
+          "isModal": false,
+          "occluded": false
+        },
+        {
+          "label": "Terminal",
+          "winFrame": [
+            68,
+            78,
+            220,
+            500
+          ],
+          "active": false,
+          "isModal": false,
+          "occluded": true
+        },
+        {
+          "label": "Finder",
+          "winFrame": [
+            179,
+            101,
+            908,
+            429
+          ],
+          "active": false,
+          "isModal": false,
+          "occluded": true
+        }
+      ],
+      "expectedRegionsForActive": [
+        "toolbar",
+        "sidebar",
+        "main_content"
+      ]
+    },
+    {
+      "id": "multi_safari_iterm",
+      "path": "training/samples/computer-use/raw/track3_layout_frames/multi_safari_iterm.png",
+      "expectedWindows": [
+        {
+          "label": "iTerm2",
+          "winFrame": [
+            348,
+            174,
+            586,
+            464
+          ],
+          "active": true,
+          "isModal": false,
+          "occluded": false
+        },
+        {
+          "label": "Safari",
+          "winFrame": [
+            19,
+            29,
+            1238,
+            699
+          ],
+          "active": false,
+          "isModal": false,
+          "occluded": true
+        }
+      ],
+      "expectedRegionsForActive": [
+        "toolbar",
+        "main_content"
+      ]
+    },
+    {
+      "id": "modal_alert_over_finder",
+      "path": "training/samples/computer-use/raw/track3_layout_frames/modal_alert_over_finder.png",
+      "expectedWindows": [
+        {
+          "label": "NSAlert",
+          "winFrame": [
+            510,
+            140,
+            260,
+            279
+          ],
+          "active": true,
+          "isModal": true,
+          "occluded": false
+        },
+        {
+          "label": "Finder",
+          "winFrame": [
+            179,
+            95,
+            918,
+            435
+          ],
+          "active": false,
+          "isModal": false,
+          "occluded": true
+        },
+        {
+          "label": "Safari",
+          "winFrame": [
+            19,
+            29,
+            1238,
+            699
+          ],
+          "active": false,
+          "isModal": false,
+          "occluded": true
+        }
+      ],
+      "expectedRegionsForActive": [
+        "modal_sheet"
+      ]
+    },
+    {
+      "id": "wechat_multi_msg_01",
+      "path": "training/samples/computer-use/raw/track1_base_and_wechat/frames/wechat_multi_msg_01.png",
+      "expectedWindows": [
+        {
+          "label": "WeChat",
+          "winFrame": [
+            199,
+            82,
+            877,
+            638
+          ],
+          "active": true,
+          "isModal": false,
+          "occluded": false
+        },
+        {
+          "label": "Terminal",
+          "winFrame": [
+            68,
+            78,
+            220,
+            500
+          ],
+          "active": false,
+          "isModal": false,
+          "occluded": true
+        }
+      ],
+      "expectedRegionsForActive": [
+        "toolbar",
+        "sidebar",
+        "main_content"
+      ]
+    },
+    {
+      "id": "sys_settings_network",
+      "path": "training/samples/computer-use/raw/track1_host_apps_eval/host_apps_eval/sys_settings_network.png",
+      "expectedWindows": [
+        {
+          "label": "System Settings",
+          "winFrame": [
+            284,
+            65,
+            717,
+            626
+          ],
+          "active": true,
+          "isModal": false,
+          "occluded": false
+        },
+        {
+          "label": "Finder",
+          "winFrame": [
+            179,
+            101,
+            908,
+            429
+          ],
+          "active": false,
+          "isModal": false,
+          "occluded": true
+        }
+      ],
+      "expectedRegionsForActive": [
+        "toolbar",
+        "sidebar",
+        "main_content"
+      ]
+    },
+    {
+      "id": "obsidian_search",
+      "path": "training/samples/computer-use/raw/track1_host_apps_eval/host_apps_v3_extra/obsidian_search.png",
+      "expectedWindows": [
+        {
+          "label": "Obsidian",
+          "winFrame": [
+            127,
+            29,
+            1025,
+            707
+          ],
+          "active": true,
+          "isModal": false,
+          "occluded": false
+        }
+      ],
+      "expectedRegionsForActive": [
+        "toolbar",
+        "sidebar",
+        "main_content"
+      ]
+    },
+    {
+      "id": "maps_modal",
+      "path": "training/samples/computer-use/raw/track1_unseen_native/maps.png",
+      "expectedWindows": [
+        {
+          "label": "MapsModal",
+          "winFrame": [
+            386,
+            82,
+            494,
+            601
+          ],
+          "active": true,
+          "isModal": true,
+          "occluded": false
+        },
+        {
+          "label": "Maps",
+          "winFrame": [
+            127,
+            29,
+            1025,
+            708
+          ],
+          "active": true,
+          "isModal": false,
+          "occluded": true
+        }
+      ],
+      "expectedRegionsForActive": [
+        "modal_sheet"
+      ]
+    }
+  ]
+}

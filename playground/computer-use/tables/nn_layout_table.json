@@ -1,0 +1,93 @@
+{
+  "schemaVersion": "nn-layout-table.v1",
+  "screenBounds": {
+    "menuBarHeight": 28,
+    "dockExclusionBottom": 56
+  },
+  "activeTrafficLight": {
+    "redHueRanges": [
+      [
+        0,
+        12
+      ],
+      [
+        168,
+        180
+      ]
+    ],
+    "redMinSat": 120,
+    "redMinVal": 140,
+    "yellowHueRange": [
+      14,
+      38
+    ],
+    "yellowMinSat": 120,
+    "yellowMinVal": 155,
+    "greenHueRange": [
+      44,
+      88
+    ],
+    "greenMinSat": 100,
+    "greenMinVal": 115,
+    "dotSizeMin": 7,
+    "dotSizeMax": 19,
+    "dotAspectMin": 0.65,
+    "dotAspectMax": 1.45,
+    "spacingMin": 14,
+    "spacingMax": 28,
+    "maxDy": 4,
+    "spacingTol": 5,
+    "maxAnchorY": 420
+  },
+  "inactiveTrafficLight": {
+    "maxSat": 34,
+    "grayMin": 145,
+    "grayMax": 240,
+    "minRingContrast": 6.0,
+    "minRadius": 4,
+    "maxRadius": 9,
+    "spacingMin": 15,
+    "spacingMax": 28,
+    "maxDy": 3,
+    "spacingTol": 4,
+    "maxAnchorY": 380
+  },
+  "windowBoundary": {
+    "leftOffsetMin": 8,
+    "leftOffsetMax": 40,
+    "topOffsetMin": 10,
+    "topOffsetMax": 28,
+    "minWindowWidth": 220,
+    "minWindowHeight": 160,
+    "minEdgeLineGrad": 2.4,
+    "minEdgeCoverage": 0.3,
+    "shadowBandWidth": 6,
+    "dedupIouThreshold": 0.72,
+    "minAnchorSepPx": 25
+  },
+  "modalDetection": {
+    "minWidth": 200,
+    "maxWidth": 580,
+    "minHeight": 180,
+    "maxHeight": 640,
+    "minCenterXRatio": 0.4,
+    "maxCenterXRatio": 0.6,
+    "minWhiteRatio": 0.55,
+    "minBorderCoverage": 0.45,
+    "minActionButtons": 1
+  },
+  "regionSegmentation": {
+    "toolbarHeightMin": 34,
+    "toolbarHeightMax": 68,
+    "sidebarScanMinRatio": 0.14,
+    "sidebarScanMaxRatio": 0.4,
+    "sidebarMinVertGrad": 1.6,
+    "sidebarMinCoverage": 0.42,
+    "sidebarMinToneDiff": 2.5,
+    "tabBarHeightMin": 26,
+    "tabBarHeightMax": 48,
+    "tabBarMinPeers": 2,
+    "scrollAreaMinHeight": 120,
+    "scrollBarRightWidth": 14
+  }
+}

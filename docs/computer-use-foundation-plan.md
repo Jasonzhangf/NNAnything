@@ -2,6 +2,8 @@
 
 2026-12-13。macOS 已提供首批[可执行基础指令](../lib/adapters/computer-use/README.md)。本文维护基础分类、复用边界、训练顺序和进入二层的条件。[动作与坐标设计](computer-use-action-training.md)维护底层动作候选和后续应用示例。当前未训练桌面模型。
 
+纯 GUI Stage 1 感知资产目录、四头 64 维输入契约、四条训练轨指标与复现入口见 [Computer Use 纯 GUI 感知训练与四头架构说明](computer-use-perception-training.md)（独立候选，保持 `calibrated: false`、`candidateAdoption: not_applied`）。
+
 从使用者视角，先区分以下六类意图。操作列只列本期已实现的原语。右列是拟研究的判断，需与系统基线比较后再决定是否训练。
 
 | 用户行为 | 确定性指令 | 可能需要学习的判断 |

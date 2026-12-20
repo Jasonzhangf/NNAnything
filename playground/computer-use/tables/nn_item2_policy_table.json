@@ -1,0 +1,52 @@
+{
+  "schemaVersion": "nn-item2-policy-v1",
+  "route": "computer-use-ext-widgets-and-states-v1",
+  "calibrated": false,
+  "candidateAdoption": "not_applied",
+  "extWidgetClasses": [
+    "dropdown_select",
+    "toggle_checkbox",
+    "tab_item",
+    "menu_item"
+  ],
+  "widgetStates": [
+    "focused",
+    "disabled",
+    "selected",
+    "checked"
+  ],
+  "derivedStates": {
+    "enabled": "not disabled",
+    "unfocused": "not focused",
+    "unselected": "not selected",
+    "unchecked": "not checked"
+  },
+  "modelPaths": {
+    "pca": "track2_hierarchical/pca/vit-pca-20d-v6.json",
+    "extWidgets": "track4_item2/mac-ext-widgets-v1.nnbin",
+    "extWidgetsThresholds": "track4_item2/mac-ext-widgets-v1-thresholds.json",
+    "widgetState": "track4_item2/mac-widget-state-v1.nnbin",
+    "widgetStateThresholds": "track4_item2/mac-widget-state-v1-thresholds.json"
+  },
+  "splits": {
+    "train_item2": [
+      "ss_appearance",
+      "ss_sound",
+      "safari_multitab",
+      "safari_menu",
+      "textedit_format",
+      "iterm_multitab",
+      "ss_accessibility"
+    ],
+    "val_item2": [
+      "finder_main",
+      "textedit_menu"
+    ],
+    "blind_item2": [
+      "ss_controlcenter",
+      "ss_bluetooth",
+      "finder_menu",
+      "iterm_find"
+    ]
+  }
+}

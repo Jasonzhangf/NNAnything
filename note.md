@@ -1,5 +1,7 @@
 # 当前任务
 
+2026-12-20 Computer Use 纯 GUI 感知资产归档与[四头架构文档](docs/computer-use-perception-training.md)已落盘，配套[工作区入口](playground/computer-use/README.md)。统一规范 4 个 Stage 1 感知头（Head 1 大类 `mac-coarse-v4.nnbin`、Head 2 细类与按钮组 `mac-fine-input-v4.nnbin`/`mac-fine-button-v4.nnbin` 及微信覆盖 `mac-base-wechat-v2.nnbin`、Head 3 扩展控件 `mac-ext-widgets-v1.nnbin`、Head 4 显式状态 `mac-widget-state-v1.nnbin`）的 64 维槽位契约、与 [L2 四语义头](docs/l2-four-head-experiment.md) 的职责边界、四条训练轨配方与零泄漏指标、以及 `reproduce_all.py` 一键复现入口。Git 仅跟踪代码、策略表、脱敏清单与文档，样本/权重/缓存/报告留本地忽略目录。全部 22 个候选权重保持 64 维两层 `NNBIN001`、固定 Rust `dist/bin/nn-infer`、`calibrated: false`、`candidateAdoption: not_applied`，零 AX、零物理操作；记录 3 个待收口感知缺口（方形复选框样本、`menu_item` 跨宽度阈值、灰底侧栏 `selected` 召回）。
+
 2026-12-14 通用库 [条件与等待](docs/node-workflows.md#条件与等待)收敛到现有 AppSDK 编表路径。组合证据回放核验输入，订阅间隙读数进入版本检查，失效生产者不能释放操作，操作后证据无效时同资源停止派发。公开入口 [调度回归](tests/goal-schedule.test.mjs)和[改表回归](tests/compiled-tables.test.mjs)覆盖实际操作次数及结果。作用域为库内单次调度，原生 CLI 和浏览器运行时保持原接线。
 
 2026-12-14 CLI 和浏览器共用[候选排序与动作身份](scripts/native/policy.rs)。保留原索引及同分顺序，拒绝非有限分数。CLI 回放核对步骤、操作、目标及回执，浏览器标注和训练准入复用同一证据链。[固定表](lib/core/static-tables.ts)通过[构建脚本](scripts/build-tables.mjs)调用 AppSDK Table Engine，覆盖递归生命周期、调度及两种搜索结果。读取失败产生的 no_progress 保留 execution_failed。原生构建以原子替换发布本地产物。改表、冲突、篡改与并行构建回归见 [.appsdk](.appsdk/project.json) 及 [浏览器套件](tests/nn-browser-single-table.test.mjs)。额外的目录项和内容搜索回归需显式提供 NN_CLI_COMMAND_PROFILE。未更换权重或全局安装。

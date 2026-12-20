@@ -1,0 +1,272 @@
+{
+  "schemaVersion": "nn-cu-split-isolation.v1",
+  "tracks": {
+    "track1_base_and_wechat": {
+      "manifestSource": "training/samples/computer-use/raw/track1_base_and_wechat/manifest.json",
+      "frameCountTotal": 33,
+      "rawFrameFilesCount": 46,
+      "splitCounts": {
+        "stage1_holdout": 7,
+        "stage1_train": 16,
+        "stage2_wechat_holdout": 6,
+        "stage2_wechat_train": 4
+      },
+      "splits": {
+        "stage1_holdout": [
+          "app_appstore_holdout",
+          "app_calendar_holdout",
+          "app_reminders_splash_holdout",
+          "app_safari_holdout",
+          "dlg_holdout_1",
+          "dlg_holdout_2",
+          "dlg_holdout_3"
+        ],
+        "stage1_train": [
+          "app_finder",
+          "app_notes",
+          "app_settings_ax",
+          "app_settings_general",
+          "app_terminal_find",
+          "app_textedit_editor",
+          "app_textedit_find",
+          "dlg_agree_zh",
+          "dlg_allow_zh",
+          "dlg_close_send",
+          "dlg_en",
+          "dlg_send_zh",
+          "sys_dlg_perm_01",
+          "sys_dlg_perm_02",
+          "sys_dlg_safari_dl",
+          "sys_dlg_unlock"
+        ],
+        "stage2_wechat_holdout": [
+          "wechat_chat_filled",
+          "wechat_chat_placeholder",
+          "wechat_gatekeeper",
+          "wechat_group_ro_01",
+          "wechat_in_02_focused_caret",
+          "wechat_in_05_overflow_scroll"
+        ],
+        "stage2_wechat_train": [
+          "wechat_chat_blank",
+          "wechat_in_03_few_chars",
+          "wechat_in_04_filled_multiline",
+          "wechat_list"
+        ]
+      },
+      "pairwiseOverlaps": {},
+      "zeroOverlapVerified": true
+    },
+    "track2_hierarchical": {
+      "manifestSource": "training/samples/computer-use/crops/hierarchical_v1_v5/manifest.json",
+      "frameCountTotal": 85,
+      "splitCounts": {
+        "blind_holdout_host_apps_v3": 9,
+        "blind_holdout_native_v2": 6,
+        "universal_train_v3": 27,
+        "universal_train_v4": 6,
+        "universal_train_v5": 11,
+        "universal_train_v6": 6,
+        "universal_train_v7": 8,
+        "universal_val_v3": 8,
+        "universal_val_v4": 2,
+        "universal_val_v5": 2
+      },
+      "roleCounts": {
+        "train": 58,
+        "val": 12,
+        "blind_holdout": 15
+      },
+      "splits": {
+        "blind_holdout_host_apps_v3": [
+          "antigravity_main",
+          "iterm2_find",
+          "obsidian_search",
+          "qq_login",
+          "qq_pwd_login",
+          "sys_settings_displays",
+          "sys_settings_keyboard",
+          "sys_settings_network",
+          "sys_settings_privacy"
+        ],
+        "blind_holdout_native_v2": [
+          "books",
+          "clock",
+          "contacts",
+          "freeform",
+          "maps_modal",
+          "shortcuts"
+        ],
+        "universal_train_v3": [
+          "activity_monitor",
+          "app_finder",
+          "app_notes",
+          "app_settings_ax",
+          "app_settings_general",
+          "app_terminal_find",
+          "app_textedit_editor",
+          "app_textedit_find",
+          "calculator",
+          "chatgpt_main",
+          "console",
+          "dictionary",
+          "disk_utility",
+          "dlg_agree_zh",
+          "dlg_allow_zh",
+          "dlg_close_send",
+          "dlg_en",
+          "dlg_send_zh",
+          "fontbook",
+          "iterm2_plain",
+          "iterm2_quit_dialog",
+          "obsidian_launcher",
+          "obsidian_workspace",
+          "sys_dlg_perm_01",
+          "sys_dlg_perm_02",
+          "sys_dlg_safari_dl",
+          "sys_dlg_unlock"
+        ],
+        "universal_train_v4": [
+          "appstore_welcome",
+          "mail_welcome",
+          "music_welcome",
+          "obsidian_create_vault",
+          "sys_settings_signin",
+          "textedit_save_sheet"
+        ],
+        "universal_train_v5": [
+          "finder_goto_sheet",
+          "finder_search",
+          "safari_form_dark_card",
+          "safari_form_light_card",
+          "safari_modal_multi_btns",
+          "safari_splash_ctas",
+          "sys_settings_focus",
+          "sys_settings_notifications",
+          "sys_settings_wallpaper",
+          "tv_welcome",
+          "weather_main"
+        ],
+        "universal_train_v6": [
+          "compact_login_blue",
+          "compact_login_dark",
+          "compact_login_mint",
+          "compact_modal_later_enable",
+          "compact_modal_triple_save",
+          "splash_dark_photo_blue"
+        ],
+        "universal_train_v7": [
+          "native_alert_deny_allow",
+          "native_alert_later_enable",
+          "native_alert_triple_save",
+          "native_dialog_input",
+          "native_finder_list_selected",
+          "native_passwords_welcome",
+          "native_photos_welcome",
+          "native_voicememos_welcome"
+        ],
+        "universal_val_v3": [
+          "app_appstore_holdout",
+          "app_calendar_holdout",
+          "app_reminders_splash_holdout",
+          "app_safari_holdout",
+          "dlg_holdout_1",
+          "dlg_holdout_2",
+          "dlg_holdout_3",
+          "sys_settings_appearance"
+        ],
+        "universal_val_v4": [
+          "podcasts_welcome",
+          "sys_settings_sound"
+        ],
+        "universal_val_v5": [
+          "compact_login_val",
+          "splash_light_black_cta"
+        ]
+      },
+      "pairwiseOverlaps": {},
+      "rolePairwiseOverlaps": {},
+      "zeroOverlapVerified": true,
+      "notes": [
+        "raw/track1_unseen_native/ contains 12 native macOS screenshots; in Track 2, 6 (activity_monitor, calculator, console, dictionary, disk_utility, fontbook) are assigned to universal_train_v3 and 6 (books, clock, contacts, freeform, maps->maps_modal, shortcuts) stay strictly in blind_holdout_native_v2.",
+        "raw/track1_host_apps_eval/ contains 20 PNGs shared across universal_train_v3 (iterm2_plain, iterm2_quit_dialog, obsidian_launcher, obsidian_workspace, chatgpt_main), universal_val_v3 (sys_settings_appearance), and blind_holdout_host_apps_v3 (9 frames); exact split assignment is strictly enforced by frame id."
+      ]
+    },
+    "track3_layout": {
+      "manifestSource": "playground/computer-use/manifests/layout_gt.json",
+      "frameCountTotal": 7,
+      "evalOnly": true,
+      "frames": [
+        "maps_modal",
+        "modal_alert_over_finder",
+        "multi_finder_syssettings",
+        "multi_safari_iterm",
+        "obsidian_search",
+        "sys_settings_network",
+        "wechat_multi_msg_01"
+      ],
+      "note": "Pure-GUI window/region/occlusion layout evaluator (deterministic geometry, no learned split)."
+    },
+    "track4_item2": {
+      "manifestSource": "playground/computer-use/manifests/item2_manifest.json",
+      "frameCountTotal": 13,
+      "excludedFrames": [
+        "reminders_main.png",
+        "ss_general.png"
+      ],
+      "splitCounts": {
+        "blind_item2": 4,
+        "train_item2": 7,
+        "val_item2": 2
+      },
+      "splits": {
+        "blind_item2": [
+          "finder_menu",
+          "iterm_find",
+          "ss_bluetooth",
+          "ss_controlcenter"
+        ],
+        "train_item2": [
+          "iterm_multitab",
+          "safari_menu",
+          "safari_multitab",
+          "ss_accessibility",
+          "ss_appearance",
+          "ss_sound",
+          "textedit_format"
+        ],
+        "val_item2": [
+          "finder_main",
+          "textedit_menu"
+        ]
+      },
+      "cropCounts": {
+        "tab_item/_coarse": 24,
+        "tab_item/unselected": 16,
+        "widget_state/unselected": 26,
+        "widget_state/enabled": 108,
+        "tab_item/selected": 8,
+        "widget_state/selected": 15,
+        "dropdown_select/_coarse": 14,
+        "toggle_checkbox/_coarse": 12,
+        "toggle_checkbox/on": 5,
+        "widget_state/checked": 7,
+        "toggle_checkbox/off": 7,
+        "widget_state/unchecked": 63,
+        "widget_state/disabled": 23,
+        "widget_state/focused": 3,
+        "menu_popover/popover_card": 3,
+        "menu_popover/menu_item": 58
+      },
+      "pairwiseOverlaps": {},
+      "zeroOverlapVerified": true
+    }
+  },
+  "globalChecks": {
+    "track1VsTrack2TrainToBlindOverlap": [],
+    "track1VsTrack2TrainToValOverlap": [],
+    "track1HoldoutVsTrack2TrainOverlap": [],
+    "track4VsTrack2ExactIdOverlap": [],
+    "allZeroOverlapAssertionsPassed": true
+  }
+}

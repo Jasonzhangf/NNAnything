@@ -1,0 +1,83 @@
+# Computer Use 感知评测报告与可视化产物
+
+本目录保存 Track 1 至 Track 4 与服务化端到端验证的本地 JSON 报告与 PNG 可视化图。依据 `.gitignore` 规则，仅本 `README.md` 纳入 Git 跟踪，报告与图片保持本地忽略。
+
+## 目录内容
+
+- `track1_flat/`（7 文件）：`mac-base-training-report.json`、`cross-app-eval-report.json`、`host-apps-eval-report.json`、`host-apps-eval-viz.png`、`universal-v3-eval-report.json`、`universal-v3-blind-viz.png`、`host-apps-install-receipt.json`
+- `track2_hierarchical/`（14 文件）：`hierarchical-v{1..5}-eval-report.json`、`hierarchical-v{1..5}-blind-viz.png`、`hierarchical-v{2..5}-native-viz.png`
+- `track3_layout/`（2 文件）：`layout-eval-report.json`、`layout-eval-viz.png`
+- `track4_item2/`（3 文件）：`item2-eval-report.json`、`item2-blind-viz.png`、`item2-gt-check.png`
+- `service_e2e/`（6 文件）：`nn-gui-ops-verification.json`、`nn-gui-service-verification.json`、`nn-gui-service-live-recovery.json`、`nn-gui-service-multiapp-viz.png`、`item1-service-verification.json`、`item1-item2-e2e-verification.json`
+
+## Track 1（Flat 基线）核心指标
+
+| 模型 / 评测集 | 阈值 Top-1 命中 | 缺席误报 | 参考报告 |
+| --- | --- | --- | --- |
+| `stage1`（7 款原生未见应用） | 8/16（0.5000） | 7/40（0.1750） | `track1_flat/cross-app-eval-report.json` |
+| `stage2-wechat`（7 款原生未见应用） | 8/16（0.5000） | 10/40（0.2500） | `track1_flat/cross-app-eval-report.json` |
+| `universal-v2`（9 帧宿主机评测） | 15/21（0.7143） | 3/51（0.0588） | `track1_flat/host-apps-eval-report.json` |
+| `universal-v3`（`blind_host_apps_v3`） | 20/23（0.8696） | 1/49（0.0204） | `track1_flat/universal-v3-eval-report.json` |
+| `universal-v3`（`blind_native_v2`） | 8/11（0.7273） | 2/37（0.0541） | `track1_flat/universal-v3-eval-report.json` |
+| `universal-v3`（`universal_val_v3`） | 19/21（0.9048） | 3/43（0.0698） | `track1_flat/universal-v3-eval-report.json` |
+| `wechat-v2`（未触碰微信留出 6 帧） | 25/27（0.9259） | 2/21（0.0952） | `track1_flat/universal-v3-eval-report.json` |
+
+`universal-v3` Rust 推理一致性最大绝对误差：`2.842170943040401e-14`。
+
+## Track 2（Hierarchical v1–v5）六路盲测对比
+
+数据来源：`track2_hierarchical/hierarchical-v5-eval-report.json`。
+
+| 模型 | Legacy GT 命中 | Legacy 误报 | Full-Visible List GT 命中 | Full-Visible 误报 | 回溯恢复 |
+| --- | --- | --- | --- | --- | ---: |
+| `flat_v3` | 28/34（0.8235） | 3/86 | 30/34（0.8824） | 3/86 | - |
+| `hier_v1` | 28/34（0.8235） | 0/86 | 29/34（0.8529） | 0/86 | 1 |
+| `hier_v2` | 24/34（0.7059） | 2/86 | 27/34（0.7941） | 2/86 | 2 |
+| `hier_v3` | 28/34（0.8235） | 6/86 | 31/34（0.9118） | 6/86 | 5 |
+| `hier_v4` | 25/34（0.7353） | 0/86 | 29/34（0.8529） | 0/86 | 0 |
+| `hier_v5` | 27/34（0.7941） | 3/86 | 29/34（0.8529） | 3/86 | 0 |
+
+`hier_v5` 验证集 `universal_val_v5`（12 帧）：命中 `25/28`（0.8929），缺席误报 `2/68`（0.0294），Rust 一致性误差 `2.4868995751603507e-14`。
+
+## Track 3（Pure-GUI Layout）
+
+数据来源：`track3_layout/layout-eval-report.json`（7 帧）。
+
+| 指标 | 结果 |
+| --- | --- |
+| 窗口召回 | 14/15（0.9333） |
+| 平均窗口 IoU | 0.877 |
+| 活跃窗口判别 | 14/14 |
+| 遮挡关系判别 | 14/14 |
+| 区域召回（活跃窗口） | 16/16（1.0） |
+| 单帧平均耗时 | 55.7 ms |
+
+## Track 4（Item 2 扩展控件与状态）
+
+数据来源：`track4_item2/item2-eval-report.json`（使用 `vit-pca-20d-v6.json`，两个模型 Rust 一致性最大误差均为 `5.329070518200751e-15`）。
+
+扩展控件头 `mac-ext-widgets-v1.nnbin`（`blind_item2` 4 帧）：
+
+| 类别 | GT 命中 | 预测正例 | TP / FP | 缺席误报帧 |
+| --- | --- | ---: | --- | --- |
+| `dropdown_select` | 4/4 | 5 | 5 / 0 | 0/3 |
+| `toggle_checkbox` | 2/8 | 2 | 2 / 0 | 0/2 |
+| `tab_item` | 3/3 | 4 | 3 / 1 | 1/3 |
+| `menu_item` | 6/19 | 9 | 6 / 3 | 1/3 |
+| 合计 | 15/34 | 20 | 16 / 4 | 2/11 |
+
+显式状态头 `mac-widget-state-v1.nnbin`（`blind_item2` 4 帧）：
+
+| 状态 | TP / TN / FP / FN | Accuracy | Precision | Recall | F1 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `focused` | 1 / 34 / 0 / 0 | 1.0000 | 1.0000 | 1.0000 | 1.0000 |
+| `disabled` | 3 / 33 / 3 / 0 | 0.9231 | 0.5000 | 1.0000 | 0.6667 |
+| `selected` | 1 / 4 / 0 / 2 | 0.7143 | 1.0000 | 0.3333 | 0.5000 |
+| `checked` | 3 / 23 / 0 / 1 | 0.9630 | 1.0000 | 0.7500 | 0.8571 |
+
+## 服务化端到端校验（`service_e2e/`）
+
+- `item1-service-verification.json`：`overallPassed=true`、`readOnlyNoActuation=true`、`portClosedCleanly=true`（自动多窗布局、双引擎路由、`failedBboxes` 回溯全部通过）。
+- `item1-item2-e2e-verification.json`：`overallPassed=true`、`readOnlyNoActuation=true`、`portClosedCleanly=true`（双感知头联合输出与实况 VM 帧只读验证通过）。
+
+所有候选模型保持 `calibrated=false` 与 `candidateAdoption=not_applied`。

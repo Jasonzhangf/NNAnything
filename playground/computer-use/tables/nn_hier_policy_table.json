@@ -1,0 +1,54 @@
+{
+  "schemaVersion": "nn-hier-policy-v1",
+  "route": "computer-use-hierarchical-base-elements",
+  "calibrated": false,
+  "candidateAdoption": "not_applied",
+  "coarseClasses": [
+    "input_field",
+    "button",
+    "list_item"
+  ],
+  "coarseToFine": {
+    "input_field": [
+      "search_box",
+      "text_input"
+    ],
+    "button": [
+      "btn_confirm_agree",
+      "btn_cancel",
+      "btn_deny_reject",
+      "btn_send",
+      "btn_close"
+    ],
+    "list_item": [
+      "list_item"
+    ]
+  },
+  "fineToCoarse": {
+    "search_box": "input_field",
+    "text_input": "input_field",
+    "btn_confirm_agree": "button",
+    "btn_cancel": "button",
+    "btn_deny_reject": "button",
+    "btn_send": "button",
+    "btn_close": "button",
+    "list_item": "list_item"
+  },
+  "modelPaths": {
+    "pca": "track1_flat/vit-pca-20d-v3.json",
+    "coarse": "track2_hierarchical/v1/mac-coarse-v1.nnbin",
+    "fineInput": "track2_hierarchical/v1/mac-fine-input-v1.nnbin",
+    "fineButton": "track2_hierarchical/v1/mac-fine-button-v1.nnbin",
+    "thresholds": "track2_hierarchical/v1/mac-hier-v1-thresholds.json"
+  },
+  "backtrackPolicy": {
+    "maxBacktrackPasses": 1,
+    "mutualExclusionMargin": 1.0,
+    "backtrackMutualExclusionMargin": 0.5,
+    "triggers": [
+      "PASS1_FINE_REJECTED",
+      "PASS1_COARSE_EMPTY",
+      "CALLER_ERROR_FEEDBACK"
+    ]
+  }
+}
