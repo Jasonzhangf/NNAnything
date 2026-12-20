@@ -1,6 +1,13 @@
 pub mod chip_registry;
 pub mod gui_tables;
 pub mod json;
+pub mod l0_action;
+pub mod l0_encode;
+pub mod l0_geom;
+pub mod l0_ocr;
+pub mod l0_pixel;
+pub mod l0_safety;
+pub mod l0_score;
 pub mod nnbin;
 pub mod policy;
 pub mod sha256;
