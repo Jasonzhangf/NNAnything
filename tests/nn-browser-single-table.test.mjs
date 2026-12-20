@@ -1133,6 +1133,19 @@ test("offline web search matches organic title links and rejects other routes", 
     const spaced=run(google,'<div id="search"><a href="'+url+'"><h3><em>Two</em> <em>words</em></h3></a></div>');
     const trace=JSON.parse(runNnBrowser(["trace","--db-path",sb.dbPath,"--run-id",spaced.runId,"--items"]).stdout);
     assert.equal(JSON.parse(trace.items[0].fieldsJson).label,"Two words");
+    assert.equal(JSON.parse(trace.items[0].fieldsJson).matchTier,undefined);
+
+    // Loose fallback triggers when strict selector finds 0 items, and enforces relevance floor.
+    const looseHit=run(google,'<main><a href="https://spring.io/guides"><h3>Spring Guide</h3></a></main>');
+    assert.equal(looseHit.status,"Achieved");
+    const looseTrace=JSON.parse(runNnBrowser(["trace","--db-path",sb.dbPath,"--run-id",looseHit.runId,"--items"]).stdout);
+    const looseFields=JSON.parse(looseTrace.items[0].fieldsJson);
+    assert.equal(looseFields.matchTier,"loose");
+    assert.ok(looseFields.relevance>=0.25);
+
+    const looseRejected=run(google,'<main><a href="https://unrelated.example/privacy"><h3>Privacy Policy</h3></a></main>');
+    assert.equal(looseRejected.status,"Unachievable");
+    assert.equal(looseRejected.extractedItemsCount,0);
     assert.equal(run(google,'<script>history.replaceState({},"","?q=winter")</script>'+html).extractedItemsCount,0);
   } finally {sb.cleanup();}
 });

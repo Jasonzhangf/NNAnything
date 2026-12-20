@@ -511,6 +511,47 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         currentUrl.pathname === search.path &&
         currentUrl.searchParams.getAll(search.queryParam).length === 1 &&
         currentUrl.searchParams.get(search.queryParam) === query;
+      let strictItemCount = 0;
+      const looseCandidates = [];
+      const computeQueryRelevance = (rawQuery, text, href) => {
+        const cleaned = String(rawQuery || "").replace(/\b(?:site|inurl|intitle):[^\s]+/gi, " ").replace(/["()]/g, " ");
+        const tokens = [...new Set(cleaned.toLowerCase().split(/[\s,.;:!?/\\|+-]+/).filter(t => t.length >= 2 || /[\u4e00-\u9fff]/.test(t)))];
+        if (!tokens.length) return 1;
+        const hay = (String(text || "") + " " + String(href || "")).toLowerCase();
+        let hit = 0;
+        for (const tok of tokens) if (hay.includes(tok)) hit += 1;
+        return hit / tokens.length;
+      };
+      const matchRouteItem = (el, witnessPt, selector, excludeSel) => {
+        if (!media || hasCaptchaBarrier || !witnessPt || !selector || !el.matches(selector)) return null;
+        if (excludeSel && el.closest(excludeSel)) return null;
+        const card = media.engine ? el : el.closest(media.card);
+        let link = URL.parse(el.href);
+        const internal = link?.hostname === currentUrl.hostname;
+        const destination = internal && media.destination?.[link.pathname];
+        const direct = destination && URL.parse(link.searchParams.get(destination));
+        const redirect = internal && !direct && media.redirect === link?.pathname && link.searchParams.get(media.redirectParam);
+        if (redirect && /^[A-Za-z0-9_~.+=%-]+$/.test(redirect)) {
+          link.search = "";
+          link.searchParams.set(media.redirectParam, redirect);
+        } else if (destination || redirect) link = direct;
+        const matched = media.external ? (!internal || destination || redirect) :
+          link?.origin === media.origin && itemPath.test(link.pathname);
+        if (!card || !link || !matched || !/^https?:$/.test(link.protocol) || link.username || link.password) return null;
+        const text = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+        const parts = [];
+        for (let t; (t = text.nextNode());) {
+          if (cardText.has(t) && t.parentElement.closest(media.engine ? "a" : media.card) === card) parts.push(cardText.get(t));
+        }
+        const labelText = (media.engine ? parts.join("").replace(/\s+/g, " ") : parts.join(" ")).trim().slice(0, 160);
+        if (!labelText) return null;
+        return {
+          itemKey: link.origin + link.pathname + (media.external ? link.search : ""),
+          itemLabel: labelText,
+          linkKind: redirect ? "redirect" : "direct",
+          href: link.href,
+        };
+      };
       for (const el of allNodes) {
         const op = effOpacity(el);
         if (op <= 0.05) continue;
@@ -600,30 +641,19 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         let itemKey = search || media ? "" : el.getAttribute("data-item-key") || "";
         let itemLabel = label;
         let linkKind;
-        if (media && !hasCaptchaBarrier && witnessPt && el.matches(media.link) && !el.closest(media.exclude)) {
-          const card=media.engine ? el : el.closest(media.card);
-          let link=URL.parse(el.href);
-          const internal=link?.hostname===currentUrl.hostname;
-          const destination=internal && media.destination?.[link.pathname];
-          const direct=destination && URL.parse(link.searchParams.get(destination));
-          const redirect=internal && !direct && media.redirect===link?.pathname && link.searchParams.get(media.redirectParam);
-          if(redirect && /^[A-Za-z0-9_~.+=%-]+$/.test(redirect)){
-            link.search="";
-            link.searchParams.set(media.redirectParam,redirect);
-          } else if(destination || redirect) link=direct;
-          const matched=media.external ? (!internal || destination || redirect) :
-            link?.origin===media.origin && itemPath.test(link.pathname);
-          if(card && link && matched && /^https?:$/.test(link.protocol) && !link.username && !link.password){
-            const text=document.createTreeWalker(card,NodeFilter.SHOW_TEXT);
-            const parts=[];
-            for(let t;(t=text.nextNode());) {
-              if(cardText.has(t) && t.parentElement.closest(media.engine ? "a" : media.card)===card) parts.push(cardText.get(t));
-            }
-            itemLabel=(media.engine ? parts.join("").replace(/\s+/g," ") : parts.join(" ")).trim().slice(0,160);
-            if(itemLabel){
-              itemKey=link.origin+link.pathname+(media.external ? link.search : "");
-              linkKind=redirect ? "redirect" : "direct";
-            }
+        let looseMatch = null;
+        const strictMatch = matchRouteItem(el, witnessPt, media?.link, media?.exclude);
+        if (strictMatch) {
+          itemKey = strictMatch.itemKey;
+          itemLabel = strictMatch.itemLabel;
+          linkKind = strictMatch.linkKind;
+          strictItemCount += 1;
+        } else if (media?.looseLink) {
+          const cand = matchRouteItem(el, witnessPt, media.looseLink, media.looseExclude || media.exclude);
+          if (cand) {
+            const relevance = computeQueryRelevance(currentUrl.searchParams.get(media.param), cand.itemLabel, cand.href);
+            const floor = typeof media.minRelevance === "number" ? media.minRelevance : 0.25;
+            if (relevance >= floor) looseMatch = { ...cand, relevance: Number(relevance.toFixed(3)) };
           }
         }
         if (search && witnessPt && tag === "a" && !st.beforeSearch?.has(el) &&
@@ -714,6 +744,20 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           }
         }
 
+        if (looseMatch) {
+          looseCandidates.push({
+            idx: elements.length,
+            itemKey: looseMatch.itemKey,
+            fieldsJson: JSON.stringify({
+              key: looseMatch.itemKey,
+              label: looseMatch.itemLabel,
+              query: currentUrl.searchParams.get(media.param),
+              ...(media?.engine ? { engine: media.engine, linkKind: looseMatch.linkKind, matchTier: "loose", relevance: looseMatch.relevance } : {}),
+              ...(media?.more && goalSpec.loadMore === true ? { batch } : {}),
+              ...(media && goalSpec.followNextPage === true ? { page: pageNumber } : {}),
+            }),
+          });
+        }
         elements.push({
           nextHref,
           elemKey,
@@ -743,6 +787,16 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           itemKey,
           itemFieldsJson,
         });
+      }
+      if (strictItemCount === 0 && looseCandidates.length > 0) {
+        for (const lc of looseCandidates) {
+          const row = elements[lc.idx];
+          if (row && row.exposureState === "exposed") {
+            row.itemKey = lc.itemKey;
+            row.surfaceKind = "item";
+            row.itemFieldsJson = lc.fieldsJson;
+          }
+        }
       }
 
       const visualLoading = Boolean(
