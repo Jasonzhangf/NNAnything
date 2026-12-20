@@ -48,7 +48,7 @@ def _detect_menu_popover(
     col_mean = np.mean(grad_x, axis=0)
     col_cov = np.mean(grad_x >= 1.5, axis=0)
     # Candidate vertical card borders run consistently over y=50..420
-    edge_cols = [int(x) for x in range(10, W - 10) if col_mean[x] >= 2.2 and col_cov[x] >= 0.45]
+    edge_cols = [int(x) for x in range(10, W - 10) if col_mean[x] >= 2.2 and col_cov[x] >= 0.72]
     if len(edge_cols) < 2:
         return None
     # Collapse nearby edge cols (within 6px)
@@ -58,12 +58,18 @@ def _detect_menu_popover(
             groups.append(x)
         elif col_mean[x] > col_mean[groups[-1]]:
             groups[-1] = x
-    # Find tightest pair (lx, rx) near menu bar y=29..38 whose width is 140..360 and contains >= 6 stacked OCR items
+    # Find tightest pair (lx, rx) near menu bar y=29..38 whose width is 140..420 and has quiet inner margins
     best = None
     for i, lx in enumerate(groups):
+        l_margin = float(np.mean(grad_x[:, lx + 3 : min(W - 1, lx + 7)]))
+        if l_margin > 2.5:
+            continue
         for rx in groups[i + 1 :]:
             pw = rx - lx
-            if not (140 <= pw <= 360):
+            if not (140 <= pw <= 420):
+                continue
+            r_margin = float(np.mean(grad_x[:, max(0, rx - 6) : max(1, rx - 2)]))
+            if r_margin > 2.5:
                 continue
             # Check card interior is bright/uniform and starts right below menu bar (y=32..48)
             patch_top = gray[34:140, lx + 4 : rx - 4]
@@ -75,12 +81,17 @@ def _detect_menu_popover(
             ]
             if len(inside) < 6:
                 continue
-            # Check top horizontal band right under menu bar (x=lx..rx, y=28..35)
-            # and verify bottom of menu via horizontal shadow/edge below last item
+            # Group inside OCR items into y-rows (<= 9px) so labels and shortcuts on the same row count once
             ys = sorted(float(it["cy"]) for it in inside)
+            y_rows: list[list[float]] = []
+            for yv in ys:
+                if not y_rows or abs(yv - float(np.mean(y_rows[-1]))) > 9.0:
+                    y_rows.append([yv])
+                else:
+                    y_rows[-1].append(yv)
             y_bot = min(H - 40, int(ys[-1] + 22))
-            sc = len(inside) * 2.0 - pw * 0.01
-            # Prefer a genuine menu popover card whose top sits near y=29 (y_first <= 60)
+            sc = len(y_rows) * 3.0 - pw * 0.05
+            # Prefer a genuine menu popover card whose top sits near y=29 (y_first <= 62)
             if ys[0] <= 62:
                 sc += 18.0
                 if best is None or sc > best[0]:
@@ -189,12 +200,21 @@ def propose_ext_widgets(
     pop = _detect_menu_popover(gray, hsv, ocr_items)
     if pop is not None:
         px, py, pw, ph = pop["bbox"]
-        # Cluster OCR items inside popover by y row (22px spacing)
-        rows = sorted(pop["items"], key=lambda it: float(it["cy"]))
-        for it in rows:
-            cy = int(round(float(it["cy"])))
+        # Group OCR items inside popover into horizontal rows (cy tol <= 9px) to merge label + shortcut
+        sorted_items = sorted(pop["items"], key=lambda it: float(it["cy"]))
+        grouped_rows: list[list[dict[str, Any]]] = []
+        for it in sorted_items:
+            icy = float(it["cy"])
+            if not grouped_rows or abs(icy - float(np.mean([float(x["cy"]) for x in grouped_rows[-1]]))) > 9.0:
+                grouped_rows.append([it])
+            else:
+                grouped_rows[-1].append(it)
+        for r in grouped_rows:
+            r.sort(key=lambda it: float(it["x"]))
+            cy = int(round(float(np.mean([float(it["cy"]) for it in r]))))
+            row_text = " ".join(str(it.get("text", "")).strip() for it in r if str(it.get("text", "")).strip()).strip()
             y1 = max(py + 4, cy - 11)
-            add(px + 6, y1, pw - 12, 22, "menu_item", text=str(it.get("text", "")).strip(), in_pop=True, peers=len(rows))
+            add(px + 6, y1, pw - 12, 22, "menu_item", text=row_text, in_pop=True, peers=len(grouped_rows))
         # Deduplicate tightly before returning menu rows + any other visible widgets outside popover
 
     # --- 2. Toggle switches (blue/green ON & gray OFF pills) ---
@@ -224,19 +244,26 @@ def propose_ext_widgets(
             if _has_toggle_thumb(gray, hsv, [wx1 + x, wy1 + y, w, h]) >= 0.5:
                 add(wx1 + x, wy1 + y, w, h, "toggle_checkbox")
 
-    # Unchecked gray square checkboxes aligned vertically with checked checkboxes OR directly left of short OCR label
+    # Unchecked gray square checkboxes aligned vertically with checked checkboxes (14..18px)
     checked_xs = [c["bbox"][0] for c in raw if c["hint"] == "toggle_checkbox" and c["bbox"][2] <= 24]
     if checked_xs:
         for ref_x in set(checked_xs):
-            for yy in range(wy1 + 10, wy2 - 22, 2):
-                p = gray[yy : yy + 18, max(0, ref_x) : min(W, ref_x + 18)]
-                s = hsv[yy : yy + 18, max(0, ref_x) : min(W, ref_x + 18), 1]
-                if p.shape == (18, 18) and float(np.mean((p >= 205) & (p <= 236) & (s < 16))) >= 0.65:
-                    l_bg = float(np.median(gray[yy + 3 : yy + 15, max(0, ref_x - 6)]))
-                    r_bg = float(np.median(gray[yy + 3 : yy + 15, min(W - 1, ref_x + 22)]))
-                    if l_bg >= 242 and r_bg >= 242:
-                        if not any(abs(c["bbox"][0] - ref_x) <= 6 and abs(c["bbox"][1] - yy) <= 10 for c in raw):
-                            add(ref_x, yy, 18, 18, "toggle_checkbox")
+            for yy in range(wy1 + 10, wy2 - 20, 2):
+                matched_sz = None
+                for sz in (14, 16, 18):
+                    if yy + sz >= H or ref_x + sz >= W:
+                        continue
+                    p = gray[yy : yy + sz, max(0, ref_x) : min(W, ref_x + sz)]
+                    s = hsv[yy : yy + sz, max(0, ref_x) : min(W, ref_x + sz), 1]
+                    if p.shape == (sz, sz) and float(np.mean((p >= 204) & (p <= 238) & (s < 18))) >= 0.58:
+                        l_bg = float(np.median(gray[yy + 2 : yy + sz - 2, max(0, ref_x - 5)]))
+                        r_bg = float(np.median(gray[yy + 2 : yy + sz - 2, min(W - 1, ref_x + sz + 4)]))
+                        if l_bg >= 236 and r_bg >= 236:
+                            matched_sz = sz
+                            break
+                if matched_sz is not None:
+                    if not any(abs(c["bbox"][0] - ref_x) <= 6 and abs(c["bbox"][1] - yy) <= 10 for c in raw):
+                        add(ref_x, yy, matched_sz, matched_sz, "toggle_checkbox")
     # Also detect standalone pale gray square checkboxes (incl. disabled unchecked like 静音) immediately left of short OCR labels
     for it in ocr_items:
         txt = str(it.get("text", "")).strip()
@@ -279,12 +306,12 @@ def propose_ext_widgets(
             if icx > wx1 + ww * 0.30 or (ww <= 650 and icy <= wy1 + 70):
                 add(cand_b[0], cand_b[1], cand_b[2], cand_b[3], "dropdown_select", text=txt)
 
-    # Strategy B: Contoured gray pill boxes (e.g. Finder toolbar group-by dropdown, TextEdit font/size pills)
-    m_pill = ((crop_g >= 216) & (crop_g <= 248) & (crop_h[..., 1] <= 18)).astype(np.uint8) * 255
+    # Strategy B: Contoured gray pill boxes (e.g. Finder toolbar group-by, TextEdit font/size/encoding pills)
+    m_pill = ((crop_g >= 208) & (crop_g <= 238) & (crop_h[..., 1] <= 18)).astype(np.uint8) * 255
     cs, _ = cv2.findContours(m_pill, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for c in cs:
         x, y, w, h = cv2.boundingRect(c)
-        if 40 <= w <= 200 and 18 <= h <= 36:
+        if 40 <= w <= 340 and 18 <= h <= 36:
             bb = [wx1 + x, wy1 + y, w, h]
             if _has_right_chevron(gray, hsv, bb) >= 0.12:
                 txt = " ".join(str(it["text"]).strip() for it in ocr_items if bb[0] - 4 <= float(it["cx"]) <= bb[0] + bb[2] + 4 and bb[1] - 4 <= float(it["cy"]) <= bb[1] + bb[3] + 4)
@@ -367,14 +394,14 @@ def propose_ext_widgets(
                 nx = wx1 + x + dx
                 if wx1 + 180 <= nx <= wx2 - w:
                     add(nx, wy1 + y, w, h, "tab_item", peers=3)
-        # 1b) Wide 2-way blue-selected segmented control (e.g. System Settings 输出 | 输入)
-        if 150 <= w <= 280 and 18 <= h <= 34:
-            add(wx1 + x, wy1 + y, w, h, "tab_item", peers=2)
-            # Paired unselected right/left half directly adjacent
-            if wx1 + x + 2 * w <= wx2 + 12:
-                add(wx1 + x + w, wy1 + y, w, h, "tab_item", peers=2)
-            elif wx1 + x - w >= wx1:
-                add(wx1 + x - w, wy1 + y, w, h, "tab_item", peers=2)
+        # 1b) Wide 2-way blue-selected segmented control (e.g. System Settings 输出 | 输入, AppKit 新建文稿 | 打开和保存)
+        if 64 <= w <= 280 and 18 <= h <= 34:
+            if wy1 + y <= wy1 + wh * 0.72:
+                add(wx1 + x, wy1 + y, w, h, "tab_item", peers=2)
+                if wx1 + x + 2 * w <= wx2 + 12:
+                    add(wx1 + x + w, wy1 + y, w, h, "tab_item", peers=2)
+                if wx1 + x - w >= wx1:
+                    add(wx1 + x - w, wy1 + y, w, h, "tab_item", peers=2)
     # 2) Tight horizontal icon segmented groups (Finder 4-icon bar at toolbar, TextEdit 4-align bar)
     m_seg = ((crop_g >= 214) & (crop_g <= 250) & (crop_h[..., 1] <= 18)).astype(np.uint8) * 255
     for c_src in (m_seg, dil_tb):
@@ -615,7 +642,7 @@ def encode_widget_state_64d(
         1.0 if st["p10"] <= 0.25 else 0.0,  # crisp dark text cue (enabled!)
         1.0 if (st["accent"] >= 0.30 and bw >= 20) else 0.0,
         1.0 if (st["mean_g"] >= 0.96 and has_peers > 0 and in_minus_peer_l >= 0.06) else 0.0,  # bright white active tab!
-        1.0 if (0.78 <= st["mean_g"] <= 0.93 and has_peers > 0 and in_minus_peer_l <= -0.02) else 0.0,  # gray selected sidebar row!
+        1.0 if (0.78 <= st["mean_g"] <= 0.945 and (st["mean_g"] - st["ring_l"] <= -0.020 or (has_peers > 0 and in_minus_peer_l <= -0.020))) else 0.0,  # gray selected sidebar row!
         1.0 if cand.get("in_popover") else 0.0,
     ]
     vec[44:64] = vit_proj_20

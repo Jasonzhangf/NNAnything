@@ -4,10 +4,10 @@
 
 ## 目录说明
 
-- `lib/`：唯一路径入口 `paths.py`、Vision OCR 源码、候选提议与 64 维编码器（`gui_pipeline.py`、`item2_pipeline.py`）、纯 GUI 多窗与区域切分（`gui_layout.py`）、有界回溯推理（`hier_infer.py`）、本地只读 HTTP 感知服务（`nn_gui_service.py`）与动作 JSON 规划层（`nn_gui_ops.py`）。
-- `tables/`：9 份声明式 JSON 策略表（布局、服务路由、动作规划、分层 v1–v5 策略与 Item 2 扩展控件/状态策略）。
-- `manifests/`：仓库相对路径且已脱敏的评测清单（`layout_gt.json`、`item2_manifest.json`、`blind_full_listitem_gt.json`、`split_isolation_summary.json`）。
-- `training/`：按四条训练轨组织的脚本（`track1_flat/`、`track2_hierarchical/`、`track3_layout/`、`track4_item2_widgets_states/`）与核验入口（`verify/`）。
+- `lib/`：唯一路径入口 `paths.py`、Vision OCR 源码、候选提议与 64 维编码器（`gui_pipeline.py`、`item2_pipeline.py`）、纯 GUI 多窗与区域切分（`gui_layout.py`）、有界回溯推理（`hier_infer.py`）、Stage 2 通用数据提取器（`gui_extractor.py`）、本地只读 HTTP 感知服务（`nn_gui_service.py`）与动作 JSON 规划层（`nn_gui_ops.py`）。
+- `tables/`：11 份声明式 JSON 策略表（布局、服务路由、动作规划、分层 v1–v5 策略、Item 2 v1/v2 策略与 Stage 2 数据提取表 `nn_extract_table.json`）。
+- `manifests/`：仓库相对路径且已脱敏的评测清单（`layout_gt.json`、`item2_manifest.json`、`item2_v2_manifest.json`、`blind_full_listitem_gt.json`、`split_isolation_summary.json`）。
+- `training/`：按训练轨组织的脚本（`track1_flat/`、`track2_hierarchical/`、`track3_layout/`、`track4_item2_widgets_states/`、`track5_data_extract/`）、模块化单头重训工具（`update_head.py`）与核验入口（`verify/`）。
 - `capture/`：虚拟机截屏采集与宿主应用准备脚本。
 
 本地忽略的大体量资产位于仓库 `training/` 下：
@@ -25,9 +25,12 @@
 | Track 1/2 候选提议召回检查 | `python3 playground/computer-use/lib/gui_pipeline.py` |
 | Track 3 多窗与区域布局评测 | `python3 playground/computer-use/training/track3_layout/eval_layout.py` |
 | Track 4 扩展控件候选召回检查 | `python3 playground/computer-use/lib/item2_pipeline.py` |
-| Track 4 扩展控件与状态重训评估 | `python3 playground/computer-use/training/track4_item2_widgets_states/train_item2_widgets_and_states.py` |
+| Track 4 扩展控件与状态重训评估（v1） | `python3 playground/computer-use/training/track4_item2_widgets_states/train_item2_widgets_and_states.py` |
+| Track 4 缺口收口与局部重训对比（v2） | `python3 playground/computer-use/training/track4_item2_widgets_states/train_item2_v2.py` |
+| 单头模块化局部重训 CLI 查看 | `python3 playground/computer-use/training/update_head.py --list` |
 | Track 2 分层 v4 重训评估 | `python3 playground/computer-use/training/track2_hierarchical/train_hierarchical_v4.py` |
 | 只读感知服务自测（S1–S4） | `python3 playground/computer-use/lib/nn_gui_service.py --run-self-test` |
 | Item 1 + Item 2 离线端到端验证 | `python3 playground/computer-use/training/verify/verify_service_item1_and_item2.py --offline` |
+| Stage 2 通用数据提取评测（离线 / 实时） | `python3 playground/computer-use/training/track5_data_extract/eval_data_extract.py --offline`（或 `--live`） |
 
 所有候选模型统一使用 64 维输入、两层 `NNBIN001` 与固定 Rust `dist/bin/nn-infer`，保持 `calibrated: false`、`candidateAdoption: not_applied`，零 AX 属性、零物理操作。

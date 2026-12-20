@@ -53,6 +53,7 @@ import paths
 paths.ensure_sys_path()
 
 
+import gui_extractor
 import gui_layout
 import gui_pipeline
 import hier_infer
@@ -540,6 +541,7 @@ class PerceptionEngine:
         self._prev_crops: dict[str, np.ndarray] = {}
         self._latest_sub_results: dict[str, dict[str, Any]] = {}
         self._latest_cursors: dict[str, str | None] = {}
+        self._latest_extractions: dict[str, dict[str, Any]] = {}
         self._latest_windows: list[dict[str, Any]] = []
         self._events: deque[dict[str, Any]] = deque(maxlen=self.max_events)
         self._event_seq = 0
@@ -630,6 +632,7 @@ class PerceptionEngine:
             self._prev_crops.pop(sub_id, None)
             self._latest_sub_results.pop(sub_id, None)
             self._latest_cursors.pop(sub_id, None)
+            self._latest_extractions.pop(sub_id, None)
             return existed
 
     def start_cadence(self, cadence_ms: int | None = None) -> None:
@@ -837,6 +840,33 @@ class PerceptionEngine:
                         vit_hits_total += ew["vitCacheHits"]
                         res["parsers"]["ext_widgets"] = ew
 
+                    if "data_extract" in parsers:
+                        t_ex = time.perf_counter()
+                        with self._lock:
+                            prev_ext = self._latest_extractions.get(sid)
+                        ext_data = gui_extractor.extract_window_data(
+                            path,
+                            img_rgb,
+                            wf,
+                            regions=regions,
+                            ocr_items=ocr_items if ocr_items else None,
+                            base_controls=res["parsers"].get("base_controls"),
+                            ext_widgets=res["parsers"].get("ext_widgets"),
+                            app=sub["app"],
+                            redact_private=redact,
+                            prev_extraction=prev_ext,
+                        )
+                        with self._lock:
+                            self._latest_extractions[sid] = ext_data
+                            if (not is_init) and ext_data["diff"]["hasChanges"]:
+                                self._emit_event("DATA_CHANGED", sid, sub["app"], frame_seq, {
+                                    "fingerprint": ext_data["fingerprint"],
+                                    "changedFormKeys": ext_data["diff"]["changedFormKeys"],
+                                    "addedLineCount": len(ext_data["diff"]["addedLines"]),
+                                })
+                        res["parsers"]["data_extract"] = ext_data
+                        domain_ms += (time.perf_counter() - t_ex) * 1000
+
                     # Optional WeChat domain plugins
                     if any(p.startswith("wechat_") for p in parsers):
                         t_d = time.perf_counter()
@@ -970,6 +1000,74 @@ class PerceptionEngine:
                 "count": len(evs),
                 "events": evs,
             }
+
+    def extract_data(self, requests: list[dict[str, Any]], image_path: str | None = None) -> dict[str, Any]:
+        """Stage 2 pure-GUI structured data extraction over 1..N windows (ZERO actuation)."""
+        t0 = time.perf_counter()
+        owned = False
+        path = image_path or ""
+        try:
+            if not path:
+                path = _capture_desktop_readonly()
+                owned = True
+            img_bgr = cv2.imread(path)
+            if img_bgr is None:
+                raise RuntimeError(f"failed to load image: {path}")
+            img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+            ocr_items = run_ocr(path)
+            need_auto = any(r.get("windowFrame") is None or r.get("windowFrame") == "auto" for r in requests)
+            detected_windows = gui_layout.detect_windows(path, img_rgb, ocr_items) if need_auto else []
+            with self._lock:
+                self._frame_seq += 1
+                frame_seq = self._frame_seq
+
+            results: list[dict[str, Any]] = []
+            for idx, req in enumerate(requests):
+                req_id = str(req.get("reqId", f"ext_{idx}"))
+                app = str(req.get("app", "unknown"))
+                wf_raw = req.get("windowFrame")
+                matched_win = None
+                if wf_raw is None or wf_raw == "auto":
+                    matched_win = self._match_detected_window(detected_windows, app=app, window_index=req.get("windowIndex"), img_shape=img_rgb.shape[:2])
+                    wf = list(matched_win["winFrame"])
+                else:
+                    wf = [int(v) for v in wf_raw]
+                is_modal = bool(matched_win["isModal"]) if matched_win else bool(req.get("isModal", False))
+                regions = gui_layout.segment_regions(img_rgb, wf, ocr_items=ocr_items, is_modal=is_modal)
+                redact = bool(req.get("redactPrivate", DEFAULTS["defaultRedactPrivate"]))
+                bc = score_roles_in_window(path, img_rgb, wf, ["search_box", "text_input", "btn_confirm_agree", "btn_cancel", "btn_deny_reject", "btn_send"], max_workers=self.vit_workers, app=app, regions=regions)
+                ew = score_ext_widgets_in_window(path, img_rgb, wf, max_workers=self.vit_workers, regions=regions, ocr_items=ocr_items)
+                prev_ext = req.get("prevExtraction")
+                if prev_ext is None:
+                    with self._lock:
+                        prev_ext = self._latest_extractions.get(req_id)
+                ext = gui_extractor.extract_window_data(
+                    path,
+                    img_rgb,
+                    wf,
+                    regions=regions,
+                    ocr_items=ocr_items,
+                    base_controls=bc,
+                    ext_widgets=ew,
+                    app=app,
+                    redact_private=redact,
+                    prev_extraction=prev_ext,
+                )
+                with self._lock:
+                    self._latest_extractions[req_id] = ext
+                results.append({"reqId": req_id, "app": app, "ok": True, "data": ext})
+
+            return {
+                "ok": True,
+                "frameSeq": frame_seq,
+                "ts": _now_iso(),
+                "actuationsPerformed": 0,
+                "totalMs": round((time.perf_counter() - t0) * 1000, 1),
+                "results": results,
+            }
+        finally:
+            if owned and path:
+                Path(path).unlink(missing_ok=True)
 
     def plan_actions(self, requests: list[dict[str, Any]], image_path: str | None = None) -> dict[str, Any]:
         """Compile 1..N action intents across different Apps strictly into JSON command lists."""
@@ -1336,6 +1434,10 @@ def make_http_server(engine: PerceptionEngine, host: str = "127.0.0.1", port: in
                 elif u.path == "/v1/plan":
                     reqs = body.get("requests", [])
                     out = engine.plan_actions(reqs, image_path=body.get("imagePath"))
+                    self._send_json(200, out)
+                elif u.path == "/v1/extract":
+                    reqs = body.get("requests", [])
+                    out = engine.extract_data(reqs, image_path=body.get("imagePath"))
                     self._send_json(200, out)
                 else:
                     self._send_json(404, {"error": "not_found"})

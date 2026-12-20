@@ -1,0 +1,3602 @@
+{
+  "schemaVersion": "nn-item2-v2-manifest.v1",
+  "splits": {
+    "train_item2_v2": [
+      "ss_appearance",
+      "ss_sound",
+      "safari_multitab",
+      "safari_menu",
+      "textedit_format",
+      "iterm_multitab",
+      "ss_accessibility",
+      "textedit_settings_newdoc",
+      "finder_settings_general",
+      "ss_desktop_dock",
+      "ss_wallpaper",
+      "ss_spotlight",
+      "iterm_session_menu"
+    ],
+    "val_item2_v2": [
+      "finder_main",
+      "textedit_menu",
+      "textedit_settings_opensave",
+      "ss_displays",
+      "finder_go_menu"
+    ],
+    "blind_item2": [
+      "ss_controlcenter",
+      "ss_bluetooth",
+      "finder_menu",
+      "iterm_find"
+    ]
+  },
+  "frameCount": 22,
+  "cropCounts": {
+    "tab_item/_coarse": 28,
+    "tab_item/unselected": 18,
+    "widget_state/unselected": 36,
+    "widget_state/enabled": 198,
+    "tab_item/selected": 10,
+    "widget_state/selected": 21,
+    "dropdown_select/_coarse": 24,
+    "toggle_checkbox/_coarse": 47,
+    "toggle_checkbox/on": 29,
+    "widget_state/checked": 31,
+    "toggle_checkbox/off": 18,
+    "widget_state/unchecked": 113,
+    "widget_state/disabled": 35,
+    "widget_state/focused": 4,
+    "menu_popover/menu_item": 97,
+    "widget_state/unfocused": 1
+  },
+  "frames": [
+    {
+      "id": "ss_appearance",
+      "path": "training/samples/computer-use/raw/track4_item2_frames/ss_appearance.png",
+      "split": "train_item2_v2",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "targets": [
+        {
+          "cls": "tab_item",
+          "bbox": [
+            736,
+            130,
+            68,
+            44
+          ],
+          "label": "自动",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            815,
+            128,
+            74,
+            51
+          ],
+          "label": "浅色",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            900,
+            130,
+            68,
+            44
+          ],
+          "label": "深色",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            815,
+            215,
+            74,
+            51
+          ],
+          "label": "透明",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            900,
+            217,
+            68,
+            46
+          ],
+          "label": "色调",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            892,
+            412,
+            82,
+            24
+          ],
+          "label": "文本高亮标记颜色_自动",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            892,
+            553,
+            82,
+            24
+          ],
+          "label": "文件夹颜色_自动",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            914,
+            650,
+            60,
+            24
+          ],
+          "label": "边栏图标大小_中",
+          "states": {
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": [
+        {
+          "bbox": [
+            298,
+            526,
+            178,
+            30
+          ],
+          "label": "sidebar_外观_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            494,
+            178,
+            30
+          ],
+          "label": "sidebar_墙纸_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            558,
+            178,
+            30
+          ],
+          "label": "sidebar_显示器_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "ss_sound",
+      "path": "training/samples/computer-use/raw/track4_item2_frames/ss_sound.png",
+      "split": "train_item2_v2",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "targets": [
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            870,
+            155,
+            72,
+            24
+          ],
+          "label": "Boop",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            822,
+            196,
+            152,
+            24
+          ],
+          "label": "所选声音输出设备",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            276,
+            38,
+            19
+          ],
+          "label": "启动时播放声音_ON",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            314,
+            38,
+            19
+          ],
+          "label": "播放用户界面声音效果_ON",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            351,
+            38,
+            19
+          ],
+          "label": "音量更改时播放反馈_OFF",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            531,
+            445,
+            220,
+            24
+          ],
+          "label": "输出",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            751,
+            445,
+            220,
+            24
+          ],
+          "label": "输入",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            922,
+            560,
+            18,
+            18
+          ],
+          "label": "静音_disabled_unchecked",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        }
+      ],
+      "stateOnly": [
+        {
+          "bbox": [
+            298,
+            654,
+            178,
+            30
+          ],
+          "label": "sidebar_声音_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            386,
+            178,
+            30
+          ],
+          "label": "sidebar_辅助功能_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            940,
+            560,
+            34,
+            18
+          ],
+          "label": "label_静音_disabled",
+          "states": {
+            "disabled": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "safari_multitab",
+      "path": "training/samples/computer-use/raw/track4_item2_frames/safari_multitab.png",
+      "split": "train_item2_v2",
+      "winFrame": [
+        19,
+        29,
+        1238,
+        699
+      ],
+      "targets": [
+        {
+          "cls": "tab_item",
+          "bbox": [
+            28,
+            82,
+            408,
+            30
+          ],
+          "label": "tab1_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            436,
+            82,
+            408,
+            30
+          ],
+          "label": "tab2_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            844,
+            82,
+            408,
+            30
+          ],
+          "label": "tab3_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": [
+        {
+          "bbox": [
+            388,
+            36,
+            504,
+            38
+          ],
+          "label": "safari_address_bar_focused",
+          "states": {
+            "focused": true,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            192,
+            40,
+            34,
+            32
+          ],
+          "label": "nav_back_disabled",
+          "states": {
+            "disabled": true
+          }
+        },
+        {
+          "bbox": [
+            228,
+            40,
+            34,
+            32
+          ],
+          "label": "nav_fwd_disabled",
+          "states": {
+            "disabled": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "safari_menu",
+      "path": "training/samples/computer-use/raw/track4_item2_frames/safari_menu.png",
+      "split": "train_item2_v2",
+      "winFrame": [
+        19,
+        29,
+        1238,
+        699
+      ],
+      "popoverBox": [
+        220,
+        29,
+        278,
+        578
+      ],
+      "targets": [
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            38,
+            266,
+            22
+          ],
+          "label": "始终在全屏幕中显示工具栏",
+          "states": {
+            "checked": true,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            62,
+            266,
+            22
+          ],
+          "label": "自定义工具栏...",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            94,
+            266,
+            22
+          ],
+          "label": "始终显示标签页栏",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            120,
+            266,
+            22
+          ],
+          "label": "显示个人收藏栏",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            144,
+            266,
+            22
+          ],
+          "label": "显示状态栏",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            178,
+            266,
+            22
+          ],
+          "label": "显示边栏",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            202,
+            266,
+            22
+          ],
+          "label": "显示书签边栏",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            226,
+            266,
+            22
+          ],
+          "label": "显示阅读列表边栏",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            284,
+            266,
+            22
+          ],
+          "label": "显示阅读器",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            308,
+            266,
+            22
+          ],
+          "label": "显示标签页概览",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            332,
+            266,
+            22
+          ],
+          "label": "显示下载",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            366,
+            266,
+            22
+          ],
+          "label": "停止",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            390,
+            266,
+            22
+          ],
+          "label": "重新载入页面",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            426,
+            266,
+            22
+          ],
+          "label": "翻译",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            462,
+            266,
+            22
+          ],
+          "label": "实际大小",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            486,
+            266,
+            22
+          ],
+          "label": "放大",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            510,
+            266,
+            22
+          ],
+          "label": "缩小",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            544,
+            266,
+            22
+          ],
+          "label": "文本编码",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            226,
+            578,
+            266,
+            22
+          ],
+          "label": "进入全屏幕",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": []
+    },
+    {
+      "id": "textedit_format",
+      "path": "training/samples/computer-use/raw/track4_item2_frames/textedit_format.png",
+      "split": "train_item2_v2",
+      "winFrame": [
+        146,
+        86,
+        604,
+        502
+      ],
+      "targets": [
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            292,
+            124,
+            78,
+            24
+          ],
+          "label": "Helvetica",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            380,
+            124,
+            78,
+            24
+          ],
+          "label": "常规体",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            464,
+            124,
+            46,
+            24
+          ],
+          "label": "12",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            656,
+            124,
+            48,
+            24
+          ],
+          "label": "1.0",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            518,
+            124,
+            21,
+            23
+          ],
+          "label": "align_left_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            539,
+            124,
+            21,
+            23
+          ],
+          "label": "align_center_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            560,
+            124,
+            21,
+            23
+          ],
+          "label": "align_right_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            581,
+            124,
+            21,
+            23
+          ],
+          "label": "align_justify_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": [
+        {
+          "bbox": [
+            148,
+            178,
+            180,
+            32
+          ],
+          "label": "textedit_caret_focused",
+          "states": {
+            "focused": true,
+            "disabled": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "iterm_multitab",
+      "path": "training/samples/computer-use/raw/track4_item2_frames/iterm_multitab.png",
+      "split": "train_item2_v2",
+      "winFrame": [
+        348,
+        174,
+        586,
+        464
+      ],
+      "targets": [
+        {
+          "cls": "tab_item",
+          "bbox": [
+            356,
+            208,
+            182,
+            26
+          ],
+          "label": "zsh_tab1_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            538,
+            208,
+            182,
+            26
+          ],
+          "label": "zsh_tab2_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            720,
+            208,
+            180,
+            26
+          ],
+          "label": "zsh_tab3_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": []
+    },
+    {
+      "id": "ss_accessibility",
+      "path": "training/samples/computer-use/raw/track4_item2_frames/ss_accessibility.png",
+      "split": "train_item2_v2",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "targets": [],
+      "stateOnly": [
+        {
+          "bbox": [
+            298,
+            386,
+            178,
+            30
+          ],
+          "label": "sidebar_辅助功能_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            212,
+            178,
+            30
+          ],
+          "label": "sidebar_蓝牙_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            322,
+            178,
+            30
+          ],
+          "label": "sidebar_通用_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "finder_main",
+      "path": "training/samples/computer-use/raw/track4_item2_frames/finder_main.png",
+      "split": "val_item2_v2",
+      "winFrame": [
+        179,
+        95,
+        918,
+        435
+      ],
+      "targets": [
+        {
+          "cls": "tab_item",
+          "bbox": [
+            700,
+            102,
+            34,
+            30
+          ],
+          "label": "view_icon_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            734,
+            102,
+            34,
+            30
+          ],
+          "label": "view_list_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            768,
+            102,
+            34,
+            30
+          ],
+          "label": "view_column_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            802,
+            102,
+            34,
+            30
+          ],
+          "label": "view_gallery_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            862,
+            102,
+            54,
+            30
+          ],
+          "label": "finder_group_dropdown",
+          "states": {
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": [
+        {
+          "bbox": [
+            388,
+            178,
+            686,
+            22
+          ],
+          "label": "row_备忘录_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            388,
+            200,
+            686,
+            22
+          ],
+          "label": "row_便笺_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            388,
+            222,
+            686,
+            22
+          ],
+          "label": "row_播客_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            196,
+            242,
+            148,
+            26
+          ],
+          "label": "sidebar_应用程序_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            196,
+            272,
+            148,
+            26
+          ],
+          "label": "sidebar_桌面_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "textedit_menu",
+      "path": "training/samples/computer-use/raw/track4_item2_frames/textedit_menu.png",
+      "split": "val_item2_v2",
+      "winFrame": [
+        146,
+        86,
+        604,
+        502
+      ],
+      "popoverBox": [
+        156,
+        29,
+        224,
+        536
+      ],
+      "targets": [
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            38,
+            212,
+            22
+          ],
+          "label": "撤销",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            62,
+            212,
+            22
+          ],
+          "label": "重做",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            94,
+            212,
+            22
+          ],
+          "label": "剪切",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            118,
+            212,
+            22
+          ],
+          "label": "拷贝",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            142,
+            212,
+            22
+          ],
+          "label": "粘贴",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            166,
+            212,
+            22
+          ],
+          "label": "粘贴并匹配样式",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            190,
+            212,
+            22
+          ],
+          "label": "删除",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            214,
+            212,
+            22
+          ],
+          "label": "联想",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            238,
+            212,
+            22
+          ],
+          "label": "全选",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            274,
+            212,
+            22
+          ],
+          "label": "插入",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            298,
+            212,
+            22
+          ],
+          "label": "附加文件...",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            322,
+            212,
+            22
+          ],
+          "label": "添加链接...",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            356,
+            212,
+            22
+          ],
+          "label": "查找",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            380,
+            212,
+            22
+          ],
+          "label": "拼写和语法",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            404,
+            212,
+            22
+          ],
+          "label": "替换",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            428,
+            212,
+            22
+          ],
+          "label": "转换",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            452,
+            212,
+            22
+          ],
+          "label": "语音",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            486,
+            212,
+            22
+          ],
+          "label": "自动填充",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            510,
+            212,
+            22
+          ],
+          "label": "开始听写...",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            534,
+            212,
+            22
+          ],
+          "label": "表情与符号",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": []
+    },
+    {
+      "id": "ss_controlcenter",
+      "path": "training/samples/computer-use/raw/track4_item2_frames/ss_controlcenter.png",
+      "split": "blind_item2",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "targets": [
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            822,
+            126,
+            152,
+            24
+          ],
+          "label": "仅在全屏幕视图下",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            166,
+            38,
+            19
+          ],
+          "label": "显示菜单栏背景_OFF",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            912,
+            200,
+            62,
+            24
+          ],
+          "label": "最近文档数_10",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            533,
+            433,
+            18,
+            18
+          ],
+          "label": "聚焦_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            533,
+            476,
+            18,
+            18
+          ],
+          "label": "Wi-Fi_unchecked",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            533,
+            519,
+            18,
+            18
+          ],
+          "label": "蓝牙_unchecked",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            533,
+            562,
+            18,
+            18
+          ],
+          "label": "隔空投送_unchecked",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            533,
+            605,
+            18,
+            18
+          ],
+          "label": "专注模式_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            533,
+            648,
+            18,
+            18
+          ],
+          "label": "屏幕镜像_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            864,
+            602,
+            108,
+            24
+          ],
+          "label": "专注模式_启用时显示",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            864,
+            646,
+            108,
+            24
+          ],
+          "label": "屏幕镜像_启用时显示",
+          "states": {
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": [
+        {
+          "bbox": [
+            298,
+            353,
+            178,
+            30
+          ],
+          "label": "sidebar_菜单栏_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            322,
+            178,
+            30
+          ],
+          "label": "sidebar_通用_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "ss_bluetooth",
+      "path": "training/samples/computer-use/raw/track4_item2_frames/ss_bluetooth.png",
+      "split": "blind_item2",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "targets": [
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            926,
+            126,
+            46,
+            22
+          ],
+          "label": "蓝牙_OFF",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": [
+        {
+          "bbox": [
+            298,
+            212,
+            178,
+            30
+          ],
+          "label": "sidebar_蓝牙_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            244,
+            178,
+            30
+          ],
+          "label": "sidebar_网络_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "finder_menu",
+      "path": "training/samples/computer-use/raw/track4_item2_frames/finder_menu.png",
+      "split": "blind_item2",
+      "winFrame": [
+        179,
+        95,
+        918,
+        435
+      ],
+      "popoverBox": [
+        168,
+        29,
+        214,
+        540
+      ],
+      "targets": [
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            38,
+            202,
+            22
+          ],
+          "label": "图标视图",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            62,
+            202,
+            22
+          ],
+          "label": "列表视图",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            86,
+            202,
+            22
+          ],
+          "label": "分栏视图",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            110,
+            202,
+            22
+          ],
+          "label": "画廊视图",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            144,
+            202,
+            22
+          ],
+          "label": "使用群组",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            168,
+            202,
+            22
+          ],
+          "label": "排序方式",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            192,
+            202,
+            22
+          ],
+          "label": "整理",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            216,
+            202,
+            22
+          ],
+          "label": "整理方式",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            252,
+            202,
+            22
+          ],
+          "label": "显示标签页栏",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            276,
+            202,
+            22
+          ],
+          "label": "显示所有标签页",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            310,
+            202,
+            22
+          ],
+          "label": "隐藏边栏",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            334,
+            202,
+            22
+          ],
+          "label": "显示预览",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            368,
+            202,
+            22
+          ],
+          "label": "隐藏工具栏",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            392,
+            202,
+            22
+          ],
+          "label": "显示路径栏",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            416,
+            202,
+            22
+          ],
+          "label": "显示状态栏",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            452,
+            202,
+            22
+          ],
+          "label": "自定义工具栏...",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            486,
+            202,
+            22
+          ],
+          "label": "查看显示选项",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            510,
+            202,
+            22
+          ],
+          "label": "显示预览选项",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            174,
+            542,
+            202,
+            22
+          ],
+          "label": "进入全屏幕",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": []
+    },
+    {
+      "id": "iterm_find",
+      "path": "training/samples/computer-use/raw/track4_item2_frames/iterm_find.png",
+      "split": "blind_item2",
+      "winFrame": [
+        348,
+        174,
+        586,
+        464
+      ],
+      "targets": [
+        {
+          "cls": "tab_item",
+          "bbox": [
+            356,
+            208,
+            182,
+            26
+          ],
+          "label": "zsh_tab1_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            538,
+            208,
+            182,
+            26
+          ],
+          "label": "zsh_tab2_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            720,
+            208,
+            180,
+            26
+          ],
+          "label": "zsh_tab3_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": [
+        {
+          "bbox": [
+            632,
+            262,
+            186,
+            24
+          ],
+          "label": "iterm_find_search_focused",
+          "states": {
+            "focused": true,
+            "disabled": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "textedit_settings_newdoc",
+      "path": "training/samples/computer-use/raw/track4_item2_v2_extra/textedit_settings_newdoc.png",
+      "split": "train_item2_v2",
+      "winFrame": [
+        146,
+        66,
+        444,
+        672
+      ],
+      "targets": [
+        {
+          "cls": "tab_item",
+          "bbox": [
+            286,
+            124,
+            80,
+            26
+          ],
+          "label": "新建文稿",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            366,
+            124,
+            88,
+            26
+          ],
+          "label": "打开和保存",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            193,
+            536,
+            16,
+            16
+          ],
+          "label": "键入时检查拼写_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            193,
+            556,
+            16,
+            16
+          ],
+          "label": "检查拼写和语法_unchecked",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            193,
+            576,
+            16,
+            16
+          ],
+          "label": "自动纠正拼写_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            193,
+            596,
+            16,
+            16
+          ],
+          "label": "显示标尺_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            193,
+            616,
+            16,
+            16
+          ],
+          "label": "数据检测器_unchecked",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            193,
+            636,
+            16,
+            16
+          ],
+          "label": "仅在多信息文稿智能引号_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            193,
+            656,
+            16,
+            16
+          ],
+          "label": "仅在多信息文稿检查拼写_unchecked",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            456,
+            536,
+            16,
+            16
+          ],
+          "label": "智能拷贝粘贴_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            456,
+            556,
+            16,
+            16
+          ],
+          "label": "智能引号_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            456,
+            576,
+            16,
+            16
+          ],
+          "label": "智能破折号_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            456,
+            596,
+            16,
+            16
+          ],
+          "label": "智能链接_unchecked",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            456,
+            616,
+            16,
+            16
+          ],
+          "label": "文本替换_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": [
+        {
+          "bbox": [
+            226,
+            256,
+            44,
+            26
+          ],
+          "label": "textedit_width_focused",
+          "states": {
+            "focused": true,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            226,
+            286,
+            44,
+            26
+          ],
+          "label": "textedit_height_unfocused",
+          "states": {
+            "focused": false,
+            "disabled": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "finder_settings_general",
+      "path": "training/samples/computer-use/raw/track4_item2_v2_extra/finder_settings_general.png",
+      "split": "train_item2_v2",
+      "winFrame": [
+        10,
+        392,
+        378,
+        352
+      ],
+      "targets": [
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            57,
+            519,
+            18,
+            18
+          ],
+          "label": "硬盘_unchecked",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            57,
+            542,
+            18,
+            18
+          ],
+          "label": "外置磁盘_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            57,
+            564,
+            18,
+            18
+          ],
+          "label": "CD_DVD_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            57,
+            587,
+            18,
+            18
+          ],
+          "label": "已连接的服务器_unchecked",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            39,
+            703,
+            18,
+            18
+          ],
+          "label": "在标签页中打开文件夹_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            56,
+            650,
+            284,
+            26
+          ],
+          "label": "最近使用",
+          "states": {
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": []
+    },
+    {
+      "id": "ss_desktop_dock",
+      "path": "training/samples/computer-use/raw/track4_item2_v2_extra/ss_desktop_dock.png",
+      "split": "train_item2_v2",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "targets": [
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            908,
+            233,
+            66,
+            24
+          ],
+          "label": "底部",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            886,
+            272,
+            88,
+            24
+          ],
+          "label": "神奇效果",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            908,
+            310,
+            66,
+            24
+          ],
+          "label": "缩放",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            351,
+            38,
+            19
+          ],
+          "label": "将窗口最小化至图标_OFF",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            397,
+            38,
+            19
+          ],
+          "label": "自动隐藏程序坞_OFF",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            435,
+            38,
+            19
+          ],
+          "label": "弹跳打开应用程序_ON",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            472,
+            38,
+            19
+          ],
+          "label": "显示指示灯_ON",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            510,
+            38,
+            19
+          ],
+          "label": "显示建议和最近App_ON",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            795,
+            603,
+            18,
+            18
+          ],
+          "label": "桌面上_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            871,
+            602,
+            18,
+            18
+          ],
+          "label": "在台前调度中_unchecked",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            908,
+            637,
+            66,
+            24
+          ],
+          "label": "始终",
+          "states": {
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": [
+        {
+          "bbox": [
+            298,
+            544,
+            178,
+            30
+          ],
+          "label": "sidebar_桌面与程序坞_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            512,
+            178,
+            30
+          ],
+          "label": "sidebar_显示器_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            480,
+            178,
+            30
+          ],
+          "label": "sidebar_外观_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "ss_wallpaper",
+      "path": "training/samples/computer-use/raw/track4_item2_v2_extra/ss_wallpaper.png",
+      "split": "train_item2_v2",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "targets": [
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            938,
+            180,
+            38,
+            19
+          ],
+          "label": "在所有空间中显示_ON",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": [
+        {
+          "bbox": [
+            298,
+            448,
+            178,
+            30
+          ],
+          "label": "sidebar_墙纸_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            416,
+            178,
+            30
+          ],
+          "label": "sidebar_聚焦_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            480,
+            178,
+            30
+          ],
+          "label": "sidebar_外观_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "ss_spotlight",
+      "path": "training/samples/computer-use/raw/track4_item2_v2_extra/ss_spotlight.png",
+      "split": "train_item2_v2",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "targets": [
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            203,
+            38,
+            19
+          ],
+          "label": "显示相关内容_ON",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            376,
+            38,
+            19
+          ],
+          "label": "帮助Apple改进搜索_ON",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            532,
+            38,
+            19
+          ],
+          "label": "备忘录_ON",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            574,
+            38,
+            19
+          ],
+          "label": "播客_ON",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            616,
+            38,
+            19
+          ],
+          "label": "词典_ON",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            934,
+            658,
+            38,
+            19
+          ],
+          "label": "计算器_ON",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": [
+        {
+          "bbox": [
+            298,
+            416,
+            178,
+            30
+          ],
+          "label": "sidebar_聚焦_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            384,
+            178,
+            30
+          ],
+          "label": "sidebar_辅助功能_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            480,
+            178,
+            30
+          ],
+          "label": "sidebar_外观_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "iterm_session_menu",
+      "path": "training/samples/computer-use/raw/track4_item2_v2_extra/iterm_session_menu.png",
+      "split": "train_item2_v2",
+      "winFrame": [
+        348,
+        174,
+        586,
+        464
+      ],
+      "popoverBox": [
+        156,
+        29,
+        274,
+        690
+      ],
+      "targets": [
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            38,
+            262,
+            22
+          ],
+          "label": "撤销",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            62,
+            262,
+            22
+          ],
+          "label": "重做",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            94,
+            262,
+            22
+          ],
+          "label": "剪切",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            118,
+            262,
+            22
+          ],
+          "label": "拷贝",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            142,
+            262,
+            22
+          ],
+          "label": "带控制序列拷贝",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            166,
+            262,
+            22
+          ],
+          "label": "拷贝模式",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            190,
+            262,
+            22
+          ],
+          "label": "粘贴",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            214,
+            262,
+            22
+          ],
+          "label": "特殊粘贴",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            250,
+            262,
+            22
+          ],
+          "label": "替换所选内容",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            284,
+            262,
+            22
+          ],
+          "label": "启用人工智能",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            308,
+            262,
+            22
+          ],
+          "label": "使用AI解释输出",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            344,
+            262,
+            22
+          ],
+          "label": "代码片段",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            368,
+            262,
+            22
+          ],
+          "label": "操作",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            402,
+            262,
+            22
+          ],
+          "label": "打开所选内容",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            426,
+            262,
+            22
+          ],
+          "label": "跳到所选内容",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            460,
+            262,
+            22
+          ],
+          "label": "全选",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            556,
+            262,
+            22
+          ],
+          "label": "查找",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            590,
+            262,
+            22
+          ],
+          "label": "标记与注释",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            614,
+            262,
+            22
+          ],
+          "label": "设置命名标记",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            638,
+            262,
+            22
+          ],
+          "label": "命名标记",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            162,
+            674,
+            262,
+            22
+          ],
+          "label": "折叠展开",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        }
+      ],
+      "stateOnly": []
+    },
+    {
+      "id": "textedit_settings_opensave",
+      "path": "training/samples/computer-use/raw/track4_item2_v2_extra/textedit_settings_opensave.png",
+      "split": "val_item2_v2",
+      "winFrame": [
+        146,
+        66,
+        444,
+        672
+      ],
+      "targets": [
+        {
+          "cls": "tab_item",
+          "bbox": [
+            286,
+            124,
+            80,
+            26
+          ],
+          "label": "新建文稿",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "tab_item",
+          "bbox": [
+            366,
+            124,
+            88,
+            26
+          ],
+          "label": "打开和保存",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            193,
+            177,
+            16,
+            16
+          ],
+          "label": "将HTML显示为代码_unchecked",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            193,
+            198,
+            16,
+            16
+          ],
+          "label": "将RTF显示为代码_unchecked",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            193,
+            253,
+            16,
+            16
+          ],
+          "label": "添加txt扩展名_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "toggle_checkbox",
+          "bbox": [
+            193,
+            476,
+            16,
+            16
+          ],
+          "label": "保留空白区域_checked",
+          "states": {
+            "checked": true,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            254,
+            308,
+            300,
+            22
+          ],
+          "label": "打开文件_自动",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            254,
+            338,
+            300,
+            22
+          ],
+          "label": "保存文件_自动",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            254,
+            392,
+            300,
+            22
+          ],
+          "label": "HTML_401",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            254,
+            420,
+            300,
+            22
+          ],
+          "label": "嵌入式CSS",
+          "states": {
+            "disabled": false
+          }
+        },
+        {
+          "cls": "dropdown_select",
+          "bbox": [
+            254,
+            448,
+            300,
+            22
+          ],
+          "label": "UTF-8",
+          "states": {
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": []
+    },
+    {
+      "id": "ss_displays",
+      "path": "training/samples/computer-use/raw/track4_item2_v2_extra/ss_displays.png",
+      "split": "val_item2_v2",
+      "winFrame": [
+        284,
+        65,
+        717,
+        626
+      ],
+      "targets": [],
+      "stateOnly": [
+        {
+          "bbox": [
+            298,
+            512,
+            178,
+            30
+          ],
+          "label": "sidebar_显示器_selected",
+          "states": {
+            "selected": true,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            480,
+            178,
+            30
+          ],
+          "label": "sidebar_外观_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        },
+        {
+          "bbox": [
+            298,
+            544,
+            178,
+            30
+          ],
+          "label": "sidebar_桌面与程序坞_unselected",
+          "states": {
+            "selected": false,
+            "disabled": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "finder_go_menu",
+      "path": "training/samples/computer-use/raw/track4_item2_v2_extra/finder_go_menu.png",
+      "split": "val_item2_v2",
+      "winFrame": [
+        179,
+        95,
+        918,
+        435
+      ],
+      "popoverBox": [
+        228,
+        29,
+        214,
+        476
+      ],
+      "targets": [
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            38,
+            202,
+            22
+          ],
+          "label": "返回",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            62,
+            202,
+            22
+          ],
+          "label": "前进",
+          "states": {
+            "checked": false,
+            "disabled": true
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            86,
+            202,
+            22
+          ],
+          "label": "上层文件夹",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            120,
+            202,
+            22
+          ],
+          "label": "最近使用",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            144,
+            202,
+            22
+          ],
+          "label": "文稿",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            168,
+            202,
+            22
+          ],
+          "label": "桌面",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            192,
+            202,
+            22
+          ],
+          "label": "下载",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            216,
+            202,
+            22
+          ],
+          "label": "个人",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            240,
+            202,
+            22
+          ],
+          "label": "电脑",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            264,
+            202,
+            22
+          ],
+          "label": "隔空投送",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            288,
+            202,
+            22
+          ],
+          "label": "网络",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            312,
+            202,
+            22
+          ],
+          "label": "iCloud云盘",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            336,
+            202,
+            22
+          ],
+          "label": "共享",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            360,
+            202,
+            22
+          ],
+          "label": "应用程序",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            384,
+            202,
+            22
+          ],
+          "label": "实用工具",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            420,
+            202,
+            22
+          ],
+          "label": "最近使用的文件夹",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            454,
+            202,
+            22
+          ],
+          "label": "前往文件夹...",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        },
+        {
+          "cls": "menu_item",
+          "bbox": [
+            234,
+            478,
+            202,
+            22
+          ],
+          "label": "连接服务器...",
+          "states": {
+            "checked": false,
+            "disabled": false
+          }
+        }
+      ],
+      "stateOnly": []
+    }
+  ]
+}

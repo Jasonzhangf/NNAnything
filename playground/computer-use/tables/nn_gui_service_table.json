@@ -159,6 +159,12 @@
       "requiresOcr": true,
       "requiresVit": true,
       "description": "Parse WeChat search dropdown candidates, separating local chats from web suggestions."
+    },
+    "data_extract": {
+      "scope": "generic",
+      "requiresOcr": true,
+      "requiresVit": true,
+      "description": "Stage 2 universal pure-GUI desktop data extraction (tabs, menuOptions, sidebarItems, forms, tables, textBlocks, fingerprint, diff)."
     }
   },
   "intents": {
@@ -225,6 +231,7 @@
   "eventTypes": [
     "SUBSCRIPTION_INITIALIZED",
     "WINDOW_CHANGED",
+    "DATA_CHANGED",
     "NEW_MESSAGE",
     "MENTION_DETECTED"
   ],
@@ -263,12 +270,13 @@
       "WeChat": "track1_flat/mac-base-wechat-v2.nnbin"
     }
   },
+  "extractTablePath": "nn_extract_table.json",
   "item2Routing": {
-    "policyPath": "nn_item2_policy_table.json",
+    "policyPath": "nn_item2_policy_v2_table.json",
     "pcaPath": "track2_hierarchical/pca/vit-pca-20d-v6.json",
-    "extWidgetsModel": "track4_item2/mac-ext-widgets-v1.nnbin",
-    "extWidgetsThresholds": "track4_item2/mac-ext-widgets-v1-thresholds.json",
-    "widgetStateModel": "track4_item2/mac-widget-state-v1.nnbin",
-    "widgetStateThresholds": "track4_item2/mac-widget-state-v1-thresholds.json"
+    "extWidgetsModel": "track4_item2/mac-ext-widgets-v2.nnbin",
+    "extWidgetsThresholds": "track4_item2/mac-ext-widgets-v2-thresholds.json",
+    "widgetStateModel": "track4_item2/mac-widget-state-v2.nnbin",
+    "widgetStateThresholds": "track4_item2/mac-widget-state-v2-thresholds.json"
   }
 }

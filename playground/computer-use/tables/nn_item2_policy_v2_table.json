@@ -1,0 +1,65 @@
+{
+  "schemaVersion": "nn-item2-policy-v2",
+  "route": "computer-use-ext-widgets-and-states-v2",
+  "calibrated": false,
+  "candidateAdoption": "not_applied",
+  "extWidgetClasses": [
+    "dropdown_select",
+    "toggle_checkbox",
+    "tab_item",
+    "menu_item"
+  ],
+  "widgetStates": [
+    "focused",
+    "disabled",
+    "selected",
+    "checked"
+  ],
+  "derivedStates": {
+    "enabled": "not disabled",
+    "unfocused": "not focused",
+    "unselected": "not selected",
+    "unchecked": "not checked"
+  },
+  "modelPaths": {
+    "pca": "track2_hierarchical/pca/vit-pca-20d-v6.json",
+    "extWidgets": "track4_item2/mac-ext-widgets-v2.nnbin",
+    "extWidgetsThresholds": "track4_item2/mac-ext-widgets-v2-thresholds.json",
+    "widgetState": "track4_item2/mac-widget-state-v2.nnbin",
+    "widgetStateThresholds": "track4_item2/mac-widget-state-v2-thresholds.json"
+  },
+  "updateModes": {
+    "extWidgets": "warm_anchor (from mac-ext-widgets-v1.nnbin)",
+    "widgetState": "full_head (single-head retrain, 75ms)"
+  },
+  "splits": {
+    "train_item2_v2": [
+      "ss_appearance",
+      "ss_sound",
+      "safari_multitab",
+      "safari_menu",
+      "textedit_format",
+      "iterm_multitab",
+      "ss_accessibility",
+      "textedit_settings_newdoc",
+      "finder_settings_general",
+      "ss_desktop_dock",
+      "ss_wallpaper",
+      "ss_spotlight",
+      "iterm_session_menu"
+    ],
+    "val_item2_v2": [
+      "finder_main",
+      "textedit_menu",
+      "textedit_settings_opensave",
+      "ss_displays",
+      "finder_go_menu"
+    ],
+    "blind_item2": [
+      "ss_controlcenter",
+      "ss_bluetooth",
+      "finder_menu",
+      "iterm_find"
+    ]
+  }
+}

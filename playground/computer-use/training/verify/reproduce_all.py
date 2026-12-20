@@ -13,6 +13,8 @@ Checks:
      portClosedCleanly=true, actuationsPerformed=0.
   6. `training/verify/verify_service_item1_and_item2.py --offline` asserting
      E1..E4 pass, portClosedCleanly=true, actuationsPerformed=0.
+  7. `training/track5_data_extract/eval_data_extract.py --offline` asserting
+     A1..A6 pass, portClosedCleanly=true, readOnlyNoActuation=true.
 """
 
 from __future__ import annotations
@@ -32,22 +34,27 @@ paths.ensure_sys_path()
 
 
 def _check_manifests_and_splits() -> dict[str, Any]:
-    required = ["layout_gt.json", "item2_manifest.json", "blind_full_listitem_gt.json", "split_isolation_summary.json"]
+    required = ["layout_gt.json", "item2_manifest.json", "item2_v2_manifest.json", "blind_full_listitem_gt.json", "split_isolation_summary.json"]
     missing = [m for m in required if not (paths.MANIFESTS_DIR / m).is_file()]
     if missing:
         return {"passed": False, "error": f"missing manifests: {missing}"}
 
-    item2 = json.loads((paths.MANIFESTS_DIR / "item2_manifest.json").read_text(encoding="utf-8"))
-    by_split: dict[str, set[str]] = {}
-    for fr in item2.get("frames", []):
-        by_split.setdefault(fr["split"], set()).add(fr["id"])
-    item2_overlaps = {}
-    keys = sorted(by_split.keys())
-    for i in range(len(keys)):
-        for j in range(i + 1, len(keys)):
-            ov = sorted(by_split[keys[i]] & by_split[keys[j]])
-            if ov:
-                item2_overlaps[f"{keys[i]}_x_{keys[j]}"] = ov
+    def _manifest_overlaps(filename: str) -> dict[str, list[str]]:
+        data = json.loads((paths.MANIFESTS_DIR / filename).read_text(encoding="utf-8"))
+        by_split: dict[str, set[str]] = {}
+        for fr in data.get("frames", []):
+            by_split.setdefault(fr["split"], set()).add(fr["id"])
+        overlaps: dict[str, list[str]] = {}
+        keys = sorted(by_split.keys())
+        for i in range(len(keys)):
+            for j in range(i + 1, len(keys)):
+                ov = sorted(by_split[keys[i]] & by_split[keys[j]])
+                if ov:
+                    overlaps[f"{keys[i]}_x_{keys[j]}"] = ov
+        return overlaps
+
+    item2_overlaps = _manifest_overlaps("item2_manifest.json")
+    item2_v2_overlaps = _manifest_overlaps("item2_v2_manifest.json")
 
     iso = json.loads((paths.MANIFESTS_DIR / "split_isolation_summary.json").read_text(encoding="utf-8"))
     overlaps_found: list[str] = []
@@ -69,11 +76,12 @@ def _check_manifests_and_splits() -> dict[str, Any]:
                 _scan_overlaps(item, f"{prefix}[{idx}].")
 
     _scan_overlaps(iso)
-    passed = not item2_overlaps and not overlaps_found
+    passed = not item2_overlaps and not item2_v2_overlaps and not overlaps_found
     return {
         "passed": passed,
         "manifestsChecked": required,
         "item2Overlaps": item2_overlaps,
+        "item2V2Overlaps": item2_v2_overlaps,
         "summaryOverlaps": overlaps_found,
     }
 
@@ -196,6 +204,36 @@ def _check_item1_item2_offline() -> dict[str, Any]:
     }
 
 
+def _check_stage2_data_extract_offline() -> dict[str, Any]:
+    rc, out, err = _run_step([
+        sys.executable,
+        str(paths.CU_ROOT / "training/track5_data_extract/eval_data_extract.py"),
+        "--offline",
+    ])
+    rep_path = paths.resolve_result("track5_data_extract/stage2-extract-eval-report.json")
+    if rc != 0 or not rep_path.is_file():
+        return {"passed": False, "returncode": rc, "stderr": err[-1000:], "stdout": out[-1000:]}
+    rep = json.loads(rep_path.read_text(encoding="utf-8"))
+    a_keys = (
+        "A1_keyValueFormsAndTabs",
+        "A2_multiColTableAndSidebar",
+        "A3_nativeMenuOptions",
+        "A4_tabsConsoleAndDiff",
+        "A5_modalDialog",
+        "A6_privacyRedaction",
+    )
+    a_ok = all(rep.get(k, {}).get("passed") is True for k in a_keys)
+    port_ok = rep.get("portClosedCleanly") is True
+    ro_ok = rep.get("readOnlyNoActuation") is True
+    overall_ok = rep.get("overallPassed") is True
+    return {
+        "passed": bool(a_ok and port_ok and ro_ok and overall_ok),
+        "checks": {k: rep.get(k, {}).get("passed") for k in a_keys},
+        "portClosedCleanly": rep.get("portClosedCleanly"),
+        "readOnlyNoActuation": rep.get("readOnlyNoActuation"),
+    }
+
+
 def main() -> int:
     results = {
         "1_manifestsAndSplits": _check_manifests_and_splits(),
@@ -204,6 +242,7 @@ def main() -> int:
         "4_guiProposerRecall": _check_proposer_recall(),
         "5_serviceSelfTest": _check_service_self_test(),
         "6_item1Item2Offline": _check_item1_item2_offline(),
+        "7_stage2DataExtractOffline": _check_stage2_data_extract_offline(),
     }
     overall = all(v.get("passed") is True for v in results.values())
     payload = {"overallPassed": overall, "steps": results}

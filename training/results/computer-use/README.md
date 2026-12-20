@@ -7,7 +7,8 @@
 - `track1_flat/`（7 文件）：`mac-base-training-report.json`、`cross-app-eval-report.json`、`host-apps-eval-report.json`、`host-apps-eval-viz.png`、`universal-v3-eval-report.json`、`universal-v3-blind-viz.png`、`host-apps-install-receipt.json`
 - `track2_hierarchical/`（14 文件）：`hierarchical-v{1..5}-eval-report.json`、`hierarchical-v{1..5}-blind-viz.png`、`hierarchical-v{2..5}-native-viz.png`
 - `track3_layout/`（2 文件）：`layout-eval-report.json`、`layout-eval-viz.png`
-- `track4_item2/`（3 文件）：`item2-eval-report.json`、`item2-blind-viz.png`、`item2-gt-check.png`
+- `track4_item2/`（6 文件）：`item2-eval-report.json`、`item2-blind-viz.png`、`item2-gt-check.png`、`item2-v2-eval-report.json`、`item2-v2-blind-viz.png`、`item2-v2-gt-check.png`
+- `track5_data_extract/`（2 文件）：`stage2-extract-eval-report.json`、`stage2-extract-viz.png`
 - `service_e2e/`（6 文件）：`nn-gui-ops-verification.json`、`nn-gui-service-verification.json`、`nn-gui-service-live-recovery.json`、`nn-gui-service-multiapp-viz.png`、`item1-service-verification.json`、`item1-item2-e2e-verification.json`
 
 ## Track 1（Flat 基线）核心指标
@@ -74,6 +75,15 @@
 | `disabled` | 3 / 33 / 3 / 0 | 0.9231 | 0.5000 | 1.0000 | 0.6667 |
 | `selected` | 1 / 4 / 0 / 2 | 0.7143 | 1.0000 | 0.3333 | 0.5000 |
 | `checked` | 3 / 23 / 0 / 1 | 0.9630 | 1.0000 | 0.7500 | 0.8571 |
+
+`item2-v2`（数据源：`track4_item2/item2-v2-eval-report.json`，未改动 `blind_item2` 4 帧，Rust 一致性最大误差 `3.55e-15`）：
+
+- `mac-ext-widgets-v2.nnbin`（`warm_anchor`，`779.3 ms`）：GT 命中 `15/34 -> 29/34`（`dropdown_select 4/4`、`toggle_checkbox 8/8`、`tab_item 3/3`、`menu_item 14/19`）。
+- `mac-widget-state-v2.nnbin`（`full_head`，`75.0 ms`）：`focused` F1 `1.0000`、`disabled` F1 `1.0000`、`checked` F1 `0.8571`、`selected` F1 `0.5000`（灰底侧栏仍保守；同水平行标签页在 Stage 2 按相对神经 logit 选出活跃项）。
+
+## Track 5（Stage 2 通用纯 GUI 数据提取）
+
+数据来源：`track5_data_extract/stage2-extract-eval-report.json`。6 类原型检查（`A1..A6`）与实时虚拟机帧（`liveVmExtraction`）全部通过，`overallPassed=true`、`readOnlyNoActuation=true`、`portClosedCleanly=true`。
 
 ## 服务化端到端校验（`service_e2e/`）
 

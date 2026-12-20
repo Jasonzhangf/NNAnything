@@ -302,7 +302,7 @@ Head 4 显式控件状态（Rust 一致性最大误差 `5.33e-15`）：
 python3 playground/computer-use/training/verify/reproduce_all.py
 ```
 
-`reproduce_all.py` 依次核验：清单存在性与 train/val/blind 零重叠、全量 `.nnbin` 的 `dist/bin/nn-infer --info` 元数据（`64/64/1`、`calibrated=false`、`candidateAdoption=not_applied`）、Track 3 布局基线（`windowRecall >= 14/15`、`meanWinFrameIoU >= 0.85`）、候选提议召回率、只读服务自测（S1–S4），以及 Item 1 + Item 2 离线端到端回归（E1–E4）。
+`reproduce_all.py` 依次核验：清单存在性与 train/val/blind 零重叠（含 `item2_manifest.json` 与 `item2_v2_manifest.json`）、全量 24 个 `.nnbin` 的 `dist/bin/nn-infer --info` 元数据（`64/64/1`、`calibrated=false`、`candidateAdoption=not_applied`）、Track 3 布局基线（`windowRecall >= 14/15`、`meanWinFrameIoU >= 0.85`）、候选提议召回率、只读服务自测（S1–S4）、Item 1 + Item 2 离线端到端回归（E1–E4），以及 Stage 2 通用数据提取离线回归（A1–A6）。
 
 各轨独立命令：
 
@@ -329,12 +329,73 @@ python3 playground/computer-use/training/verify/verify_service_item1_and_item2.p
 
 如需验证真实虚拟机实时截屏帧，将最后一条命令的 `--offline` 替换为 `--live`。
 
-## 6. 当前已知 3 个缺口与收口顺序
+## 6. 范围边界、模块化单头重训与 item2-v2 缺口收口
 
-进入 Stage 2 通用数据提取前，按以下优先级收口当前 3 个已确认感知缺口：
+### 6.1 浏览器与桌面分工边界
 
-1. 方形复选框（square checkbox）训练样本不足：当前 `toggle_checkbox` 在 `blind_item2` 为 `2/8`，主要漏检在方形复选框而非胶囊开关，且阈值回退自 `train_item2`。先补充方形勾选/未勾选/禁用态样本及独立 `val_item2` 正例，重训并校准 `mac-ext-widgets-v1.nnbin`。
-2. `menu_item` 跨宽度阈值校准不足：当前 `menu_item` 在 `blind_item2` 为 `6/19`（FP 3, 缺席误报帧 1/3），不同宽度菜单弹层分数分布偏移。补齐窄/中/宽多档位原生菜单与右键菜单样本，重新在独立验证集校准阈值。
-3. 灰色侧栏 `selected` 召回偏低：当前 `selected` 在 `blind_item2` 为 `1/3`（Recall 0.3333, F1 0.5000），高对比度蓝/白选中较稳，但浅灰底侧栏选中行得分易低于 `0.74`。补充浅灰侧栏选中与非选中成对对照样本并重校 `mac-widget-state-v1.nnbin` 阈值。
+- 浏览器网页控件保持走 DOM 与 [nn-browser](skills/nn-browser/SKILL.md)，不将纯 GUI 像素分类器扩展到任意网页按钮。
+- macOS 桌面应用走纯 GUI 四头感知管线。常用桌面软件数量有限、特征稳定，遇到新应用或未知样式时，只需补充样本并按受影响的单个 64 维头执行局部重训，无需全量重训整条链路。
 
-收口准则：三项缺口均需在独立验证集完成阈值校准、在未接触盲测集复核且 Rust `dist/bin/nn-infer` 数值误差 `< 1e-5`、保持 `calibrated: false`、`candidateAdoption: not_applied` 与零 AX 边界后，再启动阶段 2 通用数据提取设计与验收。
+### 6.2 模块化单头局部重训（`update_head.py`）
+
+冻结 `dinov2-small` 与 `vit-pca-20d-v6.json` 并复用 `training/samples/computer-use/caches/vit_cache.json`。新增样本仅对未缓存切片提取一次 ViT 向量，随后由 [update_head.py](../playground/computer-use/training/update_head.py) 单独更新目标 `.nnbin` 头：
+
+- `full_head`：仅从随机 He 初始化重训该目标头。
+- `warm_anchor`：从上一版本同头权重热启动，并加入 MAP 锚定正则 `BCE + anchor_lambda * ||W - W_prev||^2`（`anchor_lambda = 0.04`）。
+- 其余头（Head 1 `mac-coarse-v4.nnbin`、Head 2 `mac-fine-input-v4.nnbin` / `mac-fine-button-v4.nnbin`、微信 `mac-base-wechat-v2.nnbin`）权重保持零改动，耗费 `0 ms`。
+
+### 6.3 item2-v2 缺口收口实测（未改动 `blind_item2`）
+
+补充 9 帧原生缺口样本（`raw/track4_item2_v2_extra/`，不含重复帧）构建 `item2_v2_manifest.json`（22 帧：`train_item2_v2` 13 帧、`val_item2_v2` 5 帧、`blind_item2` 4 帧不变，零重叠）。新增 ViT 调用 665 次（缓存命中 594 次，耗时 `35.16 s`）。
+
+提议器在 `train_item2_v2` 达 `103/108`（95.4%），在 `val_item2_v2` 达 `53/54`（98.1%）。后续同步收紧 `_detect_menu_popover` 的垂直卡片边框连续性与安静内边距约束（`col_cov >= 0.72`），并将弹层内同 `y` 行 OCR 词合并为单行 `menu_item`，5 张菜单帧的弹层边界全部紧贴真实菜单卡片（`safari_menu` `[219, 29, 280, 587]`、`textedit_menu` `[157, 29, 223, 543]`、`finder_menu` `[166, 29, 212, 551]`、`iterm_session_menu` `[154, 29, 274, 611]`、`finder_go_menu` `[224, 29, 218, 594]`），训练/验证召回保持不变。
+
+按 `val_item2_v2` 平均 F1 自动选型（数据源：`training/results/computer-use/track4_item2/item2-v2-eval-report.json`）：
+
+- Head 3 `mac-ext-widgets-v2.nnbin`：选用 `warm_anchor`（训练耗时 `779.3 ms`，`valMeanF1 = 0.6214`，对比 `full_head` `520.2 ms` / `0.6149`），Rust 一致性最大误差 `3.55e-15`。
+- Head 4 `mac-widget-state-v2.nnbin`：选用 `full_head`（训练耗时 `75.0 ms`，`valMeanF1 = 0.9630`，对比 `warm_anchor` `76.7 ms` / `0.9091`），Rust 一致性最大误差 `3.55e-15`。说明：在 `blind_item2` 上，`warm_anchor` 的 `selected` 为 `3/3`（F1 `1.0000`），但选型严格遵循独立验证集 `valMeanF1`，不按盲测集反选。
+
+`blind_item2`（4 帧未变动）v1 与 v2 对比：
+
+| 指标 | v1 | v2 | 变化 |
+| --- | --- | --- | --- |
+| Head 3 总 GT 命中 | 15/34 | 29/34 | +14（85.3%） |
+| `dropdown_select` | 4/4（FP 0） | 4/4（FP 0） | 保持 |
+| `toggle_checkbox` | 2/8（FP 0） | 8/8（FP 5） | 方形复选框与胶囊开关全命中 |
+| `tab_item` | 3/3（FP 1） | 3/3（FP 1） | 保持 |
+| `menu_item` | 6/19（FP 3） | 14/19（FP 4） | +8 |
+| Head 4 `focused` F1 | 1.0000 | 1.0000 | 保持（35/35） |
+| Head 4 `disabled` F1 | 0.6667 | 1.0000 | 39/39（误报清零） |
+| Head 4 `checked` F1 | 0.8571 | 0.8571 | 保持（26/27） |
+| Head 4 `selected` F1 | 0.5000 | 0.5000 | 灰底侧栏仍保守（Prec 1.0000, Rec 0.3333） |
+
+服务已通过 `playground/computer-use/tables/nn_item2_policy_v2_table.json` 与 `nn_gui_service_table.json` 的 `item2Routing` 切换至 `v2`，所有 `v1` 权重完整保留。全部 24 个 `.nnbin` 保持 `64/64/1`、`calibrated: false`、`candidateAdoption: not_applied`。
+
+## 7. Stage 2 通用纯 GUI 数据提取（`gui_extractor.py` + `POST /v1/extract`）
+
+Stage 2 在 Stage 1 四头感知与布局输出基础上执行纯只读结构化数据提取（零 AX 属性、零物理操作）。规则表位于 `playground/computer-use/tables/nn_extract_table.json`，实现位于 [gui_extractor.py](../playground/computer-use/lib/gui_extractor.py)，服务入口为 `POST /v1/extract`（并在后台轮询中触发 `DATA_CHANGED` 事件）。
+
+输出 JSON 模式（`schemaVersion: nn-gui-extract.v1`）：
+
+- 顶层元数据：`windowFrame`、`regions`、`coverage`（`viewportOnly`、`hasScrollbar`、`scrollableRegions`、`lineCount`、`widgetCount`、`redacted`）。
+- 结构化数据：`tabs`、`menuOptions`（含 `shortcut`、`enabled`、`disabled`、`checked`、`hasSubmenu`）、`sidebarItems`、`forms`（键值配对并按 `valueDedupIoU: 0.40` 去重重叠值框）、`tables`（列对齐表头识别与选中行检测）、`textBlocks`（按语义区域按阅读序分行）。
+- 增量感知：`fingerprint`（24 位 SHA-256）与 `diff`（`hasChanges`、`addedLines`、`removedLines`、`changedFormKeys`、`isInitial`）。
+
+声明式关键策略：
+
+- 同行标签页互斥选择（`tabs.relativePeerSelection`）：当同一水平行内 `>= 2` 个标签均未超过绝对阈值，但最高神经 `selected` logit `>= 0.25` 且领先次高 `>= 0.75` 时，标记最高分标签为 `selected=true`（仅消费 Rust `mac-widget-state-v2` logit，不加像素规则）。
+- 隐私脱敏（`privacyPolicy`）：仅在当前活跃聊天右侧表头带（`cx > wx + 0.30 * ww` 且 `cy < wy + 68`）命中白名单（文件传输助手/文件助手）时放行读取；未命中时 `coverage.redacted = true`，全部 `textBlocks`、`sidebarItems` 与表单标签/非开关值输出 `[redacted]`，防止左侧会话栏条目绕过脱敏。
+
+6 类原型端到端评测（`python3 playground/computer-use/training/track5_data_extract/eval_data_extract.py --live`，报告 `training/results/computer-use/track5_data_extract/stage2-extract-eval-report.json`）：
+
+| 检查项 | 覆盖对象 | 结果 | 关键回执 |
+| --- | --- | --- | --- |
+| `A1_keyValueFormsAndTabs` | `ss_sound` + 盲测 `ss_controlcenter` | PASS | `ss_sound` 6 项去重表单与 2 标签；`ss_controlcenter` 16 项表单 |
+| `A2_multiColTableAndSidebar` | `finder_main` | PASS | 4 列表头、18 行、选中行与 12 侧栏项 |
+| `A3_nativeMenuOptions` | 盲测 `finder_menu` | PASS | 15 个合并行菜单项，准确识别 2 个禁用项 |
+| `A4_tabsConsoleAndDiff` | `iterm_multitab` -> 盲测 `iterm_find` | PASS | 3 标签且准确标出第 3 个活跃标签，`diff.hasChanges=true` |
+| `A5_modalDialog` | `modal_alert_over_finder` | PASS | 自动定位弹窗区域与操作按钮文字 |
+| `A6_privacyRedaction` | 助手会话与非白名单群聊 | PASS | 助手 `redacted=false`；非白名单群聊 `redacted=true` 且正文/侧栏全脱敏 |
+| `liveVmExtraction` | 实时虚拟机截屏帧 | PASS | 自动定位窗口与 3 语义区域，35 行，零操作 |
+
+全过程 `portClosedCleanly: true`、`readOnlyNoActuation: true`。
