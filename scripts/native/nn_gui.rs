@@ -156,9 +156,25 @@ struct GuiEngine {
     paths: GuiPaths,
     bundle: ModelBundle,
     vit: VitClient,
+    ocr_cache: BTreeMap<String, Vec<OcrToken>>,
+    vit_cache_out: Option<PathBuf>,
     offline: bool,
     frame_seq: AtomicU64,
     prev_extractions: BTreeMap<String, DataExtractOutput>,
+}
+
+fn load_ocr_cache_file(path: &Path) -> Result<BTreeMap<String, Vec<OcrToken>>, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read ocr cache {}: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid ocr cache JSON: {e}"))?;
+    let obj = val.as_object().ok_or("ocr cache JSON must be an object")?;
+    let mut map = BTreeMap::new();
+    for (k, v) in obj {
+        let items_json = v.to_string();
+        if let Ok(toks) = gui_io::parse_ocr_json(&items_json) {
+            map.insert(k.clone(), toks);
+        }
+    }
+    Ok(map)
 }
 
 impl GuiEngine {
@@ -175,10 +191,26 @@ impl GuiEngine {
             paths,
             bundle,
             vit,
+            ocr_cache: BTreeMap::new(),
+            vit_cache_out: None,
             offline,
             frame_seq: AtomicU64::new(0),
             prev_extractions: BTreeMap::new(),
         })
+    }
+
+    fn load_ocr_cache(&mut self, path: &Path) -> Result<usize, String> {
+        let loaded = load_ocr_cache_file(path)?;
+        let n = loaded.len();
+        self.ocr_cache = loaded;
+        Ok(n)
+    }
+
+    fn save_vit_cache_if_configured(&self) -> Result<(), String> {
+        if let Some(ref out_path) = self.vit_cache_out {
+            self.vit.save_cache_json(out_path)?;
+        }
+        Ok(())
     }
 
     fn next_frame_seq(&self) -> u64 {
@@ -200,6 +232,13 @@ impl GuiEngine {
             None => PathBuf::from(image_path.expect("checked Some")),
         };
         let img = gui_io::load_png_rgb(&eff_path)?;
+        if !self.ocr_cache.is_empty() {
+            let file_bytes = fs::read(&eff_path).map_err(|e| format!("failed to read {}: {e}", eff_path.display()))?;
+            let key = nn_native::sha256::sha256_hex(&file_bytes);
+            if let Some(cached) = self.ocr_cache.get(&key) {
+                return Ok((img, cached.clone(), temp_shot));
+            }
+        }
         if !self.paths.ocr_bin.is_file() {
             return Err(format!(
                 "OCR_BIN_NOT_FOUND: {}",
@@ -1225,6 +1264,8 @@ fn run_cli() -> Result<(), String> {
             let mut host = gui_tables::SERVICE_DEFAULTS.host.to_string();
             let mut port: u16 = 8799;
             let mut vit_cache: Option<PathBuf> = None;
+            let mut vit_cache_out: Option<PathBuf> = None;
+            let mut ocr_cache: Option<PathBuf> = None;
             let mut offline = false;
             let mut i = 2;
             while i < args.len() {
@@ -1235,12 +1276,18 @@ fn run_cli() -> Result<(), String> {
                         port = p.parse::<u16>().map_err(|e| format!("invalid --port: {e}"))?;
                     }
                     "--vit-cache" => vit_cache = Some(PathBuf::from(next_flag_val(&args, &mut i, "--vit-cache")?)),
+                    "--vit-cache-out" => vit_cache_out = Some(PathBuf::from(next_flag_val(&args, &mut i, "--vit-cache-out")?)),
+                    "--ocr-cache" => ocr_cache = Some(PathBuf::from(next_flag_val(&args, &mut i, "--ocr-cache")?)),
                     "--offline" => offline = true,
                     other => return Err(format!("unknown flag: {other}")),
                 }
                 i += 1;
             }
             let mut engine = GuiEngine::new(paths, offline, vit_cache.as_deref())?;
+            if let Some(oc) = ocr_cache.as_deref() {
+                engine.load_ocr_cache(oc)?;
+            }
+            engine.vit_cache_out = vit_cache_out;
             let bind_addr = format!("{host}:{port}");
             let listener = TcpListener::bind(&bind_addr)
                 .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
@@ -1249,6 +1296,7 @@ fn run_cli() -> Result<(), String> {
             let _ = std::io::stdout().flush();
             let stop_flag = AtomicBool::new(false);
             serve_loop(listener, &mut engine, &stop_flag);
+            engine.save_vit_cache_if_configured()?;
             Ok(())
         }
         "perceive" => {

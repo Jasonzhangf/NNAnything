@@ -66,9 +66,20 @@ ITEM2_CROPS_DIR: Path = SAMPLES_ROOT / "crops" / "item2_widgets_states"
 
 
 def resolve_repo_path(rel_or_abs: str | Path) -> Path:
-    """Resolve a path relative to REPO_ROOT if it is not already absolute."""
+    """Resolve a path relative to REPO_ROOT, honoring relocated computer-use roots."""
     p = Path(rel_or_abs)
-    return p if p.is_absolute() else (REPO_ROOT / p).resolve()
+    if p.is_absolute():
+        return p
+    norm = rel_or_abs.as_posix() if isinstance(rel_or_abs, Path) else str(rel_or_abs).replace("\\", "/")
+    prefixes = (
+        ("training/samples/computer-use/", SAMPLES_ROOT),
+        ("training/weights/computer-use/", WEIGHTS_ROOT),
+        ("training/results/computer-use/", RESULTS_ROOT),
+    )
+    for pref, root in prefixes:
+        if norm.startswith(pref):
+            return (root / norm[len(pref):]).resolve()
+    return (REPO_ROOT / p).resolve()
 
 
 def resolve_weight(rel: str | Path) -> Path:
