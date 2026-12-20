@@ -216,7 +216,10 @@ def main() -> int:
             ("iterm_find (blind+diff)", f_iterm2, d_it2),
             ("modal_alert_over_finder", f_modal, d_modal),
         ])
-        report["vizPath"] = str(VIZ_PATH.relative_to(paths.REPO_ROOT))
+        try:
+            report["vizPath"] = str(VIZ_PATH.relative_to(paths.REPO_ROOT))
+        except ValueError:
+            report["vizPath"] = str(VIZ_PATH)
         report["overallPassed"] = all(report[k]["passed"] for k in ("A1_keyValueFormsAndTabs", "A2_multiColTableAndSidebar", "A3_nativeMenuOptions", "A4_tabsConsoleAndDiff", "A5_modalDialog", "A6_privacyRedaction"))
         if "liveVmExtraction" in report:
             report["overallPassed"] = bool(report["overallPassed"] and report["liveVmExtraction"]["passed"])

@@ -6363,6 +6363,7 @@ pub fn data_extract_chain<'a>() -> StaticChain<DataExtractCtx<'a>, ExtractStage,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui_tables::LAYOUT_POLICY;
     use crate::json::parse_json;
     use crate::nnbin::create_xavier_model;
 
