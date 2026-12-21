@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+
+resolve_tool() {
+  local name="$1"
+  if command -v "$name" >/dev/null 2>&1; then
+    command -v "$name"
+    return 0
+  fi
+  if [ -x "$HOME/.local/bin/$name" ]; then
+    echo "$HOME/.local/bin/$name"
+    return 0
+  fi
+  return 1
+}
+
+# Gate 1: Schematic netlist topology, registry, and L0 reuse enforcement
+if CHIP_NETLIST="$(resolve_tool chip-netlist)"; then
+  "$CHIP_NETLIST" build --root "$REPO_ROOT" --strict --require-registry --enforce-reuse >/dev/null
+fi
+
+# Gate 2: Source table audit (fail closed on errors)
+TABLE_TOOL="$HOME/.agents/skills/table-driven-architecture/scripts/table_tool.py"
+if [ -f "$TABLE_TOOL" ]; then
+  python3 "$TABLE_TOOL" audit --root "$REPO_ROOT" --live >/dev/null
+fi
+
+# Gate 3: Dynamic bug-bound chip change gate on staged files
+if CHIP_CHANGE_GATE="$(resolve_tool chip-change-gate)"; then
+  GATE_ARGS=(check --root "$REPO_ROOT" --staged --require-registry --enforce-reuse)
+  if [ -n "${CHIP_CHANGE_RECEIPT:-}" ]; then
+    GATE_ARGS+=(--receipt "$CHIP_CHANGE_RECEIPT")
+  fi
+  if [ -n "${CHIP_CHANGE_COMMIT_MSG:-}" ]; then
+    GATE_ARGS+=(--commit-msg "$CHIP_CHANGE_COMMIT_MSG")
+  fi
+  "$CHIP_CHANGE_GATE" "${GATE_ARGS[@]}"
+fi

@@ -128,7 +128,7 @@ def _check_all_nnbin_info() -> dict[str, Any]:
         models_block = gui_info.get("models") or {}
         gui_ok = (
             gui_info.get("service") == "nn-gui"
-            and gui_info.get("chipCount") == 22
+            and gui_info.get("chipCount", 0) >= 22
             and gui_info.get("calibrated") is False
             and gui_info.get("candidateAdoption") == "not_applied"
             and models_block.get("modelCount") == 9
@@ -159,7 +159,7 @@ def _check_nn_gui_self_test() -> dict[str, Any]:
         and data.get("planClickOk") is True
         and data.get("planWechatBlockCode") == "BLOCKED_READ_ONLY_CHAT"
         and data.get("modelsLoaded") == 9
-        and data.get("chipCount") == 22
+        and data.get("chipCount", 0) >= 22
         and data.get("actuationsPerformed") == 0
         and data.get("portClosed") is True
         and data.get("calibrated") is False

@@ -266,7 +266,7 @@ pub struct CandidateTargetFeatures {
     pub slice_unobserved: bool, // Slot 62 explicit missingness mask
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
     HasFullExactRg,
     LatestRgTruncated,
@@ -500,3 +500,67 @@ mod operation_spec_tests {
         assert_eq!(slots.len(), 7);
     }
 }
+
+#[cfg(test)]
+mod permission_spec_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn every_protocol_spec_has_permission_row() {
+        let targets: BTreeSet<&str> = ENCODER_PERMISSIONS.iter().map(|r| r.target).collect();
+        for row in QUERY_SPECS {
+            let name = format!("{:?}", row.wire);
+            assert!(targets.contains(name.as_str()), "missing permission for query {name}");
+        }
+        for row in OPERATION_SPECS {
+            let name = format!("{:?}", row.wire);
+            assert!(targets.contains(name.as_str()), "missing permission for op {name}");
+        }
+        for row in FEATURE_SPECS {
+            let name = format!("{:?}", row.wire);
+            assert!(targets.contains(name.as_str()), "missing permission for feature {name}");
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EncoderPermissionRow {
+    pub actor: &'static str,
+    pub channel: &'static str,
+    pub target: &'static str,
+    pub effect: &'static str,
+    pub guard: &'static str,
+}
+
+// @table:permissions module=nn-code-encoder
+pub const ENCODER_PERMISSIONS: &[EncoderPermissionRow] = &[
+    // Query kinds
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "Symbols", effect: "Read", guard: "confined_authorized_scope" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "Calls", effect: "Read", guard: "confined_authorized_scope" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "ValueFlowOrigin", effect: "Read", guard: "confined_authorized_scope" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "ValueFlowSink", effect: "Read", guard: "confined_authorized_scope" },
+    // Atomic operations
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "RgExact", effect: "Read", guard: "confined_authorized_scope" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "RgDeclPattern", effect: "Read", guard: "confined_authorized_scope" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "RgImportExport", effect: "Read", guard: "confined_authorized_scope" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "RgCallsite", effect: "Read", guard: "confined_authorized_scope" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "RgConfig", effect: "Read", guard: "confined_authorized_scope" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "ReadSlice", effect: "Read", guard: "confined_authorized_scope" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "VerifyDeclAt", effect: "Read", guard: "confined_authorized_scope" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "VerifyRefAt", effect: "Read", guard: "confined_authorized_scope" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "VerifyCallAt", effect: "Read", guard: "confined_authorized_scope" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "StopAchieved", effect: "Pure", guard: "valid_stop_table" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "StopNotFound", effect: "Pure", guard: "valid_stop_table" },
+    EncoderPermissionRow { actor: "nn-code-cli", channel: "local-cli", target: "StopIncomplete", effect: "Pure", guard: "valid_stop_table" },
+    // Shared encoder/replay features
+    EncoderPermissionRow { actor: "nn-code-flywheel", channel: "sqlite-wal", target: "HasFullExactRg", effect: "Pure", guard: "readonly_table_fact" },
+    EncoderPermissionRow { actor: "nn-code-flywheel", channel: "sqlite-wal", target: "LatestRgTruncated", effect: "Pure", guard: "readonly_table_fact" },
+    EncoderPermissionRow { actor: "nn-code-flywheel", channel: "sqlite-wal", target: "PendingUnverified", effect: "Pure", guard: "readonly_table_fact" },
+    EncoderPermissionRow { actor: "nn-code-flywheel", channel: "sqlite-wal", target: "VerifiedMatches", effect: "Pure", guard: "readonly_table_fact" },
+    EncoderPermissionRow { actor: "nn-code-flywheel", channel: "sqlite-wal", target: "PendingDepHops", effect: "Pure", guard: "readonly_table_fact" },
+    EncoderPermissionRow { actor: "nn-code-flywheel", channel: "sqlite-wal", target: "BlockingGaps", effect: "Pure", guard: "readonly_table_fact" },
+    EncoderPermissionRow { actor: "nn-code-flywheel", channel: "sqlite-wal", target: "MatchesPendingDep", effect: "Pure", guard: "readonly_table_fact" },
+];
+// @endtable

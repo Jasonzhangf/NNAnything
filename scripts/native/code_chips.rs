@@ -44,28 +44,32 @@ const _: () = {
 
 pub struct Inference<'a>(Plan<'a>);
 
+const fn step_chain<'a>() -> StaticChain<Query<'a>, Stage, Outcome, 6> {
+    StaticChain::bind_chips(
+        "nn-code.step",
+        "boundary",
+        "result",
+        [
+            Chip::new("observe", "boundary", "facts", Effect::Read, observe),
+            Chip::new("enumerate", "facts", "eligible", Effect::Read, enumerate),
+            Chip::new("l0.nnbin_score", "eligible", "ranked", Effect::Pure, score),
+            Chip::new("record", "ranked", "selected", Effect::Write, record),
+            Chip::new(
+                "dispatch",
+                "selected",
+                "receipt",
+                Effect::External,
+                dispatch,
+            ),
+            Chip::new("post", "receipt", "result", Effect::Write, post),
+        ],
+    )
+}
+
 impl<'a> Inference<'a> {
     pub fn bind() -> Result<Self, String> {
         crate::table_policy::validate_stops()?;
-        Ok(Self(StaticChain::bind_chips(
-            "nn-code.step",
-            "boundary",
-            "result",
-            [
-                Chip::new("observe", "boundary", "facts", Effect::Read, observe),
-                Chip::new("enumerate", "facts", "eligible", Effect::Read, enumerate),
-                Chip::new("score", "eligible", "ranked", Effect::Pure, score),
-                Chip::new("record", "ranked", "selected", Effect::Write, record),
-                Chip::new(
-                    "dispatch",
-                    "selected",
-                    "receipt",
-                    Effect::External,
-                    dispatch,
-                ),
-                Chip::new("post", "receipt", "result", Effect::Write, post),
-            ],
-        )))
+        Ok(Self(step_chain()))
     }
 
     pub fn run(

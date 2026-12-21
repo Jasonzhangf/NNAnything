@@ -74,7 +74,7 @@ pub static OBSERVE: Result<StaticChain<ParsedDriverFrame, Observation, &'static 
                 observe_foreground,
             ),
             Chip::new(
-                "observation_policy",
+                "l0.table_policy",
                 "facts",
                 "plan",
                 Effect::Pure,
@@ -153,7 +153,7 @@ pub fn decisions<'a>(
                 Effect::Pure,
                 decide_restrict,
             ),
-            Chip::new("rank", "eligible", "choice", Effect::Pure, decide_rank),
+            Chip::new("l0.nnbin_score", "eligible", "choice", Effect::Pure, decide_rank),
         ],
     ))
 }
@@ -234,7 +234,7 @@ pub fn supervision() -> Result<StaticChain<[SqlParam; 13], Witness, Label, 2>, S
                 Effect::Pure,
                 supervise_bind_evidence,
             ),
-            Chip::new("admit", "facts", "label", Effect::Pure, supervise_admit),
+            Chip::new("l0.table_policy", "facts", "label", Effect::Pure, supervise_admit),
         ],
     ))
 }

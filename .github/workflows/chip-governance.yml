@@ -1,0 +1,51 @@
+name: Chip Governance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  native-and-chip-gates:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install dependencies
+        run: npm ci
+      - name: Run Rust native unit tests
+        run: cargo test --manifest-path scripts/native/Cargo.toml --target-dir dist/browser-target
+      - name: Build native binaries and TypeScript packages
+        run: npm run build
+      - name: Run public blackbox suite
+        run: |
+          node --test \
+            tests/compiled-tables.test.mjs \
+            tests/recursive-goal-run-table.test.mjs \
+            tests/goal-schedule.test.mjs \
+            tests/cli-entry-search-projection.test.mjs \
+            tests/cli-foundation.test.mjs \
+            tests/recursive-goal-completion.test.mjs \
+            tests/native-model-chips.test.mjs \
+            tests/binary-release-and-native-infer.test.mjs \
+            tests/nn-code-chips.test.mjs \
+            tests/nn-code-operation-spec.test.mjs \
+            tests/nn-code-single-table-flywheel.test.mjs \
+            tests/nn-browser-chips.test.mjs \
+            tests/nn-browser-single-table.test.mjs
+      - name: Run chip-netlist and table_tool when installed
+        run: |
+          if command -v chip-netlist >/dev/null 2>&1; then
+            chip-netlist build --root . --strict --require-registry --enforce-reuse
+          else
+            echo "chip-netlist not installed on runner; skipped"
+          fi
+          TABLE_TOOL="$HOME/.agents/skills/table-driven-architecture/scripts/table_tool.py"
+          if [ -f "$TABLE_TOOL" ]; then
+            python3 "$TABLE_TOOL" audit --root . --live
+          else
+            echo "table_tool.py not installed on runner; skipped"
+          fi
