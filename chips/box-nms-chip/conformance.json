@@ -1,0 +1,117 @@
+{
+  "chip_id": "box-nms-chip",
+  "version": "0.1.0",
+  "archetype": "geometry-iou-nms-filter",
+  "abi_version": 1,
+  "pure_no_imports": true,
+  "legal_cases": [
+    {
+      "name": "suppress_overlapping_boxes",
+      "table": "iou_threshold=0.5\nmode=suppress\n",
+      "input": "primary,3.0,10,10,100,40\ndup,1.0,20,10,100,40\nother,2.0,300,300,40,40\n",
+      "expected": "primary,other"
+    },
+    {
+      "name": "merge_with_window_clip",
+      "table": "iou_threshold=0.5\nmode=merge\nwin=0,0,200,200\nmin_area=100\n",
+      "input": "a,3.0,10,10,100,40\nb,1.0,20,10,100,40\nout,9.0,300,300,40,40\n",
+      "expected": "a:10,10,110,40"
+    }
+  ],
+  "table_control_cases": [
+    {
+      "name": "swapping_iou_threshold_changes_kept_set",
+      "input": "b1,2.0,0,0,100,100\nb2,1.0,40,0,100,100\n",
+      "table_a": "iou_threshold=0.3\nmode=suppress\n",
+      "expected_a": "b1",
+      "table_b": "iou_threshold=0.6\nmode=suppress\n",
+      "expected_b": "b1,b2"
+    },
+    {
+      "name": "swapping_mode_switches_suppress_to_merge",
+      "input": "a,2.0,10,10,100,40\nb,1.0,20,10,100,40\n",
+      "table_a": "iou_threshold=0.5\nmode=suppress\n",
+      "expected_a": "a",
+      "table_b": "iou_threshold=0.5\nmode=merge\n",
+      "expected_b": "a:10,10,110,40"
+    }
+  ],
+  "generalizability_cases": [
+    {
+      "domain": "gui-proposal-dedup",
+      "table": "iou_threshold=0.65\nmode=suppress\nmin_area=200\n",
+      "checks": [
+        { "input": "btn_fill,5,10,10,80,30\nocr_btn,3,12,11,78,28\ntiny,4,0,0,5,5\n", "expected": "btn_fill" },
+        { "input": "left,2,10,10,80,30\nright,1,120,10,80,30\n", "expected": "left,right" }
+      ]
+    },
+    {
+      "domain": "ocr-region-nms",
+      "table": "iou_threshold=0.45\nmode=merge\nwin=0,0,1280,800\n",
+      "checks": [
+        { "input": "t1,2,100,50,80,20\nt2,1,110,50,80,20\n", "expected": "t1:100,50,90,20" },
+        { "input": "h1,3,20,20,100,24\n", "expected": "h1:20,20,100,24" }
+      ]
+    }
+  ],
+  "fault_cases": [
+    {
+      "name": "empty_input_rejected",
+      "table": "iou_threshold=0.5\n",
+      "input": "",
+      "expected_code": -3
+    },
+    {
+      "name": "invalid_iou_range_rejected",
+      "table": "iou_threshold=1.5\n",
+      "input": "a,1,0,0,10,10\n",
+      "expected_code": -2
+    },
+    {
+      "name": "duplicate_table_key_rejected",
+      "table": "iou_threshold=0.5\niou_threshold=0.6\n",
+      "input": "a,1,0,0,10,10\n",
+      "expected_code": -2
+    },
+    {
+      "name": "non_positive_width_rejected",
+      "table": "iou_threshold=0.5\n",
+      "input": "a,1,0,0,0,10\n",
+      "expected_code": -3
+    },
+    {
+      "name": "all_boxes_clipped_out_refused",
+      "table": "iou_threshold=0.5\nwin=0,0,10,10\n",
+      "input": "a,1,50,50,20,20\n",
+      "expected_code": -5
+    },
+    {
+      "name": "tiny_output_buffer_rejected",
+      "table": "iou_threshold=0.5\n",
+      "input": "long_proposal_id,1,0,0,10,10\n",
+      "out_cap": 4,
+      "expected_code": -4
+    },
+    {
+      "name": "null_table_pointer_rejected",
+      "table": "iou_threshold=0.5\n",
+      "input": "a,1,0,0,10,10\n",
+      "null_table_ptr": true,
+      "expected_code": -1
+    },
+    {
+      "name": "null_input_pointer_rejected",
+      "table": "iou_threshold=0.5\n",
+      "input": "a,1,0,0,10,10\n",
+      "null_input_ptr": true,
+      "expected_code": -1
+    }
+  ],
+  "perf_budget": {
+    "table": "iou_threshold=0.5\nmode=suppress\nmin_area=100\nwin=0,0,1280,800\n",
+    "input": "b1,3.0,10,10,100,40\nb2,1.0,20,10,100,40\nb3,2.0,300,300,40,40\n",
+    "expected": "b1,b3",
+    "iterations": 10000,
+    "require_zero_memory_growth": true
+  }
+}

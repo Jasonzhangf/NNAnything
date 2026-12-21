@@ -1,0 +1,17 @@
+[package]
+name = "box-nms-chip"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Pure WASM L0 chip implementing table-driven IoU clipping and NMS suppress/merge (appsdk-chip-wasm/v1)."
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

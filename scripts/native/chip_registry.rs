@@ -91,7 +91,7 @@ pub const CHIP_REGISTRY: &[ChipRegistryRow] = &[
         out_port: "Point",
         effect: "Pure",
         owner: "l0_geom",
-        sealed_ref: "",
+        sealed_ref: "box-nms-chip@0.1.0",
     },
     ChipRegistryRow {
         chip_id: "l0.ocr_spatial",
@@ -131,7 +131,7 @@ pub const CHIP_REGISTRY: &[ChipRegistryRow] = &[
         out_port: "ScoreHit",
         effect: "Pure",
         owner: "l0_score",
-        sealed_ref: "",
+        sealed_ref: "score-gate-chip@0.1.0",
     },
     ChipRegistryRow {
         chip_id: "l0.safety_gate",

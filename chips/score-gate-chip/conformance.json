@@ -1,0 +1,123 @@
+{
+  "chip_id": "score-gate-chip",
+  "version": "0.1.0",
+  "archetype": "score-threshold-ranking-gate",
+  "abi_version": 1,
+  "pure_no_imports": true,
+  "legal_cases": [
+    {
+      "name": "ranks_enabled_skips_disabled",
+      "table": "threshold=0.5\ntie_break=first\nadmit_code=ADMIT\n",
+      "input": "blocked=disabled\nbtn_send=1.8\nbtn_cancel=0.4\n",
+      "expected": "ADMIT:btn_send:1"
+    },
+    {
+      "name": "tie_break_last_with_crlf",
+      "table": "threshold=0.5\r\ntie_break=last\r\nadmit_code=PICK\r\n",
+      "input": "a=1.2\r\nb=1.2\r\nc=0.1\r\n",
+      "expected": "PICK:b:1"
+    }
+  ],
+  "table_control_cases": [
+    {
+      "name": "swapping_tie_break_flips_winner",
+      "input": "first_cand=2.0\nsecond_cand=2.0\n",
+      "table_a": "threshold=1.0\ntie_break=first\n",
+      "expected_a": "ADMIT:first_cand:0",
+      "table_b": "threshold=1.0\ntie_break=last\n",
+      "expected_b": "ADMIT:second_cand:1"
+    },
+    {
+      "name": "swapping_admit_code_changes_decision",
+      "input": "op_read=1.5\nop_stop=0.2\n",
+      "table_a": "threshold=0.5\nadmit_code=RUN\n",
+      "expected_a": "RUN:op_read:0",
+      "table_b": "threshold=0.5\nadmit_code=AUDIT\n",
+      "expected_b": "AUDIT:op_read:0"
+    }
+  ],
+  "generalizability_cases": [
+    {
+      "domain": "gui-control-ranking",
+      "table": "threshold=0.75\nmin_margin=0.1\nadmit_code=GUI_SELECT\n",
+      "checks": [
+        { "input": "btn_ok=1.9\nbtn_cancel=0.8\n", "expected": "GUI_SELECT:btn_ok:0" },
+        { "input": "disabled_slot=disabled\nsearch_box=2.4\n", "expected": "GUI_SELECT:search_box:1" }
+      ]
+    },
+    {
+      "domain": "cli-action-ranking",
+      "table": "threshold=0.0\ntie_break=first\nadmit_code=CLI_OP\n",
+      "checks": [
+        { "input": "RG_EXACT=3.1\nREAD_SLICE=1.2\n", "expected": "CLI_OP:RG_EXACT:0" },
+        { "input": "STOP_ACHIEVED=4.2\nRG_CONFIG=disabled\n", "expected": "CLI_OP:STOP_ACHIEVED:0" }
+      ]
+    }
+  ],
+  "fault_cases": [
+    {
+      "name": "empty_input_rejected",
+      "table": "threshold=0.5\n",
+      "input": "",
+      "expected_code": -3
+    },
+    {
+      "name": "malformed_table_rejected",
+      "table": "bad_row\n",
+      "input": "a=1.0\n",
+      "expected_code": -2
+    },
+    {
+      "name": "duplicate_table_key_rejected",
+      "table": "threshold=0.5\nthreshold=0.8\n",
+      "input": "a=1.0\n",
+      "expected_code": -2
+    },
+    {
+      "name": "non_finite_score_rejected",
+      "table": "threshold=0.5\n",
+      "input": "a=NaN\n",
+      "expected_code": -3
+    },
+    {
+      "name": "below_threshold_refused",
+      "table": "threshold=2.0\n",
+      "input": "a=1.2\nb=0.9\n",
+      "expected_code": -5
+    },
+    {
+      "name": "insufficient_margin_refused",
+      "table": "threshold=0.5\nmin_margin=0.5\n",
+      "input": "a=1.2\nb=1.0\n",
+      "expected_code": -5
+    },
+    {
+      "name": "tiny_output_buffer_rejected",
+      "table": "threshold=0.5\n",
+      "input": "send_button=2.0\n",
+      "out_cap": 4,
+      "expected_code": -4
+    },
+    {
+      "name": "null_table_pointer_rejected",
+      "table": "threshold=0.5\n",
+      "input": "a=1.0\n",
+      "null_table_ptr": true,
+      "expected_code": -1
+    },
+    {
+      "name": "null_input_pointer_rejected",
+      "table": "threshold=0.5\n",
+      "input": "a=1.0\n",
+      "null_input_ptr": true,
+      "expected_code": -1
+    }
+  ],
+  "perf_budget": {
+    "table": "threshold=0.5\ntie_break=first\nmin_margin=0.1\nadmit_code=ADMIT\n",
+    "input": "slot0=disabled\nbtn_a=0.4\nbtn_b=1.9\nbtn_c=0.7\n",
+    "expected": "ADMIT:btn_b:2",
+    "iterations": 10000,
+    "require_zero_memory_growth": true
+  }
+}

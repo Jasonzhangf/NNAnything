@@ -13,4 +13,5 @@ pub mod l0_safety;
 pub mod l0_score;
 pub mod nnbin;
 pub mod policy;
+pub mod sealed_chips;
 pub mod sha256;

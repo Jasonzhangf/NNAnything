@@ -116,6 +116,7 @@ source_paths:
   - scripts/native/gui_l1_perceive.rs
   - scripts/native/gui_l2_plan.rs
   - scripts/native/chip_registry.rs
+  - scripts/native/sealed_chips.rs
   - lib/adapters/computer-use/main.swift
   - lib/adapters/computer-use/operations.json
 ---

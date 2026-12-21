@@ -5,7 +5,8 @@
   "type": "module",
   "bin": {
     "nn-code": "./dist/bin/nn-code",
-    "nn-browser": "./dist/bin/nn-browser"
+    "nn-browser": "./dist/bin/nn-browser",
+    "nn-gui": "./dist/bin/nn-gui"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
