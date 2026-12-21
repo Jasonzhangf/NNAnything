@@ -27,7 +27,7 @@ fn load_nnbin(path: &std::path::Path) -> Result<Model, String> {
     nnbin::load_policy(path, CODE_MODEL_ID, nnbin::SINGLE_TABLE_ENCODER_VERSION)
 }
 use rg_exec::{
-    normalize_rel_path, run_rg_json,
+    normalize_rel_path, run_rg_json, run_rg_loose,
     verify_confined_rel_path, EpisodeMeta,
 };
 use sha256::short_id_hex;
@@ -358,8 +358,46 @@ fn run_single_symbol_episode<'a>(
             escape_json_str(&ep.run_id), escape_json_str(&error),
         ), exit_u8));
     }
-    let json_out = render_episode_response(db, db_path, &ep.run_id, full_output)?;
+    let mut json_out = render_episode_response(db, db_path, &ep.run_id, full_output)?;
+    if final_status == "not_found" {
+        let loose_items = collect_loose_matches_json(repo_root, scopes, lang, &ep.target_symbol, 20);
+        if !loose_items.is_empty() && json_out.ends_with('}') {
+            json_out.pop();
+            json_out.push_str(&format!(
+                ",\"looseCount\":{},\"looseMatches\":[{}]}}",
+                loose_items.len(),
+                loose_items.join(",")
+            ));
+        }
+    }
     Ok((json_out, exit_u8))
+}
+
+fn collect_loose_matches_json(
+    repo_root: &Path,
+    scopes: &[String],
+    lang: Lang,
+    sym: &str,
+    limit: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for sc in scopes {
+        if let Ok(hits) = run_rg_loose(repo_root, sc, lang, sym, limit) {
+            for (h, rel) in hits {
+                out.push(format!(
+                    "{{\"file\":{},\"line\":{},\"col\":{},\"snippet\":{},\"matchTier\":\"loose\",\"relevance\":{rel}}}",
+                    escape_json_str(&h.rel_path),
+                    h.line,
+                    h.col,
+                    escape_json_str(&h.snippet),
+                ));
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn render_episode_response(
@@ -1143,7 +1181,7 @@ fn main() -> ExitCode {
             "--db-path" if i + 1 < argv.len() => { db_raw = Some(argv[i + 1].clone()); i += 2; }
             "--declarations-only" => { declarations_only = true; i += 1; }
             "--full" => { full_output = true; i += 1; }
-            "--include-references" | "--no-log" | "--compact" | "--fixed-strings" | "--case-sensitive" => {
+            "--include-references" | "--no-log" | "--compact" | "--fixed-strings" | "--case-sensitive" | "--loose" => {
                 i += 1;
             }
             other => {
@@ -1299,8 +1337,18 @@ fn main() -> ExitCode {
         }) {
             return reject_json("DB_WRITE_FAILED", &e);
         }
+        let loose_items = if status == "not_found" {
+            collect_loose_matches_json(&repo_canon, &norm_scopes, lang, sym, 20)
+        } else {
+            Vec::new()
+        };
+        let loose_field = if loose_items.is_empty() {
+            String::new()
+        } else {
+            format!(",\"looseCount\":{},\"looseMatches\":[{}]", loose_items.len(), loose_items.join(","))
+        };
         println!(
-            "{{\"schema\":\"nnanything.nn-code.search.v1\",\"runId\":{},\"status\":{},\"pattern\":{},\"dbPath\":{},\"matchCount\":{},\"matches\":[{matches_json}],\"gaps\":[{gaps_json}],\"durationMs\":{dur}}}",
+            "{{\"schema\":\"nnanything.nn-code.search.v1\",\"runId\":{},\"status\":{},\"pattern\":{},\"dbPath\":{},\"matchCount\":{},\"matches\":[{matches_json}],\"gaps\":[{gaps_json}]{loose_field},\"durationMs\":{dur}}}",
             escape_json_str(&run_id),
             escape_json_str(status),
             escape_json_str(sym),

@@ -1334,3 +1334,44 @@ test("diagnostic output cannot replace the natural model or its package",()=>{
     }
   } finally {rmSync(dir,{recursive:true,force:true});}
 });
+
+test("nn-code provides loose fallback matches on not_found without polluting verifiedMatches or flywheel", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nn-loose-fallback-"));
+  try {
+    const repo = join(dir, "repo");
+    const db = join(dir, "state.sqlite3");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    writeFileSync(
+      join(repo, "src", "lib.rs"),
+      "pub struct V3Transport13ResponsesHttpRequest { pub id: i32 }\npub fn resolve_cooldown_revival_decision() -> bool { true }\n",
+    );
+
+    const searchLoose = run([
+      "search", "--repo", repo, "--scope", "src", "--pattern", "V3Transport13ResponsesHttpRequest::", "--db-path", db,
+    ]);
+    assert.equal(searchLoose.status, 1);
+    assert.equal(searchLoose.json.status, "not_found");
+    assert.equal(searchLoose.json.matchCount, 0);
+    assert.ok(searchLoose.json.looseCount >= 1);
+    assert.equal(searchLoose.json.looseMatches[0].matchTier, "loose");
+    assert.ok(searchLoose.json.looseMatches[0].relevance >= 0.5);
+
+    const symLoose = run([
+      "symbols", "--repo", repo, "--scope", "src", "--language", "rust", "--symbol", "V3Transport13ResponsesHttpRequest::", "--db-path", db, "--model", MODEL,
+    ]);
+    assert.equal(symLoose.status, 1);
+    assert.equal(symLoose.json.status, "not_found");
+    assert.deepEqual(symLoose.json.verifiedMatches, []);
+    assert.equal(symLoose.json.flywheelQueued, false);
+    assert.ok(symLoose.json.looseCount >= 1);
+    assert.equal(symLoose.json.looseMatches[0].matchTier, "loose");
+
+    const irrelevant = run([
+      "search", "--repo", repo, "--scope", "src", "--pattern", "completelyUnrelatedAlphaBetaGamma", "--db-path", db,
+    ]);
+    assert.equal(irrelevant.status, 1);
+    assert.equal(irrelevant.json.looseMatches, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

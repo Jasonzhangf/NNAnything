@@ -352,6 +352,120 @@ fn run_rg_json_complete(
     Ok((parse_rg_hits(repo_root, &output.stdout, None)?, exit_code))
 }
 
+const LOOSE_MIN_RELEVANCE: f64 = 0.5;
+
+pub fn normalize_loose_query(raw: &str) -> String {
+    let mut s = raw.trim();
+    for kw in [
+        "pub(crate)", "pub(super)", "pub", "export", "default", "async",
+        "struct", "enum", "trait", "impl", "class", "interface", "type",
+        "const", "let", "var", "fn", "def", "func", "fun", "function",
+    ] {
+        if let Some(rest) = s.strip_prefix(kw) {
+            if rest.starts_with(char::is_whitespace) {
+                s = rest.trim_start();
+            }
+        }
+    }
+    s = s.trim_end_matches(';').trim_end_matches("()").trim_end_matches("::").trim();
+    if let Some((_, tail)) = s.rsplit_once("::") {
+        if !tail.trim().is_empty() {
+            s = tail.trim();
+        }
+    }
+    s.to_string()
+}
+
+pub fn extract_loose_tokens(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower_or_digit = false;
+    for ch in query.chars() {
+        if ch.is_alphanumeric() {
+            let is_upper = ch.is_uppercase();
+            if is_upper && prev_lower_or_digit && !cur.is_empty() {
+                let lower = cur.to_lowercase();
+                if lower.len() >= 2 && !tokens.contains(&lower) {
+                    tokens.push(lower);
+                }
+                cur.clear();
+            }
+            cur.push(ch);
+            prev_lower_or_digit = ch.is_lowercase() || ch.is_ascii_digit();
+        } else {
+            if !cur.is_empty() {
+                let lower = cur.to_lowercase();
+                if lower.len() >= 2 && !tokens.contains(&lower) {
+                    tokens.push(lower);
+                }
+                cur.clear();
+            }
+            prev_lower_or_digit = false;
+        }
+    }
+    if !cur.is_empty() {
+        let lower = cur.to_lowercase();
+        if lower.len() >= 2 && !tokens.contains(&lower) {
+            tokens.push(lower);
+        }
+    }
+    tokens
+}
+
+pub fn run_rg_loose(
+    repo_root: &Path,
+    scope: &str,
+    lang: Lang,
+    raw_query: &str,
+    limit: usize,
+) -> Result<Vec<(RgHit, f64)>, String> {
+    let norm = normalize_loose_query(raw_query);
+    if norm.is_empty() {
+        return Ok(Vec::new());
+    }
+    let target = verify_confined_rel_path(repo_root, scope)?;
+    let target_is_file = fs::symlink_metadata(&target).map(|m| m.is_file()).unwrap_or(false);
+
+    if norm != raw_query.trim() && !norm.contains(char::is_whitespace) {
+        let (hits, _, _) = run_rg_json(repo_root, scope, lang, true, &norm)?;
+        if !hits.is_empty() {
+            return Ok(hits.into_iter().take(limit).map(|h| (h, 0.95)).collect());
+        }
+    }
+
+    let tokens = extract_loose_tokens(&norm);
+    let Some(anchor) = tokens.iter().max_by_key(|t| t.len()) else {
+        return Ok(Vec::new());
+    };
+    let mut cmd = Command::new(resolve_rg_bin());
+    cmd.current_dir(repo_root)
+        .args(["--json", "--line-number", "--column", "--no-messages", "-i", "-F", "-m", "10"]);
+    apply_rg_scope(&mut cmd, lang, target_is_file);
+    cmd.arg("--").arg(anchor).arg(if scope.is_empty() { "." } else { scope });
+
+    let output = cmd.output().map_err(|e| format!("failed to spawn loose rg: {e}"))?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Ok(Vec::new());
+    }
+    let raw_hits = parse_rg_hits(repo_root, &output.stdout, None)?;
+    let mut scored: Vec<(RgHit, f64)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for hit in raw_hits {
+        let hay = format!("{} {}", hit.snippet, hit.rel_path).to_lowercase();
+        let matched = tokens.iter().filter(|t| hay.contains(t.as_str())).count();
+        let rel = (matched as f64) / (tokens.len() as f64);
+        if rel < LOOSE_MIN_RELEVANCE {
+            continue;
+        }
+        if seen.insert((hit.rel_path.clone(), hit.line, hit.col)) {
+            scored.push((hit, (rel * 1000.0).round() / 1000.0));
+        }
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.rel_path.cmp(&b.0.rel_path)).then_with(|| a.0.line.cmp(&b.0.line)));
+    scored.truncate(limit);
+    Ok(scored)
+}
+
 fn parse_rg_hits(repo_root: &Path, stdout: &[u8], source_file: Option<&str>) -> Result<Vec<RgHit>, String> {
     let stdout = String::from_utf8_lossy(stdout);
     let mut hits = Vec::new();
@@ -408,6 +522,17 @@ fn parse_rg_hits(repo_root: &Path, stdout: &[u8], source_file: Option<&str>) -> 
     }
 
     Ok(hits)
+}
+
+#[test]
+fn loose_query_normalization_and_tokens() {
+    assert_eq!(normalize_loose_query("struct V3Transport13ResponsesHttpRequest"), "V3Transport13ResponsesHttpRequest");
+    assert_eq!(normalize_loose_query("V3TargetInterpreter::"), "V3TargetInterpreter");
+    assert_eq!(normalize_loose_query("crate::foo::Bar::"), "Bar");
+    let toks = extract_loose_tokens("resolve_cooldown_revival");
+    assert_eq!(toks, vec!["resolve", "cooldown", "revival"]);
+    let camel = extract_loose_tokens("V3TargetInterpreter");
+    assert_eq!(camel, vec!["v3", "target", "interpreter"]);
 }
 
 #[test]
