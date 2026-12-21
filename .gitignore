@@ -32,12 +32,6 @@ playground/cli/read-feedback/out/
 training/weights/**
 !training/**/README.md
 
-# Collab multi-agent integration and runtime state (user-managed global daemon)
-.claude/
-.codex/
-.mcp.json
-.agent-collab/
-
 # AppSDK governance runtime state written by the owning agent session
 .appsdk-control/
 
