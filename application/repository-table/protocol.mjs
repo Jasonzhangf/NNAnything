@@ -12,6 +12,14 @@ export const endpoints = Object.freeze({
   stop: { method: "POST", path: "/v1/stop" },
 });
 
+// @table:permissions module=repository-table
+export const endpointPermissions = Object.freeze([
+  { Actor: "local-owner", Channel: "unix-socket", Target: "/v1/build", Effect: "Write", Guard: "owner_unix_socket_only" },
+  { Actor: "local-owner", Channel: "unix-socket", Target: "/v1/status", Effect: "Read", Guard: "owner_unix_socket_only" },
+  { Actor: "local-owner", Channel: "unix-socket", Target: "/v1/query", Effect: "Read", Guard: "owner_unix_socket_only" },
+  { Actor: "local-owner", Channel: "unix-socket", Target: "/v1/stop", Effect: "Write", Guard: "owner_unix_socket_only" },
+]);
+
 export const queryOptions = Object.freeze({
   file: "string", object: "string", kind: "string", evidence: "string",
   from: "string", to: "string", depth: "string", candidates: "boolean",

@@ -72,7 +72,17 @@ pub const CHIP_REGISTRY: &[ChipRegistryRow] = &[
         owner: "nn_code::code_chips",
         sealed_ref: "",
     },
-    // 7 L0 pure computer-use chips
+    // 8 L0 pure shared chips (l0.nnbin_score shared across nn-gui, nn-browser, nn-code; l0.table_policy shared across browser circuits)
+    ChipRegistryRow {
+        chip_id: "l0.table_policy",
+        tier: "L0",
+        cold_policy: "BrowserPolicyTable",
+        in_port: "PolicyFacts",
+        out_port: "PolicyVerdict",
+        effect: "Pure",
+        owner: "browser_tables",
+        sealed_ref: "",
+    },
     ChipRegistryRow {
         chip_id: "l0.geom_nms",
         tier: "L0",
