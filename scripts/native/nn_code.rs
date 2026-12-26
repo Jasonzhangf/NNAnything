@@ -1752,6 +1752,7 @@ fn main() -> ExitCode {
 
     if auto_anchor {
         let lang = langs[0];
+        let started = now_ms();
         if symbols.len() != 1 || norm_scopes.len() != 1 || !repo_canon.join(&norm_scopes[0]).is_file() {
             return reject_json("ARGUMENTS_INVALID", "--auto-anchor requires one symbol and one file scope");
         }
@@ -1780,6 +1781,12 @@ fn main() -> ExitCode {
                 Ok(out) => out,
                 Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
             };
+            let mode: ScanMode = (query_kind.as_str(), "deterministic_scan", "deterministic_scan", "AUTO_ANCHOR");
+            let args = object!({"symbol":symbols[0], "scopes":norm_scopes, "autoAnchor":true});
+            if let Err(e) = record_scan(&db, mode, &repo_id, &repo_canon, &norm_scopes, lang, &symbols[0],
+                started, "incomplete", Some("BLOCKING_SITE_GAP_PRESENT"), false, 2, &args, &projected) {
+                return reject_json("DB_WRITE_FAILED", &e);
+            }
             println!("{projected}");
             return ExitCode::from(2);
         }
