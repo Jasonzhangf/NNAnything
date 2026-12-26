@@ -42,6 +42,139 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const CLI_VERSION: &str = "2.0.0-single-table";
 const LITERAL_SEARCH_RECEIPT: &str = "rg-literal-receipt";
 
+use serde_json::Value;
+
+struct OutputSpec {
+    flags: (bool, bool), // compact, full
+    trace: bool,
+    fields: Option<&'static [&'static str]>,
+    unverified: usize,
+    loose: usize,
+}
+
+// @table:protocols object=OutputSpec module=nn-code protocol=output-mode
+const OUTPUT_MODE_SPECS: &[OutputSpec] = &[
+    OutputSpec { flags: (false, false), trace: false, fields: None, unverified: usize::MAX, loose: 20 },
+    OutputSpec { flags: (false, true), trace: true, fields: None, unverified: usize::MAX, loose: 20 },
+    OutputSpec { flags: (true, false), trace: false, unverified: 10, loose: 5, fields: Some(&[
+        "schema", "runId", "status", "queryKind", "symbol", "language", "stepsExecuted", "durationMs",
+        "terminalReason", "verifiedCount", "verifiedMatches", "gaps", "unverifiedCandidates",
+        "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount",
+    ]) },
+];
+
+struct OutputView {
+    spec: &'static OutputSpec,
+    body: bool,
+    radius: usize,
+    remaining: usize,
+}
+
+// Only emit bytes from the same snapshot as the verifying receipt. Literal search
+// has no per-file verification digest; hashing a later read would not prove it.
+fn verified_source(root: &Path, item: &Value) -> Result<String, &'static str> {
+    let digest = item["fileBlake3"].as_str().filter(|s| !s.is_empty()).ok_or("digest_unavailable")?;
+    let path = verify_confined_rel_path(root, item["file"].as_str().ok_or("span_unavailable")?)
+        .map_err(|_| "stale_since_verify")?;
+    let bytes = fs::read(path).map_err(|_| "stale_since_verify")?;
+    (sha256::sha256_hex(&bytes) == digest).then_some(()).ok_or("stale_since_verify")?;
+    String::from_utf8(bytes).map_err(|_| "span_unavailable")
+}
+
+impl OutputView {
+    fn inline(&mut self, root: &Path, item: &mut Value) -> bool {
+        let start = item["line"].as_u64().unwrap_or_default() as usize;
+        let end = item["endLine"].as_u64().unwrap_or_default() as usize;
+        if end == 0 && item.get("endLine").is_some() { item["endLine"] = start.into(); }
+        let declaration = item["kind"] == "declaration";
+        let context = self.radius > 0;
+        let body = self.body && declaration && start > 0 && end >= start;
+        if self.body {
+            item["bodyTruncated"] = false.into();
+            item["bodyStatus"] = ["not_declaration", "span_unavailable"][declaration as usize].into();
+        }
+        if !body && !context { return false; }
+        let text = match verified_source(root, item) {
+            Ok(text) => text,
+            Err(status) => {
+                if context { item["contextStatus"] = status.into(); }
+                if body && status == "stale_since_verify" { item["bodyStatus"] = status.into(); }
+                return false;
+            }
+        };
+        let lines: Vec<_> = text.split_inclusive('\n').collect();
+        if body && end <= lines.len() {
+            let last = end.min(start + 119);
+            item["body"] = lines[start - 1..last].concat().into();
+            item["bodyStartLine"] = start.into();
+            item["bodyEndLine"] = last.into();
+            item["bodyTruncated"] = (last < end).into();
+            item["bodyStatus"] = ["ok", "truncated"][(last < end) as usize].into();
+        }
+        if !context { return false; }
+        let first = start.saturating_sub(self.radius + 1);
+        let requested = (end.max(start) + self.radius).min(lines.len());
+        let last = requested.min(first + self.remaining);
+        if first < last {
+            item["contextStartLine"] = (first + 1).into();
+            item["contextEndLine"] = last.into();
+            item["contextLines"] = lines[first..last].iter().map(|s| s.trim_end_matches(['\r','\n'])).collect();
+            self.remaining -= last - first;
+        }
+        last < requested
+    }
+
+    fn project(&mut self, root: &Path, raw: String) -> Result<String, String> {
+        if self.spec.fields.is_none() && !self.body && self.radius == 0 { return Ok(raw); }
+        let mut out: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let indexed = out["queryKind"] == "calls";
+        let mut truncated = false;
+        let mut dictionaries = [Vec::new(), Vec::new(), Vec::new()];
+        if let Some(fields) = self.spec.fields {
+            out.as_object_mut().unwrap().retain(|key, _| fields.contains(&key.as_str()));
+            out["compact"] = true.into();
+            for (key, flag, limit) in [("unverifiedCandidates", "unverifiedTruncated", self.spec.unverified),
+                                        ("looseMatches", "looseTruncated", self.spec.loose)] {
+                if let Some(items) = out.get_mut(key).and_then(Value::as_array_mut) {
+                    let cut = items.len() > limit;
+                    items.truncate(limit);
+                    out[flag] = cut.into();
+                }
+            }
+        }
+        for key in ["verifiedMatches", "matches", "gaps", "unverifiedCandidates"] {
+            let Some(items) = out.get_mut(key).and_then(Value::as_array_mut) else { continue };
+            for item in items {
+                if matches!(key, "verifiedMatches" | "matches") { truncated |= self.inline(root, item); }
+                if self.spec.fields.is_none() { continue; }
+                let row = item.as_object_mut().unwrap();
+                row.remove("receiptId");
+                row.remove("fileBlake3");
+                if key != "verifiedMatches" { continue; }
+                if row["endLine"] == row["line"] { row.remove("endLine"); row.remove("endCol"); }
+                for (long, short) in [("line", "l"), ("col", "c")] {
+                    let value = row.remove(long).unwrap();
+                    row.insert(short.into(), value);
+                }
+                for ((long, short), dict) in [("file", "f"), ("kind", "k"), ("caller", "fn")].into_iter().zip(&mut dictionaries) {
+                    let value = row.remove(long).unwrap();
+                    if value.is_null() { continue; }
+                    let wire = if indexed {
+                        dict.iter().position(|v| v == &value).unwrap_or_else(|| { dict.push(value); dict.len() - 1 }).into()
+                    } else { value };
+                    row.insert(short.into(), wire);
+                }
+            }
+        }
+        if truncated { out["contextTruncated"] = true.into(); }
+        if indexed && self.spec.fields.is_some() {
+            out["compactFormat"] = "short_keys_indexed".into();
+            for (key, values) in ["files", "kinds", "callers"].into_iter().zip(dictionaries) { out[key] = values.into(); }
+        }
+        Ok(out.to_string())
+    }
+}
+
 fn recorded_query_kind<'a>(kind: &'a str, model_id: &str) -> &'a str {
     if model_id == LITERAL_SEARCH_RECEIPT { "search" } else { kind }
 }
@@ -188,6 +321,9 @@ Core Query Options:
   --max-depth <n>                Call / import hop depth (default: 2)
   --max-steps <n>                Maximum model-driven atomic tool steps (default: 48)
   --declarations-only            Filter verifiedMatches to declarations & re-export bindings
+  --compact                      Short keys f/l/c/k/fn; calls index files/kinds/callers from zero
+  --context-lines <0..40>        Inline surrounding source (400 lines total)
+  --include-body                 Inline declarations (symbols/discover-verify, 120 lines each)
   --full                         Include full per-step decision vectors, scores, and raw receipts inline
   --model <path.nnbin>           Explicit 64-dim NNBIN001 policy weights
   --candidate-model <path.nnbin> Evaluate an unapplied candidate policy model
@@ -250,7 +386,7 @@ fn run_single_symbol_episode<'a>(
     max_depth: usize,
     max_steps: usize,
     declarations_only: bool,
-    full_output: bool,
+    view: &mut OutputView,
 ) -> Result<(String, u8), String> {
     let started = now_ms();
     let seed_bytes = format!("{started}:{}:{symbol}:{}", std::process::id(), query_kind.as_str());
@@ -358,7 +494,7 @@ fn run_single_symbol_episode<'a>(
             escape_json_str(&ep.run_id), escape_json_str(&error),
         ), exit_u8));
     }
-    let mut json_out = render_episode_response(db, db_path, &ep.run_id, full_output)?;
+    let mut json_out = render_episode_response(db, db_path, &ep.run_id, view.spec.trace, view.body)?;
     if final_status == "not_found" {
         let loose_items = collect_loose_matches_json(repo_root, scopes, lang, &ep.target_symbol, 20);
         if !loose_items.is_empty() && json_out.ends_with('}') {
@@ -370,7 +506,7 @@ fn run_single_symbol_episode<'a>(
             ));
         }
     }
-    Ok((json_out, exit_u8))
+    Ok((view.project(repo_root, json_out)?, exit_u8))
 }
 
 fn collect_loose_matches_json(
@@ -405,6 +541,7 @@ fn render_episode_response(
     db_path: &Path,
     run_id: &str,
     include_full_trace: bool,
+    require_span: bool,
 ) -> Result<String, String> {
     let ep_st = db.prepare(
         "SELECT repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode,
@@ -438,7 +575,7 @@ fn render_episode_response(
 
     {
         let st = db.prepare(
-            "SELECT sf.rel_path, sf.line, sf.col, COALESCE(sf.end_line, sf.line), COALESCE(sf.end_col, sf.col),
+            "SELECT sf.rel_path, sf.line, sf.col, sf.end_line, COALESCE(sf.end_col, sf.col),
                     sf.fact_state, COALESCE(sf.entity_kind, ''), sf.caller_symbol, sf.gap_code,
                     sf.receipt_id, r.file_blake3, COALESCE(sf.snippet, '')
              FROM site_facts sf
@@ -451,7 +588,7 @@ fn render_episode_response(
             let file = st.col_text(0);
             let line = st.col_i64(1);
             let col = st.col_i64(2);
-            let end_line = st.col_i64(3);
+            let end_line = st.col_opt_i64(3).unwrap_or([line, 0][require_span as usize]);
             let end_col = st.col_i64(4);
             let fstate = st.col_text(5);
             let ekind = st.col_text(6);
@@ -1114,7 +1251,7 @@ fn main() -> ExitCode {
             Ok(d) => d,
             Err(e) => return reject_json("DB_OPEN_FAILED", &e),
         };
-        return match render_episode_response(&db, &db_path, &rid, true) {
+        return match render_episode_response(&db, &db_path, &rid, true, false) {
             Ok(j) => {
                 println!("{j}");
                 ExitCode::SUCCESS
@@ -1145,7 +1282,9 @@ fn main() -> ExitCode {
     let mut model_raw: Option<String> = None;
     let mut db_raw: Option<String> = None;
     let mut declarations_only = false;
-    let mut full_output = false;
+    let mut modes = (false, false);
+    let mut body = false;
+    let mut radius = 0;
 
     let mut i = 1usize;
     while i < argv.len() {
@@ -1180,8 +1319,18 @@ fn main() -> ExitCode {
             }
             "--db-path" if i + 1 < argv.len() => { db_raw = Some(argv[i + 1].clone()); i += 2; }
             "--declarations-only" => { declarations_only = true; i += 1; }
-            "--full" => { full_output = true; i += 1; }
-            "--include-references" | "--no-log" | "--compact" | "--fixed-strings" | "--case-sensitive" | "--loose" => {
+            "--full" => { modes.1 = true; i += 1; }
+            "--compact" => { modes.0 = true; i += 1; }
+            "--include-body" => { body = matches!(sub, "symbols" | "discover-verify"); i += 1; }
+            "--context-lines" if i + 1 < argv.len() => {
+                let value = &argv[i + 1];
+                let Some(n) = value.parse::<usize>().ok().filter(|&n| n <= 40 && value.bytes().all(|b| b.is_ascii_digit())) else {
+                    return reject_json("ARGUMENTS_INVALID", "--context-lines requires an integer in 0..=40");
+                };
+                radius = n;
+                i += 2;
+            }
+            "--include-references" | "--no-log" | "--fixed-strings" | "--case-sensitive" | "--loose" => {
                 i += 1;
             }
             other => {
@@ -1190,6 +1339,10 @@ fn main() -> ExitCode {
         }
     }
 
+    let Some(spec) = OUTPUT_MODE_SPECS.iter().find(|s| s.flags == modes) else {
+        return reject_json("ARGUMENTS_INVALID", "--compact and --full are mutually exclusive");
+    };
+    let mut view = OutputView { spec, body, radius, remaining: 400 };
     let repo_canon = match fs::canonicalize(&repo_raw) {
         Ok(p) if p.is_dir() => p,
         Ok(_) => return reject_json("INVALID_REPO", "--repo must be a directory"),
@@ -1347,7 +1500,7 @@ fn main() -> ExitCode {
         } else {
             format!(",\"looseCount\":{},\"looseMatches\":[{}]", loose_items.len(), loose_items.join(","))
         };
-        println!(
+        let raw = format!(
             "{{\"schema\":\"nnanything.nn-code.search.v1\",\"runId\":{},\"status\":{},\"pattern\":{},\"dbPath\":{},\"matchCount\":{},\"matches\":[{matches_json}],\"gaps\":[{gaps_json}]{loose_field},\"durationMs\":{dur}}}",
             escape_json_str(&run_id),
             escape_json_str(status),
@@ -1355,6 +1508,10 @@ fn main() -> ExitCode {
             escape_json_str(&db_path.to_string_lossy()),
             all_hits.len(),
         );
+        match view.project(&repo_canon, raw) {
+            Ok(json) => println!("{json}"),
+            Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
+        }
         return ExitCode::from(exit);
     };
 
@@ -1422,7 +1579,7 @@ fn main() -> ExitCode {
             max_depth,
             max_steps,
             declarations_only,
-            full_output,
+            &mut view,
         ) {
             Ok((json_out, code)) => {
                 println!("{json_out}");
@@ -1453,7 +1610,7 @@ fn main() -> ExitCode {
                 max_depth,
                 max_steps,
                 declarations_only,
-                full_output,
+                &mut view,
             ) {
                 Ok((j, code)) => {
                     if code != 1 {
@@ -1480,5 +1637,46 @@ fn main() -> ExitCode {
             results.join(",")
         );
         ExitCode::from(batch_code)
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn source_slice_requires_unchanged_confined_bytes() {
+        let root = env::temp_dir().join(format!("nn-code-view-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = root.join("data.ts");
+        let bytes = b"first\r\n  second";
+        fs::write(&path, bytes).unwrap();
+        let receipt = json!({"file":"data.ts", "fileBlake3":sha256::sha256_hex(bytes),
+            "kind":"declaration", "line":1, "endLine":2});
+        let mut view = OutputView { spec: &OUTPUT_MODE_SPECS[0], body: true, radius: 3, remaining: 400 };
+        let mut item = receipt.clone();
+        view.inline(&root, &mut item);
+        assert_eq!(item["body"], "first\r\n  second");
+        assert_eq!(item["contextLines"], json!(["first", "  second"]));
+        fs::write(&path, "changed").unwrap();
+        let mut stale = receipt.clone();
+        view.inline(&root, &mut stale);
+        assert_eq!(stale["bodyStatus"], "stale_since_verify");
+        assert_eq!(stale["contextStatus"], "stale_since_verify");
+        assert!(stale.get("body").is_none() && stale.get("contextLines").is_none());
+        #[cfg(unix)]
+        {
+            fs::write(&path, bytes).unwrap();
+            let link = root.join("link.ts");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let mut linked = receipt;
+            linked["file"] = "link.ts".into();
+            assert!(verified_source(&root, &linked).is_err());
+            fs::remove_file(link).unwrap();
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 }
