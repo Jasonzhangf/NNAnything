@@ -9,8 +9,10 @@ import { createServer } from "node:http";
 test("browser observation wiring follows its table and rejects overlap before writing", async t => {
   const dir = mkdtempSync(join(tmpdir(), "nn-chip-policy-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const src = join(dir, "native");
+  const src = join(dir, "scripts", "native");
   cpSync(resolve("scripts/native"), src, { recursive: true, filter: p => !p.endsWith("/target") });
+  cpSync(resolve("lib/adapters/computer-use"), join(dir, "lib", "adapters", "computer-use"), { recursive: true });
+  cpSync(resolve("application/browser-runner/search-routes.mjs"), join(dir, "application", "browser-runner", "search-routes.mjs"));
   const table = join(src, "browser_tables.rs");
   const source = readFileSync(table, "utf8");
   const row = '(false,None,"use")';

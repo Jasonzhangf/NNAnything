@@ -5462,3 +5462,24 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 - AX：`ax/diagnosis.txt` 记录有效 UID 与控制台用户一致，未证实桌面隔离。测试会枚举应用，且可能重新激活非夹具应用，故未运行 `tests/nn-computer.test.mjs`，也未探测 GUI、AX 或权限。历史 `AX_READ_AXWindows_-25204` 出在标题过滤前的根属性读取，不能据此认定权限不足或超时。
 - 安装：`preflight/facts.log`、`preflight/review.log` 显示现有 nn-browser、nn-code、nn-infer 链接最终指向主仓 dist/bin。候选 dist/bin 与目标目录跨设备，不能沿链接覆盖或直接跨设备改名。只能在各目标目录内暂存后逐项改名，两套安装器均不保证整体原子性。本轮仅预检，未安装、合并或推送。
 - `appsdk verify .` 仍退出 1，`FORBIDDEN_LAYER_DIR: lib/adapters` 与 `2e504b8` 基线一致，无新增发现，不是通过。以上仅归档已有证据，未重跑。
+
+### 2026-12-26 测试夹具修复：chips 隔离树与 snippet 期望
+
+`65c2644` 之后复核指出的两项测试失败在测试代码中修复，未改产品代码、合同、权重或采用状态。未合主干、未推送、未安装。
+
+- `tests/nn-browser-chips.test.mjs` 与 `tests/nn-code-chips.test.mjs`：隔离编译树从 `native` 改为 `scripts/native`，并复制 `lib/adapters/computer-use/` 和 `application/browser-runner/search-routes.mjs`，使 `semantic_contracts.rs` 的相对 `include_bytes!` 路径在隔离树内可解析。未加桩，断言与 `mkdtemp` 隔离不变。
+- `tests/nn-browser-single-table.test.mjs:1149`：离线搜索期望补 `snippet: null`、`snippetStatus: "not_present_in_card"`，与 `application/browser-runner/driver.mjs` 实返字段一致；其他断言未改。
+
+实证证据目录 `/Volumes/extension/playground/proj-cb4a27fd/hands-run-20261226/rechips/` 与 `resnippet/`：
+
+- `rechips/red.log`：`red.status` 退出 1，两项均报 `couldn't read ../../lib/adapters/computer-use/operations.json`。`rechips/green-5.log`：`green-5.status` 退出 0，5 通过、0 失败（`TMPDIR=<rechips>/tmp-green-5 node --test tests/nn-browser-chips.test.mjs tests/nn-code-chips.test.mjs`），运行后临时目录为空。
+- `resnippet/red.log`：原期望实返 `snippet: null`、`snippetStatus: 'not_present_in_card'` 1 项失败。`resnippet/green.log`：6 通过、0 失败（sealed foreground snippets 4 项与 offline web search 1 项）。`resnippet/change.diff` 与本次该文件差异一致。
+
+外部缺口（无授权隔离桌面，未运行桌面测试）：
+
+- `tests/nn-computer.test.mjs` 未运行。有效 UID 与控制台用户一致，未证实桌面隔离；测试会枚举应用。`ax/diagnosis.txt`、`ReviewReceipt.md` 保留该结论。
+- `npm run test:full` 未运行。`reassets/result.md` 记录：`NN_HANDWIRED_ROOT` 与 `NN_CWD_RELATION_PROFILE` 已定位并校验；`NN_CLI_COMMAND_PROFILE` 仅有历史 10×30 文件，需 `migrateCliCommandProfileToCurrent` 才通过当前校验；`NN_CODE_TEST_RUST_INNER_DOC_PACKAGE` 未定位。
+- `appsdk verify .` 退出 1 仍为基线 `FORBIDDEN_LAYER_DIR: lib/adapters`，不是通过，未移动或删除。
+- 整套浏览器回归、`test:full`、桌面与安装交付未在本轮再跑，仍以上一轮日志为准。
+
+后续证据目录：`/Volumes/extension/playground/proj-cb4a27fd/hands-run-20261226/rebuild/`，记录这次提交 HEAD 的构建、类型检查、Cargo release 与 `appsdk verify .`，并含版本、路径、命令与退出码。

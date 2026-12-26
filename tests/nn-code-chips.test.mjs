@@ -8,8 +8,9 @@ import test from "node:test";
 test("public symbols follows the stop table and rejects duplicate terminal bindings before writes", t => {
   const dir = mkdtempSync(join(tmpdir(), "nn-code-policy-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const src = join(dir, "native");
+  const src = join(dir, "scripts", "native");
   cpSync(resolve("scripts/native"), src, { recursive: true, filter: p => !p.endsWith("/target") });
+  cpSync(resolve("lib/adapters/computer-use"), join(dir, "lib", "adapters", "computer-use"), { recursive: true });
   const path = join(src, "table_policy.rs");
   const source = readFileSync(path, "utf8");
   writeFileSync(join(dir, "sample.ts"), "export const seed = 1;\n");

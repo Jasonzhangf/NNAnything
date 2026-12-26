@@ -1147,6 +1147,7 @@ test("offline web search matches organic title links and rejects other routes", 
       assert.equal(report.status,"Achieved",engine+" "+report.stopReason);
       const {items}=JSON.parse(runNnBrowser(["trace","--db-path",sb.dbPath,"--run-id",report.runId,"--items"]).stdout);
       assert.deepEqual(items.map(i=>JSON.parse(i.fieldsJson)),[{key,label:"Spring",query:"spring",engine,
+        snippet:null,snippetStatus:"not_present_in_card",
         linkKind:key.includes("opaque123") || engine==="baidu"?"redirect":"direct"}]);
       assert.equal(items[0].evidenceStatus,"observed");
     }
