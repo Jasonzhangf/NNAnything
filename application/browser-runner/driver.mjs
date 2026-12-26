@@ -539,7 +539,13 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       const snippetFor=title=>{
         if(!webSnippets || title.closest(snippetExclude)) return undefined;
         const range=document.createRange();
-        for(let root=title.parentElement.closest('li,article,div');root && titleOwners.get(root)===title;root=root.parentElement.closest('li,article,div')){
+        const nearest=title.parentElement.closest('li,article,div');
+        for(let root=nearest;root && titleOwners.get(root)===title;root=root.parentElement.closest('li,article,div')){
+          // A lone title does not make an outer div a card. Only widen to an
+          // explicit card or the result branch immediately below a shared list.
+          const explicitCard=root.matches('li,article,[data-card]');
+          const listBranch=titleOwners.get(root.parentElement)===null;
+          if(root!==nearest && !explicitCard && !listBranch) continue;
           const nodes=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
           let result="";
           for(let t;(t=nodes.nextNode());){
@@ -562,7 +568,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
             }
           }
           const snippet=result.trim().replace(/\s+/g," ");
-          if(snippet || root.matches('li,article,[data-card]')) return snippet;
+          if(snippet || explicitCard || listBranch) return snippet;
         }
       };
       const snippetFields=el=>{

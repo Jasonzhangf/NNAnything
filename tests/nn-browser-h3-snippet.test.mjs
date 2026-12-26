@@ -34,6 +34,10 @@ test('sealed foreground snippets',async t=>{
     assert.equal(results[0].snippetStatus,'observed');
     assert.equal(results[1].snippetStatus,'not_present_in_card');
   });
+  await t.test('strict: a lone title does not own the adjacent module',async()=>{
+    const [row]=await rows('google',`<div id="search"><div><a href="https://example.org/a"><h3>Alpha</h3></a></div><div>People also ask</div></div>`);
+    assert.deepEqual([row.label,row.snippet,row.snippetStatus],['Alpha',null,'not_present_in_card']);
+  });
   await t.test('loose: bounded snippet',async()=>{
     const [row]=await rows('google',`<main><div><a href="https://example.org/a"><h3>Alpha</h3></a><p style="overflow-wrap:anywhere">${'x'.repeat(360)}</p></div></main>`);
     assert.equal(row.matchTier,'loose');
