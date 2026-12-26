@@ -15,3 +15,18 @@ pub mod nnbin;
 pub mod policy;
 pub mod sealed_chips;
 pub mod sha256;
+
+pub mod reason_ir;
+
+pub mod flywheel_core;
+
+#[cfg(test)]
+mod nnbin_tests;
+
+#[cfg(test)]
+mod nnbin_denominator_tests;
+
+pub mod film;
+
+#[cfg(test)]
+mod nnbin_lineage_tests;

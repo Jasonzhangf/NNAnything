@@ -1,20 +1,64 @@
-// NNBIN001 v1 (64 -> 64 -> 64 -> 1 ReLU MLP, 8,385 f64 parameters)
-// Forward inference, analytic backpropagation, and inherited L_group(g) = logZ_all - logZ_allowed trainer.
+// NNBIN001 (64 -> 64 -> 64 -> 1 shared trunk plus optional FiLM goal modulation)
+// v1: 28B header, 8,385 trunk f64s (read-only legacy, FiLM implicitly identity).
+// v2: 40B header (cond_dim, head_kind, film_flags) + 40B metadata + trunk + optional FiLM generator weights.
 
 use crate::json::escape_json_str;
-use crate::sha256::short_id_hex;
+use crate::sha256::sha256_hex;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"NNBIN001";
 pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION_V2: u32 = 2;
 pub const HEADER_BYTES: usize = 28;
+pub const HEADER_BYTES_V2: usize = 40;
 pub const INPUT_DIM: usize = 64;
 pub const HIDDEN_DIM: usize = 64;
 pub const OUTPUT_DIM: usize = 1;
 pub const TOTAL_FLOATS: usize = 64 * 64 + 64 + 64 * 64 + 64 + 64 + 1; // 8,385
+pub const COND_DIM: usize = 16;
+pub const FILM_FLAG_L1: u32 = 1;
+pub const FILM_FLAG_L2: u32 = 2;
+pub const HEAD_KIND_POLICY: u32 = 0;
+pub const HEAD_KIND_MAX: u32 = 4; // 0=policy,1=R,2=D,3=E,4=A
+pub const FILM_LAYER_FLOATS_C16: usize = 2 * COND_DIM * HIDDEN_DIM + 2 * HIDDEN_DIM; // 2,176
+pub const TOTAL_FLOATS_V2: usize = TOTAL_FLOATS + 2 * FILM_LAYER_FLOATS_C16; // 12,737
 pub const SINGLE_TABLE_ENCODER_VERSION: &str = "nnanything.nn-code.single-table.encoder.v1";
+
+/// R5 parent lineage evidence carried in NNBIN v2 metadata (`parentDigest`).
+/// `Missing` = key absent in the artifact (legacy v2, no lineage evidence, never equals `Null`).
+/// `Null` = explicit bootstrap root marker. `Digest` = sha256 of the parent artifact bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParentDigest {
+    Digest(String),
+    Null,
+    Missing,
+}
+
+impl Default for ParentDigest {
+    fn default() -> Self {
+        ParentDigest::Missing
+    }
+}
+
+impl ParentDigest {
+    pub fn digest(&self) -> Option<&str> {
+        match self {
+            ParentDigest::Digest(hex) => Some(hex.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Lineage fact for the Gate 5 consumer: only a present digest is available evidence.
+pub fn parent_digest_fact(model: &Model) -> ParentDigest {
+    model.parent_digest.clone()
+}
+
+pub fn lineage_receipt_available(model: &Model) -> bool {
+    model.parent_digest.digest().is_some()
+}
 
 #[derive(Clone, Debug)]
 pub struct Model {
@@ -22,12 +66,25 @@ pub struct Model {
     pub version: String,
     pub encoder_version: String,
     pub adoption: String,
+    pub format_version: u32,
+    pub cond_dim: usize,
+    pub head_kind: u32,
+    pub film_flags: u32,
     pub w1: Vec<f64>,   // 4096
     pub b1: Vec<f64>,   // 64
     pub w2: Vec<f64>,   // 4096
     pub b2: Vec<f64>,   // 64
     pub wout: Vec<f64>, // 64
     pub bout: f64,
+    pub wg1: Vec<f64>,  // 64 x cond_dim
+    pub bg1: Vec<f64>,  // 64
+    pub wb1: Vec<f64>,  // 64 x cond_dim
+    pub bb1: Vec<f64>,  // 64
+    pub wg2: Vec<f64>,  // 64 x cond_dim
+    pub bg2: Vec<f64>,  // 64
+    pub wb2: Vec<f64>,  // 64 x cond_dim
+    pub bb2: Vec<f64>,  // 64
+    pub parent_digest: ParentDigest,
     pub digest: String,
 }
 
@@ -80,15 +137,48 @@ fn read_f64_slice(buf: &[u8], off: &mut usize, count: usize) -> Vec<f64> {
     out
 }
 
-pub fn serialize_nnbin(model: &Model) -> Result<Vec<u8>, String> {
-    let meta_json = format!(
-        "{{\"modelId\":{},\"version\":{},\"encoderVersion\":{},\"status\":\"uncalibrated\",\"adoption\":{}}}",
+fn nnbin_metadata_json(model: &Model, include_parent: bool) -> String {
+    let base = format!(
+        "{{\"modelId\":{},\"version\":{},\"encoderVersion\":{},\"status\":\"uncalibrated\",\"adoption\":{}",
         escape_json_str(&model.model_id),
         escape_json_str(&model.version),
         escape_json_str(&model.encoder_version),
         escape_json_str(&model.adoption),
     );
-    let meta_bytes = meta_json.as_bytes();
+    let parent = match (&model.parent_digest, include_parent) {
+        (ParentDigest::Digest(hex), true) => format!(",\"parentDigest\":{}", escape_json_str(hex)),
+        (ParentDigest::Null, true) => ",\"parentDigest\":null".to_string(),
+        _ => String::new(),
+    };
+    format!("{base}{parent}}}")
+}
+
+fn push_finite(out: &mut Vec<u8>, vals: &[f64]) -> Result<(), String> {
+    for &v in vals {
+        if !v.is_finite() {
+            return Err("non-finite weight encountered while serializing NNBIN".to_string());
+        }
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Number of f64 payloads for a v2 model with the given condition width and FiLM flags.
+pub fn v2_payload_floats(cond_dim: usize, film_flags: u32) -> usize {
+    let per_layer = 2 * cond_dim * HIDDEN_DIM + 2 * HIDDEN_DIM;
+    let mut n = TOTAL_FLOATS;
+    if film_flags & FILM_FLAG_L1 != 0 {
+        n += per_layer;
+    }
+    if film_flags & FILM_FLAG_L2 != 0 {
+        n += per_layer;
+    }
+    n
+}
+
+fn serialize_v1(model: &Model) -> Result<Vec<u8>, String> {
+    let meta_bytes = nnbin_metadata_json(model, false);
+    let meta_bytes = meta_bytes.as_bytes();
     let total = HEADER_BYTES + meta_bytes.len() + TOTAL_FLOATS * 8;
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(MAGIC);
@@ -98,20 +188,67 @@ pub fn serialize_nnbin(model: &Model) -> Result<Vec<u8>, String> {
     out.extend_from_slice(&(OUTPUT_DIM as u32).to_le_bytes());
     out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(meta_bytes);
-
     for slice in [&model.w1[..], &model.b1[..], &model.w2[..], &model.b2[..], &model.wout[..]] {
-        for &v in slice {
-            if !v.is_finite() {
-                return Err("non-finite weight encountered while serializing NNBIN".to_string());
-            }
-            out.extend_from_slice(&v.to_le_bytes());
+        push_finite(&mut out, slice)?;
+    }
+    push_finite(&mut out, std::slice::from_ref(&model.bout))?;
+    Ok(out)
+}
+
+fn serialize_v2(model: &Model) -> Result<Vec<u8>, String> {
+    if model.cond_dim == 0 {
+        return Err("v2 cond_dim must be positive".to_string());
+    }
+    if model.film_flags & !(FILM_FLAG_L1 | FILM_FLAG_L2) != 0 {
+        return Err(format!("unsupported v2 film_flags: {}", model.film_flags));
+    }
+    if model.head_kind > HEAD_KIND_MAX {
+        return Err(format!("unsupported v2 head_kind: {}", model.head_kind));
+    }
+    let rows = model.cond_dim * HIDDEN_DIM;
+    if [&model.wg1, &model.wb1, &model.wg2, &model.wb2].iter().any(|v| v.len() != rows)
+        || [&model.bg1, &model.bb1, &model.bg2, &model.bb2].iter().any(|v| v.len() != HIDDEN_DIM)
+    {
+        return Err("v2 FiLM parameter shape mismatch".to_string());
+    }
+    let meta_bytes = nnbin_metadata_json(model, true);
+    let meta_bytes = meta_bytes.as_bytes();
+    let floats = v2_payload_floats(model.cond_dim, model.film_flags);
+    let total = HEADER_BYTES_V2 + meta_bytes.len() + floats * 8;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&FORMAT_VERSION_V2.to_le_bytes());
+    out.extend_from_slice(&(INPUT_DIM as u32).to_le_bytes());
+    out.extend_from_slice(&(HIDDEN_DIM as u32).to_le_bytes());
+    out.extend_from_slice(&(OUTPUT_DIM as u32).to_le_bytes());
+    out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(model.cond_dim as u32).to_le_bytes());
+    out.extend_from_slice(&model.head_kind.to_le_bytes());
+    out.extend_from_slice(&model.film_flags.to_le_bytes());
+    out.extend_from_slice(meta_bytes);
+    for slice in [&model.w1[..], &model.b1[..], &model.w2[..], &model.b2[..], &model.wout[..]] {
+        push_finite(&mut out, slice)?;
+    }
+    push_finite(&mut out, std::slice::from_ref(&model.bout))?;
+    if model.film_flags & FILM_FLAG_L1 != 0 {
+        for slice in [&model.wg1[..], &model.bg1[..], &model.wb1[..], &model.bb1[..]] {
+            push_finite(&mut out, slice)?;
         }
     }
-    if !model.bout.is_finite() {
-        return Err("non-finite bout encountered while serializing NNBIN".to_string());
+    if model.film_flags & FILM_FLAG_L2 != 0 {
+        for slice in [&model.wg2[..], &model.bg2[..], &model.wb2[..], &model.bb2[..]] {
+            push_finite(&mut out, slice)?;
+        }
     }
-    out.extend_from_slice(&model.bout.to_le_bytes());
     Ok(out)
+}
+
+pub fn serialize_nnbin(model: &Model) -> Result<Vec<u8>, String> {
+    match model.format_version {
+        FORMAT_VERSION => serialize_v1(model),
+        FORMAT_VERSION_V2 => serialize_v2(model),
+        other => Err(format!("unsupported NNBIN version: {other}")),
+    }
 }
 
 pub fn parse_nnbin_bytes(buf: &[u8]) -> Result<Model, String> {
@@ -126,15 +263,50 @@ struct Metadata {
     encoder_version: String,
     #[serde(alias = "candidateAdoption")]
     adoption: String,
+    #[serde(default, deserialize_with = "deserialize_parent_digest")]
+    parent_digest: ParentDigest,
 }
 
-pub fn decode_nnbin(buf: &[u8]) -> Result<(Model, &str), String> {
-    if buf.len() < HEADER_BYTES || &buf[0..8] != MAGIC {
-        return Err("invalid NNBIN001 magic header".to_string());
+fn deserialize_parent_digest<'de, D>(deserializer: D) -> Result<ParentDigest, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    let opt = Option::<String>::deserialize(deserializer).map_err(|e| {
+        serde::de::Error::custom(format!("parentDigest must be a hex string or null: {e}"))
+    })?;
+    Ok(match opt {
+        Some(hex) => ParentDigest::Digest(hex),
+        None => ParentDigest::Null,
+    })
+}
+
+fn decode_trunk(buf: &[u8], off: &mut usize) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, f64), String> {
+    let w1 = read_f64_slice(buf, off, HIDDEN_DIM * INPUT_DIM);
+    let b1 = read_f64_slice(buf, off, HIDDEN_DIM);
+    let w2 = read_f64_slice(buf, off, HIDDEN_DIM * HIDDEN_DIM);
+    let b2 = read_f64_slice(buf, off, HIDDEN_DIM);
+    let wout = read_f64_slice(buf, off, HIDDEN_DIM);
+    let bout = read_f64_slice(buf, off, 1)[0];
+    if !bout.is_finite() || [&w1, &b1, &w2, &b2, &wout].iter().any(|v| v.iter().any(|x| !x.is_finite())) {
+        return Err("non-finite NNBIN parameter".into());
     }
-    if read_u32_le(buf, 8) != FORMAT_VERSION {
-        return Err("unsupported NNBIN version".to_string());
+    Ok((w1, b1, w2, b2, wout, bout))
+}
+
+fn parse_metadata(meta_str: &str) -> Result<Metadata, String> {
+    let meta: Metadata =
+        serde_json::from_str(meta_str).map_err(|e| format!("invalid NNBIN metadata: {e}"))?;
+    if [&meta.model_id, &meta.version, &meta.encoder_version, &meta.adoption]
+        .iter()
+        .any(|v| v.trim().is_empty())
+    {
+        return Err("empty NNBIN metadata field".into());
     }
+    Ok(meta)
+}
+
+fn decode_v1(buf: &[u8]) -> Result<(Model, &str), String> {
     let in_dim = read_u32_le(buf, 12) as usize;
     let hid_dim = read_u32_le(buf, 16) as usize;
     let out_dim = read_u32_le(buf, 20) as usize;
@@ -146,40 +318,157 @@ pub fn decode_nnbin(buf: &[u8]) -> Result<(Model, &str), String> {
     if buf.len() != expected {
         return Err(format!("nnbin size mismatch: expected {expected}, got {}", buf.len()));
     }
-
     let meta_str = std::str::from_utf8(&buf[HEADER_BYTES..HEADER_BYTES + meta_len])
         .map_err(|_| "invalid NNBIN metadata UTF-8")?;
-    let Metadata { model_id, version, encoder_version, adoption } =
-        serde_json::from_str(meta_str).map_err(|e| format!("invalid NNBIN metadata: {e}"))?;
-    if [&model_id, &version, &encoder_version, &adoption].iter().any(|v| v.trim().is_empty()) {
-        return Err("empty NNBIN metadata field".into());
-    }
-
+    let Metadata { model_id, version, encoder_version, adoption, .. } = parse_metadata(meta_str)?;
     let mut off = HEADER_BYTES + meta_len;
-    let w1 = read_f64_slice(buf, &mut off, HIDDEN_DIM * INPUT_DIM);
-    let b1 = read_f64_slice(buf, &mut off, HIDDEN_DIM);
-    let w2 = read_f64_slice(buf, &mut off, HIDDEN_DIM * HIDDEN_DIM);
-    let b2 = read_f64_slice(buf, &mut off, HIDDEN_DIM);
-    let wout = read_f64_slice(buf, &mut off, HIDDEN_DIM);
-    let bout = read_f64_slice(buf, &mut off, 1)[0];
-    if !bout.is_finite() || [&w1, &b1, &w2, &b2, &wout].iter().any(|v| v.iter().any(|x| !x.is_finite())) {
-        return Err("non-finite NNBIN parameter".into());
-    }
-    let digest = short_id_hex(buf);
-
+    let (w1, b1, w2, b2, wout, bout) = decode_trunk(buf, &mut off)?;
+    let digest = sha256_hex(buf);
+    let g_rows = COND_DIM * HIDDEN_DIM;
     Ok((Model {
         model_id,
         version,
         encoder_version,
         adoption,
+        format_version: FORMAT_VERSION,
+        cond_dim: COND_DIM,
+        head_kind: HEAD_KIND_POLICY,
+        film_flags: 0,
         w1,
         b1,
         w2,
         b2,
         wout,
         bout,
+        wg1: vec![0.0; g_rows],
+        bg1: vec![0.0; HIDDEN_DIM],
+        wb1: vec![0.0; g_rows],
+        bb1: vec![0.0; HIDDEN_DIM],
+        wg2: vec![0.0; g_rows],
+        bg2: vec![0.0; HIDDEN_DIM],
+        wb2: vec![0.0; g_rows],
+        bb2: vec![0.0; HIDDEN_DIM],
+        parent_digest: ParentDigest::Missing,
         digest,
     }, meta_str))
+}
+
+fn decode_v2(buf: &[u8]) -> Result<(Model, &str), String> {
+    if buf.len() < HEADER_BYTES_V2 {
+        return Err(format!("nnbin v2 header too short: {} < {HEADER_BYTES_V2}", buf.len()));
+    }
+    let in_dim = read_u32_le(buf, 12) as usize;
+    let hid_dim = read_u32_le(buf, 16) as usize;
+    let out_dim = read_u32_le(buf, 20) as usize;
+    if in_dim != INPUT_DIM || hid_dim != HIDDEN_DIM || out_dim != OUTPUT_DIM {
+        return Err(format!("unsupported model dimensions: {in_dim}->{hid_dim}->{out_dim}"));
+    }
+    let meta_len = read_u32_le(buf, 24) as usize;
+    let cond_dim = read_u32_le(buf, 28) as usize;
+    let head_kind = read_u32_le(buf, 32);
+    let film_flags = read_u32_le(buf, 36);
+    if cond_dim == 0 || cond_dim > 4096 {
+        return Err(format!("unsupported v2 cond_dim: {cond_dim}"));
+    }
+    if head_kind > HEAD_KIND_MAX {
+        return Err(format!("unsupported v2 head_kind: {head_kind}"));
+    }
+    if film_flags & !(FILM_FLAG_L1 | FILM_FLAG_L2) != 0 {
+        return Err(format!("unsupported v2 film_flags: {film_flags}"));
+    }
+    let floats = v2_payload_floats(cond_dim, film_flags);
+    let expected = HEADER_BYTES_V2 + meta_len + floats * 8;
+    if buf.len() != expected {
+        return Err(format!("nnbin size mismatch: expected {expected}, got {}", buf.len()));
+    }
+    let meta_str = std::str::from_utf8(&buf[HEADER_BYTES_V2..HEADER_BYTES_V2 + meta_len])
+        .map_err(|_| "invalid NNBIN metadata UTF-8")?;
+    let Metadata { model_id, version, encoder_version, adoption, parent_digest } = parse_metadata(meta_str)?;
+    let mut off = HEADER_BYTES_V2 + meta_len;
+    let (w1, b1, w2, b2, wout, bout) = decode_trunk(buf, &mut off)?;
+    let g_rows = cond_dim * HIDDEN_DIM;
+    let mut wg1 = vec![0.0; g_rows];
+    let mut bg1 = vec![0.0; HIDDEN_DIM];
+    let mut wb1 = vec![0.0; g_rows];
+    let mut bb1 = vec![0.0; HIDDEN_DIM];
+    let mut wg2 = vec![0.0; g_rows];
+    let mut bg2 = vec![0.0; HIDDEN_DIM];
+    let mut wb2 = vec![0.0; g_rows];
+    let mut bb2 = vec![0.0; HIDDEN_DIM];
+    let read_layer = |buf: &[u8], off: &mut usize, wg: &mut Vec<f64>, bg: &mut Vec<f64>, wb: &mut Vec<f64>, bb: &mut Vec<f64>| -> Result<(), String> {
+        *wg = read_f64_slice(buf, off, g_rows);
+        *bg = read_f64_slice(buf, off, HIDDEN_DIM);
+        *wb = read_f64_slice(buf, off, g_rows);
+        *bb = read_f64_slice(buf, off, HIDDEN_DIM);
+        if [&*wg, &*bg, &*wb, &*bb].iter().any(|v| v.iter().any(|x| !x.is_finite())) {
+            return Err("non-finite NNBIN parameter".into());
+        }
+        Ok(())
+    };
+    if film_flags & FILM_FLAG_L1 != 0 {
+        read_layer(buf, &mut off, &mut wg1, &mut bg1, &mut wb1, &mut bb1)?;
+    }
+    if film_flags & FILM_FLAG_L2 != 0 {
+        read_layer(buf, &mut off, &mut wg2, &mut bg2, &mut wb2, &mut bb2)?;
+    }
+    let digest = sha256_hex(buf);
+    Ok((Model {
+        model_id,
+        version,
+        encoder_version,
+        adoption,
+        format_version: FORMAT_VERSION_V2,
+        cond_dim,
+        head_kind,
+        film_flags,
+        w1,
+        b1,
+        w2,
+        b2,
+        wout,
+        bout,
+        wg1,
+        bg1,
+        wb1,
+        bb1,
+        wg2,
+        bg2,
+        wb2,
+        bb2,
+        parent_digest,
+        digest,
+    }, meta_str))
+}
+
+pub fn decode_nnbin(buf: &[u8]) -> Result<(Model, &str), String> {
+    if buf.len() < HEADER_BYTES || &buf[0..8] != MAGIC {
+        return Err("invalid NNBIN001 magic header".to_string());
+    }
+    match read_u32_le(buf, 8) {
+        FORMAT_VERSION => decode_v1(buf),
+        FORMAT_VERSION_V2 => decode_v2(buf),
+        _ => Err("unsupported NNBIN version".to_string()),
+    }
+}
+
+/// Migrate a v1 (or v2) model to NNBIN v2 with zeroed FiLM generators (identity at epoch 0).
+pub fn migrate_v1_to_v2(model: &Model) -> Model {
+    let g_rows = COND_DIM * HIDDEN_DIM;
+    let mut m = model.clone();
+    m.format_version = FORMAT_VERSION_V2;
+    m.cond_dim = COND_DIM;
+    m.head_kind = if model.head_kind <= HEAD_KIND_MAX { model.head_kind } else { HEAD_KIND_POLICY };
+    m.film_flags = FILM_FLAG_L1 | FILM_FLAG_L2;
+    m.wg1 = vec![0.0; g_rows];
+    m.bg1 = vec![0.0; HIDDEN_DIM];
+    m.wb1 = vec![0.0; g_rows];
+    m.bb1 = vec![0.0; HIDDEN_DIM];
+    m.wg2 = vec![0.0; g_rows];
+    m.bg2 = vec![0.0; HIDDEN_DIM];
+    m.wb2 = vec![0.0; g_rows];
+    m.bb2 = vec![0.0; HIDDEN_DIM];
+    m.digest = String::new();
+    m
 }
 
 pub fn load_policy(path: &Path, model_id: &str, encoder: &str) -> Result<Model, String> {
@@ -262,12 +551,25 @@ pub fn create_xavier_model(seed: u32, model_id: &str, version: &str) -> Model {
         version: version.to_string(),
         encoder_version: SINGLE_TABLE_ENCODER_VERSION.to_string(),
         adoption: "not_applied".to_string(),
+        format_version: FORMAT_VERSION,
+        cond_dim: COND_DIM,
+        head_kind: HEAD_KIND_POLICY,
+        film_flags: 0,
         w1,
         b1,
         w2,
         b2,
         wout,
         bout: 0.0,
+        wg1: vec![0.0; COND_DIM * HIDDEN_DIM],
+        bg1: vec![0.0; HIDDEN_DIM],
+        wb1: vec![0.0; COND_DIM * HIDDEN_DIM],
+        bb1: vec![0.0; HIDDEN_DIM],
+        wg2: vec![0.0; COND_DIM * HIDDEN_DIM],
+        bg2: vec![0.0; HIDDEN_DIM],
+        wb2: vec![0.0; COND_DIM * HIDDEN_DIM],
+        bb2: vec![0.0; HIDDEN_DIM],
+        parent_digest: ParentDigest::Missing,
         digest: String::new(),
     };
     let bytes = serialize_nnbin(&m).unwrap_or_default();
@@ -275,7 +577,11 @@ pub fn create_xavier_model(seed: u32, model_id: &str, version: &str) -> Model {
 }
 
 pub fn forward_mlp64(model: &Model, x: &[f64; 64]) -> f64 {
-    forward_trace64(model, x).score
+    if model.film_flags == 0 {
+        return forward_trace64(model, x).score;
+    }
+    let g = vec![0.0f64; model.cond_dim];
+    crate::film::forward_raw(model, x, &g).unwrap_or(f64::NAN)
 }
 
 struct Trace64 {
@@ -318,7 +624,7 @@ fn forward_trace64(model: &Model, x: &[f64; 64]) -> Trace64 {
     Trace64 { z1, h1, z2, h2, score }
 }
 
-fn log_sum_exp(vals: &[f64]) -> f64 {
+pub(crate) fn log_sum_exp(vals: &[f64]) -> f64 {
     let mut max_v = f64::NEG_INFINITY;
     for &v in vals {
         if v > max_v {
@@ -333,6 +639,9 @@ fn log_sum_exp(vals: &[f64]) -> f64 {
 }
 
 pub fn evaluate_groups(model: &Model, groups: &[TrainGroup]) -> EvalStats {
+    // The denominator is the complete supplied partition.  Groups that cannot be
+    // evaluated (including abstention-only groups) remain visible in the receipt;
+    // they are not silently converted to a perfect empty score.
     let valid: Vec<&TrainGroup> = groups
         .iter()
         .filter(|g| {
@@ -344,9 +653,9 @@ pub fn evaluate_groups(model: &Model, groups: &[TrainGroup]) -> EvalStats {
     if valid.is_empty() {
         return EvalStats {
             loss: 0.0,
-            accuracy: 1.0,
+            accuracy: 0.0,
             correct_groups: 0,
-            total_groups: 0,
+            total_groups: groups.len(),
         };
     }
     let mut weighted_loss = 0.0f64;
@@ -373,9 +682,9 @@ pub fn evaluate_groups(model: &Model, groups: &[TrainGroup]) -> EvalStats {
     }
     EvalStats {
         loss: if total_w > 0.0 { weighted_loss / total_w } else { 0.0 },
-        accuracy: (correct as f64) / (valid.len() as f64),
+        accuracy: (correct as f64) / (groups.len() as f64),
         correct_groups: correct,
-        total_groups: valid.len(),
+        total_groups: groups.len(),
     }
 }
 
@@ -388,6 +697,9 @@ pub fn train_group_loss_inherited(
     anchor_l2: f64,
     next_version: &str,
 ) -> Result<TrainOutcome, String> {
+    if base.film_flags != 0 {
+        return Err("NNBIN v2 FiLM model requires crate::film trainer".to_string());
+    }
     let valid: Vec<&TrainGroup> = groups
         .iter()
         .filter(|g| {
