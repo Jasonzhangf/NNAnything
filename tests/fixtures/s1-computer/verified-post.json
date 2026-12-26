@@ -1,0 +1,53 @@
+{
+  "snapshot": "verified-post",
+  "windowId": "window-verified-post",
+  "axEpoch": 7,
+  "app": "fixture",
+  "sourceFamily": "cu-fixture-post-readback",
+  "splitBucket": "verification",
+  "window": {
+    "x": 0,
+    "y": 0,
+    "width": 1000,
+    "height": 700,
+    "focused": true,
+    "frontmost": true,
+    "stale": false,
+    "axNodeCount": 4,
+    "axTruncated": false,
+    "modalPresent": false,
+    "customDrawn": false
+  },
+  "goal": {
+    "schemaRoles": [
+      "AXButton"
+    ],
+    "expectedValue": "已确认",
+    "preferOps": [
+      "element.press"
+    ]
+  },
+  "elements": [
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "e-confirm",
+      "role": "AXButton",
+      "title": "确认",
+      "value": "",
+      "container": "sheet",
+      "box": {
+        "x": 400,
+        "y": 300,
+        "width": 120,
+        "height": 32
+      }
+    }
+  ],
+  "post": {
+    "readbackValue": "已确认",
+    "axEpoch": 7
+  }
+}

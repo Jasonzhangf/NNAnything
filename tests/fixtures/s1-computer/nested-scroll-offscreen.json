@@ -1,0 +1,21 @@
+{
+  "snapshot": "nested-scroll-offscreen",
+  "windowId": "window-nested-scroll-offscreen",
+  "axEpoch": 9,
+  "app": "fixture",
+  "sourceFamily": "cu-fixture-nested-scroll",
+  "splitBucket": "verification",
+  "window": {
+    "x": 0, "y": 0, "width": 1200, "height": 800,
+    "focused": true, "frontmost": true, "stale": false,
+    "axNodeCount": 18, "axTruncated": false,
+    "modalPresent": false, "customDrawn": false
+  },
+  "goal": { "schemaRoles": ["AXButton"], "preferOps": ["element.read"] },
+  "elements": [
+    {"id":"outer-scroll","role":"AXScrollArea","title":"结果区域","container":"document","enabled":true,"focused":false,"editable":false,"secure":false,"box":{"x":40,"y":80,"width":1120,"height":620}},
+    {"id":"inner-scroll","role":"AXScrollArea","title":"列表滚动区","container":"list","enabled":true,"focused":false,"editable":false,"secure":false,"box":{"x":280,"y":120,"width":520,"height":480}},
+    {"id":"in-view-row","role":"AXRow","title":"结果一","container":"list","enabled":true,"focused":false,"editable":false,"secure":false,"box":{"x":300,"y":150,"width":460,"height":36}},
+    {"id":"scrolled-out-row","role":"AXRow","title":"结果九","container":"list","enabled":true,"focused":false,"editable":false,"secure":false,"box":{"x":300,"y":980,"width":460,"height":36}}
+  ]
+}

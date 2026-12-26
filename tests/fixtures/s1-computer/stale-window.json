@@ -1,0 +1,48 @@
+{
+  "snapshot": "stale-window",
+  "windowId": "window-stale-window",
+  "axEpoch": 7,
+  "app": "fixture",
+  "sourceFamily": "cu-fixture-window-state",
+  "splitBucket": "verification",
+  "window": {
+    "x": 0,
+    "y": 0,
+    "width": 1000,
+    "height": 700,
+    "focused": true,
+    "frontmost": true,
+    "stale": true,
+    "axNodeCount": 4,
+    "axTruncated": false,
+    "modalPresent": false,
+    "customDrawn": false
+  },
+  "goal": {
+    "schemaRoles": [
+      "AXButton"
+    ],
+    "expectedValue": "提交",
+    "preferOps": [
+      "element.press"
+    ]
+  },
+  "elements": [
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "e-submit",
+      "role": "AXButton",
+      "title": "提交",
+      "container": "sheet",
+      "box": {
+        "x": 400,
+        "y": 300,
+        "width": 120,
+        "height": 32
+      }
+    }
+  ]
+}

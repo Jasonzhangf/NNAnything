@@ -1,0 +1,84 @@
+{
+  "snapshot": "app-system-settings",
+  "windowId": "window-settings-readonly",
+  "axEpoch": 7,
+  "app": "com.apple.systempreferences",
+  "sourceFamily": "cu-app-system-settings-readonly",
+  "splitBucket": "verification",
+  "window": {
+    "x": 0,
+    "y": 0,
+    "width": 1000,
+    "height": 700,
+    "focused": true,
+    "frontmost": true,
+    "stale": false,
+    "axNodeCount": 40,
+    "axTruncated": false,
+    "modalPresent": false,
+    "customDrawn": false
+  },
+  "goal": {
+    "schemaRoles": [
+      "AXRow",
+      "AXStaticText"
+    ],
+    "expectedValue": "网络",
+    "preferOps": [
+      "element.read"
+    ]
+  },
+  "elements": [
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "row-network",
+      "role": "AXRow",
+      "title": "网络",
+      "value": "网络",
+      "container": "sidebar",
+      "box": {
+        "x": 0,
+        "y": 120,
+        "width": 220,
+        "height": 32
+      }
+    },
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "row-sound",
+      "role": "AXRow",
+      "title": "声音",
+      "value": "声音",
+      "container": "sidebar",
+      "box": {
+        "x": 0,
+        "y": 160,
+        "width": 220,
+        "height": 32
+      }
+    },
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "settings-title",
+      "role": "AXStaticText",
+      "title": "网络",
+      "value": "Wi-Fi 已关闭",
+      "container": "detail",
+      "box": {
+        "x": 260,
+        "y": 40,
+        "width": 300,
+        "height": 24
+      }
+    }
+  ]
+}

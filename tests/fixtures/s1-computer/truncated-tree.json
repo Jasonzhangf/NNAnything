@@ -1,0 +1,48 @@
+{
+  "snapshot": "truncated-tree",
+  "windowId": "window-truncated-tree",
+  "axEpoch": 7,
+  "app": "fixture",
+  "sourceFamily": "cu-fixture-multi-container",
+  "splitBucket": "verification",
+  "window": {
+    "x": 0,
+    "y": 0,
+    "width": 1000,
+    "height": 700,
+    "focused": true,
+    "frontmost": true,
+    "stale": false,
+    "axNodeCount": 1024,
+    "axTruncated": true,
+    "modalPresent": false,
+    "customDrawn": false
+  },
+  "goal": {
+    "schemaRoles": [
+      "AXButton"
+    ],
+    "expectedValue": "继续",
+    "preferOps": [
+      "element.press"
+    ]
+  },
+  "elements": [
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "e-more",
+      "role": "AXButton",
+      "title": "更多",
+      "container": "list",
+      "box": {
+        "x": 20,
+        "y": 20,
+        "width": 120,
+        "height": 28
+      }
+    }
+  ]
+}

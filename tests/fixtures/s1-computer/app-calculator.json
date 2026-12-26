@@ -1,0 +1,97 @@
+{
+  "snapshot": "app-calculator",
+  "windowId": "window-calculator-readonly",
+  "axEpoch": 7,
+  "app": "com.apple.calculator",
+  "sourceFamily": "cu-app-calculator-readonly",
+  "splitBucket": "verification",
+  "window": {
+    "x": 0,
+    "y": 0,
+    "width": 1000,
+    "height": 700,
+    "focused": true,
+    "frontmost": true,
+    "stale": false,
+    "axNodeCount": 25,
+    "axTruncated": false,
+    "modalPresent": false,
+    "customDrawn": false
+  },
+  "goal": {
+    "schemaRoles": [
+      "AXStaticText"
+    ],
+    "expectedValue": "42",
+    "preferOps": [
+      "element.read"
+    ]
+  },
+  "elements": [
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "calc-display",
+      "role": "AXStaticText",
+      "title": "",
+      "value": "42",
+      "container": "display",
+      "box": {
+        "x": 20,
+        "y": 20,
+        "width": 260,
+        "height": 48
+      }
+    },
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "calc-key-7",
+      "role": "AXButton",
+      "title": "7",
+      "container": "keypad",
+      "box": {
+        "x": 20,
+        "y": 120,
+        "width": 60,
+        "height": 48
+      }
+    },
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "calc-key-8",
+      "role": "AXButton",
+      "title": "8",
+      "container": "keypad",
+      "box": {
+        "x": 90,
+        "y": 120,
+        "width": 60,
+        "height": 48
+      }
+    },
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "calc-key-9",
+      "role": "AXButton",
+      "title": "9",
+      "container": "keypad",
+      "box": {
+        "x": 160,
+        "y": 120,
+        "width": 60,
+        "height": 48
+      }
+    }
+  ]
+}

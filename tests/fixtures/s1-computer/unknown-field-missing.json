@@ -1,0 +1,47 @@
+{
+  "snapshot": "unknown-field-missing",
+  "windowId": "window-unknown-field-missing",
+  "axEpoch": 7,
+  "app": "fixture",
+  "sourceFamily": "cu-fixture-window-state",
+  "splitBucket": "verification",
+  "window": {
+    "x": 0,
+    "y": 0,
+    "width": 1000,
+    "height": 700,
+    "frontmost": true,
+    "stale": false,
+    "axNodeCount": 4,
+    "axTruncated": false,
+    "modalPresent": false,
+    "customDrawn": false
+  },
+  "goal": {
+    "schemaRoles": [
+      "AXButton"
+    ],
+    "expectedValue": "确认",
+    "preferOps": [
+      "element.press"
+    ]
+  },
+  "elements": [
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "e-confirm",
+      "role": "AXButton",
+      "title": "确认",
+      "container": "sheet",
+      "box": {
+        "x": 400,
+        "y": 300,
+        "width": 120,
+        "height": 32
+      }
+    }
+  ]
+}

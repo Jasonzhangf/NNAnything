@@ -1,0 +1,65 @@
+{
+  "snapshot": "satisfied-text",
+  "windowId": "window-satisfied-text",
+  "axEpoch": 7,
+  "app": "fixture",
+  "sourceFamily": "cu-fixture-multi-container",
+  "splitBucket": "verification",
+  "window": {
+    "x": 0,
+    "y": 0,
+    "width": 1000,
+    "height": 700,
+    "focused": true,
+    "frontmost": true,
+    "stale": false,
+    "axNodeCount": 4,
+    "axTruncated": false,
+    "modalPresent": false,
+    "customDrawn": false
+  },
+  "goal": {
+    "schemaRoles": [
+      "AXTextField"
+    ],
+    "expectedValue": "已确认",
+    "preferOps": [
+      "text.set"
+    ]
+  },
+  "elements": [
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": true,
+      "secure": false,
+      "id": "e-field",
+      "role": "AXTextField",
+      "title": "状态",
+      "value": "已确认",
+      "container": "form",
+      "box": {
+        "x": 100,
+        "y": 200,
+        "width": 240,
+        "height": 28
+      }
+    },
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "e-ok",
+      "role": "AXButton",
+      "title": "确认",
+      "container": "form",
+      "box": {
+        "x": 360,
+        "y": 200,
+        "width": 120,
+        "height": 28
+      }
+    }
+  ]
+}

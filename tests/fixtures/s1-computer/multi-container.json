@@ -1,0 +1,132 @@
+{
+  "snapshot": "multi-container",
+  "windowId": "window-multi-container",
+  "axEpoch": 7,
+  "app": "fixture",
+  "sourceFamily": "cu-fixture-multi-container",
+  "splitBucket": "verification",
+  "window": {
+    "x": 0,
+    "y": 0,
+    "width": 1000,
+    "height": 700,
+    "focused": true,
+    "frontmost": true,
+    "stale": false,
+    "axNodeCount": 14,
+    "axTruncated": false,
+    "modalPresent": false,
+    "customDrawn": false
+  },
+  "goal": {
+    "schemaRoles": [
+      "AXButton"
+    ],
+    "preferOps": [
+      "element.press",
+      "element.read"
+    ]
+  },
+  "elements": [
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "e-left-confirm",
+      "role": "AXButton",
+      "title": "确认",
+      "container": "left_panel",
+      "box": {
+        "x": 60,
+        "y": 120,
+        "width": 120,
+        "height": 32
+      }
+    },
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "e-right-confirm",
+      "role": "AXButton",
+      "title": "确认",
+      "container": "right_panel",
+      "box": {
+        "x": 760,
+        "y": 120,
+        "width": 120,
+        "height": 32
+      }
+    },
+    {
+      "enabled": true,
+      "focused": true,
+      "editable": true,
+      "secure": false,
+      "id": "e-left-account",
+      "role": "AXTextField",
+      "title": "账号",
+      "value": "",
+      "container": "left_panel",
+      "box": {
+        "x": 60,
+        "y": 260,
+        "width": 240,
+        "height": 28
+      }
+    },
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": true,
+      "secure": false,
+      "id": "e-right-memo",
+      "role": "AXTextField",
+      "title": "备注",
+      "value": "",
+      "container": "right_panel",
+      "box": {
+        "x": 760,
+        "y": 260,
+        "width": 240,
+        "height": 28
+      }
+    },
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": true,
+      "secure": false,
+      "id": "e-right-status",
+      "role": "AXTextField",
+      "title": "状态",
+      "value": "已确认",
+      "container": "right_panel",
+      "box": {
+        "x": 760,
+        "y": 320,
+        "width": 240,
+        "height": 28
+      }
+    },
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "e-left-label",
+      "role": "AXStaticText",
+      "title": "状态",
+      "value": "待处理",
+      "container": "left_panel",
+      "box": {
+        "x": 60,
+        "y": 320,
+        "width": 80,
+        "height": 20
+      }
+    }
+  ]
+}

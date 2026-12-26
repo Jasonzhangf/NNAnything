@@ -1,0 +1,64 @@
+{
+  "snapshot": "modal-occlusion",
+  "windowId": "window-modal-occlusion",
+  "axEpoch": 7,
+  "app": "fixture",
+  "sourceFamily": "cu-fixture-window-state",
+  "splitBucket": "verification",
+  "window": {
+    "x": 0,
+    "y": 0,
+    "width": 1000,
+    "height": 700,
+    "focused": true,
+    "frontmost": true,
+    "stale": false,
+    "axNodeCount": 6,
+    "axTruncated": false,
+    "modalPresent": true,
+    "customDrawn": false
+  },
+  "goal": {
+    "schemaRoles": [
+      "AXButton"
+    ],
+    "expectedValue": "保存",
+    "preferOps": [
+      "element.press"
+    ]
+  },
+  "elements": [
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "e-save",
+      "role": "AXButton",
+      "title": "保存",
+      "container": "document",
+      "box": {
+        "x": 400,
+        "y": 300,
+        "width": 120,
+        "height": 32
+      }
+    },
+    {
+      "enabled": true,
+      "focused": false,
+      "editable": false,
+      "secure": false,
+      "id": "e-modal-ok",
+      "role": "AXButton",
+      "title": "好",
+      "container": "modal",
+      "box": {
+        "x": 500,
+        "y": 320,
+        "width": 100,
+        "height": 32
+      }
+    }
+  ]
+}

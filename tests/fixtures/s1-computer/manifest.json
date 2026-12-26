@@ -1,0 +1,90 @@
+{
+  "schema": "nnanything.s1-computer-fixtures.v1",
+  "note": "Offline AX tree snapshots only; no live app, no screen-recording or accessibility permission required.",
+  "snapshots": [
+    {
+      "file": "multi-container.json",
+      "name": "multi-container",
+      "expectedGaps": [],
+      "expectedStatus": "dispatched_unconfirmed"
+    },
+    {
+      "file": "satisfied-text.json",
+      "name": "satisfied-text",
+      "expectedGaps": [],
+      "expectedStatus": "verified_by_observation"
+    },
+    {
+      "file": "blind-custom-drawn.json",
+      "name": "blind-custom-drawn",
+      "expectedGaps": [
+        "blind"
+      ],
+      "expectedStatus": "capability_gap"
+    },
+    {
+      "file": "truncated-tree.json",
+      "name": "truncated-tree",
+      "expectedGaps": [
+        "truncation"
+      ],
+      "expectedStatus": "capability_gap"
+    },
+    {
+      "file": "unfocused-preempted.json",
+      "name": "unfocused-preempted",
+      "expectedGaps": [
+        "focus"
+      ],
+      "expectedStatus": "capability_gap"
+    },
+    {
+      "file": "stale-window.json",
+      "name": "stale-window",
+      "expectedGaps": [
+        "focus"
+      ],
+      "expectedStatus": "capability_gap"
+    },
+    {
+      "file": "modal-occlusion.json",
+      "name": "modal-occlusion",
+      "expectedGaps": [
+        "occlusion"
+      ],
+      "expectedStatus": "capability_gap"
+    },
+    {
+      "file": "unknown-field-missing.json",
+      "name": "unknown-field-missing",
+      "expectedGaps": [
+        "unknown"
+      ],
+      "expectedStatus": "unknown"
+    },
+    {
+      "file": "verified-post.json",
+      "name": "verified-post",
+      "expectedGaps": [],
+      "expectedStatus": "dispatched_verified"
+    },
+    {
+      "file": "unconfirmed-post.json",
+      "name": "unconfirmed-post",
+      "expectedGaps": [],
+      "expectedStatus": "dispatched_unconfirmed"
+    },
+    {
+      "file": "app-calculator.json",
+      "name": "app-calculator",
+      "expectedGaps": [],
+      "expectedStatus": "verified_by_observation"
+    },
+    {
+      "file": "app-system-settings.json",
+      "name": "app-system-settings",
+      "expectedGaps": [],
+      "expectedStatus": "verified_by_observation"
+    }
+  ]
+}

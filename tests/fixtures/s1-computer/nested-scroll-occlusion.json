@@ -1,0 +1,21 @@
+{
+  "snapshot": "nested-scroll-occlusion",
+  "windowId": "window-nested-scroll-occlusion",
+  "axEpoch": 8,
+  "app": "fixture",
+  "sourceFamily": "cu-fixture-nested-scroll",
+  "splitBucket": "verification",
+  "window": {
+    "x": 0, "y": 0, "width": 1200, "height": 800,
+    "focused": true, "frontmost": true, "stale": false,
+    "axNodeCount": 31, "axTruncated": false,
+    "modalPresent": true, "customDrawn": false
+  },
+  "goal": { "schemaRoles": ["AXButton"], "preferOps": ["element.read"] },
+  "elements": [
+    {"id":"outer-scroll","role":"AXScrollArea","title":"结果区域","container":"document","enabled":true,"focused":false,"editable":false,"secure":false,"box":{"x":40,"y":80,"width":1120,"height":620}},
+    {"id":"inner-scroll","role":"AXScrollArea","title":"列表滚动区","container":"list","enabled":true,"focused":false,"editable":false,"secure":false,"box":{"x":280,"y":120,"width":520,"height":480}},
+    {"id":"covered-confirm","role":"AXButton","title":"确认","container":"modal","enabled":true,"focused":false,"editable":false,"secure":false,"box":{"x":500,"y":330,"width":120,"height":32}},
+    {"id":"visible-row","role":"AXRow","title":"结果一","container":"list","enabled":true,"focused":false,"editable":false,"secure":false,"box":{"x":300,"y":150,"width":460,"height":36}}
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "snapshot": "blind-custom-drawn",
+  "windowId": "window-blind-custom-drawn",
+  "axEpoch": 7,
+  "app": "fixture",
+  "sourceFamily": "cu-fixture-multi-container",
+  "splitBucket": "verification",
+  "window": {
+    "x": 0,
+    "y": 0,
+    "width": 1000,
+    "height": 700,
+    "focused": true,
+    "frontmost": true,
+    "stale": false,
+    "axNodeCount": 0,
+    "axTruncated": false,
+    "modalPresent": false,
+    "customDrawn": true
+  },
+  "goal": {
+    "schemaRoles": [
+      "AXButton"
+    ],
+    "expectedValue": "开始",
+    "preferOps": [
+      "element.press"
+    ]
+  },
+  "elements": []
+}
