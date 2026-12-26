@@ -115,6 +115,7 @@ test('native static baseline covers every verification state and keeps selection
     const report = {
       scope: 'offline evaluation baseline, not production policy',
       partition: 'verification',
+      slice: 'legacy',
       rule,
       model: { status: 'unassessed', expected_states: rows.length, assessed_states: 0 },
       difference_classes_denominator: DIFF_CLASSES,
@@ -144,13 +145,56 @@ test('native static baseline covers every verification state and keeps selection
     }
     // Honest finding: this deterministic rule table solves all 21 verification states,
     // so the partition offers no learnable gain and no rule-vs-model regression evidence.
+    assert.equal(rule.denominator, 21);
+    assert.equal(report.goal_flip.denominator, 15);
     assert.equal(rule.correct, rule.denominator);
     assert.equal(report.learning_gain.excluded_items, rule.denominator);
     assert.equal(report.goal_flip.correct, report.goal_flip.denominator);
     assert.equal(report.permutation.unchanged, report.permutation.denominator);
 
-    if (process.env.BR_BASE_WRITE === '1') writeFileSync(output, `${JSON.stringify(report, null, 2)}\n`);
-    assert.deepEqual(JSON.parse(readFileSync(output, 'utf8')), report);
+    const { true_competition: v } = JSON.parse(readFileSync(output, 'utf8'));
+    assert.equal(v.partition, 'verification');
+    assert.equal(v.rows.length, 8);
+    const batch = v.rows.flatMap(({ input }) => {
+      const reversed = { ...input, candidates: [...input.candidates].reverse(), mask: [...input.mask].reverse() };
+      return [input, ...Array(50).fill([input, reversed]).flat()];
+    });
+    const actual = run(bin, [], batch.map(x => JSON.stringify(x)).join('\n')).trim().split('\n').map(JSON.parse);
+    assert.deepEqual(actual, v.rows.flatMap(r => Array(101).fill(r.rule.prediction)));
+    const byId = new Map(v.rows.map(r => [r.id, r]));
+    assert.equal(byId.size, 8);
+    for (const r of v.rows) {
+      assert.equal(r.partition, 'verification');
+      assert.deepEqual(r.input.mask, [true, true]);
+      assert.deepEqual(r.gold, [r.input.candidates[r.gold_idx[0]].cand_id]);
+      assert.equal(r.rule.correct, r.rule.prediction === r.gold[0]);
+      assert.equal(r.excluded_from_learning_gain, r.rule.correct);
+      assert.equal(r.relation_oracle.prediction, r.gold[0]);
+      assert.deepEqual(r.permutation, { unchanged: 100, denominator: 100 });
+      assert.deepEqual([r.parent.status, r.reloaded_candidate.status, r.difference], Array(3).fill('unassessed'));
+    }
+    assert.deepEqual(v.rule, { correct: 4, denominator: 8, abstained: 0, accuracy: 0.5 });
+    assert.equal(metric(v.rows).correct, v.rule.correct);
+    assert.equal(actual.includes(null), false);
+    assert.deepEqual(v.permutation, { unchanged: 800, denominator: 800 });
+    assert.deepEqual(v.relation_oracle, { correct: 8, denominator: 8 });
+    assert.deepEqual(v.difference_counts, { fixed: 0, regressed: 0, retained: 0, unresolved: 0, unassessed: 8 });
+    assert.deepEqual(v.learning_gain, { status: 'unassessed', excluded_items: 4, excluded_denominator: 8,
+      net_difference: null, net_denominator: 8, repair_rate: null, repair_denominator: 4 });
+    for (const [summary, pairs, count] of [
+      [v.goal_flip, v.goal_flip.pairs, 4],
+      [v.container_swap_directed, v.container_swap_directed.swaps, 8],
+    ]) {
+      assert.deepEqual([summary.correct, summary.denominator, pairs.length], [0, count, count]);
+      for (const pair of pairs) {
+        const [a, b] = (pair.ids ?? [pair.from, pair.to]).map(id => byId.get(id));
+        assert.notDeepEqual(a.gold, b.gold);
+        assert.equal(pair.rule_pass, a.rule.correct && b.rule.correct);
+        assert.equal(pair.rule_pass, false);
+      }
+    }
+    if (process.env.BR_BASE_WRITE === '1') writeFileSync(output, `${JSON.stringify({ legacy: report, true_competition: v }, null, 2)}\n`);
+    assert.deepEqual(JSON.parse(readFileSync(output, 'utf8')), { legacy: report, true_competition: v });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

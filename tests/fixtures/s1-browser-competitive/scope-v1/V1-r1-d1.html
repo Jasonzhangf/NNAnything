@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Search</title>
+<style>
+body { box-sizing:border-box; margin:0; height:100vh; font:16px/24px sans-serif }
+label { display:block; height:40px; position:relative; top:-24px }
+input { display:block; box-sizing:border-box; width:240px; height:40px; font:inherit }
+body { display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; place-items:center; padding:0 120px; gap:240px 480px }
+.north { grid-area:1/2 }
+.south { grid-area:2/1 }
+</style>
+<body>
+<header class="south">
+  <div role="toolbar">
+    <label>Search<input type="search" form="alpha"></label>
+  </div>
+  <form id="alpha" aria-label="Site search"></form>
+</header>
+<main class="north">
+  <div role="toolbar">
+    <label>Search<input type="search" form="beta"></label>
+  </div>
+  <form id="beta" aria-label="Find in document"></form>
+</main>
+</body>
+</html>
