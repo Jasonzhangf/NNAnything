@@ -13,7 +13,7 @@ struct ItemBlock {
     start_line: usize,
     end_line: usize,
     cfg_conditional_non_test: bool,
-    params_and_locals: BTreeSet<String>,
+    params_and_locals: BTreeMap<String, Vec<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -418,6 +418,18 @@ fn lexical_bindings(tokens: &[Token]) -> BTreeMap<String, Vec<LocalBinding>> {
     bindings
 }
 
+/// Opt-in value-flow projection. Nested function ranges may overlap;
+/// merge both verifier indexes by token identity, in source order.
+pub fn local_anchors(src: &str, lang: Lang, symbol: &str) -> Vec<(usize, usize, String)> {
+    let ast = PreparedSiteAst::new(src, lang);
+    let lexical = ast.lexical.get(symbol).into_iter().flatten().map(|b| b.declaration);
+    let function = ast.blocks.iter().filter_map(|b| b.params_and_locals.get(symbol)).flatten().copied();
+    lexical.chain(function).collect::<BTreeSet<_>>().into_iter().map(|index| {
+        let token = &ast.tokens[index];
+        (token.line, token.col, ast.lines[token.line - 1].to_owned())
+    }).collect()
+}
+
 impl<'a> PreparedSiteAst<'a> {
     pub fn new(src: &'a str, lang: Lang) -> Self {
         prepare_site_ast(src, lang)
@@ -557,7 +569,7 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
             if is_fn_kw {
                 if let Some(TokKind::Ident(fn_name)) = tokens.get(i + 1).map(|t| &t.kind) {
                     let s_line = tokens[i].line;
-                    let mut params_and_locals = BTreeSet::new();
+                    let mut params_and_locals = BTreeMap::<String, Vec<usize>>::new();
                     let mut p_idx = i + 2;
                     while p_idx < tokens.len() && tokens[p_idx].line <= s_line + 4 {
                         if tokens[p_idx].kind == TokKind::Punct('(') {
@@ -567,7 +579,7 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
                                     let prev = tokens.get(k.saturating_sub(1)).map(|t| &t.kind);
                                     let is_type_annot = matches!(prev, Some(TokKind::Punct(':')) | Some(TokKind::Arrow));
                                     if !is_type_annot && id != "self" && id != "mut" && id != "ref" {
-                                        params_and_locals.insert(id.clone());
+                                        params_and_locals.entry(id.clone()).or_default().push(k);
                                     }
                                 }
                             }
@@ -616,7 +628,7 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
                                                 k + 1
                                             };
                                             if let Some(TokKind::Ident(var_name)) = tokens.get(next_idx).map(|t| &t.kind) {
-                                                params_and_locals.insert(var_name.clone());
+                                                params_and_locals.entry(var_name.clone()).or_default().push(next_idx);
                                             }
                                         }
                                     }
@@ -666,7 +678,7 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
                         start_line: s_line,
                         end_line: e_line,
                         cfg_conditional_non_test: pending_cfg_non_test,
-                        params_and_locals: BTreeSet::new(),
+                        params_and_locals: BTreeMap::new(),
                     });
                     pending_cfg_non_test = false;
                 }
@@ -945,7 +957,7 @@ pub fn verify_prepared_site_ast(
         let anchor_is_inside_same_fn = anchor_file == Some(rel_path)
             && anchor_line.map(|al| al >= fn_blk.start_line && al <= fn_blk.end_line).unwrap_or(false);
         fn_blk.name != target_symbol
-            && fn_blk.params_and_locals.contains(target_symbol)
+            && fn_blk.params_and_locals.contains_key(target_symbol)
             && !anchor_is_inside_same_fn
     });
     let is_call_expr = !is_top_or_type_decl
@@ -957,7 +969,7 @@ pub fn verify_prepared_site_ast(
         || is_plain_assignment
         || matches!(next1, Some(TokKind::AugAssign))
         || enclosing_fn
-            .map(|f| f.start_line == line && f.params_and_locals.contains(target_symbol))
+            .map(|f| f.start_line == line && f.params_and_locals.contains_key(target_symbol))
             .unwrap_or(false);
     // Compound assignment consumes the old value. A plain assignment target does not.
     let is_pure_decl = (prev_is_decl_kw || is_swift_enum_case || method_head) && !is_call_expr;

@@ -120,6 +120,31 @@ pub enum Lang {
     ConfigOrOther,
 }
 
+pub struct LangSpec {
+    pub owner: Lang,
+    pub extensions: &'static [&'static str],
+    pub exact_names: &'static [&'static str],
+    // Historical explicit TS/JS queries intentionally include sibling sources.
+    pub also_for: Option<Lang>,
+}
+
+// @table:protocols object=Lang module=nn-code-encoder protocol=language-extension
+// First match owns a path. Headers use the existing C++ verifier; C is unsupported.
+pub const LANG_SPEC_TABLE: &[LangSpec] = &[
+    LangSpec { owner: Lang::ConfigOrOther, extensions: &[], exact_names: &[
+        "cargo.toml", "tsconfig.json", "jsconfig.json", "package.json",
+        "pyproject.toml", "cmakelists.txt", "package.swift",
+    ], also_for: None },
+    LangSpec { owner: Lang::Ts, extensions: &[".ts", ".tsx"], exact_names: &[], also_for: Some(Lang::Js) },
+    LangSpec { owner: Lang::Ts, extensions: &[".mts", ".cts"], exact_names: &[], also_for: None },
+    LangSpec { owner: Lang::Js, extensions: &[".js", ".jsx", ".mjs"], exact_names: &[], also_for: Some(Lang::Ts) },
+    LangSpec { owner: Lang::Js, extensions: &[".cjs"], exact_names: &[], also_for: None },
+    LangSpec { owner: Lang::Rust, extensions: &[".rs"], exact_names: &[], also_for: None },
+    LangSpec { owner: Lang::Python, extensions: &[".py"], exact_names: &[], also_for: None },
+    LangSpec { owner: Lang::Cpp, extensions: &[".cpp", ".cc", ".cxx", ".hpp", ".hh", ".h"], exact_names: &[], also_for: None },
+    LangSpec { owner: Lang::Swift, extensions: &[".swift"], exact_names: &[], also_for: None },
+];
+
 impl Lang {
     pub fn cpp_call_conflicts(self, file_lang: Self) -> bool {
         file_lang != Self::ConfigOrOther && (self == Self::Cpp) != (file_lang == Self::Cpp)
@@ -163,45 +188,11 @@ impl Lang {
     }
 
     pub fn detect_from_path(rel_path: &str) -> Self {
-        let low = rel_path.to_ascii_lowercase();
-        let base = low.rsplit('/').next().unwrap_or(&low);
-        if matches!(
-            base,
-            "cargo.toml"
-                | "tsconfig.json"
-                | "jsconfig.json"
-                | "package.json"
-                | "pyproject.toml"
-                | "cmakelists.txt"
-                | "package.swift"
-        ) {
-            return Lang::ConfigOrOther;
-        }
-        if low.ends_with(".ts") || low.ends_with(".tsx") || low.ends_with(".mts") || low.ends_with(".cts") {
-            return Lang::Ts;
-        }
-        if low.ends_with(".js") || low.ends_with(".jsx") || low.ends_with(".mjs") || low.ends_with(".cjs") {
-            return Lang::Js;
-        }
-        if low.ends_with(".rs") {
-            return Lang::Rust;
-        }
-        if low.ends_with(".py") {
-            return Lang::Python;
-        }
-        if low.ends_with(".cpp")
-            || low.ends_with(".cc")
-            || low.ends_with(".cxx")
-            || low.ends_with(".hpp")
-            || low.ends_with(".hh")
-            || low.ends_with(".h")
-        {
-            return Lang::Cpp;
-        }
-        if low.ends_with(".swift") {
-            return Lang::Swift;
-        }
-        Lang::ConfigOrOther
+        let low = rel_path.rsplit('/').next().unwrap().to_ascii_lowercase();
+        LANG_SPEC_TABLE.iter()
+            .find(|spec| spec.exact_names.contains(&low.as_str()) ||
+                spec.extensions.iter().any(|suffix| low.ends_with(suffix)))
+            .map_or(Self::ConfigOrOther, |spec| spec.owner)
     }
 
     pub fn slot(&self) -> usize {

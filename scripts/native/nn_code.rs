@@ -10,6 +10,8 @@ mod flywheel;
 use nn_native::{json, nnbin, sha256};
 mod lexer;
 mod rg_exec;
+mod regex_search;
+mod symbol_list;
 mod sqlite;
 mod table_policy;
 
@@ -39,10 +41,26 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// @table:protocols object=ScanLimit module=nn-code protocol=result-limits
+// (list, regex), default, maximum; ordinary queries do not take --max-results.
+const RESULT_LIMITS: &[((bool, bool), usize, usize)] = &[
+    ((false, false), 0, 0), ((true, false), 200, 1000), ((false, true), 100, 500),
+];
+
 const CLI_VERSION: &str = "2.0.0-single-table";
 const LITERAL_SEARCH_RECEIPT: &str = "rg-literal-receipt";
 
-use serde_json::Value;
+use serde_json::{json as object, Value};
+
+// @table:protocols object=SearchOutcome module=nn-code protocol=search-result
+// (interrupted, empty), status, exit
+const SEARCH_OUTCOMES: &[((bool, bool), &str, u8)] = &[
+    ((false, false), "achieved", 0), ((false, true), "not_found", 1),
+    ((true, false), "incomplete", 2), ((true, true), "incomplete", 2),
+];
+
+// Lowest to highest priority. A success overrides not_found but never a gap.
+const EXIT_PRIORITY: &[u8] = &[1, 0, 2, 4];
 
 struct OutputSpec {
     flags: (bool, bool), // compact, full
@@ -61,7 +79,7 @@ const OUTPUT_MODE_SPECS: &[OutputSpec] = &[
     OutputSpec { flags: (true, false), trace: false, unverified: 10, loose_sample: 20, loose_display: 5, indexed_queries: &["calls"], fields: Some(&[
         "schema", "runId", "status", "queryKind", "symbol", "language", "stepsExecuted", "durationMs",
         "terminalReason", "verifiedCount", "verifiedMatches", "gaps", "unverifiedCandidates",
-        "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount",
+        "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount", "matchTruncated", "regex", "resolvedAnchor", "candidateAnchors",
     ]) },
 ];
 
@@ -338,11 +356,12 @@ fn print_help() {
         "nn-code {CLI_VERSION} — Single-Table Driven Neural Code Reasoning & 2-Hour Self-Evolving Flywheel
 
 Usage:
-  nn-code discover-verify --repo <dir> --scope <rel_path> --language <lang> --symbol <name[,name2]> [options]
-  nn-code symbols         --repo <dir> --scope <rel_path> --language <lang> --symbol <name[,name2]> [--declarations-only]
-  nn-code calls           --repo <dir> --scope <rel_path> --language <lang> --symbol <callee> [--max-depth <n>]
-  nn-code value-flow      --repo <dir> --scope <rel_path> --language <lang> --symbol <var> --direction <origin|sink>
-  nn-code search          --repo <dir> --scope <rel_path> --pattern <literal> [--language <lang>]
+  nn-code discover-verify --repo <dir> --scope <rel_path> [--language <lang>] --symbol <name[,name2]> [options]
+  nn-code symbols         --repo <dir> --scope <rel_path> [--language <lang>] --symbol <name[,name2]> [--declarations-only]
+  nn-code calls           --repo <dir> --scope <rel_path> [--language <lang>] --symbol <callee> [--max-depth <n>]
+  nn-code value-flow      --repo <dir> --scope <rel_path> [--language <lang>] --symbol <var> --direction <origin|sink>
+  nn-code search          --repo <dir> --scope <rel_path> --pattern <text> [--regex] [--language <lang>]
+  nn-code symbols         --scope <rel_path> --list [--max-results <n>]
   nn-code trace           --run-id <run_id> [--db-path <sqlite>]
   nn-code table           <status|query|episodes|forget> [--repo <dir>] [--file <rel_path>] [--symbol <name>] [--limit <n>]
   nn-code flywheel        <status|history|tick|daemon|label|train|bootstrap> [options]
@@ -352,7 +371,11 @@ Core Query Options:
   --repo <dir>                   Repository root (default: .)
   --scope <path[,path2]>         Authorized repo-relative directory or file scope(s) (default: .)
   --symbol <name[,name2]>        Target symbol name (aliases: --entry-symbol, --anchor-symbol, --pattern)
-  --language <ts|js|rust|python|cpp|swift> (required for directory scopes)
+  --language <ts|js|rust|python|cpp|swift> (auto-detect by extension when omitted)
+  --list                         List top-level symbols without a model
+  --regex                        Search by ripgrep regex instead of whole-word literal
+  --max-results <n>              --list: 1..1000 (default 200); --regex: 1..500 (default 100)
+  --auto-anchor                  Resolve a unique local declaration for value-flow
   --kind <symbols|calls|value-flow>
   --direction <origin|sink>      Value-flow direction (default: origin)
   --result-mode <all|one>        Closure mode (default: all)
@@ -427,10 +450,12 @@ fn run_single_symbol_episode<'a>(
     max_depth: usize,
     max_steps: usize,
     declarations_only: bool,
+    resolved_anchor: Option<(usize, usize)>,
+    batch_sites: Option<&mut BTreeSet<(String, u64, u64)>>,
     view: &mut OutputView,
 ) -> Result<(String, u8), String> {
     let started = now_ms();
-    let seed_bytes = format!("{started}:{}:{symbol}:{}", std::process::id(), query_kind.as_str());
+    let seed_bytes = format!("{started}:{}:{symbol}:{}:{}", std::process::id(), query_kind.as_str(), lang.as_str());
     let run_id = format!("nn-code-{started}-{}", &short_id_hex(seed_bytes.as_bytes())[..8]);
     let scopes_json = format!(
         "[{}]",
@@ -536,6 +561,12 @@ fn run_single_symbol_episode<'a>(
         ), exit_u8));
     }
     let mut json_out = render_episode_response(db, db_path, &ep.run_id, view.spec.trace, view.body)?;
+    if let Some((line, col)) = resolved_anchor {
+        if json_out.ends_with('}') {
+            json_out.pop();
+            json_out.push_str(&format!(r#","resolvedAnchor":{{"file":{},"line":{line},"col":{col},"autoResolved":true}}}}"#, escape_json_str(&ep.anchor_file.clone().unwrap_or_default())));
+        }
+    }
     if final_status == "not_found" {
         let loose_items = collect_loose_matches_json(repo_root, scopes, lang, &ep.target_symbol, view.spec.loose_sample);
         if !loose_items.is_empty() && json_out.ends_with('}') {
@@ -546,6 +577,14 @@ fn run_single_symbol_episode<'a>(
                 loose_items.join(",")
             ));
         }
+    }
+    // Merge coordinates before compact projection indexes file names per episode.
+    if let Some(sites) = batch_sites {
+        let mut entry: Value = serde_json::from_str(&json_out).map_err(|e| e.to_string())?;
+        let rows = entry["verifiedMatches"].as_array_mut().ok_or("missing verifiedMatches")?;
+        rows.retain(|m| sites.insert((m["file"].to_string(), m["line"].as_u64().unwrap(), m["col"].as_u64().unwrap())));
+        entry["verifiedCount"] = rows.len().into();
+        json_out = entry.to_string();
     }
     Ok((view.project(repo_root, json_out)?, exit_u8))
 }
@@ -1311,6 +1350,11 @@ fn main() -> ExitCode {
     let mut repo_raw = ".".to_string();
     let mut scope_args: Vec<String> = Vec::new();
     let mut symbol_args: Vec<String> = Vec::new();
+    let mut pattern_raw: Option<String> = None;
+    let mut list = false;
+    let mut regex = false;
+    let mut auto_anchor = false;
+    let mut max_results = None;
     let mut lang_raw: Option<String> = None;
     let mut kind_raw: Option<String> = None;
     let mut direction = "origin".to_string();
@@ -1318,6 +1362,7 @@ fn main() -> ExitCode {
     let mut anchor_file: Option<String> = None;
     let mut anchor_line: Option<usize> = None;
     let mut anchor_col: Option<usize> = None;
+    let mut resolved_anchor: Option<(usize, usize)> = None;
     let mut max_depth: usize = 2;
     let mut max_steps: usize = 48;
     let mut model_raw: Option<String> = None;
@@ -1332,7 +1377,22 @@ fn main() -> ExitCode {
         match argv[i].as_str() {
             "--repo" if i + 1 < argv.len() => { repo_raw = argv[i + 1].clone(); i += 2; }
             "--scope" if i + 1 < argv.len() => { scope_args.push(argv[i + 1].clone()); i += 2; }
-            "--symbol" | "--entry-symbol" | "--anchor-symbol" | "--pattern" if i + 1 < argv.len() => {
+            "--pattern" if i + 1 < argv.len() && pattern_raw.is_none() => {
+                pattern_raw = Some(argv[i + 1].clone());
+                i += 2;
+            }
+            "--list" if sub == "symbols" => { list = true; i += 1; }
+            "--regex" if sub == "search" => { regex = true; i += 1; }
+            "--auto-anchor" if sub == "value-flow" => { auto_anchor = true; i += 1; }
+            "--max-results" if i + 1 < argv.len() && max_results.is_none() => {
+                let raw = &argv[i + 1];
+                let Some(n) = raw.parse::<usize>().ok().filter(|&n| n > 0 && raw.bytes().all(|b| b.is_ascii_digit())) else {
+                    return reject_json("ARGUMENTS_INVALID", "--max-results requires a positive integer");
+                };
+                max_results = Some(n);
+                i += 2;
+            }
+            "--symbol" | "--entry-symbol" | "--anchor-symbol" if i + 1 < argv.len() => {
                 symbol_args.push(argv[i + 1].clone());
                 i += 2;
             }
@@ -1409,7 +1469,7 @@ fn main() -> ExitCode {
         }
     }
 
-    let norm_anchor_file = match anchor_file {
+    let mut norm_anchor_file = match anchor_file {
         Some(ref af) => match normalize_rel_path(&repo_canon, af) {
             Some(nf) if verify_confined_rel_path(&repo_canon, &nf).is_ok() => Some(nf),
             _ => return reject_json("INVALID_ANCHOR_FILE", &format!("invalid --anchor-file: {af}")),
@@ -1417,11 +1477,56 @@ fn main() -> ExitCode {
         None => None,
     };
 
-    let symbols = split_csv(&symbol_args);
-    if symbols.is_empty() {
+    let Some(&(_, limit, ceiling)) = RESULT_LIMITS.iter().find(|row| row.0 == (list, regex)) else {
+        return reject_json("ARGUMENTS_INVALID", "invalid scan mode");
+    };
+    let limit = max_results.unwrap_or(limit);
+    if limit > ceiling {
+        return reject_json("ARGUMENTS_INVALID", "--max-results requires --list (1..=1000) or --regex (1..=500)");
+    }
+    if (pattern_raw.is_some() && !symbol_args.is_empty()) || (auto_anchor && (norm_anchor_file.is_some() || anchor_line.is_some() || anchor_col.is_some())) {
+        return reject_json("ARGUMENTS_INVALID", "use one target and one anchor mode");
+    }
+    let symbols = pattern_raw.map(|s| vec![s]).unwrap_or_else(|| split_csv(&symbol_args));
+    if symbols.is_empty() && !list {
         return reject_json("MISSING_SYMBOL", "--symbol (or --pattern) is required");
     }
 
+    let explicit_lang = lang_raw.as_deref().and_then(Lang::from_alias).filter(|l| *l != Lang::ConfigOrOther);
+    if lang_raw.is_some() && explicit_lang.is_none() && (sub != "search" || regex) {
+        return reject_json("UNSUPPORTED_LANGUAGE", "supported: ts, js, rust, python, cpp, swift");
+    }
+    if list {
+        return match symbol_list::scan(&repo_canon, &norm_scopes, explicit_lang, limit) {
+            Ok(out) => { println!("{out}"); ExitCode::SUCCESS }
+            Err(e) => reject_json("SYMBOL_SCAN_FAILED", &e),
+        };
+    }
+    if regex {
+        if symbols.len() != 1 {
+            return reject_json("ARGUMENTS_INVALID", "--regex requires one pattern");
+        }
+        let started = now_ms();
+        let lang = explicit_lang.unwrap_or(Lang::ConfigOrOther);
+        let (hits, gap) = match regex_search::run(&repo_canon, &norm_scopes, lang, &symbols[0], limit) {
+            Ok(result) => result,
+            Err((code, message)) => return reject_json(code, &message),
+        };
+        let (_, status, exit) = SEARCH_OUTCOMES.iter().find(|r| r.0 == (gap.is_some(), hits.is_empty())).unwrap();
+        let rows: Vec<_> = hits.iter().map(|h| object!({
+            "file": h.rel_path, "line": h.line, "col": h.col, "snippet": h.snippet,
+        })).collect();
+        let gaps: Vec<_> = gap.into_iter().map(|code| object!({"code":code})).collect();
+        let raw = object!({
+            "schema":"nnanything.nn-code.search.v1", "status":status, "pattern":symbols[0], "regex":true,
+            "matches":rows, "matchCount":rows.len(), "matchTruncated":gap.is_some(),
+            "gaps":gaps, "durationMs":(now_ms() - started).max(0),
+        });
+        return match view.project(&repo_canon, raw.to_string()) {
+            Ok(out) => { println!("{out}"); ExitCode::from(*exit) }
+            Err(e) => reject_json("SEARCH_RG_FAILED", &e),
+        };
+    }
     let db_path = resolve_db_path(db_raw.as_deref());
     let model_path = match resolve_model_path(model_raw.as_deref()) {
         Ok(p) => p,
@@ -1479,11 +1584,8 @@ fn main() -> ExitCode {
             truncated.then_some("RG_HIT_LIMIT"),
         ];
         let terminal_reason = gap_codes.iter().copied().flatten().next();
-        let (status, exit) = match (terminal_reason, all_hits.is_empty()) {
-            (Some(_), _) => ("incomplete", 2),
-            (None, true) => ("not_found", 1),
-            (None, false) => ("achieved", 0),
-        };
+        let &(_, status, exit) = SEARCH_OUTCOMES.iter()
+            .find(|r| r.0 == (terminal_reason.is_some(), all_hits.is_empty())).unwrap();
         let gaps_json = gap_codes.into_iter().flatten()
             .map(|code| format!("{{\"code\":{}}}", escape_json_str(code)))
             .collect::<Vec<_>>().join(",");
@@ -1556,19 +1658,20 @@ fn main() -> ExitCode {
         return ExitCode::from(exit);
     };
 
-    let lang = if let Some(ref lr) = lang_raw {
-        match Lang::from_alias(lr) {
-            Some(l) if l != Lang::ConfigOrOther => l,
-            _ => return reject_json("UNSUPPORTED_LANGUAGE", &format!("unsupported --language: {lr} (supported: ts, js, rust, python, cpp, swift)")),
-        }
+    let (langs, skipped_extensions) = if let Some(l) = explicit_lang {
+        (vec![l], Vec::new())
     } else if let Some(ref af) = norm_anchor_file {
         let dl = Lang::detect_from_path(af);
-        if dl == Lang::ConfigOrOther { Lang::Ts } else { dl }
+        (vec![if dl == Lang::ConfigOrOther { Lang::Ts } else { dl }], Vec::new())
     } else if norm_scopes.len() == 1 && repo_canon.join(&norm_scopes[0]).is_file() {
         let dl = Lang::detect_from_path(&norm_scopes[0]);
-        if dl == Lang::ConfigOrOther { Lang::Ts } else { dl }
+        (vec![if dl == Lang::ConfigOrOther { Lang::Ts } else { dl }], Vec::new())
     } else {
-        return reject_json("MISSING_LANGUAGE", "--language <ts|js|rust|python|cpp|swift> is required for directory scopes");
+        match rg_exec::discover_languages(&repo_canon, &norm_scopes) {
+            Ok((found, _)) if found.is_empty() => return reject_json("NO_SUPPORTED_LANGUAGE_FILES", "no supported language files in scope"),
+            Ok((found, skipped)) => (found, skipped),
+            Err(e) => return reject_json("SCOPE_SCAN_FAILED", &e),
+        }
     };
 
     let effective_kind_str = kind_raw.as_deref().unwrap_or(match sub {
@@ -1591,8 +1694,8 @@ fn main() -> ExitCode {
     if query_kind == QueryKind::Calls {
         let explicit_files = norm_scopes.iter().map(String::as_str).filter(|path| repo_canon.join(path).is_file())
             .chain(norm_anchor_file.as_deref());
-        if let Some(path) = explicit_files.into_iter().find(|path| lang.cpp_call_conflicts(Lang::detect_from_path(path))) {
-            return reject_json("CALL_FILE_LANGUAGE_CONFLICT", &format!("{} cannot verify C++ calls with this file language: {path}", lang.as_str()));
+        if let Some(path) = explicit_files.into_iter().find(|path| langs.iter().any(|l| l.cpp_call_conflicts(Lang::detect_from_path(path)))) {
+            return reject_json("CALL_FILE_LANGUAGE_CONFLICT", &format!("cannot verify C++ calls with this file language: {path}"));
         }
     }
 
@@ -1601,84 +1704,75 @@ fn main() -> ExitCode {
         Err(e) => return reject_json("MODEL_LOAD_FAILED", &e),
     };
 
-    if symbols.len() == 1 {
-        match run_single_symbol_episode(
-            &inference,
-            &db,
-            &db_path,
-            &model,
-            &repo_canon,
-            &repo_id,
-            query_kind,
-            &symbols[0],
-            lang,
-            &norm_scopes,
-            result_mode_all,
-            norm_anchor_file,
-            anchor_line,
-            anchor_col,
-            max_depth,
-            max_steps,
-            declarations_only,
-            &mut view,
-        ) {
-            Ok((json_out, code)) => {
-                println!("{json_out}");
-                ExitCode::from(code)
-            }
-            Err(e) => reject_json("EPISODE_EXECUTION_FAILED", &e),
+    if auto_anchor {
+        let lang = langs[0];
+        if symbols.len() != 1 || norm_scopes.len() != 1 || !repo_canon.join(&norm_scopes[0]).is_file() {
+            return reject_json("ARGUMENTS_INVALID", "--auto-anchor requires one symbol and one file scope");
         }
-    } else {
-        let mut results = Vec::new();
-        let mut worst_code = 0u8;
-        let mut all_not_found = true;
-        for sym in &symbols {
-            match run_single_symbol_episode(
-                &inference,
-                &db,
-                &db_path,
-                &model,
-                &repo_canon,
-                &repo_id,
-                query_kind,
-                sym,
-                lang,
-                &norm_scopes,
-                result_mode_all,
-                norm_anchor_file.clone(),
-                anchor_line,
-                anchor_col,
-                max_depth,
-                max_steps,
-                declarations_only,
-                &mut view,
-            ) {
-                Ok((j, code)) => {
-                    if code != 1 {
-                        all_not_found = false;
-                    }
-                    if code == 2 || code == 4 {
-                        worst_code = worst_code.max(code);
-                    }
-                    results.push(j);
-                }
-                Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
-            }
-        }
-        let batch_code = if worst_code != 0 {
-            worst_code
-        } else if all_not_found {
-            1
-        } else {
-            0
+        let file = norm_scopes[0].clone();
+        let src = match verify_confined_rel_path(&repo_canon, &file).and_then(|p| fs::read_to_string(p).map_err(|e| e.to_string())) {
+            Ok(text) => text,
+            Err(e) => return reject_json("INVALID_ANCHOR_FILE", &e),
         };
-        println!(
-            "{{\"schema\":\"nnanything.nn-code.single-table-batch.v1\",\"count\":{},\"results\":[{}]}}",
-            results.len(),
-            results.join(",")
-        );
-        ExitCode::from(batch_code)
+        let candidates: Vec<(usize, usize, String)> = ast_verify::local_anchors(&src, lang, &symbols[0]);
+        if let [(line, col, _)] = candidates.as_slice() {
+            norm_anchor_file = Some(file.clone());
+            anchor_line = Some(*line);
+            anchor_col = Some(*col);
+            resolved_anchor = Some((*line, *col));
+        } else {
+            let rows: Vec<_> = candidates.iter().map(|(line, col, snippet)| object!({
+                "file": file, "line": line, "col": col, "snippet": snippet.trim(),
+            })).collect();
+            let raw = object!({
+                "schema":"nnanything.nn-code.single-table.v1", "queryKind":query_kind.as_str(),
+                "symbol":symbols[0], "language":lang.as_str(), "status":"incomplete",
+                "terminalReason":"BLOCKING_SITE_GAP_PRESENT",
+                "verifiedMatches":[], "gaps":[], "resolvedAnchor": Value::Null, "candidateAnchors":rows,
+            });
+            let projected = match view.project(&repo_canon, raw.to_string()) {
+                Ok(out) => out,
+                Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
+            };
+            println!("{projected}");
+            return ExitCode::from(2);
+        }
     }
+    let multi = langs.len() > 1;
+    let mut execute = || {
+        let mut entries = Vec::new();
+        let mut sites = BTreeSet::new();
+        let mut codes = BTreeSet::new();
+        for &lang in &langs {
+            let scopes: Vec<_> = norm_scopes.iter().filter(|scope| !multi || repo_canon.join(scope).is_dir()
+                || Lang::detect_from_path(scope) == lang).cloned().collect();
+            for sym in &symbols {
+                let (text, code) = match run_single_symbol_episode(
+                    &inference, &db, &db_path, &model, &repo_canon, &repo_id, query_kind, sym, lang,
+                    &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
+                    max_depth, max_steps, declarations_only, resolved_anchor, multi.then_some(&mut sites), &mut view,
+                ) {
+                    Ok(result) => result,
+                    Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
+                };
+                codes.insert(code);
+                entries.push(text);
+            }
+        }
+        let code = EXIT_PRIORITY.iter().rev().find(|c| codes.contains(*c)).unwrap();
+        if multi {
+            let skipped: Vec<_> = skipped_extensions.iter().map(|e| format!(".{e}")).collect();
+            println!(r#"{{"schema":"nnanything.nn-code.multi-lang-batch.v1","resultsByLanguage":[{}],"skippedExtensions":{},"totalVerified":{}}}"#,
+                entries.join(","), object!(skipped), sites.len());
+        } else if entries.len() == 1 {
+            println!("{}", entries[0]);
+        } else {
+            println!(r#"{{"schema":"nnanything.nn-code.single-table-batch.v1","count":{},"results":[{}]}}"#,
+                entries.len(), entries.join(","));
+        }
+        ExitCode::from(*code)
+    };
+    if multi { rg_exec::with_auto_language(execute) } else { execute() }
 }
 
 #[cfg(test)]
