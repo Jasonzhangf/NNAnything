@@ -5453,3 +5453,12 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 - `b66.exit` 与 `b66-postrelease.exit` 均为 0。两次均从 `../s1-run-20261224/b66/collect.mjs` 取首条 train 任务，经 `dist/bin/nn-code` 实际查询、标注并核对 episode，结果 achieved、一致且证据关联。仅证明该样例，非全量采集；没有 `application/browser-runner/collect.mjs` 同参复验回执。
 - 前次 `3c488e2`（`../bug0016-gate-20261226/subreceipts.txt`）：typecheck 退出 2、build 退出 1，诊断含模块缺失和隐式 any。H1/H2/H3/snippet 合计 14 通过、50 失败，反复出现 `dist/bin/nn-code` 与 `dist/models/nn-browser-policy.nnbin` 缺失。本次构建后 H1-postrelease、H2 分别通过 9、40 项。前次 collect 退出 4、`INVALID_JSON`，不能用本次单样例结果认定该错误已修复。
 - `../hands-baseline-run-20261226/versions-and-results.log`：`2e504b8` 的 npm ci、npm build、Cargo release 均退出 0，`appsdk verify .` 退出 1，报同一 `lib/adapters` 层目录违规。该对照不证明其他失败也是基线问题。
+
+`ReviewReceipt.md` 对 `65c2644` 的复核结论为拒绝，集成仍阻断。`receipt.json` 的 `verified_green` 只对应合并至 `1e02c12` 时的范围，不覆盖 `65c2644` 修改的 `tests/nn-browser-chips.test.mjs` 和 `tests/nn-browser-single-table.test.mjs`。`http/transport.diff` 与该提交差异一致，但运行早于提交，不能替代该版本的新回执。
+
+- HTTP：改用回环服务后仍保留 H3 对 `file://` 的拒绝。`http/complete.log` 退出 1（53 通过、2 失败、1 跳过）。第 1 项在隔离树缺 `lib/adapters/computer-use/operations.json`，`semantic_contracts.rs:102` 的 `include_bytes!` 编译失败（101）。第 28 项离线搜索实返 `snippet: null`、`snippetStatus: 'not_present_in_card'`，预期未含这两个字段。
+- 分项：`full/nn-code-chips.log` 同样缺上述隔离树文件。`chips/commands.log` 记录在 `1e02c12` 手动复制合同后才通过，不能算仓内修复。`full/` 下 recursive-goal-run-table、recursive-goal-completion、nn-code-operation-spec、nn-code-single-table-flywheel 各自退出 0，不代表全套通过。
+- 全套：`full/preflight.log` 资产检查退出 2。未设置 `NN_HANDWIRED_ROOT`（Handwired 源码根）、`NN_CLI_COMMAND_PROFILE`（command 的 `candidate.json`）、`NN_CWD_RELATION_PROFILE`（cwd 的 `relation-candidate.json`）、`NN_CODE_TEST_RUST_INNER_DOC_PACKAGE`（nn-code 发布包 `models/rust/declarations/candidate.json`）。`npm run test:full` 未执行；它还会重建共享 dist 并运行桌面测试。
+- AX：`ax/diagnosis.txt` 记录有效 UID 与控制台用户一致，未证实桌面隔离。测试会枚举应用，且可能重新激活非夹具应用，故未运行 `tests/nn-computer.test.mjs`，也未探测 GUI、AX 或权限。历史 `AX_READ_AXWindows_-25204` 出在标题过滤前的根属性读取，不能据此认定权限不足或超时。
+- 安装：`preflight/facts.log`、`preflight/review.log` 显示现有 nn-browser、nn-code、nn-infer 链接最终指向主仓 dist/bin。候选 dist/bin 与目标目录跨设备，不能沿链接覆盖或直接跨设备改名。只能在各目标目录内暂存后逐项改名，两套安装器均不保证整体原子性。本轮仅预检，未安装、合并或推送。
+- `appsdk verify .` 仍退出 1，`FORBIDDEN_LAYER_DIR: lib/adapters` 与 `2e504b8` 基线一致，无新增发现，不是通过。以上仅归档已有证据，未重跑。
