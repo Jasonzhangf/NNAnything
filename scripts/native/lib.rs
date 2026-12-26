@@ -28,5 +28,14 @@ mod nnbin_denominator_tests;
 
 pub mod film;
 
+pub mod train_entry;
+#[cfg(test)]
+mod train_entry_tests;
+
+pub mod domain_encoders;
+
+#[cfg(test)]
+mod domain_encoders_tests;
+
 #[cfg(test)]
 mod nnbin_lineage_tests;

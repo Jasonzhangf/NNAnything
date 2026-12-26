@@ -11,7 +11,7 @@ use std::process;
 use std::sync::Arc;
 use std::thread;
 
-use nn_native::nnbin::{decode_nnbin, forward_mlp64, FORMAT_VERSION, HIDDEN_DIM, INPUT_DIM, OUTPUT_DIM};
+use nn_native::nnbin::{decode_nnbin, forward_mlp64, HIDDEN_DIM, INPUT_DIM, OUTPUT_DIM};
 
 struct Model {
     name: String,
@@ -242,8 +242,56 @@ fn load_models_into_registry(target: &str) -> Result<HashMap<String, Arc<Model>>
     Ok(map)
 }
 
+fn run_train_entry(args: &[String]) -> Result<String, (i32, String)> {
+    let mut mode = None;
+    let mut request_path = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--mode" => mode = iter.next().cloned(),
+            other => {
+                if request_path.is_some() { return Err((2, "UNEXPECTED_ARGUMENT".into())); }
+                request_path = Some(other.to_string());
+            }
+        }
+    }
+    let mode = mode.ok_or((2, "MISSING_MODE".to_string()))?;
+    if !["trainer", "calibrator", "evaluator"].contains(&mode.as_str()) {
+        return Err((2, "UNKNOWN_MODE".into()));
+    }
+    let request_path = request_path.ok_or((2, "MISSING_REQUEST_PATH".to_string()))?;
+    let bytes = fs::read(&request_path).map_err(|e| (2, format!("REQUEST_READ_FAILED: {e}")))?;
+    let request: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| (2, format!("INVALID_REQUEST_JSON: {e}")))?;
+    let models = if mode == "trainer" {
+        let parent = nn_native::nnbin::parse_nnbin_bytes(
+            &fs::read(request["base_model_path"].as_str().ok_or((2, "MISSING_OR_INVALID_base_model_path".to_string()))?)
+                .map_err(|e| (2, format!("MODEL_READ_FAILED: {e}")))?,
+        ).map_err(|e| (2, e))?;
+        Some((parent.clone(), parent))
+    } else {
+        None
+    };
+    let receipt = nn_native::train_entry::run(&mode, request, models.as_ref().map(|(p, c)| (p, c)))
+        .map_err(|e| (2, e))?;
+    let mut receipt = receipt;
+    receipt["argv"] = serde_json::json!(std::env::args().collect::<Vec<_>>());
+    receipt["request_sha256"] = serde_json::json!(nn_native::sha256::sha256_hex(&bytes));
+    serde_json::to_string(&receipt).map_err(|e| (2, e.to_string()))
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "train-entry") {
+        let command = run_train_entry(&args[2..]);
+        match command {
+            Ok(report) => { println!("{report}"); }
+            Err((code, error)) => {
+                eprintln!("{}", serde_json::json!({"error":error,"code":code,"adoption":"not_applied"}));
+                process::exit(2);
+            }
+        }
+        return;
+    }
     if args.len() < 3 {
         eprintln!("Usage:\n  nn-infer --info <model.nnbin>\n  nn-infer --model <model.nnbin>\n  nn-infer --http <host:port> <models-dir|model.nnbin>");
         process::exit(1);
@@ -299,7 +347,7 @@ fn main() {
     if mode == "--info" {
         println!(
             "{{\"formatVersion\":{},\"inputDim\":{},\"hiddenDim\":{},\"outputDim\":{},\"metadata\":{}}}",
-            FORMAT_VERSION, INPUT_DIM, HIDDEN_DIM, OUTPUT_DIM, model.metadata_json
+            model.weights.format_version, INPUT_DIM, HIDDEN_DIM, OUTPUT_DIM, model.metadata_json
         );
         return;
     }
