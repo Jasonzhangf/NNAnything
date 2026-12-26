@@ -19,6 +19,8 @@ pub mod sha256;
 
 pub mod reason_ir;
 
+pub mod semantic_contracts;
+
 pub mod flywheel_core;
 
 #[cfg(test)]
