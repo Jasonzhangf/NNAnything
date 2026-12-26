@@ -160,12 +160,12 @@ thread_local! {
     static AUTO_LANGUAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub fn with_auto_language<T>(run: impl FnOnce() -> T) -> T {
+pub fn with_auto_language<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) { AUTO_LANGUAGE.set(self.0); }
     }
-    let _restore = Restore(AUTO_LANGUAGE.replace(true));
+    let _restore = Restore(AUTO_LANGUAGE.replace(enabled));
     run()
 }
 

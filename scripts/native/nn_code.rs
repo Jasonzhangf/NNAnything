@@ -1658,18 +1658,18 @@ fn main() -> ExitCode {
         return ExitCode::from(exit);
     };
 
-    let (langs, skipped_extensions) = if let Some(l) = explicit_lang {
-        (vec![l], Vec::new())
+    let (langs, skipped_extensions, auto_language) = if let Some(l) = explicit_lang {
+        (vec![l], Vec::new(), false)
     } else if let Some(ref af) = norm_anchor_file {
         let dl = Lang::detect_from_path(af);
-        (vec![if dl == Lang::ConfigOrOther { Lang::Ts } else { dl }], Vec::new())
+        (vec![if dl == Lang::ConfigOrOther { Lang::Ts } else { dl }], Vec::new(), false)
     } else if norm_scopes.len() == 1 && repo_canon.join(&norm_scopes[0]).is_file() {
         let dl = Lang::detect_from_path(&norm_scopes[0]);
-        (vec![if dl == Lang::ConfigOrOther { Lang::Ts } else { dl }], Vec::new())
+        (vec![if dl == Lang::ConfigOrOther { Lang::Ts } else { dl }], Vec::new(), false)
     } else {
         match rg_exec::discover_languages(&repo_canon, &norm_scopes) {
             Ok((found, _)) if found.is_empty() => return reject_json("NO_SUPPORTED_LANGUAGE_FILES", "no supported language files in scope"),
-            Ok((found, skipped)) => (found, skipped),
+            Ok((found, skipped)) => (found, skipped, true),
             Err(e) => return reject_json("SCOPE_SCAN_FAILED", &e),
         }
     };
@@ -1739,12 +1739,12 @@ fn main() -> ExitCode {
         }
     }
     let multi = langs.len() > 1;
-    let mut execute = || {
+    let execute = || {
         let mut entries = Vec::new();
         let mut sites = BTreeSet::new();
         let mut codes = BTreeSet::new();
         for &lang in &langs {
-            let scopes: Vec<_> = norm_scopes.iter().filter(|scope| !multi || repo_canon.join(scope).is_dir()
+            let scopes: Vec<_> = norm_scopes.iter().filter(|scope| !auto_language || repo_canon.join(scope).is_dir()
                 || Lang::detect_from_path(scope) == lang).cloned().collect();
             for sym in &symbols {
                 let (text, code) = match run_single_symbol_episode(
@@ -1772,7 +1772,7 @@ fn main() -> ExitCode {
         }
         ExitCode::from(*code)
     };
-    if multi { rg_exec::with_auto_language(execute) } else { execute() }
+    rg_exec::with_auto_language(auto_language, execute)
 }
 
 #[cfg(test)]
