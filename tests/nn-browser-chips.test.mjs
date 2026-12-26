@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { createServer } from "node:http";
 
-test("browser observation wiring follows its table and rejects overlap before writing", t => {
+test("browser observation wiring follows its table and rejects overlap before writing", async t => {
   const dir = mkdtempSync(join(tmpdir(), "nn-chip-policy-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const src = join(dir, "native");
@@ -20,18 +20,26 @@ test("browser observation wiring follows its table and rejects overlap before wr
     {id:"a", tag:"article", surfaceKind:"item", itemKey:"1", label:"Item", x:20, y:40, w:200, h:40}
   ]};
   writeFileSync(page, '<script id="nn-viewport-spec" type="application/json">' + JSON.stringify(spec) + '</script>');
-  const goal = {profileId:"iso-chip",url:pathToFileURL(page).href,
+  const server = createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html;charset=utf-8" });
+    res.end(readFileSync(page));
+  });
+  await new Promise((done, reject) => server.once("error", reject).listen(0, "127.0.0.1", done));
+  t.after(() => new Promise(done => server.close(done)));
+  const goal = {profileId:"iso-chip",url:`http://127.0.0.1:${server.address().port}/items.html`,
     conditions:[{id:"items",kind:"extract_items",targetCount:1}]};
   const model = join(dir, "model.nnbin");
   cpSync(resolve("dist/models/nn-browser-policy.nnbin"), model);
   const original = readFileSync(model);
   const exe = process.platform === "win32" ? "nn-browser.exe" : "nn-browser";
   function run(bin, db) {
-    const result = spawnSync(bin, ["run", "--goal", JSON.stringify(goal), "--model-path", model,
+    return new Promise((done, reject) => execFile(bin, ["run", "--goal", JSON.stringify(goal), "--model-path", model,
       "--driver-path",resolve("application/browser-runner/driver.mjs"), "--db-path", db],
-      { encoding:"utf8", timeout:15000, env:{...process.env, NN_BROWSER_BACKEND:"http-viewport"} });
-    assert.ifError(result.error);
-    return result;
+      { encoding:"utf8", timeout:15000, env:{...process.env, NN_BROWSER_BACKEND:"http-viewport"} },
+      (error, stdout, stderr) => {
+        if (error && !Number.isInteger(error.code)) return reject(error);
+        done({status: error ? error.code : 0, stdout, stderr});
+      }));
   }
   function variant(replacement) {
     writeFileSync(table, source.replace(row, replacement));
@@ -41,14 +49,14 @@ test("browser observation wiring follows its table and rejects overlap before wr
     assert.equal(build.status,0,build.stderr);
     return join(dir,"target","debug",exe);
   }
-  const base = run(resolve("dist/bin",exe),join(dir,"base.db"));
+  const base = await run(resolve("dist/bin",exe),join(dir,"base.db"));
   assert.equal(base.status,0,base.stderr + base.stdout);
   assert.equal(JSON.parse(base.stdout).extractedItemsCount,1);
-  const changed = run(variant('(false,None,"unknown")'),join(dir,"changed.db"));
+  const changed = await run(variant('(false,None,"unknown")'),join(dir,"changed.db"));
   assert.equal(changed.status,3,changed.stderr + changed.stdout);
   assert.equal(JSON.parse(changed.stdout).observationFailure.errorCode,"EMPTY_VIEWPORT");
   const db = join(dir,"conflict.db");
-  const denied = run(variant(row + ',(false,None,"unknown")'),db);
+  const denied = await run(variant(row + ',(false,None,"unknown")'),db);
   assert.equal(denied.status,2,denied.stderr + denied.stdout);
   assert.match(denied.stderr,/TABLE_RULE_AMBIGUOUS/);
   assert.equal(existsSync(db),false);

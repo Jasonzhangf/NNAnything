@@ -4,7 +4,9 @@ import { createServer } from "node:http";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import test from "node:test";
+import test, { after, before } from "node:test";
+import { Worker } from "node:worker_threads";
+import { once } from "node:events";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -32,11 +34,43 @@ function makeSandbox(prefix) {
   };
 }
 
+// spawnSync blocks this thread, so serve the isolated fixture directory off-thread.
+let fixtures, origin, fixtureDir;
+before(async () => {
+  fixtureDir = mkdtempSync(join(tmpdir(), "nn-browser-pages-"));
+  fixtures = new Worker(`
+    const { parentPort, workerData } = require("node:worker_threads");
+    const { readFile } = require("node:fs");
+    const server = require("node:http").createServer((req, res) => {
+      if (!/^[/][0-9]+[.]html$/.test(req.url)) return res.writeHead(404).end();
+      readFile(workerData + req.url, (error, html) => {
+        res.writeHead(error ? 404 : 200, { "Content-Type": "text/html;charset=utf-8" });
+        res.end(html);
+      });
+    });
+    server.listen(0, "127.0.0.1", () => parentPort.postMessage(server.address().port));
+  `, { eval: true, workerData: fixtureDir });
+  const [port] = await once(fixtures, "message");
+  origin = `http://127.0.0.1:${port}`;
+});
+after(async () => {
+  await fixtures.terminate();
+  rmSync(fixtureDir, { recursive: true, force: true });
+});
+
+const pages = new Map();
+function fixtureUrl(path) {
+  if (!pages.has(path)) pages.set(path, `${pages.size}.html`);
+  const name = pages.get(path);
+  copyFileSync(path, join(fixtureDir, name));
+  return `${origin}/${name}`;
+}
+
 function writeViewportFixture(dir, name, specObj) {
   const filePath = join(dir, `${name}.html`);
   const html = `<!doctype html><html><body><script id="nn-viewport-spec" type="application/json">${JSON.stringify(specObj)}</script></body></html>`;
   writeFileSync(filePath, html, "utf8");
-  return pathToFileURL(filePath).toString();
+  return fixtureUrl(filePath);
 }
 
 function runNnBrowser(args, extraEnv = {}) {
@@ -1240,16 +1274,18 @@ test("offline Chrome distinguishes painted notices from covered noninteractive t
 }, () => {
   const sb = makeSandbox("risk-chrome");
   try {
+    const page = join(sb.dir, "notice.html");
+    const url = origin + "/notice.html";
     const preload = join(sb.dir, "local-page.cjs");
     writeFileSync(preload, `
       const {chromium} = require(process.env.NN_TEST_PLAYWRIGHT);
       globalThis.taskSpace = async () => {
         const browser = await chromium.launch({channel:"chrome",headless:true});
         const page = await browser.newPage({offline:true});
+        await page.route(${JSON.stringify(url)}, route => route.fulfill({path:${JSON.stringify(page)}}));
         return {page,finish:()=>browser.close()};
       };
     `);
-    const page = join(sb.dir, "notice.html");
     const split = "<span>访问</span><b>异常</b>";
     for (const [covered, prompt] of [
       [false,"访问异常"], [true,"访问异常"], [false,split],
@@ -1258,7 +1294,7 @@ test("offline Chrome distinguishes painted notices from covered noninteractive t
       writeFileSync(page, '<meta charset="utf-8"><h1>搜索结果</h1>' +
         '<div style="position:absolute;top:150px;pointer-events:none">' + prompt + '</div>' +
         (covered ? '<div style="position:fixed;inset:100px 0 0;background:white"></div>' : ''));
-      const goal = {profileId:"iso-risk-chrome",url:pathToFileURL(page).href,
+      const goal = {profileId:"iso-risk-chrome",url,
         conditions:[{id:"ready",kind:"reach_text",expectedValue:"搜索结果"}]};
       const result = runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
         "--goal",JSON.stringify(goal)], {NODE_OPTIONS:'--require="' + preload + '"'});
@@ -1268,7 +1304,7 @@ test("offline Chrome distinguishes painted notices from covered noninteractive t
     for (const [style, visible] of [["",true],["display:none",false],["top:3000px",false],["top:150px",false]]) {
       writeFileSync(page, '<p style="position:absolute;' + style + '">Opened</p>' +
         '<div style="position:fixed;inset:100px 0 0;background:white"></div>');
-      const goal = {profileId:"iso-plain-text",url:pathToFileURL(page).href,maxSteps:1,
+      const goal = {profileId:"iso-plain-text",url,maxSteps:1,
         conditions:[{id:"proof",kind:"reach_text",expectedValue:"Opened"}]};
       const result = runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
         "--goal",JSON.stringify(goal)], {NODE_OPTIONS:'--require="' + preload + '"'});
@@ -1559,7 +1595,7 @@ test("only visible text can witness a requested dialog",{skip:!process.env.NN_TE
       const path=join(sb.dir,"dialog.html");
       writeFileSync(path,`<dialog open><button aria-label="Review details">?</button>${visible?"<p>Review details</p>":""}</dialog>`);
       const result=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,"--goal",
-        JSON.stringify({url:pathToFileURL(path).href,profileId:"iso-test",conditions:[
+        JSON.stringify({url:fixtureUrl(path),profileId:"iso-test",conditions:[
           {id:"notice",kind:"reach_text",expectedValue:"Review details"}]})],
         {NN_BROWSER_PLAYWRIGHT:process.env.NN_TEST_PLAYWRIGHT});
       const trace=JSON.parse(result.stdout);
@@ -1585,7 +1621,7 @@ test("each modal condition needs painted text and duplicate actions block Enter"
       const conditions=texts.length?texts.map((expectedValue,i)=>({id:"text"+i,kind:"reach_text",expectedValue})):
         [{id:"target",kind:"click_target",expectedValue:"Confirm"}];
       const result=runNnBrowser(["run","--db-path",sb.dbPath,"--model-path",sb.modelPath,
-        "--goal",JSON.stringify({url:pathToFileURL(path).href,profileId:"iso-test",submitOnEnter:true,conditions})],
+        "--goal",JSON.stringify({url:fixtureUrl(path),profileId:"iso-test",submitOnEnter:true,conditions})],
         {NN_BROWSER_PLAYWRIGHT:process.env.NN_TEST_PLAYWRIGHT});
       const trace=JSON.parse(result.stdout);
       assert.equal(trace.status,"Unachievable",result.stdout);
