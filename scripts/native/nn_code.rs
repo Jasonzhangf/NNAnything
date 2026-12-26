@@ -49,19 +49,54 @@ struct OutputSpec {
     trace: bool,
     fields: Option<&'static [&'static str]>,
     unverified: usize,
-    loose: usize,
+    loose_sample: usize,
+    loose_display: usize,
+    indexed_queries: &'static [&'static str],
 }
 
 // @table:protocols object=OutputSpec module=nn-code protocol=output-mode
 const OUTPUT_MODE_SPECS: &[OutputSpec] = &[
-    OutputSpec { flags: (false, false), trace: false, fields: None, unverified: usize::MAX, loose: 20 },
-    OutputSpec { flags: (false, true), trace: true, fields: None, unverified: usize::MAX, loose: 20 },
-    OutputSpec { flags: (true, false), trace: false, unverified: 10, loose: 5, fields: Some(&[
+    OutputSpec { flags: (false, false), trace: false, fields: None, unverified: usize::MAX, loose_sample: 20, loose_display: 20, indexed_queries: &[] },
+    OutputSpec { flags: (false, true), trace: true, fields: None, unverified: usize::MAX, loose_sample: 20, loose_display: 20, indexed_queries: &[] },
+    OutputSpec { flags: (true, false), trace: false, unverified: 10, loose_sample: 20, loose_display: 5, indexed_queries: &["calls"], fields: Some(&[
         "schema", "runId", "status", "queryKind", "symbol", "language", "stepsExecuted", "durationMs",
         "terminalReason", "verifiedCount", "verifiedMatches", "gaps", "unverifiedCandidates",
         "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount",
     ]) },
 ];
+
+// Command eligibility follows the original verb, while dictionary encoding
+// follows the effective query kind (including aliases and --kind overrides).
+const BODY_COMMANDS: &[&str] = &["symbols", "discover-verify"];
+const BODY_KINDS: &[&str] = &["declaration"];
+const BODY_LIMIT: usize = 120;
+const CONTEXT_LIMIT: usize = 400;
+
+// @table:protocols object=OutputView module=nn-code protocol=output-rows
+// collection, inline source, short keys
+const OUTPUT_ROWS: &[(&str, bool, bool)] = &[
+    ("verifiedMatches", true, true), ("matches", true, false),
+    ("gaps", false, false), ("unverifiedCandidates", false, false),
+];
+
+#[derive(Clone, Copy)]
+struct BodyPlan {
+    status: Option<&'static str>,
+    read: bool,
+}
+
+// @table:decisions object=BodyPlan module=nn-code
+// requested, supported kind, ordered span, initial projection
+const BODY_RULES: &[(bool, Option<bool>, Option<bool>, BodyPlan)] = &[
+    (false, None, None, BodyPlan { status: None, read: false }),
+    (true, Some(false), None, BodyPlan { status: Some("not_declaration"), read: false }),
+    (true, Some(true), Some(false), BodyPlan { status: Some("span_unavailable"), read: false }),
+    (true, Some(true), Some(true), BodyPlan { status: Some("span_unavailable"), read: true }),
+];
+
+// Missing digest, invalid text and out-of-file spans retain span_unavailable.
+const BODY_READ_ERRORS: &[(&str, &str)] = &[("stale_since_verify", "stale_since_verify")];
+const BODY_COMPLETE: [(bool, &str); 2] = [(false, "ok"), (true, "truncated")];
 
 struct OutputView {
     spec: &'static OutputSpec,
@@ -82,36 +117,42 @@ fn verified_source(root: &Path, item: &Value) -> Result<String, &'static str> {
 }
 
 impl OutputView {
-    fn inline(&mut self, root: &Path, item: &mut Value) -> bool {
+    fn inline(&mut self, root: &Path, item: &mut Value) -> Result<bool, String> {
         let start = item["line"].as_u64().unwrap_or_default() as usize;
         let end = item["endLine"].as_u64().unwrap_or_default() as usize;
         if end == 0 && item.get("endLine").is_some() { item["endLine"] = start.into(); }
-        let declaration = item["kind"] == "declaration";
+        let supported = item["kind"].as_str().is_some_and(|k| BODY_KINDS.contains(&k));
+        let ordered = start > 0 && end >= start;
+        let body = appsdk_table_engine::decide(BODY_RULES, appsdk_table_engine::Mode::Unique,
+            |r| r.0 == self.body && r.1.is_none_or(|v| v == supported) && r.2.is_none_or(|v| v == ordered),
+            |r| Ok(r.3))?[0];
         let context = self.radius > 0;
-        let body = self.body && declaration && start > 0 && end >= start;
-        if self.body {
+        if let Some(status) = body.status {
             item["bodyTruncated"] = false.into();
-            item["bodyStatus"] = ["not_declaration", "span_unavailable"][declaration as usize].into();
+            item["bodyStatus"] = status.into();
         }
-        if !body && !context { return false; }
+        if !body.read && !context { return Ok(false); }
         let text = match verified_source(root, item) {
             Ok(text) => text,
             Err(status) => {
                 if context { item["contextStatus"] = status.into(); }
-                if body && status == "stale_since_verify" { item["bodyStatus"] = status.into(); }
-                return false;
+                if let Some(&(_, label)) = BODY_READ_ERRORS.iter().find(|r| body.read && r.0 == status) {
+                    item["bodyStatus"] = label.into();
+                }
+                return Ok(false);
             }
         };
         let lines: Vec<_> = text.split_inclusive('\n').collect();
-        if body && end <= lines.len() {
-            let last = end.min(start + 119);
+        if body.read && end <= lines.len() {
+            let last = end.min(start + BODY_LIMIT - 1);
             item["body"] = lines[start - 1..last].concat().into();
             item["bodyStartLine"] = start.into();
             item["bodyEndLine"] = last.into();
-            item["bodyTruncated"] = (last < end).into();
-            item["bodyStatus"] = ["ok", "truncated"][(last < end) as usize].into();
+            let (truncated, status) = BODY_COMPLETE[(last < end) as usize];
+            item["bodyTruncated"] = truncated.into();
+            item["bodyStatus"] = status.into();
         }
-        if !context { return false; }
+        if !context { return Ok(false); }
         let first = start.saturating_sub(self.radius + 1);
         let requested = (end.max(start) + self.radius).min(lines.len());
         let last = requested.min(first + self.remaining);
@@ -121,20 +162,20 @@ impl OutputView {
             item["contextLines"] = lines[first..last].iter().map(|s| s.trim_end_matches(['\r','\n'])).collect();
             self.remaining -= last - first;
         }
-        last < requested
+        Ok(last < requested)
     }
 
     fn project(&mut self, root: &Path, raw: String) -> Result<String, String> {
         if self.spec.fields.is_none() && !self.body && self.radius == 0 { return Ok(raw); }
         let mut out: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        let indexed = out["queryKind"] == "calls";
+        let indexed = out["queryKind"].as_str().is_some_and(|q| self.spec.indexed_queries.contains(&q));
         let mut truncated = false;
         let mut dictionaries = [Vec::new(), Vec::new(), Vec::new()];
         if let Some(fields) = self.spec.fields {
             out.as_object_mut().unwrap().retain(|key, _| fields.contains(&key.as_str()));
             out["compact"] = true.into();
             for (key, flag, limit) in [("unverifiedCandidates", "unverifiedTruncated", self.spec.unverified),
-                                        ("looseMatches", "looseTruncated", self.spec.loose)] {
+                                        ("looseMatches", "looseTruncated", self.spec.loose_display)] {
                 if let Some(items) = out.get_mut(key).and_then(Value::as_array_mut) {
                     let cut = items.len() > limit;
                     items.truncate(limit);
@@ -142,15 +183,15 @@ impl OutputView {
                 }
             }
         }
-        for key in ["verifiedMatches", "matches", "gaps", "unverifiedCandidates"] {
+        for &(key, inline, short) in OUTPUT_ROWS {
             let Some(items) = out.get_mut(key).and_then(Value::as_array_mut) else { continue };
             for item in items {
-                if matches!(key, "verifiedMatches" | "matches") { truncated |= self.inline(root, item); }
+                if inline { truncated |= self.inline(root, item)?; }
                 if self.spec.fields.is_none() { continue; }
                 let row = item.as_object_mut().unwrap();
                 row.remove("receiptId");
                 row.remove("fileBlake3");
-                if key != "verifiedMatches" { continue; }
+                if !short { continue; }
                 if row["endLine"] == row["line"] { row.remove("endLine"); row.remove("endCol"); }
                 for (long, short) in [("line", "l"), ("col", "c")] {
                     let value = row.remove(long).unwrap();
@@ -167,7 +208,7 @@ impl OutputView {
             }
         }
         if truncated { out["contextTruncated"] = true.into(); }
-        if indexed && self.spec.fields.is_some() {
+        if indexed {
             out["compactFormat"] = "short_keys_indexed".into();
             for (key, values) in ["files", "kinds", "callers"].into_iter().zip(dictionaries) { out[key] = values.into(); }
         }
@@ -496,7 +537,7 @@ fn run_single_symbol_episode<'a>(
     }
     let mut json_out = render_episode_response(db, db_path, &ep.run_id, view.spec.trace, view.body)?;
     if final_status == "not_found" {
-        let loose_items = collect_loose_matches_json(repo_root, scopes, lang, &ep.target_symbol, 20);
+        let loose_items = collect_loose_matches_json(repo_root, scopes, lang, &ep.target_symbol, view.spec.loose_sample);
         if !loose_items.is_empty() && json_out.ends_with('}') {
             json_out.pop();
             json_out.push_str(&format!(
@@ -1321,7 +1362,7 @@ fn main() -> ExitCode {
             "--declarations-only" => { declarations_only = true; i += 1; }
             "--full" => { modes.1 = true; i += 1; }
             "--compact" => { modes.0 = true; i += 1; }
-            "--include-body" => { body = matches!(sub, "symbols" | "discover-verify"); i += 1; }
+            "--include-body" => { body = true; i += 1; }
             "--context-lines" if i + 1 < argv.len() => {
                 let value = &argv[i + 1];
                 let Some(n) = value.parse::<usize>().ok().filter(|&n| n <= 40 && value.bytes().all(|b| b.is_ascii_digit())) else {
@@ -1342,7 +1383,7 @@ fn main() -> ExitCode {
     let Some(spec) = OUTPUT_MODE_SPECS.iter().find(|s| s.flags == modes) else {
         return reject_json("ARGUMENTS_INVALID", "--compact and --full are mutually exclusive");
     };
-    let mut view = OutputView { spec, body, radius, remaining: 400 };
+    let mut view = OutputView { spec, body: body && BODY_COMMANDS.contains(&sub), radius, remaining: CONTEXT_LIMIT };
     let repo_canon = match fs::canonicalize(&repo_raw) {
         Ok(p) if p.is_dir() => p,
         Ok(_) => return reject_json("INVALID_REPO", "--repo must be a directory"),
@@ -1491,7 +1532,7 @@ fn main() -> ExitCode {
             return reject_json("DB_WRITE_FAILED", &e);
         }
         let loose_items = if status == "not_found" {
-            collect_loose_matches_json(&repo_canon, &norm_scopes, lang, sym, 20)
+            collect_loose_matches_json(&repo_canon, &norm_scopes, lang, sym, view.spec.loose_sample)
         } else {
             Vec::new()
         };
@@ -1646,6 +1687,22 @@ mod output_tests {
     use serde_json::json;
 
     #[test]
+    fn projection_contract_keeps_sampling_separate_from_display() {
+        for spec in OUTPUT_MODE_SPECS {
+            assert_eq!(spec.loose_sample, 20);
+            assert_eq!(spec.loose_display, if spec.flags.0 { 5 } else { 20 });
+        }
+        let mut view = OutputView { spec: &OUTPUT_MODE_SPECS[0], body: true, radius: 0, remaining: 400 };
+        for (kind, end, status) in [("reference", 2, "not_declaration"), ("declaration", 0, "span_unavailable"), ("declaration", 2, "span_unavailable")] {
+            let mut item = json!({"kind":kind, "line":1, "endLine":end});
+            view.inline(Path::new("."), &mut item).unwrap();
+            assert_eq!(item["bodyStatus"], status);
+            assert_eq!(item["bodyTruncated"], false);
+            assert!(item.get("body").is_none());
+        }
+    }
+
+    #[test]
     fn source_slice_requires_unchanged_confined_bytes() {
         let root = env::temp_dir().join(format!("nn-code-view-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
@@ -1657,12 +1714,12 @@ mod output_tests {
             "kind":"declaration", "line":1, "endLine":2});
         let mut view = OutputView { spec: &OUTPUT_MODE_SPECS[0], body: true, radius: 3, remaining: 400 };
         let mut item = receipt.clone();
-        view.inline(&root, &mut item);
+        view.inline(&root, &mut item).unwrap();
         assert_eq!(item["body"], "first\r\n  second");
         assert_eq!(item["contextLines"], json!(["first", "  second"]));
         fs::write(&path, "changed").unwrap();
         let mut stale = receipt.clone();
-        view.inline(&root, &mut stale);
+        view.inline(&root, &mut stale).unwrap();
         assert_eq!(stale["bodyStatus"], "stale_since_verify");
         assert_eq!(stale["contextStatus"], "stale_since_verify");
         assert!(stale.get("body").is_none() && stale.get("contextLines").is_none());
