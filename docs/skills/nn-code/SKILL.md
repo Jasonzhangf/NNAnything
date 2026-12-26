@@ -100,7 +100,9 @@ nn-code calls --repo "$PWD" --scope src/engine.cc --language cpp --symbol perfor
 
 ## 5. 判断证据是否足够
 
-探索扫描、正则匹配、目录分派和锚点解算都是只读确定性操作，不计模型成绩。不得跟随符号链接。
+探索扫描、正则匹配、目录分派和锚点解算都是确定性操作，只读源码，不计模型成绩。不得跟随符号链接。
+
+`symbols --list` 和 `search --regex` 不加载模型，也不进入训练飞轮（`flywheel_queued = 0`）。两者仍将查询记录和回执分别写入默认状态库或指定库（`--db-path` 或 `NN_CODE_DB_PATH`）的 `episodes` 和 `receipts` 表，按 `run_id` 关联。
 
 - `symbols --list` 不加载 `.nnbin`。`nnanything.nn-code.symbol-list.v1` 的 `mode` 为 `deterministic_scan`。读 `symbols[]` 的 `file, line, col, kind, name, exported` 与 `symbolCount`。检查 `truncated`、`skippedFiles[]` 和可能的 `partialLanguages[]`，不能据此认定 C++ 自由函数已全覆盖。
 - `search --regex` 零命中不返回 `looseMatches`。条数或字节超限、超时分别返回 RC=2 `RG_HIT_LIMIT`、`RG_TIMEOUT`，`matchTruncated: true` 表示结果不全。正则解析失败返回 RC=4 `INVALID_REGEX`；I/O 或权限错误返回 RC=4 `SEARCH_RG_FAILED`。

@@ -404,12 +404,78 @@ Self-Evolving Flywheel Options:
     );
 }
 
-fn reject_json(code: &str, msg: &str) -> ExitCode {
-    println!(
+// @table:protocols object=ScanReceipt module=nn-code protocol=scan-receipt
+// (query kind, model id, non-model marker), receipt operation
+const SCAN_MODES: &[ScanMode] = &[
+    ("symbols", LITERAL_SEARCH_RECEIPT, "literal", "RG_EXACT"),
+    ("symbols", LITERAL_SEARCH_RECEIPT, "regex", "RG_REGEX"),
+    ("symbol_list", "deterministic_scan", "deterministic_scan", "SYMBOL_LIST"),
+];
+type ScanMode = (&'static str, &'static str, &'static str, &'static str);
+const LITERAL_SCAN: ScanMode = SCAN_MODES[0];
+const REGEX_SCAN: ScanMode = SCAN_MODES[1];
+const SYMBOL_SCAN: ScanMode = SCAN_MODES[2];
+
+fn record_scan(
+    db: &Db, (kind, model_id, marker, op): ScanMode, repo_id: &str, repo_canon: &Path,
+    norm_scopes: &[String], lang: Lang, sym: &str, started: i64, status: &str,
+    terminal_reason: Option<&str>, truncated: bool, receipt_exit: i64, args: &Value, receipt_payload: &str,
+) -> Result<String, String> {
+    let dur = (now_ms() - started).max(0);
+    let seed = format!("{started}:{}:search:{sym}", std::process::id());
+    let run_id = format!("nn-code-{started}-{}", &short_id_hex(seed.as_bytes())[..8]);
+    let scopes_json = format!(
+        "[{}]",
+        norm_scopes.iter().map(|s| escape_json_str(s)).collect::<Vec<_>>().join(",")
+    );
+    db.with_tx(|| {
+        let ins = db.prepare(
+            "INSERT INTO episodes (run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, max_depth, max_steps, steps_executed, model_id, model_blake3, status, terminal_reason, flywheel_queued, started_at_ms, duration_ms)
+             VALUES (?1, ?2, ?3, ?12, ?4, ?5, ?6, 'all', 1, 1, 1, ?7, ?13, ?8, ?9, 0, ?10, ?11)",
+        )?;
+        ins.bind_text(1, &run_id)?
+            .bind_text(2, &repo_id)?
+            .bind_text(3, &repo_canon.to_string_lossy())?
+            .bind_text(4, sym)?
+            .bind_text(5, lang.as_str())?
+            .bind_text(6, &scopes_json)?
+            .bind_text(7, model_id)?
+            .bind_text(8, status)?
+            .bind_opt_text(9, terminal_reason)?
+            .bind_i64(10, started)?
+            .bind_i64(11, dur)?
+            .bind_text(12, kind)?
+            .bind_text(13, marker)?
+            .exec_done()?;
+        let rec_id = format!("{run_id}:step-0:{op}");
+        let ins_r = db.prepare(
+            "INSERT INTO receipts (receipt_id, run_id, step_idx, op, target_arg, truncated, exit_code, raw_payload, created_at_ms)
+             VALUES (?1, ?2, 0, ?8, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        ins_r
+            .bind_text(1, &rec_id)?
+            .bind_text(2, &run_id)?
+            .bind_text(3, &args.to_string())?
+            .bind_i64(4, i64::from(truncated))?
+            .bind_i64(5, receipt_exit)?
+            .bind_text(6, &receipt_payload)?
+            .bind_i64(7, now_ms())?
+            .bind_text(8, op)?
+            .exec_done()?;
+        Ok(run_id)
+    })
+}
+
+fn rejection(code: &str, msg: &str) -> String {
+    format!(
         "{{\"schema\":\"nnanything.nn-code.single-table.v1\",\"status\":\"rejected\",\"reasonCode\":{},\"message\":{}}}",
         escape_json_str(code),
         escape_json_str(msg)
-    );
+    )
+}
+
+fn reject_json(code: &str, msg: &str) -> ExitCode {
+    println!("{}", rejection(code, msg));
     ExitCode::from(4)
 }
 
@@ -1496,38 +1562,53 @@ fn main() -> ExitCode {
     if lang_raw.is_some() && explicit_lang.is_none() && (sub != "search" || regex) {
         return reject_json("UNSUPPORTED_LANGUAGE", "supported: ts, js, rust, python, cpp, swift");
     }
-    if list {
-        return match symbol_list::scan(&repo_canon, &norm_scopes, explicit_lang, limit) {
-            Ok(out) => { println!("{out}"); ExitCode::SUCCESS }
-            Err(e) => reject_json("SYMBOL_SCAN_FAILED", &e),
-        };
-    }
-    if regex {
-        if symbols.len() != 1 {
-            return reject_json("ARGUMENTS_INVALID", "--regex requires one pattern");
-        }
+    let db_path = resolve_db_path(db_raw.as_deref());
+    if list || regex {
         let started = now_ms();
         let lang = explicit_lang.unwrap_or(Lang::ConfigOrOther);
-        let (hits, gap) = match regex_search::run(&repo_canon, &norm_scopes, lang, &symbols[0], limit) {
-            Ok(result) => result,
-            Err((code, message)) => return reject_json(code, &message),
+        let target = symbols.first().map(String::as_str).unwrap_or("");
+        let result = if list {
+            symbol_list::scan(&repo_canon, &norm_scopes, explicit_lang, limit)
+                .map(|out| {
+                    let truncated = out["truncated"] == true;
+                    (out.to_string(), "achieved", truncated.then_some("SYMBOL_LIMIT"), 0, truncated)
+                })
+                .map_err(|e| ("SYMBOL_SCAN_FAILED", e))
+        } else if symbols.len() != 1 {
+            Err(("ARGUMENTS_INVALID", "--regex requires one pattern".to_string()))
+        } else {
+            regex_search::run(&repo_canon, &norm_scopes, lang, target, limit).and_then(|(hits, gap)| {
+                let &(_, status, exit) = SEARCH_OUTCOMES.iter().find(|r| r.0 == (gap.is_some(), hits.is_empty())).unwrap();
+                let rows: Vec<_> = hits.iter().map(|h| object!({
+                    "file": h.rel_path, "line": h.line, "col": h.col, "snippet": h.snippet,
+                })).collect();
+                let gaps: Vec<_> = gap.into_iter().map(|code| object!({"code":code})).collect();
+                let raw = object!({
+                    "schema":"nnanything.nn-code.search.v1", "status":status, "pattern":target, "regex":true,
+                    "matches":rows, "matchCount":rows.len(), "matchTruncated":gap.is_some(),
+                    "gaps":gaps, "durationMs":(now_ms() - started).max(0),
+                });
+                view.project(&repo_canon, raw.to_string())
+                    .map(|out| (out, status, gap, exit, gap.is_some()))
+                    .map_err(|e| ("SEARCH_RG_FAILED", e))
+            })
         };
-        let (_, status, exit) = SEARCH_OUTCOMES.iter().find(|r| r.0 == (gap.is_some(), hits.is_empty())).unwrap();
-        let rows: Vec<_> = hits.iter().map(|h| object!({
-            "file": h.rel_path, "line": h.line, "col": h.col, "snippet": h.snippet,
-        })).collect();
-        let gaps: Vec<_> = gap.into_iter().map(|code| object!({"code":code})).collect();
-        let raw = object!({
-            "schema":"nnanything.nn-code.search.v1", "status":status, "pattern":symbols[0], "regex":true,
-            "matches":rows, "matchCount":rows.len(), "matchTruncated":gap.is_some(),
-            "gaps":gaps, "durationMs":(now_ms() - started).max(0),
+        let (out, status, reason, exit, truncated) = result.unwrap_or_else(|(code, message)| {
+            (rejection(code, &message), "rejected", Some(code), 4, false)
         });
-        return match view.project(&repo_canon, raw.to_string()) {
-            Ok(out) => { println!("{out}"); ExitCode::from(*exit) }
-            Err(e) => reject_json("SEARCH_RG_FAILED", &e),
+        let db = match Db::open_unified(&db_path) {
+            Ok(d) => d,
+            Err(e) => return reject_json("DB_OPEN_FAILED", &e),
         };
+        let mode = [REGEX_SCAN, SYMBOL_SCAN][usize::from(list)];
+        let args = object!({"symbol":target, "scopes":norm_scopes, "maxResults":limit, "regex":regex});
+        if let Err(e) = record_scan(&db, mode, &repo_id, &repo_canon, &norm_scopes, lang, target,
+            started, status, reason, truncated, i64::from(exit), &args, &out) {
+            return reject_json("DB_WRITE_FAILED", &e);
+        }
+        println!("{out}");
+        return ExitCode::from(exit);
     }
-    let db_path = resolve_db_path(db_raw.as_deref());
     let model_path = match resolve_model_path(model_raw.as_deref()) {
         Ok(p) => p,
         Err(e) => return reject_json("MODEL_LOAD_FAILED", &e),
@@ -1557,12 +1638,6 @@ fn main() -> ExitCode {
             .and_then(Lang::from_alias)
             .unwrap_or(Lang::ConfigOrOther);
         let started = now_ms();
-        let seed = format!("{started}:{}:search:{sym}", std::process::id());
-        let run_id = format!("nn-code-{started}-{}", &short_id_hex(seed.as_bytes())[..8]);
-        let scopes_json = format!(
-            "[{}]",
-            norm_scopes.iter().map(|s| escape_json_str(s)).collect::<Vec<_>>().join(",")
-        );
         let mut all_hits = Vec::new();
         let mut truncated = false;
         let mut rg_exit = 1;
@@ -1598,41 +1673,12 @@ fn main() -> ExitCode {
             all_hits.len(),
         );
         let dur = (now_ms() - started).max(0);
-        if let Err(e) = db.with_tx(|| {
-            let ins = db.prepare(
-                "INSERT INTO episodes (run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, max_depth, max_steps, steps_executed, model_id, model_blake3, status, terminal_reason, flywheel_queued, started_at_ms, duration_ms)
-                 VALUES (?1, ?2, ?3, 'symbols', ?4, ?5, ?6, 'all', 1, 1, 1, ?7, 'literal', ?8, ?9, 0, ?10, ?11)",
-            )?;
-            ins.bind_text(1, &run_id)?
-                .bind_text(2, &repo_id)?
-                .bind_text(3, &repo_canon.to_string_lossy())?
-                .bind_text(4, sym)?
-                .bind_text(5, lang.as_str())?
-                .bind_text(6, &scopes_json)?
-                .bind_text(7, LITERAL_SEARCH_RECEIPT)?
-                .bind_text(8, status)?
-                .bind_opt_text(9, terminal_reason)?
-                .bind_i64(10, started)?
-                .bind_i64(11, dur)?
-                .exec_done()?;
-            let rec_id = format!("{run_id}:step-0:RG_EXACT");
-            let ins_r = db.prepare(
-                "INSERT INTO receipts (receipt_id, run_id, step_idx, op, target_arg, truncated, exit_code, raw_payload, created_at_ms)
-                 VALUES (?1, ?2, 0, 'RG_EXACT', ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            ins_r
-                .bind_text(1, &rec_id)?
-                .bind_text(2, &run_id)?
-                .bind_text(3, &format!("{{\"symbol\":{},\"scopes\":{scopes_json}}}", escape_json_str(sym)))?
-                .bind_i64(4, i64::from(truncated))?
-                .bind_i64(5, i64::from(rg_exit))?
-                .bind_text(6, &receipt_payload)?
-                .bind_i64(7, now_ms())?
-                .exec_done()?;
-            Ok(())
-        }) {
-            return reject_json("DB_WRITE_FAILED", &e);
-        }
+        let args = object!({"symbol":sym, "scopes":norm_scopes});
+        let run_id = match record_scan(&db, LITERAL_SCAN, &repo_id, &repo_canon, &norm_scopes, lang, sym,
+            started, status, terminal_reason, truncated, i64::from(rg_exit), &args, &receipt_payload) {
+            Ok(id) => id,
+            Err(e) => return reject_json("DB_WRITE_FAILED", &e),
+        };
         let loose_items = if status == "not_found" {
             collect_loose_matches_json(&repo_canon, &norm_scopes, lang, sym, view.spec.loose_sample)
         } else {
