@@ -5,6 +5,8 @@
 // 4. Periodic 2-hour (7200s) self-evolution daemon, non-overlapping flock tick, and SQLite cycle audit log
 
 use crate::ast_verify::{verify_site_ast, PreparedSiteAst};
+#[path = "nn_code_state_migration.rs"]
+pub mod nn_code_state_migration;
 use crate::cpp_call_verify::verify_cpp_call_batch;
 use crate::encoder64::{
     blob_to_features, encode_candidate_64, AtomicOp, CandidateTargetFeatures, Feature, Lang, QueryKind,

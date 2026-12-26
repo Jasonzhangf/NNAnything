@@ -213,6 +213,16 @@ fn reject_json(code: &str, msg: &str) -> ExitCode {
     ExitCode::from(4)
 }
 
+// Single write-entry owner for the unified state schema. Every nn-code command
+// that writes episodes, receipts or decision steps calls this first, so a new
+// store always carries the four unified tables plus the incremental columns
+// before its first row. The migration runs in its own writer transaction and
+// fails closed: a rejected migration aborts the write instead of degrading to a
+// legacy schema.
+fn ensure_write_schema(db: &Db) -> Result<(), String> {
+    flywheel::nn_code_state_migration::migrate_nn_code_state(db).map(|_| ())
+}
+
 // A boundary belongs to the run, not to a candidate. The next decision
 // consumes the same observation as the preceding tool's post-state.
 fn save_policy_state(db: &Db, run: &str, boundary: usize, g: &encoder64::TableGlobalStats) -> Result<(), String> {
@@ -259,6 +269,12 @@ fn run_single_symbol_episode<'a>(
         "[{}]",
         scopes.iter().map(|s| escape_json_str(s)).collect::<Vec<_>>().join(",")
     );
+
+    // Write entry gate: `decision_steps` is written below by the policy stage and
+    // later by cost attribution, so the unified incremental columns must exist
+    // before the first write. A failed migration refuses the episode; it never
+    // falls back to a partial schema. Opening the database stays read-only.
+    ensure_write_schema(db)?;
 
     {
         let ins = db.prepare(
@@ -1302,6 +1318,9 @@ fn main() -> ExitCode {
             all_hits.len(),
         );
         let dur = (now_ms() - started).max(0);
+        if let Err(e) = ensure_write_schema(&db) {
+            return reject_json("DB_WRITE_FAILED", &e);
+        }
         if let Err(e) = db.with_tx(|| {
             let ins = db.prepare(
                 "INSERT INTO episodes (run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, max_depth, max_steps, steps_executed, model_id, model_blake3, status, terminal_reason, flywheel_queued, started_at_ms, duration_ms)
