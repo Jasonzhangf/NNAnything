@@ -10,6 +10,8 @@ mod flywheel;
 use nn_native::{json, nnbin, sha256};
 mod lexer;
 mod rg_exec;
+mod regex_search;
+mod symbol_list;
 mod sqlite;
 mod table_policy;
 
@@ -39,8 +41,198 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// @table:protocols object=ScanLimit module=nn-code protocol=result-limits
+// (list, regex), default, maximum; ordinary queries do not take --max-results.
+const RESULT_LIMITS: &[((bool, bool), usize, usize)] = &[
+    ((false, false), 0, 0), ((true, false), 200, 1000), ((false, true), 100, 500),
+];
+
 const CLI_VERSION: &str = "2.0.0-single-table";
 const LITERAL_SEARCH_RECEIPT: &str = "rg-literal-receipt";
+
+use serde_json::{json as object, Value};
+
+// @table:protocols object=SearchOutcome module=nn-code protocol=search-result
+// (interrupted, empty), status, exit
+const SEARCH_OUTCOMES: &[((bool, bool), &str, u8)] = &[
+    ((false, false), "achieved", 0), ((false, true), "not_found", 1),
+    ((true, false), "incomplete", 2), ((true, true), "incomplete", 2),
+];
+
+// Lowest to highest priority. A success overrides not_found but never a gap.
+const EXIT_PRIORITY: &[u8] = &[1, 0, 2, 4];
+
+struct OutputSpec {
+    flags: (bool, bool), // compact, full
+    trace: bool,
+    fields: Option<&'static [&'static str]>,
+    unverified: usize,
+    loose_sample: usize,
+    loose_display: usize,
+    indexed_queries: &'static [&'static str],
+}
+
+// @table:protocols object=OutputSpec module=nn-code protocol=output-mode
+const OUTPUT_MODE_SPECS: &[OutputSpec] = &[
+    OutputSpec { flags: (false, false), trace: false, fields: None, unverified: usize::MAX, loose_sample: 20, loose_display: 20, indexed_queries: &[] },
+    OutputSpec { flags: (false, true), trace: true, fields: None, unverified: usize::MAX, loose_sample: 20, loose_display: 20, indexed_queries: &[] },
+    OutputSpec { flags: (true, false), trace: false, unverified: 10, loose_sample: 20, loose_display: 5, indexed_queries: &["calls"], fields: Some(&[
+        "schema", "runId", "status", "queryKind", "symbol", "language", "stepsExecuted", "durationMs",
+        "terminalReason", "verifiedCount", "verifiedMatches", "gaps", "unverifiedCandidates",
+        "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount", "matchTruncated", "regex", "resolvedAnchor", "candidateAnchors",
+    ]) },
+];
+
+// Command eligibility follows the original verb, while dictionary encoding
+// follows the effective query kind (including aliases and --kind overrides).
+const BODY_COMMANDS: &[&str] = &["symbols", "discover-verify"];
+const BODY_KINDS: &[&str] = &["declaration"];
+const BODY_LIMIT: usize = 120;
+const CONTEXT_LIMIT: usize = 400;
+
+// @table:protocols object=OutputView module=nn-code protocol=output-rows
+// collection, inline source, short keys
+const OUTPUT_ROWS: &[(&str, bool, bool)] = &[
+    ("verifiedMatches", true, true), ("matches", true, false),
+    ("gaps", false, false), ("unverifiedCandidates", false, false),
+];
+
+#[derive(Clone, Copy)]
+struct BodyPlan {
+    status: Option<&'static str>,
+    read: bool,
+}
+
+// @table:decisions object=BodyPlan module=nn-code
+// requested, supported kind, ordered span, initial projection
+const BODY_RULES: &[(bool, Option<bool>, Option<bool>, BodyPlan)] = &[
+    (false, None, None, BodyPlan { status: None, read: false }),
+    (true, Some(false), None, BodyPlan { status: Some("not_declaration"), read: false }),
+    (true, Some(true), Some(false), BodyPlan { status: Some("span_unavailable"), read: false }),
+    (true, Some(true), Some(true), BodyPlan { status: Some("span_unavailable"), read: true }),
+];
+
+// Missing digest, invalid text and out-of-file spans retain span_unavailable.
+const BODY_READ_ERRORS: &[(&str, &str)] = &[("stale_since_verify", "stale_since_verify")];
+const BODY_COMPLETE: [(bool, &str); 2] = [(false, "ok"), (true, "truncated")];
+
+struct OutputView {
+    spec: &'static OutputSpec,
+    body: bool,
+    radius: usize,
+    remaining: usize,
+}
+
+// Only emit bytes from the same snapshot as the verifying receipt. Literal search
+// has no per-file verification digest; hashing a later read would not prove it.
+fn verified_source(root: &Path, item: &Value) -> Result<String, &'static str> {
+    let digest = item["fileBlake3"].as_str().filter(|s| !s.is_empty()).ok_or("digest_unavailable")?;
+    let path = verify_confined_rel_path(root, item["file"].as_str().ok_or("span_unavailable")?)
+        .map_err(|_| "stale_since_verify")?;
+    let bytes = fs::read(path).map_err(|_| "stale_since_verify")?;
+    (sha256::sha256_hex(&bytes) == digest).then_some(()).ok_or("stale_since_verify")?;
+    String::from_utf8(bytes).map_err(|_| "span_unavailable")
+}
+
+impl OutputView {
+    fn inline(&mut self, root: &Path, item: &mut Value) -> Result<bool, String> {
+        let start = item["line"].as_u64().unwrap_or_default() as usize;
+        let end = item["endLine"].as_u64().unwrap_or_default() as usize;
+        if end == 0 && item.get("endLine").is_some() { item["endLine"] = start.into(); }
+        let supported = item["kind"].as_str().is_some_and(|k| BODY_KINDS.contains(&k));
+        let ordered = start > 0 && end >= start;
+        let body = appsdk_table_engine::decide(BODY_RULES, appsdk_table_engine::Mode::Unique,
+            |r| r.0 == self.body && r.1.is_none_or(|v| v == supported) && r.2.is_none_or(|v| v == ordered),
+            |r| Ok(r.3))?[0];
+        let context = self.radius > 0;
+        if let Some(status) = body.status {
+            item["bodyTruncated"] = false.into();
+            item["bodyStatus"] = status.into();
+        }
+        if !body.read && !context { return Ok(false); }
+        let text = match verified_source(root, item) {
+            Ok(text) => text,
+            Err(status) => {
+                if context { item["contextStatus"] = status.into(); }
+                if let Some(&(_, label)) = BODY_READ_ERRORS.iter().find(|r| body.read && r.0 == status) {
+                    item["bodyStatus"] = label.into();
+                }
+                return Ok(false);
+            }
+        };
+        let lines: Vec<_> = text.split_inclusive('\n').collect();
+        if body.read && end <= lines.len() {
+            let last = end.min(start + BODY_LIMIT - 1);
+            item["body"] = lines[start - 1..last].concat().into();
+            item["bodyStartLine"] = start.into();
+            item["bodyEndLine"] = last.into();
+            let (truncated, status) = BODY_COMPLETE[(last < end) as usize];
+            item["bodyTruncated"] = truncated.into();
+            item["bodyStatus"] = status.into();
+        }
+        if !context { return Ok(false); }
+        let first = start.saturating_sub(self.radius + 1);
+        let requested = (end.max(start) + self.radius).min(lines.len());
+        let last = requested.min(first + self.remaining);
+        if first < last {
+            item["contextStartLine"] = (first + 1).into();
+            item["contextEndLine"] = last.into();
+            item["contextLines"] = lines[first..last].iter().map(|s| s.trim_end_matches(['\r','\n'])).collect();
+            self.remaining -= last - first;
+        }
+        Ok(last < requested)
+    }
+
+    fn project(&mut self, root: &Path, raw: String) -> Result<String, String> {
+        if self.spec.fields.is_none() && !self.body && self.radius == 0 { return Ok(raw); }
+        let mut out: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let indexed = out["queryKind"].as_str().is_some_and(|q| self.spec.indexed_queries.contains(&q));
+        let mut truncated = false;
+        let mut dictionaries = [Vec::new(), Vec::new(), Vec::new()];
+        if let Some(fields) = self.spec.fields {
+            out.as_object_mut().unwrap().retain(|key, _| fields.contains(&key.as_str()));
+            out["compact"] = true.into();
+            for (key, flag, limit) in [("unverifiedCandidates", "unverifiedTruncated", self.spec.unverified),
+                                        ("looseMatches", "looseTruncated", self.spec.loose_display)] {
+                if let Some(items) = out.get_mut(key).and_then(Value::as_array_mut) {
+                    let cut = items.len() > limit;
+                    items.truncate(limit);
+                    out[flag] = cut.into();
+                }
+            }
+        }
+        for &(key, inline, short) in OUTPUT_ROWS {
+            let Some(items) = out.get_mut(key).and_then(Value::as_array_mut) else { continue };
+            for item in items {
+                if inline { truncated |= self.inline(root, item)?; }
+                if self.spec.fields.is_none() { continue; }
+                let row = item.as_object_mut().unwrap();
+                row.remove("receiptId");
+                row.remove("fileBlake3");
+                if !short { continue; }
+                if row["endLine"] == row["line"] { row.remove("endLine"); row.remove("endCol"); }
+                for (long, short) in [("line", "l"), ("col", "c")] {
+                    let value = row.remove(long).unwrap();
+                    row.insert(short.into(), value);
+                }
+                for ((long, short), dict) in [("file", "f"), ("kind", "k"), ("caller", "fn")].into_iter().zip(&mut dictionaries) {
+                    let value = row.remove(long).unwrap();
+                    if value.is_null() { continue; }
+                    let wire = if indexed {
+                        dict.iter().position(|v| v == &value).unwrap_or_else(|| { dict.push(value); dict.len() - 1 }).into()
+                    } else { value };
+                    row.insert(short.into(), wire);
+                }
+            }
+        }
+        if truncated { out["contextTruncated"] = true.into(); }
+        if indexed {
+            out["compactFormat"] = "short_keys_indexed".into();
+            for (key, values) in ["files", "kinds", "callers"].into_iter().zip(dictionaries) { out[key] = values.into(); }
+        }
+        Ok(out.to_string())
+    }
+}
 
 fn recorded_query_kind<'a>(kind: &'a str, model_id: &str) -> &'a str {
     if model_id == LITERAL_SEARCH_RECEIPT { "search" } else { kind }
@@ -164,11 +356,12 @@ fn print_help() {
         "nn-code {CLI_VERSION} — Single-Table Driven Neural Code Reasoning & 2-Hour Self-Evolving Flywheel
 
 Usage:
-  nn-code discover-verify --repo <dir> --scope <rel_path> --language <lang> --symbol <name[,name2]> [options]
-  nn-code symbols         --repo <dir> --scope <rel_path> --language <lang> --symbol <name[,name2]> [--declarations-only]
-  nn-code calls           --repo <dir> --scope <rel_path> --language <lang> --symbol <callee> [--max-depth <n>]
-  nn-code value-flow      --repo <dir> --scope <rel_path> --language <lang> --symbol <var> --direction <origin|sink>
-  nn-code search          --repo <dir> --scope <rel_path> --pattern <literal> [--language <lang>]
+  nn-code discover-verify --repo <dir> --scope <rel_path> [--language <lang>] --symbol <name[,name2]> [options]
+  nn-code symbols         --repo <dir> --scope <rel_path> [--language <lang>] --symbol <name[,name2]> [--declarations-only]
+  nn-code calls           --repo <dir> --scope <rel_path> [--language <lang>] --symbol <callee> [--max-depth <n>]
+  nn-code value-flow      --repo <dir> --scope <rel_path> [--language <lang>] --symbol <var> --direction <origin|sink>
+  nn-code search          --repo <dir> --scope <rel_path> --pattern <text> [--regex] [--language <lang>]
+  nn-code symbols         --scope <rel_path> --list [--max-results <n>]
   nn-code trace           --run-id <run_id> [--db-path <sqlite>]
   nn-code table           <status|query|episodes|forget> [--repo <dir>] [--file <rel_path>] [--symbol <name>] [--limit <n>]
   nn-code flywheel        <status|history|tick|daemon|label|train|bootstrap> [options]
@@ -178,7 +371,11 @@ Core Query Options:
   --repo <dir>                   Repository root (default: .)
   --scope <path[,path2]>         Authorized repo-relative directory or file scope(s) (default: .)
   --symbol <name[,name2]>        Target symbol name (aliases: --entry-symbol, --anchor-symbol, --pattern)
-  --language <ts|js|rust|python|cpp|swift> (required for directory scopes)
+  --language <ts|js|rust|python|cpp|swift> (auto-detect by extension when omitted)
+  --list                         List top-level symbols without a model
+  --regex                        Search by ripgrep regex instead of whole-word literal
+  --max-results <n>              --list: 1..1000 (default 200); --regex: 1..500 (default 100)
+  --auto-anchor                  Resolve a unique local declaration for value-flow
   --kind <symbols|calls|value-flow>
   --direction <origin|sink>      Value-flow direction (default: origin)
   --result-mode <all|one>        Closure mode (default: all)
@@ -188,6 +385,9 @@ Core Query Options:
   --max-depth <n>                Call / import hop depth (default: 2)
   --max-steps <n>                Maximum model-driven atomic tool steps (default: 48)
   --declarations-only            Filter verifiedMatches to declarations & re-export bindings
+  --compact                      Short keys f/l/c/k/fn; calls index files/kinds/callers from zero
+  --context-lines <0..40>        Inline surrounding source (400 lines total)
+  --include-body                 Inline declarations (symbols/discover-verify, 120 lines each)
   --full                         Include full per-step decision vectors, scores, and raw receipts inline
   --model <path.nnbin>           Explicit 64-dim NNBIN001 policy weights
   --candidate-model <path.nnbin> Evaluate an unapplied candidate policy model
@@ -204,12 +404,79 @@ Self-Evolving Flywheel Options:
     );
 }
 
-fn reject_json(code: &str, msg: &str) -> ExitCode {
-    println!(
+// @table:protocols object=ScanReceipt module=nn-code protocol=scan-receipt
+// (query kind, model id, non-model marker), receipt operation
+const SCAN_MODES: &[ScanMode] = &[
+    ("symbols", LITERAL_SEARCH_RECEIPT, "literal", "RG_EXACT"),
+    ("symbols", LITERAL_SEARCH_RECEIPT, "regex", "RG_REGEX"),
+    ("symbol_list", "deterministic_scan", "deterministic_scan", "SYMBOL_LIST"),
+];
+type ScanMode = (&'static str, &'static str, &'static str, &'static str);
+const LITERAL_SCAN: ScanMode = SCAN_MODES[0];
+const REGEX_SCAN: ScanMode = SCAN_MODES[1];
+const SYMBOL_SCAN: ScanMode = SCAN_MODES[2];
+
+fn record_scan(
+    db: &Db, (kind, model_id, marker, op): ScanMode, repo_id: &str, repo_canon: &Path,
+    norm_scopes: &[String], lang: Lang, sym: &str, started: i64, status: &str,
+    terminal_reason: Option<&str>, truncated: bool, receipt_exit: i64, args: &Value, receipt_payload: &str,
+) -> Result<String, String> {
+    ensure_write_schema(db)?;
+    let dur = (now_ms() - started).max(0);
+    let seed = format!("{started}:{}:search:{sym}", std::process::id());
+    let run_id = format!("nn-code-{started}-{}", &short_id_hex(seed.as_bytes())[..8]);
+    let scopes_json = format!(
+        "[{}]",
+        norm_scopes.iter().map(|s| escape_json_str(s)).collect::<Vec<_>>().join(",")
+    );
+    db.with_tx(|| {
+        let ins = db.prepare(
+            "INSERT INTO episodes (run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, max_depth, max_steps, steps_executed, model_id, model_blake3, status, terminal_reason, flywheel_queued, started_at_ms, duration_ms)
+             VALUES (?1, ?2, ?3, ?12, ?4, ?5, ?6, 'all', 1, 1, 1, ?7, ?13, ?8, ?9, 0, ?10, ?11)",
+        )?;
+        ins.bind_text(1, &run_id)?
+            .bind_text(2, &repo_id)?
+            .bind_text(3, &repo_canon.to_string_lossy())?
+            .bind_text(4, sym)?
+            .bind_text(5, lang.as_str())?
+            .bind_text(6, &scopes_json)?
+            .bind_text(7, model_id)?
+            .bind_text(8, status)?
+            .bind_opt_text(9, terminal_reason)?
+            .bind_i64(10, started)?
+            .bind_i64(11, dur)?
+            .bind_text(12, kind)?
+            .bind_text(13, marker)?
+            .exec_done()?;
+        let rec_id = format!("{run_id}:step-0:{op}");
+        let ins_r = db.prepare(
+            "INSERT INTO receipts (receipt_id, run_id, step_idx, op, target_arg, truncated, exit_code, raw_payload, created_at_ms)
+             VALUES (?1, ?2, 0, ?8, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        ins_r
+            .bind_text(1, &rec_id)?
+            .bind_text(2, &run_id)?
+            .bind_text(3, &args.to_string())?
+            .bind_i64(4, i64::from(truncated))?
+            .bind_i64(5, receipt_exit)?
+            .bind_text(6, &receipt_payload)?
+            .bind_i64(7, now_ms())?
+            .bind_text(8, op)?
+            .exec_done()?;
+        Ok(run_id)
+    })
+}
+
+fn rejection(code: &str, msg: &str) -> String {
+    format!(
         "{{\"schema\":\"nnanything.nn-code.single-table.v1\",\"status\":\"rejected\",\"reasonCode\":{},\"message\":{}}}",
         escape_json_str(code),
         escape_json_str(msg)
-    );
+    )
+}
+
+fn reject_json(code: &str, msg: &str) -> ExitCode {
+    println!("{}", rejection(code, msg));
     ExitCode::from(4)
 }
 
@@ -260,10 +527,12 @@ fn run_single_symbol_episode<'a>(
     max_depth: usize,
     max_steps: usize,
     declarations_only: bool,
-    full_output: bool,
+    resolved_anchor: Option<(usize, usize)>,
+    batch_sites: Option<&mut BTreeSet<(String, u64, u64)>>,
+    view: &mut OutputView,
 ) -> Result<(String, u8), String> {
     let started = now_ms();
-    let seed_bytes = format!("{started}:{}:{symbol}:{}", std::process::id(), query_kind.as_str());
+    let seed_bytes = format!("{started}:{}:{symbol}:{}:{}", std::process::id(), query_kind.as_str(), lang.as_str());
     let run_id = format!("nn-code-{started}-{}", &short_id_hex(seed_bytes.as_bytes())[..8]);
     let scopes_json = format!(
         "[{}]",
@@ -374,9 +643,15 @@ fn run_single_symbol_episode<'a>(
             escape_json_str(&ep.run_id), escape_json_str(&error),
         ), exit_u8));
     }
-    let mut json_out = render_episode_response(db, db_path, &ep.run_id, full_output)?;
+    let mut json_out = render_episode_response(db, db_path, &ep.run_id, view.spec.trace, view.body)?;
+    if let Some((line, col)) = resolved_anchor {
+        if json_out.ends_with('}') {
+            json_out.pop();
+            json_out.push_str(&format!(r#","resolvedAnchor":{{"file":{},"line":{line},"col":{col},"autoResolved":true}}}}"#, escape_json_str(&ep.anchor_file.clone().unwrap_or_default())));
+        }
+    }
     if final_status == "not_found" {
-        let loose_items = collect_loose_matches_json(repo_root, scopes, lang, &ep.target_symbol, 20);
+        let loose_items = collect_loose_matches_json(repo_root, scopes, lang, &ep.target_symbol, view.spec.loose_sample);
         if !loose_items.is_empty() && json_out.ends_with('}') {
             json_out.pop();
             json_out.push_str(&format!(
@@ -386,7 +661,15 @@ fn run_single_symbol_episode<'a>(
             ));
         }
     }
-    Ok((json_out, exit_u8))
+    // Merge coordinates before compact projection indexes file names per episode.
+    if let Some(sites) = batch_sites {
+        let mut entry: Value = serde_json::from_str(&json_out).map_err(|e| e.to_string())?;
+        let rows = entry["verifiedMatches"].as_array_mut().ok_or("missing verifiedMatches")?;
+        rows.retain(|m| sites.insert((m["file"].to_string(), m["line"].as_u64().unwrap(), m["col"].as_u64().unwrap())));
+        entry["verifiedCount"] = rows.len().into();
+        json_out = entry.to_string();
+    }
+    Ok((view.project(repo_root, json_out)?, exit_u8))
 }
 
 fn collect_loose_matches_json(
@@ -421,6 +704,7 @@ fn render_episode_response(
     db_path: &Path,
     run_id: &str,
     include_full_trace: bool,
+    require_span: bool,
 ) -> Result<String, String> {
     let ep_st = db.prepare(
         "SELECT repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode,
@@ -454,7 +738,7 @@ fn render_episode_response(
 
     {
         let st = db.prepare(
-            "SELECT sf.rel_path, sf.line, sf.col, COALESCE(sf.end_line, sf.line), COALESCE(sf.end_col, sf.col),
+            "SELECT sf.rel_path, sf.line, sf.col, sf.end_line, COALESCE(sf.end_col, sf.col),
                     sf.fact_state, COALESCE(sf.entity_kind, ''), sf.caller_symbol, sf.gap_code,
                     sf.receipt_id, r.file_blake3, COALESCE(sf.snippet, '')
              FROM site_facts sf
@@ -467,7 +751,7 @@ fn render_episode_response(
             let file = st.col_text(0);
             let line = st.col_i64(1);
             let col = st.col_i64(2);
-            let end_line = st.col_i64(3);
+            let end_line = st.col_opt_i64(3).unwrap_or([line, 0][require_span as usize]);
             let end_col = st.col_i64(4);
             let fstate = st.col_text(5);
             let ekind = st.col_text(6);
@@ -1130,7 +1414,7 @@ fn main() -> ExitCode {
             Ok(d) => d,
             Err(e) => return reject_json("DB_OPEN_FAILED", &e),
         };
-        return match render_episode_response(&db, &db_path, &rid, true) {
+        return match render_episode_response(&db, &db_path, &rid, true, false) {
             Ok(j) => {
                 println!("{j}");
                 ExitCode::SUCCESS
@@ -1149,6 +1433,11 @@ fn main() -> ExitCode {
     let mut repo_raw = ".".to_string();
     let mut scope_args: Vec<String> = Vec::new();
     let mut symbol_args: Vec<String> = Vec::new();
+    let mut pattern_raw: Option<String> = None;
+    let mut list = false;
+    let mut regex = false;
+    let mut auto_anchor = false;
+    let mut max_results = None;
     let mut lang_raw: Option<String> = None;
     let mut kind_raw: Option<String> = None;
     let mut direction = "origin".to_string();
@@ -1156,19 +1445,37 @@ fn main() -> ExitCode {
     let mut anchor_file: Option<String> = None;
     let mut anchor_line: Option<usize> = None;
     let mut anchor_col: Option<usize> = None;
+    let mut resolved_anchor: Option<(usize, usize)> = None;
     let mut max_depth: usize = 2;
     let mut max_steps: usize = 48;
     let mut model_raw: Option<String> = None;
     let mut db_raw: Option<String> = None;
     let mut declarations_only = false;
-    let mut full_output = false;
+    let mut modes = (false, false);
+    let mut body = false;
+    let mut radius = 0;
 
     let mut i = 1usize;
     while i < argv.len() {
         match argv[i].as_str() {
             "--repo" if i + 1 < argv.len() => { repo_raw = argv[i + 1].clone(); i += 2; }
             "--scope" if i + 1 < argv.len() => { scope_args.push(argv[i + 1].clone()); i += 2; }
-            "--symbol" | "--entry-symbol" | "--anchor-symbol" | "--pattern" if i + 1 < argv.len() => {
+            "--pattern" if i + 1 < argv.len() && pattern_raw.is_none() => {
+                pattern_raw = Some(argv[i + 1].clone());
+                i += 2;
+            }
+            "--list" if sub == "symbols" => { list = true; i += 1; }
+            "--regex" if sub == "search" => { regex = true; i += 1; }
+            "--auto-anchor" if sub == "value-flow" => { auto_anchor = true; i += 1; }
+            "--max-results" if i + 1 < argv.len() && max_results.is_none() => {
+                let raw = &argv[i + 1];
+                let Some(n) = raw.parse::<usize>().ok().filter(|&n| n > 0 && raw.bytes().all(|b| b.is_ascii_digit())) else {
+                    return reject_json("ARGUMENTS_INVALID", "--max-results requires a positive integer");
+                };
+                max_results = Some(n);
+                i += 2;
+            }
+            "--symbol" | "--entry-symbol" | "--anchor-symbol" if i + 1 < argv.len() => {
                 symbol_args.push(argv[i + 1].clone());
                 i += 2;
             }
@@ -1196,8 +1503,18 @@ fn main() -> ExitCode {
             }
             "--db-path" if i + 1 < argv.len() => { db_raw = Some(argv[i + 1].clone()); i += 2; }
             "--declarations-only" => { declarations_only = true; i += 1; }
-            "--full" => { full_output = true; i += 1; }
-            "--include-references" | "--no-log" | "--compact" | "--fixed-strings" | "--case-sensitive" | "--loose" => {
+            "--full" => { modes.1 = true; i += 1; }
+            "--compact" => { modes.0 = true; i += 1; }
+            "--include-body" => { body = true; i += 1; }
+            "--context-lines" if i + 1 < argv.len() => {
+                let value = &argv[i + 1];
+                let Some(n) = value.parse::<usize>().ok().filter(|&n| n <= 40 && value.bytes().all(|b| b.is_ascii_digit())) else {
+                    return reject_json("ARGUMENTS_INVALID", "--context-lines requires an integer in 0..=40");
+                };
+                radius = n;
+                i += 2;
+            }
+            "--include-references" | "--no-log" | "--fixed-strings" | "--case-sensitive" | "--loose" => {
                 i += 1;
             }
             other => {
@@ -1206,6 +1523,10 @@ fn main() -> ExitCode {
         }
     }
 
+    let Some(spec) = OUTPUT_MODE_SPECS.iter().find(|s| s.flags == modes) else {
+        return reject_json("ARGUMENTS_INVALID", "--compact and --full are mutually exclusive");
+    };
+    let mut view = OutputView { spec, body: body && BODY_COMMANDS.contains(&sub), radius, remaining: CONTEXT_LIMIT };
     let repo_canon = match fs::canonicalize(&repo_raw) {
         Ok(p) if p.is_dir() => p,
         Ok(_) => return reject_json("INVALID_REPO", "--repo must be a directory"),
@@ -1231,7 +1552,7 @@ fn main() -> ExitCode {
         }
     }
 
-    let norm_anchor_file = match anchor_file {
+    let mut norm_anchor_file = match anchor_file {
         Some(ref af) => match normalize_rel_path(&repo_canon, af) {
             Some(nf) if verify_confined_rel_path(&repo_canon, &nf).is_ok() => Some(nf),
             _ => return reject_json("INVALID_ANCHOR_FILE", &format!("invalid --anchor-file: {af}")),
@@ -1239,12 +1560,72 @@ fn main() -> ExitCode {
         None => None,
     };
 
-    let symbols = split_csv(&symbol_args);
-    if symbols.is_empty() {
+    let Some(&(_, limit, ceiling)) = RESULT_LIMITS.iter().find(|row| row.0 == (list, regex)) else {
+        return reject_json("ARGUMENTS_INVALID", "invalid scan mode");
+    };
+    let limit = max_results.unwrap_or(limit);
+    if limit > ceiling {
+        return reject_json("ARGUMENTS_INVALID", "--max-results requires --list (1..=1000) or --regex (1..=500)");
+    }
+    if (pattern_raw.is_some() && !symbol_args.is_empty()) || (auto_anchor && (norm_anchor_file.is_some() || anchor_line.is_some() || anchor_col.is_some())) {
+        return reject_json("ARGUMENTS_INVALID", "use one target and one anchor mode");
+    }
+    let symbols = pattern_raw.map(|s| vec![s]).unwrap_or_else(|| split_csv(&symbol_args));
+    if symbols.is_empty() && !list {
         return reject_json("MISSING_SYMBOL", "--symbol (or --pattern) is required");
     }
 
+    let explicit_lang = lang_raw.as_deref().and_then(Lang::from_alias).filter(|l| *l != Lang::ConfigOrOther);
+    if lang_raw.is_some() && explicit_lang.is_none() && (sub != "search" || regex) {
+        return reject_json("UNSUPPORTED_LANGUAGE", "supported: ts, js, rust, python, cpp, swift");
+    }
     let db_path = resolve_db_path(db_raw.as_deref());
+    if list || regex {
+        let started = now_ms();
+        let lang = explicit_lang.unwrap_or(Lang::ConfigOrOther);
+        let target = symbols.first().map(String::as_str).unwrap_or("");
+        let result = if list {
+            symbol_list::scan(&repo_canon, &norm_scopes, explicit_lang, limit)
+                .map(|out| {
+                    let truncated = out["truncated"] == true;
+                    (out.to_string(), "achieved", truncated.then_some("SYMBOL_LIMIT"), 0, truncated)
+                })
+                .map_err(|e| ("SYMBOL_SCAN_FAILED", e))
+        } else if symbols.len() != 1 {
+            Err(("ARGUMENTS_INVALID", "--regex requires one pattern".to_string()))
+        } else {
+            regex_search::run(&repo_canon, &norm_scopes, lang, target, limit).and_then(|(hits, gap)| {
+                let &(_, status, exit) = SEARCH_OUTCOMES.iter().find(|r| r.0 == (gap.is_some(), hits.is_empty())).unwrap();
+                let rows: Vec<_> = hits.iter().map(|h| object!({
+                    "file": h.rel_path, "line": h.line, "col": h.col, "snippet": h.snippet,
+                })).collect();
+                let gaps: Vec<_> = gap.into_iter().map(|code| object!({"code":code})).collect();
+                let raw = object!({
+                    "schema":"nnanything.nn-code.search.v1", "status":status, "pattern":target, "regex":true,
+                    "matches":rows, "matchCount":rows.len(), "matchTruncated":gap.is_some(),
+                    "gaps":gaps, "durationMs":(now_ms() - started).max(0),
+                });
+                view.project(&repo_canon, raw.to_string())
+                    .map(|out| (out, status, gap, exit, gap.is_some()))
+                    .map_err(|e| ("SEARCH_RG_FAILED", e))
+            })
+        };
+        let (out, status, reason, exit, truncated) = result.unwrap_or_else(|(code, message)| {
+            (rejection(code, &message), "rejected", Some(code), 4, false)
+        });
+        let db = match Db::open_unified(&db_path) {
+            Ok(d) => d,
+            Err(e) => return reject_json("DB_OPEN_FAILED", &e),
+        };
+        let mode = [REGEX_SCAN, SYMBOL_SCAN][usize::from(list)];
+        let args = object!({"symbol":target, "scopes":norm_scopes, "maxResults":limit, "regex":regex});
+        if let Err(e) = record_scan(&db, mode, &repo_id, &repo_canon, &norm_scopes, lang, target,
+            started, status, reason, truncated, i64::from(exit), &args, &out) {
+            return reject_json("DB_WRITE_FAILED", &e);
+        }
+        println!("{out}");
+        return ExitCode::from(exit);
+    }
     let model_path = match resolve_model_path(model_raw.as_deref()) {
         Ok(p) => p,
         Err(e) => return reject_json("MODEL_LOAD_FAILED", &e),
@@ -1274,12 +1655,6 @@ fn main() -> ExitCode {
             .and_then(Lang::from_alias)
             .unwrap_or(Lang::ConfigOrOther);
         let started = now_ms();
-        let seed = format!("{started}:{}:search:{sym}", std::process::id());
-        let run_id = format!("nn-code-{started}-{}", &short_id_hex(seed.as_bytes())[..8]);
-        let scopes_json = format!(
-            "[{}]",
-            norm_scopes.iter().map(|s| escape_json_str(s)).collect::<Vec<_>>().join(",")
-        );
         let mut all_hits = Vec::new();
         let mut truncated = false;
         let mut rg_exit = 1;
@@ -1301,11 +1676,8 @@ fn main() -> ExitCode {
             truncated.then_some("RG_HIT_LIMIT"),
         ];
         let terminal_reason = gap_codes.iter().copied().flatten().next();
-        let (status, exit) = match (terminal_reason, all_hits.is_empty()) {
-            (Some(_), _) => ("incomplete", 2),
-            (None, true) => ("not_found", 1),
-            (None, false) => ("achieved", 0),
-        };
+        let &(_, status, exit) = SEARCH_OUTCOMES.iter()
+            .find(|r| r.0 == (terminal_reason.is_some(), all_hits.is_empty())).unwrap();
         let gaps_json = gap_codes.into_iter().flatten()
             .map(|code| format!("{{\"code\":{}}}", escape_json_str(code)))
             .collect::<Vec<_>>().join(",");
@@ -1318,46 +1690,14 @@ fn main() -> ExitCode {
             all_hits.len(),
         );
         let dur = (now_ms() - started).max(0);
-        if let Err(e) = ensure_write_schema(&db) {
-            return reject_json("DB_WRITE_FAILED", &e);
-        }
-        if let Err(e) = db.with_tx(|| {
-            let ins = db.prepare(
-                "INSERT INTO episodes (run_id, repo_id, repo_root, query_kind, target_symbol, language_filter, authorized_scopes, result_mode, max_depth, max_steps, steps_executed, model_id, model_blake3, status, terminal_reason, flywheel_queued, started_at_ms, duration_ms)
-                 VALUES (?1, ?2, ?3, 'symbols', ?4, ?5, ?6, 'all', 1, 1, 1, ?7, 'literal', ?8, ?9, 0, ?10, ?11)",
-            )?;
-            ins.bind_text(1, &run_id)?
-                .bind_text(2, &repo_id)?
-                .bind_text(3, &repo_canon.to_string_lossy())?
-                .bind_text(4, sym)?
-                .bind_text(5, lang.as_str())?
-                .bind_text(6, &scopes_json)?
-                .bind_text(7, LITERAL_SEARCH_RECEIPT)?
-                .bind_text(8, status)?
-                .bind_opt_text(9, terminal_reason)?
-                .bind_i64(10, started)?
-                .bind_i64(11, dur)?
-                .exec_done()?;
-            let rec_id = format!("{run_id}:step-0:RG_EXACT");
-            let ins_r = db.prepare(
-                "INSERT INTO receipts (receipt_id, run_id, step_idx, op, target_arg, truncated, exit_code, raw_payload, created_at_ms)
-                 VALUES (?1, ?2, 0, 'RG_EXACT', ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            ins_r
-                .bind_text(1, &rec_id)?
-                .bind_text(2, &run_id)?
-                .bind_text(3, &format!("{{\"symbol\":{},\"scopes\":{scopes_json}}}", escape_json_str(sym)))?
-                .bind_i64(4, i64::from(truncated))?
-                .bind_i64(5, i64::from(rg_exit))?
-                .bind_text(6, &receipt_payload)?
-                .bind_i64(7, now_ms())?
-                .exec_done()?;
-            Ok(())
-        }) {
-            return reject_json("DB_WRITE_FAILED", &e);
-        }
+        let args = object!({"symbol":sym, "scopes":norm_scopes});
+        let run_id = match record_scan(&db, LITERAL_SCAN, &repo_id, &repo_canon, &norm_scopes, lang, sym,
+            started, status, terminal_reason, truncated, i64::from(rg_exit), &args, &receipt_payload) {
+            Ok(id) => id,
+            Err(e) => return reject_json("DB_WRITE_FAILED", &e),
+        };
         let loose_items = if status == "not_found" {
-            collect_loose_matches_json(&repo_canon, &norm_scopes, lang, sym, 20)
+            collect_loose_matches_json(&repo_canon, &norm_scopes, lang, sym, view.spec.loose_sample)
         } else {
             Vec::new()
         };
@@ -1366,7 +1706,7 @@ fn main() -> ExitCode {
         } else {
             format!(",\"looseCount\":{},\"looseMatches\":[{}]", loose_items.len(), loose_items.join(","))
         };
-        println!(
+        let raw = format!(
             "{{\"schema\":\"nnanything.nn-code.search.v1\",\"runId\":{},\"status\":{},\"pattern\":{},\"dbPath\":{},\"matchCount\":{},\"matches\":[{matches_json}],\"gaps\":[{gaps_json}]{loose_field},\"durationMs\":{dur}}}",
             escape_json_str(&run_id),
             escape_json_str(status),
@@ -1374,22 +1714,27 @@ fn main() -> ExitCode {
             escape_json_str(&db_path.to_string_lossy()),
             all_hits.len(),
         );
+        match view.project(&repo_canon, raw) {
+            Ok(json) => println!("{json}"),
+            Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
+        }
         return ExitCode::from(exit);
     };
 
-    let lang = if let Some(ref lr) = lang_raw {
-        match Lang::from_alias(lr) {
-            Some(l) if l != Lang::ConfigOrOther => l,
-            _ => return reject_json("UNSUPPORTED_LANGUAGE", &format!("unsupported --language: {lr} (supported: ts, js, rust, python, cpp, swift)")),
-        }
+    let (langs, skipped_extensions, auto_language) = if let Some(l) = explicit_lang {
+        (vec![l], Vec::new(), false)
     } else if let Some(ref af) = norm_anchor_file {
         let dl = Lang::detect_from_path(af);
-        if dl == Lang::ConfigOrOther { Lang::Ts } else { dl }
+        (vec![if dl == Lang::ConfigOrOther { Lang::Ts } else { dl }], Vec::new(), false)
     } else if norm_scopes.len() == 1 && repo_canon.join(&norm_scopes[0]).is_file() {
         let dl = Lang::detect_from_path(&norm_scopes[0]);
-        if dl == Lang::ConfigOrOther { Lang::Ts } else { dl }
+        (vec![if dl == Lang::ConfigOrOther { Lang::Ts } else { dl }], Vec::new(), false)
     } else {
-        return reject_json("MISSING_LANGUAGE", "--language <ts|js|rust|python|cpp|swift> is required for directory scopes");
+        match rg_exec::discover_languages(&repo_canon, &norm_scopes) {
+            Ok((found, _)) if found.is_empty() => return reject_json("NO_SUPPORTED_LANGUAGE_FILES", "no supported language files in scope"),
+            Ok((found, skipped)) => (found, skipped, true),
+            Err(e) => return reject_json("SCOPE_SCAN_FAILED", &e),
+        }
     };
 
     let effective_kind_str = kind_raw.as_deref().unwrap_or(match sub {
@@ -1412,8 +1757,8 @@ fn main() -> ExitCode {
     if query_kind == QueryKind::Calls {
         let explicit_files = norm_scopes.iter().map(String::as_str).filter(|path| repo_canon.join(path).is_file())
             .chain(norm_anchor_file.as_deref());
-        if let Some(path) = explicit_files.into_iter().find(|path| lang.cpp_call_conflicts(Lang::detect_from_path(path))) {
-            return reject_json("CALL_FILE_LANGUAGE_CONFLICT", &format!("{} cannot verify C++ calls with this file language: {path}", lang.as_str()));
+        if let Some(path) = explicit_files.into_iter().find(|path| langs.iter().any(|l| l.cpp_call_conflicts(Lang::detect_from_path(path)))) {
+            return reject_json("CALL_FILE_LANGUAGE_CONFLICT", &format!("cannot verify C++ calls with this file language: {path}"));
         }
     }
 
@@ -1422,82 +1767,137 @@ fn main() -> ExitCode {
         Err(e) => return reject_json("MODEL_LOAD_FAILED", &e),
     };
 
-    if symbols.len() == 1 {
-        match run_single_symbol_episode(
-            &inference,
-            &db,
-            &db_path,
-            &model,
-            &repo_canon,
-            &repo_id,
-            query_kind,
-            &symbols[0],
-            lang,
-            &norm_scopes,
-            result_mode_all,
-            norm_anchor_file,
-            anchor_line,
-            anchor_col,
-            max_depth,
-            max_steps,
-            declarations_only,
-            full_output,
-        ) {
-            Ok((json_out, code)) => {
-                println!("{json_out}");
-                ExitCode::from(code)
-            }
-            Err(e) => reject_json("EPISODE_EXECUTION_FAILED", &e),
+    if auto_anchor {
+        let lang = langs[0];
+        let started = now_ms();
+        if symbols.len() != 1 || norm_scopes.len() != 1 || !repo_canon.join(&norm_scopes[0]).is_file() {
+            return reject_json("ARGUMENTS_INVALID", "--auto-anchor requires one symbol and one file scope");
         }
-    } else {
-        let mut results = Vec::new();
-        let mut worst_code = 0u8;
-        let mut all_not_found = true;
-        for sym in &symbols {
-            match run_single_symbol_episode(
-                &inference,
-                &db,
-                &db_path,
-                &model,
-                &repo_canon,
-                &repo_id,
-                query_kind,
-                sym,
-                lang,
-                &norm_scopes,
-                result_mode_all,
-                norm_anchor_file.clone(),
-                anchor_line,
-                anchor_col,
-                max_depth,
-                max_steps,
-                declarations_only,
-                full_output,
-            ) {
-                Ok((j, code)) => {
-                    if code != 1 {
-                        all_not_found = false;
-                    }
-                    if code == 2 || code == 4 {
-                        worst_code = worst_code.max(code);
-                    }
-                    results.push(j);
-                }
-                Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
-            }
-        }
-        let batch_code = if worst_code != 0 {
-            worst_code
-        } else if all_not_found {
-            1
-        } else {
-            0
+        let file = norm_scopes[0].clone();
+        let src = match verify_confined_rel_path(&repo_canon, &file).and_then(|p| fs::read_to_string(p).map_err(|e| e.to_string())) {
+            Ok(text) => text,
+            Err(e) => return reject_json("INVALID_ANCHOR_FILE", &e),
         };
-        println!(
-            "{{\"schema\":\"nnanything.nn-code.single-table-batch.v1\",\"count\":{},\"results\":[{}]}}",
-            results.len(),
-            results.join(",")
-        );
-        ExitCode::from(batch_code)
+        let candidates: Vec<(usize, usize, String)> = ast_verify::local_anchors(&src, lang, &symbols[0]);
+        if let [(line, col, _)] = candidates.as_slice() {
+            norm_anchor_file = Some(file.clone());
+            anchor_line = Some(*line);
+            anchor_col = Some(*col);
+            resolved_anchor = Some((*line, *col));
+        } else {
+            let rows: Vec<_> = candidates.iter().map(|(line, col, snippet)| object!({
+                "file": file, "line": line, "col": col, "snippet": snippet.trim(),
+            })).collect();
+            let raw = object!({
+                "schema":"nnanything.nn-code.single-table.v1", "queryKind":query_kind.as_str(),
+                "symbol":symbols[0], "language":lang.as_str(), "status":"incomplete",
+                "terminalReason":"BLOCKING_SITE_GAP_PRESENT",
+                "verifiedMatches":[], "gaps":[], "resolvedAnchor": Value::Null, "candidateAnchors":rows,
+            });
+            let projected = match view.project(&repo_canon, raw.to_string()) {
+                Ok(out) => out,
+                Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
+            };
+            let mode: ScanMode = (query_kind.as_str(), "deterministic_scan", "deterministic_scan", "AUTO_ANCHOR");
+            let args = object!({"symbol":symbols[0], "scopes":norm_scopes, "autoAnchor":true});
+            if let Err(e) = record_scan(&db, mode, &repo_id, &repo_canon, &norm_scopes, lang, &symbols[0],
+                started, "incomplete", Some("BLOCKING_SITE_GAP_PRESENT"), false, 2, &args, &projected) {
+                return reject_json("DB_WRITE_FAILED", &e);
+            }
+            println!("{projected}");
+            return ExitCode::from(2);
+        }
+    }
+    let multi = langs.len() > 1;
+    let execute = || {
+        let mut entries = Vec::new();
+        let mut sites = BTreeSet::new();
+        let mut codes = BTreeSet::new();
+        for &lang in &langs {
+            let scopes: Vec<_> = norm_scopes.iter().filter(|scope| !auto_language || repo_canon.join(scope).is_dir()
+                || Lang::detect_from_path(scope) == lang).cloned().collect();
+            for sym in &symbols {
+                let (text, code) = match run_single_symbol_episode(
+                    &inference, &db, &db_path, &model, &repo_canon, &repo_id, query_kind, sym, lang,
+                    &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
+                    max_depth, max_steps, declarations_only, resolved_anchor, multi.then_some(&mut sites), &mut view,
+                ) {
+                    Ok(result) => result,
+                    Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
+                };
+                codes.insert(code);
+                entries.push(text);
+            }
+        }
+        let code = EXIT_PRIORITY.iter().rev().find(|c| codes.contains(*c)).unwrap();
+        if multi {
+            let skipped: Vec<_> = skipped_extensions.iter().map(|e| format!(".{e}")).collect();
+            println!(r#"{{"schema":"nnanything.nn-code.multi-lang-batch.v1","resultsByLanguage":[{}],"skippedExtensions":{},"totalVerified":{}}}"#,
+                entries.join(","), object!(skipped), sites.len());
+        } else if entries.len() == 1 {
+            println!("{}", entries[0]);
+        } else {
+            println!(r#"{{"schema":"nnanything.nn-code.single-table-batch.v1","count":{},"results":[{}]}}"#,
+                entries.len(), entries.join(","));
+        }
+        ExitCode::from(*code)
+    };
+    rg_exec::with_auto_language(auto_language, execute)
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn projection_contract_keeps_sampling_separate_from_display() {
+        for spec in OUTPUT_MODE_SPECS {
+            assert_eq!(spec.loose_sample, 20);
+            assert_eq!(spec.loose_display, if spec.flags.0 { 5 } else { 20 });
+        }
+        let mut view = OutputView { spec: &OUTPUT_MODE_SPECS[0], body: true, radius: 0, remaining: 400 };
+        for (kind, end, status) in [("reference", 2, "not_declaration"), ("declaration", 0, "span_unavailable"), ("declaration", 2, "span_unavailable")] {
+            let mut item = json!({"kind":kind, "line":1, "endLine":end});
+            view.inline(Path::new("."), &mut item).unwrap();
+            assert_eq!(item["bodyStatus"], status);
+            assert_eq!(item["bodyTruncated"], false);
+            assert!(item.get("body").is_none());
+        }
+    }
+
+    #[test]
+    fn source_slice_requires_unchanged_confined_bytes() {
+        let root = env::temp_dir().join(format!("nn-code-view-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = root.join("data.ts");
+        let bytes = b"first\r\n  second";
+        fs::write(&path, bytes).unwrap();
+        let receipt = json!({"file":"data.ts", "fileBlake3":sha256::sha256_hex(bytes),
+            "kind":"declaration", "line":1, "endLine":2});
+        let mut view = OutputView { spec: &OUTPUT_MODE_SPECS[0], body: true, radius: 3, remaining: 400 };
+        let mut item = receipt.clone();
+        view.inline(&root, &mut item).unwrap();
+        assert_eq!(item["body"], "first\r\n  second");
+        assert_eq!(item["contextLines"], json!(["first", "  second"]));
+        fs::write(&path, "changed").unwrap();
+        let mut stale = receipt.clone();
+        view.inline(&root, &mut stale).unwrap();
+        assert_eq!(stale["bodyStatus"], "stale_since_verify");
+        assert_eq!(stale["contextStatus"], "stale_since_verify");
+        assert!(stale.get("body").is_none() && stale.get("contextLines").is_none());
+        #[cfg(unix)]
+        {
+            fs::write(&path, bytes).unwrap();
+            let link = root.join("link.ts");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let mut linked = receipt;
+            linked["file"] = "link.ts".into();
+            assert!(verified_source(&root, &linked).is_err());
+            fs::remove_file(link).unwrap();
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 }

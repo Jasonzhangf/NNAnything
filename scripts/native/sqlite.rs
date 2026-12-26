@@ -75,26 +75,12 @@ fn sqlite_transient() -> SqliteDestructor {
     unsafe { std::mem::transmute::<isize, SqliteDestructor>(-1isize) }
 }
 
-pub const SINGLE_TABLE_DDL: &str = "
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE IF NOT EXISTS file_blobs (
-  repo_id      TEXT NOT NULL,
-  rel_path     TEXT NOT NULL,
-  language     TEXT NOT NULL,
-  size_bytes   INTEGER NOT NULL,
-  mtime_ns     INTEGER NOT NULL,
-  blake3_hex   TEXT NOT NULL,
-  PRIMARY KEY (repo_id, rel_path)
-);
-
-CREATE TABLE IF NOT EXISTS episodes (
+macro_rules! episode_columns {
+    () => { "(
   run_id             TEXT PRIMARY KEY,
   repo_id            TEXT NOT NULL,
   repo_root          TEXT NOT NULL,
-  query_kind         TEXT NOT NULL CHECK (query_kind IN ('symbols','calls','value_flow_origin','value_flow_sink')),
+  query_kind         TEXT NOT NULL CHECK (query_kind IN ('symbols','symbol_list','calls','value_flow_origin','value_flow_sink')),
   target_symbol      TEXT NOT NULL,
   language_filter    TEXT NOT NULL,
   authorized_scopes  TEXT NOT NULL,
@@ -111,8 +97,27 @@ CREATE TABLE IF NOT EXISTS episodes (
   terminal_reason    TEXT,
   flywheel_queued    INTEGER NOT NULL DEFAULT 0,
   started_at_ms      INTEGER NOT NULL,
-  duration_ms        INTEGER NOT NULL DEFAULT 0
+  duration_ms        INTEGER NOT NULL DEFAULT 0,
+  declarations_only  INTEGER CHECK(declarations_only IN (0,1))
+);" };
+}
+
+pub const SINGLE_TABLE_DDL: &str = concat!("
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS file_blobs (
+  repo_id      TEXT NOT NULL,
+  rel_path     TEXT NOT NULL,
+  language     TEXT NOT NULL,
+  size_bytes   INTEGER NOT NULL,
+  mtime_ns     INTEGER NOT NULL,
+  blake3_hex   TEXT NOT NULL,
+  PRIMARY KEY (repo_id, rel_path)
 );
+
+CREATE TABLE IF NOT EXISTS episodes ", episode_columns!(), "
 
 CREATE TABLE IF NOT EXISTS receipts (
   receipt_id     TEXT PRIMARY KEY,
@@ -216,7 +221,7 @@ CREATE INDEX IF NOT EXISTS idx_receipts_run ON receipts(run_id, step_idx);
 CREATE INDEX IF NOT EXISTS idx_site_facts_run_state ON site_facts(run_id, fact_state);
 CREATE INDEX IF NOT EXISTS idx_decision_steps_flywheel ON decision_steps(partition_bucket, oracle_allowed);
 CREATE INDEX IF NOT EXISTS idx_flywheel_cycles_time ON flywheel_cycles(checked_at_ms DESC);
-";
+");
 
 pub struct Db {
     raw: *mut sqlite3,
@@ -244,20 +249,65 @@ impl Db {
         unsafe { sqlite3_busy_timeout(raw, 5000) };
         let db = Db { raw };
         db.exec(SINGLE_TABLE_DDL)?;
-        // Pre-existing episodes did not record this filter. Keep them distinguishable
-        // from explicit false, and recheck under the writer lock on concurrent opens.
-        let has_filter = || -> Result<bool, String> {
-            Ok(db.prepare("SELECT 1 FROM pragma_table_info('episodes') WHERE name='declarations_only'")?.step()? == SQLITE_ROW)
-        };
-        if !has_filter()? {
+        if db.episode_upgrades()? != (false, false) {
+            // DROP must not cascade to receipts. This pragma is connection-local
+            // and must change outside BEGIN. On failure the unopened Db is dropped.
+            db.exec("PRAGMA foreign_keys = OFF")?;
             db.with_tx(|| {
-                if !has_filter()? {
+                // Another opener may have completed either upgrade before BEGIN IMMEDIATE.
+                let (missing_filter, legacy_kind) = db.episode_upgrades()?;
+                if missing_filter {
+                    // Unknown for historical rows, not explicit false.
                     db.exec("ALTER TABLE episodes ADD COLUMN declarations_only INTEGER CHECK(declarations_only IN (0,1))")?;
+                }
+                if legacy_kind {
+                    db.rebuild_episodes()?;
                 }
                 Ok(())
             })?;
+            db.exec("PRAGMA foreign_keys = ON")?;
         }
         Ok(db)
+    }
+
+    fn episode_upgrades(&self) -> Result<(bool, bool), String> {
+        let st = self.prepare(
+            "SELECT NOT EXISTS (SELECT 1 FROM pragma_table_info('episodes') WHERE name='declarations_only'),
+                    instr(sql, '''symbol_list''' ) = 0
+             FROM sqlite_master WHERE type='table' AND name='episodes'",
+        )?;
+        if st.step()? != SQLITE_ROW {
+            return Err("missing episodes schema".into());
+        }
+        Ok((st.col_i64(0) != 0, st.col_i64(1) != 0))
+    }
+
+    fn rebuild_episodes(&self) -> Result<(), String> {
+        let mut objects = Vec::new();
+        {
+            let st = self.prepare(
+                "SELECT sql FROM sqlite_master WHERE tbl_name='episodes'
+                 AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY rowid",
+            )?;
+            while st.step()? == SQLITE_ROW {
+                objects.push(st.col_text(0));
+            }
+        }
+        self.exec(concat!("CREATE TABLE episodes_new ", episode_columns!()))?;
+        const COLUMNS: &str = "rowid, run_id, repo_id, repo_root, query_kind, target_symbol,
+            language_filter, authorized_scopes, result_mode, anchor_file, anchor_line, anchor_col,
+            max_depth, max_steps, steps_executed, model_id, model_blake3, status, terminal_reason,
+            flywheel_queued, started_at_ms, duration_ms, declarations_only";
+        self.exec(&format!("INSERT INTO episodes_new ({COLUMNS}) SELECT {COLUMNS} FROM episodes;
+                            DROP TABLE episodes;
+                            ALTER TABLE episodes_new RENAME TO episodes;"))?;
+        for sql in objects {
+            self.prepare(&sql)?.exec_done()?;
+        }
+        if self.prepare("PRAGMA foreign_key_check")?.step()? == SQLITE_ROW {
+            return Err("foreign key violation during episodes migration".into());
+        }
+        Ok(())
     }
 
     pub fn last_error(&self) -> String {

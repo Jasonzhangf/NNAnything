@@ -3,7 +3,7 @@
 
 use crate::ast_verify::{verify_prepared_site_ast, PreparedSiteAst};
 use crate::cpp_call_verify::verify_cpp_call_batch;
-use crate::encoder64::{AtomicOp, CandidateTargetFeatures, Lang, QueryKind};
+use crate::encoder64::{AtomicOp, CandidateTargetFeatures, Lang, QueryKind, LANG_SPEC_TABLE};
 use crate::json::{escape_json_str, parse_json, JsonVal};
 use crate::sha256::sha256_hex;
 use crate::sqlite::{Db, SQLITE_ROW};
@@ -155,16 +155,18 @@ fn record_file_blob_bytes(
     Ok((digest, bytes))
 }
 
-fn lang_globs(lang: Lang) -> &'static [&'static str] {
-    match lang {
-        Lang::Ts => &["*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.mjs", "*.jsx"],
-        Lang::Js => &["*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx"],
-        Lang::Rust => &["*.rs"],
-        Lang::Python => &["*.py"],
-        Lang::Cpp => &["*.cpp", "*.cc", "*.cxx", "*.hpp", "*.hh", "*.h"],
-        Lang::Swift => &["*.swift"],
-        Lang::ConfigOrOther => &["*"],
+// Scope the directory glob policy to this synchronous CLI invocation only.
+thread_local! {
+    static AUTO_LANGUAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn with_auto_language<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { AUTO_LANGUAGE.set(self.0); }
     }
+    let _restore = Restore(AUTO_LANGUAGE.replace(enabled));
+    run()
 }
 
 // Enumeration and search must use one scope identity and the same glob order.
@@ -175,10 +177,22 @@ pub fn rg_scope_key(repo_root: &Path, scope: &str, lang: Lang) -> Result<String,
     Ok(format!("{}:{rel}", lang.as_str()))
 }
 
-fn apply_rg_scope(cmd: &mut Command, lang: Lang, target_is_file: bool) {
+pub(crate) fn apply_rg_scope(cmd: &mut Command, lang: Lang, target_is_file: bool) {
+    cmd.arg("--no-config");
     if !target_is_file {
-        for g in lang_globs(lang) {
-            cmd.arg("-g").arg(g);
+        let auto = AUTO_LANGUAGE.get() && lang != Lang::ConfigOrOther;
+        if lang == Lang::ConfigOrOther {
+            cmd.args(["-g", "*"]);
+        }
+        for spec in LANG_SPEC_TABLE.iter().filter(|s| s.owner == lang || (!auto && s.also_for == Some(lang))) {
+            for suffix in spec.extensions {
+                cmd.arg(if auto { "--iglob" } else { "-g" }).arg(format!("*{suffix}"));
+            }
+        }
+        if auto {
+            for name in LANG_SPEC_TABLE.iter().flat_map(|spec| spec.exact_names) {
+                cmd.arg("--iglob").arg(format!("!{name}"));
+            }
         }
         for g in [
             "!node_modules/**",
@@ -240,23 +254,63 @@ fn cpp_call_source_gap(bytes: &[u8]) -> Option<(usize, usize, &'static str)> {
     })
 }
 
-fn inspect_rg_scope(
-    repo_root: &Path, scope: &str, lang: Lang,
-    mut inspect: impl FnMut(&str, &[u8]) -> Result<(), String>,
-) -> Result<BTreeMap<String, String>, String> {
+// All callers consume normalized paths from the same no-follow enumeration.
+pub fn enumerate_files(
+    repo_root: &Path, scopes: &[String], language: Option<Lang>,
+) -> Result<Vec<String>, String> {
+    let mut files = BTreeSet::new();
+    for scope in scopes {
+        files.extend(scope_files(repo_root, scope, language.unwrap_or(Lang::ConfigOrOther))?);
+    }
+    files.into_iter().map(|file| {
+        verify_confined_rel_path(repo_root, &file)?;
+        Ok(file)
+    }).collect()
+}
+
+pub fn discover_languages(
+    repo_root: &Path, scopes: &[String],
+) -> Result<(Vec<Lang>, Vec<String>), String> {
+    let mut languages = Vec::new();
+    let mut skipped = BTreeSet::new();
+    for file in enumerate_files(repo_root, scopes, None)? {
+        let lang = Lang::detect_from_path(&file);
+        if lang == Lang::ConfigOrOther {
+            if let Some(ext) = Path::new(&file).extension() {
+                skipped.insert(ext.to_string_lossy().to_ascii_lowercase());
+            }
+        } else if !languages.contains(&lang) {
+            languages.push(lang);
+        }
+    }
+    Ok((languages, skipped.into_iter().collect()))
+}
+
+fn scope_files(repo_root: &Path, scope: &str, lang: Lang) -> Result<Vec<String>, String> {
     let target = verify_confined_rel_path(repo_root, scope)?;
     let mut cmd = Command::new(resolve_rg_bin());
-    cmd.current_dir(repo_root).args(["--files", "-0", "--no-messages"]);
+    cmd.current_dir(repo_root).args(["--files", "-0"]);
     apply_rg_scope(&mut cmd, lang, target.is_file());
     let output = cmd.arg("--").arg(if scope.is_empty() { "." } else { scope }).output()
         .map_err(|e| format!("RG_SCOPE_READ_FAILED: {scope}: {e}"))?;
     if !matches!(output.status.code(), Some(0 | 1)) {
         return Err(format!("RG_SCOPE_READ_FAILED: {scope}: {}", String::from_utf8_lossy(&output.stderr)));
     }
-    let mut versions = BTreeMap::new();
+    let mut files = Vec::new();
     for raw in output.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()) {
         let raw = std::str::from_utf8(raw).map_err(|e| format!("RG_SCOPE_PATH_INVALID: {e}"))?;
         let file = normalize_rel_path(repo_root, raw).ok_or("RG_SCOPE_PATH_INVALID")?;
+        files.push(file);
+    }
+    Ok(files)
+}
+
+fn inspect_rg_scope(
+    repo_root: &Path, scope: &str, lang: Lang,
+    mut inspect: impl FnMut(&str, &[u8]) -> Result<(), String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut versions = BTreeMap::new();
+    for file in scope_files(repo_root, scope, lang)? {
         let path = verify_confined_rel_path(repo_root, &file)?;
         let bytes = fs::read(path).map_err(|e| format!("RG_SCOPE_READ_FAILED: {file}: {e}"))?;
         inspect(&file, &bytes)?;

@@ -1,6 +1,6 @@
 ---
 name: nn-code
-description: "代码搜索、Debug、重构和影响面核验。准备使用 grep、rg、git grep 搜已知标识符或固定全词时使用。查定义、引用、调用者、值流，批量定位多个符号，核对旧接口是否还有消费者。支持 TS、JS、Rust、Python、C/C++、Swift。"
+description: "代码搜索、Debug、重构和影响面核验。准备使用 grep、rg、git grep 列顶层符号、搜已知标识符、固定全词或正则表达式时使用。查定义、引用、调用者、值流，批量定位多个符号，核对旧接口是否还有消费者。支持 TS、JS、Rust、Python、C/C++、Swift。"
 ---
 
 # nn-code 源码查询
@@ -19,14 +19,17 @@ description: "代码搜索、Debug、重构和影响面核验。准备使用 gre
 
 原来要做 `grep -n` 再 `sed` 时，先读返回的文件、行号和可用片段。若还需上下文，按命中行只读附近源码。例如命中第 42 行后执行 `sed -n '37,50p' lib/core/conditions.ts`。无需重搜同一个词。
 
-模型和状态库自动加载，不传 `--model-package`。若 PATH 缺少该命令，按上例使用完整路径。
+模型查询自动加载模型和状态库，不传 `--model-package`。若 PATH 缺少该命令，按上例使用完整路径。
 
 ## 2. 按要证明的关系选命令
 
-下表命令在仓库根目录运行。目录级模型查询显式传语言。单文件通常可按后缀推断。
+下表命令在仓库根目录运行。模型查询可按后缀推断语言。目录级查询要限定单一语言时传 `--language`。
 
 | 目标 | 命令 |
 |---|---|
+| 不知道符号名，先列顶层声明 | `nn-code symbols --repo "$PWD" --scope lib/core --list --compact` |
+| 按正则找文本，含 `readBit` | `nn-code search --repo "$PWD" --scope lib --pattern 'read.{0,4}Bit' --regex --compact --context-lines 1` |
+| 混合目录按语言核验 | `nn-code discover-verify --repo "$PWD" --scope . --symbol readBit` |
 | 改接口前找声明和引用，检查旧名还有谁用 | `nn-code discover-verify --repo "$PWD" --scope lib --language ts --symbol readBit` |
 | 只需确认存在一处 | 上一条加 `--result-mode one`，不能据此判断影响面 |
 | 批量找声明，替代按名字逐个 grep | `nn-code symbols --repo "$PWD" --scope lib --language ts --symbol readBit,branch --declarations-only` |
@@ -37,11 +40,12 @@ description: "代码搜索、Debug、重构和影响面核验。准备使用 gre
 
 同一目标、同一范围的多个符号用逗号分隔，逐项检查结果。判断旧接口无消费者前，要覆盖调用方和测试目录，并核对引用角色与缺口。仅查声明或只查定义文件无法证明这一点。
 
-未知标识符浏览、复杂正则、跨行文本和未支持语言的语义查询可直接读文件或用 `rg`。Git 历史、差异和构建日志过滤仍用相应工具。
+跨行文本和未支持语言可直接读文件或用 `rg` 查文本，不能当成语义核验。Git 历史、差异和构建日志过滤仍用相应工具。
 
-查函数内的局部变量时，传声明所在的文件和行号。若返回 `VALUE_FLOW_LOCAL_ANCHOR_REQUIRED`，按 `gaps[]` 核对相应声明，再传锚点复查。多个同名绑定需要分别核验。下例查询第 12 行声明的 `amount`。
+查局部变量时，默认须传声明锚点。缺锚点时，即使只有一个绑定也返回 RC=2、空 `verifiedMatches[]`，`terminalReason` 为 `BLOCKING_SITE_GAP_PRESENT`，`VALUE_FLOW_LOCAL_ANCHOR_REQUIRED` 在 `gaps[]` 中。下例查询第 12 行声明的 `amount`。
 
 ```sh
+nn-code value-flow --repo "$PWD" --scope src/entry.mjs --language js --symbol amount --direction sink --auto-anchor
 nn-code value-flow --repo "$PWD" --scope src/entry.mjs --language js --symbol amount --direction sink --anchor-file src/entry.mjs --anchor-line 12
 ```
 
@@ -66,9 +70,13 @@ nn-code calls --repo "$PWD" --scope src/engine.cc --language cpp --symbol perfor
 | :--- | :--- | :--- | :--- |
 | `--repo <dir>` | 全部代码查询、`table query/forget` | 推荐显式传 | 默认 `.`，必须为真实存在的目录 |
 | `--scope <rel[,rel2]>` | `discover-verify`, `symbols`, `calls`, `value-flow`, `search` | 推荐显式传 | 默认 `.`，支持逗号分隔或重复传多个子目录/单文件 |
-| `--language <lang>` | `discover-verify`, `symbols`, `calls`, `value-flow` | 目录级 `--scope` 必填 | 仅限 `ts`, `js`, `rust`, `python`, `cpp`, `swift` 及其别名 |
-| `--symbol <name[,name2]>` | `discover-verify`, `symbols`, `calls`, `value-flow` | 必填 | 目标符号精确标识符（兼容别名 `--entry-symbol`, `--anchor-symbol`） |
-| `--pattern <literal>` | `search` | 必填 | 固定字面量全词匹配串（兼容 `--symbol`） |
+| `--language <lang>` | `discover-verify`, `symbols`, `calls`, `value-flow` | 可选 | 仅限 `ts`, `js`, `rust`, `python`, `cpp`, `swift` 及其别名 |
+| `--symbol <name[,name2]>` | `discover-verify`, `symbols`, `calls`, `value-flow` | 除 `symbols --list` 外必填 | 目标符号精确标识符（兼容别名 `--entry-symbol`, `--anchor-symbol`） |
+| `--list` | `symbols` | 可选 | 列顶层符号，不传此项且缺符号时返回 RC=4 `MISSING_SYMBOL` |
+| `--pattern <text>` | `search` | 必填 | 默认字面量全词（兼容 `--symbol`）；`--pattern` 中的逗号不拆分 |
+| `--regex` | `search` | 可选 | 使用 `rg` 正则；`.{1,4}` 至少匹配一个字符，允许零个用 `.{0,4}` |
+| `--max-results <n>` | `symbols --list`, `search --regex` | 可选 | 清单默认 200（1–1000），正则默认 100（1–500） |
+| `--auto-anchor` | `value-flow` | 可选 | 仅在声明绑定唯一时自动选择锚点 |
 | `--declarations-only` | `discover-verify`, `symbols` | 可选 | 仅保留 `kind` 为 `declaration` 或 `reexport_binding` 的结果 |
 | `--direction <origin\|sink>` | `value-flow` | 可选 | 默认 `origin`（写入源头）；传 `sink` 查读取/传参汇点 |
 | `--result-mode <all\|one>` | 模型查询子命令 | 可选 | 默认 `all`（全范围穷举闭合）；`one` 为核实首个命中即停止 |
@@ -85,13 +93,21 @@ nn-code calls --repo "$PWD" --scope src/engine.cc --language cpp --symbol perfor
 | :--- | :--- |
 | `nn-code table ensure --repo "$REPO"` | `nn-code table status`（唯一 SQLite 库自动建表，无需手工初始化） |
 | `nn-code table query --repo "$REPO" --file "$F" --current` | `nn-code table query --repo "$REPO" --file "$F"`（去掉 `--current`） |
-| `nn-code symbols --repo "$REPO" --language ts --scope src`（未传 `--symbol`） | `nn-code` 面向目标符号核验，必传 `--symbol "$SYM"`；浏览未知符号直接读文件或用 `rg` |
+| `nn-code symbols --repo "$REPO" --language ts --scope src`（未传 `--symbol`） | 核验目标传 `--symbol "$SYM"`；浏览顶层符号传 `--list` |
 | `nn-code calls --entry-file "$F" --entry-symbol "$S"` | `nn-code calls --repo "$REPO" --scope "$SCOPE" --language <lang> --symbol "$S" --anchor-file "$F"` |
 | `nn-code audit --repo "$REPO" --staged ...` | 已声明的调用边界用 `nn-code table audit --repo "$REPO" --rules "$RULES" --staged --strict`，架构表检查用 `table_tool.py audit --live --check-code` |
 | `--model-package` / `--edge-model-package` / `--call-model-package` | 全部删除不传；默认使用 `~/.nn-node/models/nn-code-policy.nnbin` |
 
 ## 5. 判断证据是否足够
 
+探索扫描、正则匹配、目录分派和锚点解算都是确定性操作，只读源码，不计模型成绩。不得跟随符号链接。
+
+`symbols --list` 和 `search --regex` 不加载模型，也不进入训练飞轮（`flywheel_queued = 0`）。两者仍将查询记录和回执分别写入默认状态库或指定库（`--db-path` 或 `NN_CODE_DB_PATH`）的 `episodes` 和 `receipts` 表，按 `run_id` 关联。
+
+- `symbols --list` 不加载 `.nnbin`。`nnanything.nn-code.symbol-list.v1` 的 `mode` 为 `deterministic_scan`。读 `symbols[]` 的 `file, line, col, kind, name, exported` 与 `symbolCount`。检查 `truncated`、`skippedFiles[]` 和可能的 `partialLanguages[]`，不能据此认定 C++ 自由函数已全覆盖。
+- `search --regex` 零命中不返回 `looseMatches`。条数或字节超限、超时分别返回 RC=2 `RG_HIT_LIMIT`、`RG_TIMEOUT`，`matchTruncated: true` 表示结果不全。正则解析失败返回 RC=4 `INVALID_REGEX`；I/O 或权限错误返回 RC=4 `SEARCH_RG_FAILED`。
+- 目录模型查询未传 `--language` 和 `--anchor-file` 时自动分派。无支持文件返回 RC=4 `NO_SUPPORTED_LANGUAGE_FILES`；一种语言或显式指定语言或锚点文件时沿用单语言回执。多种语言读 `nnanything.nn-code.multi-lang-batch.v1` 的 `resultsByLanguage[]`、`skippedExtensions[]` 与按 `(file, line, col)` 去重的 `totalVerified`。`.ts/.tsx` 归 TS，`.js/.jsx/.mjs/.cjs` 归 JS，不双扫。某语言未完成时，不能因其他语言未找到就判零命中。
+- `value-flow --auto-anchor` 唯一绑定时核对 `resolvedAnchor` 的 `file, line, col, autoResolved: true`。多个同名绑定返回 RC=2，按 `candidateAnchors[]` 的 `file, line, col, snippet` 核对声明，再传显式锚点复查。
 - 模型查询读 `verifiedMatches[]` 的位置、角色和 `receiptId`，保留 `runId`。批量查询逐项读 `results[]` 内的状态和回执。
 - 文本 `search` 读 `matches[]` 的 `file`、`line`、`col`、`snippet`，保留 `runId`。文本命中不能证明调用关系，不要求逐条 `receiptId`。
 - 值流读写位点不能证明跨变量传播。核验 TS/JS 同名成员时用声明锚点，并核对未绑定的接收者。

@@ -1263,7 +1263,14 @@ fn record_observation_failure(db: &BrowserDb, id: &str, phase: &str, code: &str,
     result
 }
 
+#[derive(Clone, Copy)]
+enum ItemOutput<'a> { None, Trace, Inline { limit: usize, db_path: Option<&'a Path>, compact: bool } }
+
 fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result<String, String> {
+    project_trace(db, run_id, if include_items { ItemOutput::Trace } else { ItemOutput::None })
+}
+
+fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result<String, String> {
     let ep_rows = db.query(
         "SELECT profile_id, source_family, split_bucket, goal_kind, status, stop_reason,
                 bound_model_digest, max_steps, step_count, refusal_count, observation_complete
@@ -1372,7 +1379,8 @@ fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result
         &[SqlParam::Text(run_id.to_string())],
     )?;
     let mut item_suffix = String::new();
-    if include_items {
+    if !matches!(output, ItemOutput::None) {
+        // UNIQUE(run_id,item_key) enforces deduplication at the evidence owner.
         let items = db.query(
             "SELECT i.step_idx, i.item_key, i.fields_json,
                CASE WHEN COUNT(DISTINCT e.frame_id)=1 THEN MIN(e.frame_id) END
@@ -1394,10 +1402,24 @@ fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result
             let evidence = match (matches.next(), matches.next()) {
                 (Some(s), None) => format!(r#""evidenceStatus":"observed","receiptId":{},"frameId":{},"fieldsJson":{}"#,
                     s[14].as_i64(), s[15].as_i64(), escape_json_str(item[2].as_str())),
+                _ if matches!(output, ItemOutput::Inline { .. }) => continue,
                 _ => r#""evidenceStatus":"unknown","receiptId":null,"frameId":null,"fieldsJson":null"#.into(),
             };
+            if matches!(output, ItemOutput::Inline { limit, .. } if rows.len() == limit) {
+                item_suffix.push_str(r#","itemsTruncated":true"#);
+                break;
+            }
             rows.push(format!(r#"{{"itemKey":{},"stepIdx":{},{}}}"#, escape_json_str(item[1].as_str()), idx, evidence));
         }
+        if let ItemOutput::Inline { db_path, .. } = output {
+            if item_suffix.is_empty() { item_suffix.push_str(r#","itemsTruncated":false"#); }
+            if let Some(path) = db_path {
+                item_suffix.push_str(&format!(r#","dbPath":{}"#, escape_json_str(&path.to_string_lossy())));
+            }
+        }
+        item_suffix.push_str(&format!(r#","items":[{}]"#, rows.join(",")));
+    }
+    if matches!(output, ItemOutput::Trace) {
         let nav = db.query(
             "SELECT r.receipt_id, pre.page_url, pre.next_href, post.page_url, pre.next_key
              FROM receipts r
@@ -1413,10 +1435,13 @@ fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result
             r#"{{"receiptId":{},"source":{},"href":{},"arrived":{},"targetElemKey":{}}}"#,
             r[0].as_i64(), escape_json_str(r[1].as_str()), escape_json_str(r[2].as_str()),
             escape_json_str(r[3].as_str()), escape_json_str(r[4].as_str()))).collect();
-        item_suffix = format!(r#","items":[{}]"#, rows.join(","));
         if !navigation.is_empty() {
             item_suffix.push_str(&format!(r#","navigation":[{}]"#, navigation.join(",")));
         }
+    }
+    if matches!(output, ItemOutput::Inline { compact:true, .. }) {
+        return Ok(format!(r#"{{"ok":true,"runId":{},"status":{},"stopReason":{},"extractedItemsCount":{},"observationFailure":{}{} }}"#,
+            escape_json_str(run_id), escape_json_str(ep[4].as_str()), escape_json_str(ep[5].as_str()), extracted_count, failure, item_suffix));
     }
     // Project observations once per run. Never infer a missing receipt from
     // adjacent frames, or expose page text and input values in this summary.
@@ -1461,7 +1486,87 @@ fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result
     ))
 }
 
-fn cmd_run(args: &[String]) -> i32 {
+// @table:protocols
+const SUBCOMMAND_SPECS: &[(&str, &str, &[&str])] = &[
+    ("search", "web_search", &["--engine", "--query", "--top", "--follow-next-page", "--load-more", "--read-top"]),
+    ("read", "page_read", &["--url", "--max-chars", "--max-steps"]),
+];
+
+fn argument_error(code: &str) -> i32 {
+    println!(r#"{{"ok":false,"errorCode":"{code}"}}"#);
+    EXIT_USAGE_OR_ERROR
+}
+
+fn safe_http_url(raw: &str) -> bool {
+    let Some((scheme, rest)) = raw.split_once("://") else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap();
+    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && !authority.is_empty() && !authority.contains(['@', '\\'])
+        && !authority.contains(char::is_whitespace) && !raw.contains(char::is_control)
+}
+
+fn shortcut(kind: &str, allowed: &[&str], args: &[String]) -> Result<i32, &'static str> {
+    const INVALID: &str = "ARGUMENTS_INVALID";
+    const FUTURE: &str = "NOT_IMPLEMENTED_YET";
+    let mut flags = HashMap::new();
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(key) = iter.next() {
+        if !allowed.contains(&key) && !matches!(key, "--compact" | "--db-path") { return Err(INVALID); }
+        let value = match key {
+            "--compact" | "--follow-next-page" | "--load-more" => "true",
+            _ => iter.next().filter(|v| !v.trim().is_empty() && !v.starts_with("--")).ok_or(INVALID)?,
+        };
+        if flags.insert(key, value).is_some() { return Err(INVALID); }
+    }
+    let mut run = vec!["--goal".to_owned()];
+    if kind == "page_read" {
+        let url = flags.get("--url").ok_or(INVALID)?;
+        if !safe_http_url(url) { return Err(INVALID); }
+        let mut goal = serde_json::json!({"goalKind":kind,"profileId":"iso-search","url":url});
+        for (flag, field) in [("--max-chars","maxChars"),("--max-steps","maxSteps")] {
+            if let Some(value) = flags.get(flag) {
+                goal[field] = value.parse::<u32>().ok().filter(|n| *n>0).ok_or(INVALID)?.into();
+            }
+        }
+        return Err(FUTURE);
+    }
+    if flags.contains_key("--read-top") { return Err(FUTURE); }
+    let top = flags.get("--top").unwrap_or(&"10").parse::<usize>().ok()
+        .filter(|n| (1..=50).contains(n)).ok_or(INVALID)?;
+    let engine = flags.get("--engine").ok_or(INVALID)?;
+    let query = flags.get("--query").ok_or(INVALID)?;
+    let follow = flags.contains_key("--follow-next-page");
+    let more = flags.contains_key("--load-more");
+    if follow && more { return Err(INVALID); }
+    // Bind the same frozen route module as the driver at build time; never interpolate user input into module source.
+    const ROUTE: &str = r#"
+        const [,engine,query,follow,more] = process.argv;
+        const row = searchRoutes.find(([,r,s]) => r.engine===engine && s.goalKind==='web_search');
+        if (!row) process.exit(1);
+        const [base,r,s] = row;
+        if ((follow==='true' && !r.next) || (more==='true' && !r.more)) process.exit(1);
+        const url = new URL(base);
+        url.searchParams.set(r.param,query);
+        for (const [key,value] of Object.entries(r.fixed??{})) url.searchParams.set(key,value);
+        console.log(JSON.stringify({url:url.href,profileId:s.profileId,maxSteps:follow==='true'?s.maxSteps:200}));
+    "#;
+    const ROUTE_ERROR: &str = "ROUTE_LOAD_ERROR";
+    let routes = include_str!("../../application/browser-runner/search-routes.mjs");
+    let response = Command::new("node").args(["--input-type=module","-e",&format!("{routes}\n{ROUTE}"),"--"])
+        .arg(engine).arg(query).arg(follow.to_string()).arg(more.to_string()).output().map_err(|_| ROUTE_ERROR)?;
+    if !response.status.success() { return Err(if response.stderr.is_empty() { INVALID } else { ROUTE_ERROR }); }
+    let mut goal: serde_json::Value = serde_json::from_slice(&response.stdout).map_err(|_| ROUTE_ERROR)?;
+    goal["goalKind"] = kind.into();
+    goal["followNextPage"] = follow.into();
+    goal["loadMore"] = more.into();
+    goal["conditions"] = serde_json::json!([{"id":"items","kind":"extract_items","targetCount":top}]);
+    run.push(goal.to_string());
+    if let Some(path) = flags.get("--db-path") { run.extend(["--db-path".into(), (*path).into()]); }
+    Ok(cmd_run(&run, Some((top, flags.contains_key("--compact")))))
+}
+
+fn cmd_run(args: &[String], search: Option<(usize,bool)>) -> i32 {
+    let mut inline = search.is_some();
     let mut goal_arg: Option<String> = None;
     let mut run_id_arg: Option<String> = None;
     let mut db_flag: Option<String> = None;
@@ -1491,6 +1596,7 @@ fn cmd_run(args: &[String]) -> i32 {
                 driver_flag = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--inline-items" => { inline = true; i += 1; }
             "--json" => {
                 i += 1;
             }
@@ -1535,6 +1641,8 @@ fn cmd_run(args: &[String]) -> i32 {
         }
     };
 
+    if !safe_http_url(&goal.url) { return argument_error("ARGUMENTS_INVALID"); }
+    if goal.goal_kind == "page_read" { return argument_error("NOT_IMPLEMENTED_YET"); }
     // Hard profile gate BEFORE touching driver or browser!
     let verified_profile = match validate_isolated_profile_id(&goal.profile_id) {
         Ok(p) => p,
@@ -1633,7 +1741,12 @@ fn cmd_run(args: &[String]) -> i32 {
         return EXIT_USAGE_OR_ERROR;
     }
 
-    let code=execute_episode(&db,&paths,&goal,&bound_model,&run_id,&verified_profile);
+    let output = match search {
+        Some((limit,compact)) => ItemOutput::Inline { limit, compact, db_path:Some(&paths.db_path) },
+        None if inline => ItemOutput::Inline { limit:200, compact:false, db_path:None },
+        None => ItemOutput::None,
+    };
+    let code=execute_episode(&db,&paths,&goal,&bound_model,&run_id,&verified_profile,output);
     // The operation may already have effects. Never request a retry for an index failure.
     if browser_memory::episode(&db,&paths.db_path,&run_id,true).is_err() {
         eprintln!(r#"{{"errorCode":"MEMORY_INDEX_WRITE_ERROR","recovery":"memory --split {} --rebuild"}}"#,goal.split_bucket);
@@ -1642,7 +1755,7 @@ fn cmd_run(args: &[String]) -> i32 {
 }
 
 fn execute_episode(db:&BrowserDb, paths:&ResolvedPaths, goal:&ParsedGoalSpec,
-    bound_model:&nnbin::Model, run_id:&str, verified_profile:&str) -> i32 {
+    bound_model:&nnbin::Model, run_id:&str, verified_profile:&str, output:ItemOutput<'_>) -> i32 {
     let startup_failure = |phase: &str, code: &str, message: &str| {
         if let Err(e) = record_observation_failure(&db, &run_id, phase, code,
             "OBSERVATION_INCOMPLETE", 0, 0, 0) {
@@ -1711,7 +1824,7 @@ fn execute_episode(db:&BrowserDb, paths:&ResolvedPaths, goal:&ParsedGoalSpec,
         eprintln!(r#"{{"errorCode":"LABEL_WRITE_ERROR","runId":{},"message":{}}}"#,escape_json_str(run_id),escape_json_str(&err));
         return EXIT_USAGE_OR_ERROR;
     }
-    match build_trace_json(&db, &run_id, false) {
+    match project_trace(&db, &run_id, output) {
         Ok(json_out) => println!("{}", json_out),
         Err(e) => {
             eprintln!(
@@ -2619,7 +2732,9 @@ fn print_help() {
     println!(
         "nn-browser (single-table pure-viewport browser engine)
 Usage:
-  nn-browser run --goal <json-or-file> [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
+  nn-browser search --engine <engine> --query <text> [--top <1..50>] [--follow-next-page|--load-more] [--compact] [--db-path <p>]
+  nn-browser read --url <http(s)://...> (not implemented yet)
+  nn-browser run --goal <json-or-file> [--inline-items] [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
   nn-browser trace --run-id <id> [--db-path <p>] [--items]
   nn-browser memory --split <train|dev|verification> [--db-path <p>] [--rebuild]
   nn-browser doctor --profile-id <isolated-alias>
@@ -2638,7 +2753,7 @@ fn main() {
         print_help();
         std::process::exit(EXIT_USAGE_OR_ERROR);
     }
-    if matches!(argv[1].as_str(), "run" | "verify-features" | "flywheel" | "behavior-report") {
+    if matches!(argv[1].as_str(), "run" | "search" | "verify-features" | "flywheel" | "behavior-report") {
         if let Err(error) = browser_tables::validate_policies() {
             eprintln!("{}", error);
             std::process::exit(EXIT_VERIFICATION_FAILED);
@@ -2646,7 +2761,11 @@ fn main() {
     }
     let code = match argv[1].as_str() {
         "doctor" => cmd_doctor(&argv[2..]),
-        "run" => cmd_run(&argv[2..]),
+        "run" => cmd_run(&argv[2..], None),
+        name if SUBCOMMAND_SPECS.iter().any(|s| s.0 == name) => {
+            let (_,kind,allowed) = SUBCOMMAND_SPECS.iter().find(|s| s.0 == name).unwrap();
+            shortcut(kind,allowed,&argv[2..]).unwrap_or_else(argument_error)
+        },
         "trace" => cmd_trace(&argv[2..]),
         "memory" => match browser_memory::recall(&argv[2..]) {
             Ok(report) => {println!("{}",report); EXIT_OK}
