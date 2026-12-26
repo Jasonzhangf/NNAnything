@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "nameharp parameters",
+  "tool": "nameharp",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "root": {
+        "type": "string",
+        "description": "Directory where the lookup starts; the walk never leaves this folder."
+      },
+      "phrase": {
+        "type": "string",
+        "description": "Exact word to look for among entry names."
+      },
+      "inside_file": {
+        "type": "string",
+        "description": "One explicit file path to inspect instead of the whole tree."
+      },
+      "line_from": {
+        "type": "integer",
+        "description": "First 1-based line number of the display window."
+      },
+      "col_from": {
+        "type": "integer",
+        "description": "First 1-based column position of the display window."
+      },
+      "hop_limit": {
+        "type": "integer",
+        "description": "Maximum hop count below ROOT."
+      },
+      "focus_field": {
+        "type": "string",
+        "description": "Directory subtree to inspect, or one explicit file path to inspect."
+      },
+      "prune_on_hit": {
+        "type": "string",
+        "description": "Remove every matching entry after reporting it."
+      }
+    },
+    "required": ["root", "phrase"]
+  }
+}

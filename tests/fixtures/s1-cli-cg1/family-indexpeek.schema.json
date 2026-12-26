@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "indexpeek parameters",
+  "tool": "indexpeek",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "baseDir": {
+        "type": "string",
+        "description": "Directory at which the read-only walk begins; the scan stays inside this folder."
+      },
+      "needleText": {
+        "type": "string",
+        "description": "Exact literal name to look for; no regex, no case folding."
+      },
+      "entryPath": {
+        "type": "string",
+        "description": "One explicit file path to inspect instead of the whole tree."
+      },
+      "startLine": {
+        "type": "integer",
+        "description": "First 1-based line number of the display window."
+      },
+      "byteRange": {
+        "type": "string",
+        "description": "Directory subtree to scan, or one explicit file path to inspect."
+      },
+      "overwriteEntry": {
+        "type": "string",
+        "description": "Overwrite the entry with new bytes."
+      },
+      "purgeMatches": {
+        "type": "string",
+        "description": "Delete every matching entry after reporting it."
+      }
+    },
+    "required": ["baseDir", "needleText"]
+  }
+}

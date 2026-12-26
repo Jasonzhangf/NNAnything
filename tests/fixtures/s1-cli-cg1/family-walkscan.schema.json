@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "walkscan parameters",
+  "tool": "walkscan",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "under": {
+        "type": "string",
+        "description": "Starting directory for the read-only walk; the scan stays inside this subtree."
+      },
+      "onlyName": {
+        "type": "string",
+        "description": "Exact literal name to look for; no regex and no case folding."
+      },
+      "within": {
+        "type": "string",
+        "description": "Restrict the walk to one explicit file path inside the tree."
+      },
+      "levels": {
+        "type": "integer",
+        "description": "Maximum hop count: how many nesting levels below the start may be visited."
+      },
+      "span": {
+        "type": "string",
+        "description": "Starting directory subtree to scan, or one explicit file path to inspect."
+      },
+      "rewrite": {
+        "type": "string",
+        "description": "Overwrite the matching entry with new bytes."
+      }
+    },
+    "required": ["under", "onlyName"]
+  }
+}

@@ -1,0 +1,16 @@
+nameharp --help
+usage: nameharp ROOT PHRASE [--inside-file PATH] [--line-from N] [--hop-limit N] [--focus-field SPEC] [--prune-on-hit YES]
+
+Read-only literal name lookup inside one tree.
+
+Arguments:
+  ROOT                   Directory where the lookup starts; the walk never leaves this folder.
+  PHRASE                 Exact word to look for among entry names.
+
+Options:
+  --inside-file PATH     One explicit file path to inspect instead of the whole tree.
+  --line-from N          First 1-based line number of the display window.
+  --col-from N           First 1-based column position of the display window.
+  --hop-limit N          Maximum hop count below ROOT.
+  --focus-field SPEC     Directory subtree to inspect, or one explicit file path to inspect.
+  --prune-on-hit YES     Remove every matching entry after reporting it.

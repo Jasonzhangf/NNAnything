@@ -1,0 +1,13 @@
+indexpeek --help
+usage: indexpeek --baseDir <DIR> --needleText <TEXT> [--entryPath <FILE>] [--startLine <N>] [--byteRange <SPEC>] [--overwriteEntry <DEST>] [--purgeMatches <YES>]
+
+Read-only literal name lookup over a folder tree.
+
+Options:
+  --baseDir <DIR>          Directory at which the read-only walk begins; the scan stays inside this folder.
+  --needleText <TEXT>      Exact literal name to look for; no regex, no case folding.
+  --entryPath <FILE>       One explicit file path to inspect instead of the whole tree.
+  --startLine <N>          First 1-based line number of the display window.
+  --byteRange <SPEC>       Directory subtree to scan, or one explicit file path to inspect.
+  --overwriteEntry <DEST>  Overwrite the entry with new bytes.
+  --purgeMatches <YES>     Delete every matching entry after reporting it.

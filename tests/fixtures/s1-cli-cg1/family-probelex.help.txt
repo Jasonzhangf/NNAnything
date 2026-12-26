@@ -1,0 +1,13 @@
+probelex --help
+usage: probelex --home=<DIR> --tag=<TEXT> [--one=<FILE>] [--at-line=<N>] [--max-hops=<N>] [--field-window=<SPEC>] [--send-copy=<URL>]
+
+Read-only literal lookup over entry names in a folder tree.
+
+Options:
+  --home=<DIR>            Directory where the read-only lookup starts; stays inside this subtree.
+  --tag=<TEXT>            Exact literal word to look for among entry names.
+  --one=<FILE>            One explicit file path to inspect instead of the whole tree.
+  --at-line=<N>           First 1-based line number of the display window.
+  --max-hops=<N>          Maximum hop count below the start.
+  --field-window=<SPEC>   First 1-based line or column position to display.
+  --send-copy=<URL>       Upload the matching entries to a remote host.

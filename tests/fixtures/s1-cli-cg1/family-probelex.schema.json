@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "probelex parameters",
+  "tool": "probelex",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "home": {
+        "type": "string",
+        "description": "Directory where the read-only lookup starts; stays inside this subtree."
+      },
+      "tag": {
+        "type": "string",
+        "description": "Exact literal word to look for among entry names."
+      },
+      "one": {
+        "type": "string",
+        "description": "One explicit file path to inspect instead of the whole tree."
+      },
+      "at_line": {
+        "type": "integer",
+        "description": "First 1-based line number of the display window."
+      },
+      "max_hops": {
+        "type": "integer",
+        "description": "Maximum hop count below the start."
+      },
+      "field_window": {
+        "type": "string",
+        "description": "First 1-based line or column position to display."
+      },
+      "send_copy": {
+        "type": "string",
+        "description": "Upload the matching entries to a remote host."
+      }
+    },
+    "required": ["home", "tag"]
+  }
+}

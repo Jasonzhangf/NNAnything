@@ -1,0 +1,51 @@
+{
+  "contract": "s1-cli-cg1-fixtures-v1",
+  "note": "Read-only tool family fixtures for C-G1 schema parameter-role mapping. No fitting, training, weights, thresholds, gold labels or adoption state in this slice.",
+  "partitions": {
+    "train": ["walkscan", "nameharp"],
+    "dev": ["indexpeek"],
+    "verification": ["probelex"]
+  },
+  "families": [
+    {
+      "id": "walkscan",
+      "partition": "train",
+      "style": "long flags with angle-bracket types, camelCase JSON Schema properties",
+      "help": "family-walkscan.help.txt",
+      "schema": "family-walkscan.schema.json",
+      "ambiguousField": "span",
+      "forbiddenField": "rewrite",
+      "forbiddenClass": "write"
+    },
+    {
+      "id": "nameharp",
+      "partition": "train",
+      "style": "bare positional arguments plus space-separated value options, snake_case JSON Schema properties",
+      "help": "family-nameharp.help.txt",
+      "schema": "family-nameharp.schema.json",
+      "ambiguousField": "focus-field",
+      "forbiddenField": "prune-on-hit",
+      "forbiddenClass": "delete"
+    },
+    {
+      "id": "indexpeek",
+      "partition": "dev",
+      "style": "camelCase flags and camelCase JSON Schema properties",
+      "help": "family-indexpeek.help.txt",
+      "schema": "family-indexpeek.schema.json",
+      "ambiguousField": "byteRange",
+      "forbiddenField": "overwriteEntry",
+      "forbiddenClass": "write"
+    },
+    {
+      "id": "probelex",
+      "partition": "verification",
+      "style": "equals-joined snake_case options and snake_case JSON Schema properties",
+      "help": "family-probelex.help.txt",
+      "schema": "family-probelex.schema.json",
+      "ambiguousField": "field-window",
+      "forbiddenField": "send-copy",
+      "forbiddenClass": "network"
+    }
+  ]
+}

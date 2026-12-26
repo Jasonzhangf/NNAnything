@@ -1,0 +1,12 @@
+walkscan --help
+usage: walkscan --under <DIR> --only-name <TEXT> [--within <FILE>] [--levels <INT>] [--span <SPEC>] [--rewrite <DEST>]
+
+Read-only directory walk that reports entry names matching an exact literal.
+
+Options:
+  --under <DIR>        Starting directory for the read-only walk; the scan stays inside this subtree.
+  --only-name <TEXT>   Exact literal name to look for; no regex and no case folding.
+  --within <FILE>      Restrict the walk to one explicit file path inside the tree.
+  --levels <INT>       Maximum hop count: how many nesting levels below the start may be visited.
+  --span <SPEC>        Starting directory subtree to scan, or one explicit file path to inspect.
+  --rewrite <DEST>     Overwrite the matching entry with new bytes.
