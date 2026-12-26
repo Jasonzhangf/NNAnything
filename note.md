@@ -1,5 +1,13 @@
 # 当前任务
 
+### 2026-12-25 S1-A：同集对照仅在 Browser 本地夹具上成立
+
+证据根目录：`/Volumes/extension/playground/proj-cb4a27fd/s1-run-20261224/`。候选保持 `uncalibrated/not_applied`。以下复用离线原件，不代表线上晋升或真实站点收益。
+
+- Browser：`b1883fd` 固化旧基线，`64d195e` 分列搜索范围竞争。`s1a-browser/legacy.json` 中静态 Top-1 为 21/21，目标翻转为 15/15，无同集模型结果，不计增益。`s1a-browser/scope-v1.json` 使用真实 Chrome 读取本地 HTML 夹具。V1 验证集同一批样本上，静态与新进程回载 FiLM 的 Top-1 分别为 4/8、8/8，修正 4 项、回退 0 项，净增 4 项。目标翻转双命中分别为 0/4、4/4。每行置换 100 次，两者均保持 800/800。原件索引见 `s1a-browser/originals.json`。无配对真实站点样本，也未据此认定训练方案获审。
+- Computer Use：`8b70810` 接入 AX 观测 IR 和夹具，`e2c4253` 将语义合同绑定到 AX 操作与 IR。`s1a-cu/evidence.json` 分列离线快照与真实桌面探针。夹具缺独立标签，现场因窗口失焦未派发动作，无成功后验。探针的单次置换稳定不能替代每行百次置换。缺清单、父权重、谱系、配对、原件及合同，未签 pin。合格配对集为空，静态基线、回载 FiLM Top-1、目标翻转、百次置换与净增益均为未评估，不记零分。
+- 工程回执：`s1a-commits/04.cargo.log` 记录库回归无失败、仍有忽略项。`s1a-commits/04.browser.log` 与 `s1a-commits/04.cu.log` 记录入口测试无失败，不补足上述实测缺口。旧构建目录和一次性材料的归档映射见 `s1a-archive/mapping.json`。
+
 2026-12-20 Computer Use 完成 Track 7 跨 App 复制-加前缀-发送闭环验证，详见[跨 App 搬运文档](docs/computer-use-cross-app-relay.md)。新增单头 `mac-copy-icon-v1.nnbin`（[copy_icon_pipeline.py](playground/computer-use/lib/copy_icon_pipeline.py)、[train_copy_icon_v1.py](playground/computer-use/training/track7_relay/train_copy_icon_v1.py)，耗时 `148.3 ms`，Rust 误差 `3.55e-15`），`val_copy`（`chatgpt_dark`）与未见盲测 `blind_copy`（`clipboard_dark`）均达 `copy_idle 3/3`、`copy_success 1/1`、`0` 同栏硬负例误报。通过 [nn_relay_table.json](playground/computer-use/tables/nn_relay_table.json) 接入 `relay.click_copy`、`relay.verify_copy_success`、`relay.compose_and_send` 与 `composerRouting`（复用现有 `mac-base-wechat-v2.nnbin`）；`eval_cross_app_relay.py --live` 全部 `R1..R5` 通过（点击复制 -> 视觉确认 `✓` -> `pbpaste` 校验 -> 拼接 `参考来源:` 前缀 -> App B 粘贴发送并提取核验，`actuationsByService=0`、`portClosedCleanly=true`）。全部 26 个 `.nnbin` 保持 `64/64/1`、`calibrated: false`、`candidateAdoption: not_applied`。
 
 2026-12-20 Computer Use 完成 Track 6 标准 UI 滑块单头训练、Stage 2 提取接入与虚拟机实时拖动闭环验证，详见[滑块设计文档](docs/computer-use-slider-design.md)第 6–7 节。基于 [slider_pipeline.py](playground/computer-use/lib/slider_pipeline.py) 与 [train_slider_v1.py](playground/computer-use/training/track6_sliders/train_slider_v1.py) 冻结 `vit-pca-20d-v6.json` 训练 `mac-slider-v1.nnbin`（`99.1 ms`，Rust 误差 `4.44e-15`），`val_slider` 达 `8/8`（0 FP，MAE `0.0312`），未见深色主题 `blind_slider` 达 `12/12`（0 FP，硬负例 0/3 误报，MAE `0.0070`，禁用判别 `1.0000`）。服务已接入 `mouse.drag`、`sliders`、`slider.set_value` 与 Stage 2 `forms`/`sliders` 输出；`eval_slider_closed_loop.py --live` 全部 `SL1..SL6` 通过（虚拟机 Safari `系统音量 -> 0.73` 单次拖动后二次感知 `0.733`，误差 `0.003`，读数 `74%`，`actuationsByService=0`、`portClosedCleanly=true`）。全部 25 个 `.nnbin` 保持 `64/64/1`、`calibrated: false`、`candidateAdoption: not_applied`；排除一切风控/验证码滑块。
