@@ -422,6 +422,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       const linkText = new Map();
       const triggerText=new Map();
       const cardText=new Map();
+      const webSnippets=media?.engine && (goalSpec.goalKind ?? goalSpec.goal_kind)==="web_search";
+      const foregroundNodes=new WeakSet();
       const moreText=new Map();
       const modalTexts=[];
       // A node may span clipped lines. Only the requested glyphs can prove reach_text.
@@ -467,6 +469,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           if (link) linkText.set(t,t.data.trim());
         });
         if(media) parts.forEach((t,i)=>{
+          if(webSnippets && visible[i]) foregroundNodes.add(t);
           if(visible[i] && goalSpec.loadMore===true && media.more){
             const button=t.parentElement.closest(media.more.selector);
             if(button) moreText.set(button,(moreText.get(button)??"")+t.data);
@@ -521,6 +524,51 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         let hit = 0;
         for (const tok of tokens) if (hay.includes(tok)) hit += 1;
         return hit / tokens.length;
+      };
+      // Stop at the first shared ancestor, even when the adjacent title is offscreen.
+      const titleOwners=new WeakMap();
+      if(webSnippets) for(const field of document.querySelectorAll(media.text)){
+        const title=field.closest("a");
+        if(!title) continue;
+        for(let parent=title.parentElement;parent;parent=parent.parentElement){
+          const owner=titleOwners.get(parent);
+          titleOwners.set(parent,owner===undefined || owner===title ? title : null);
+        }
+      }
+      const snippetExclude=webSnippets && `nav,header,footer,[hidden],[aria-hidden=true],${media.exclude},${media.looseExclude}`;
+      const snippetFor=title=>{
+        if(!webSnippets || title.closest(snippetExclude)) return undefined;
+        const range=document.createRange();
+        for(let root=title.parentElement.closest('li,article,div');root && titleOwners.get(root)===title;root=root.parentElement.closest('li,article,div')){
+          const nodes=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+          let result="";
+          for(let t;(t=nodes.nextNode());){
+            if(!foregroundNodes.has(t) || t.parentElement.closest(`a,[role=link],h1,h2,h3,h4,h5,h6,[role=heading],${snippetExclude}`)) continue;
+            let offset=0;
+            if(result && !result.endsWith(" ")) result+=" ";
+            for(const ch of t.data){
+              range.setStart(t,offset);
+              offset+=ch.length;
+              range.setEnd(t,offset);
+              const exposed=ch.trim() && [...range.getClientRects()].some(r=>r.width>0 && r.height>0 &&
+                document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)===t.parentElement);
+              if(!exposed){
+                if(result && !result.endsWith(" ")) result+=" ";
+                continue;
+              }
+              if(result.length+ch.length>320) return result.trim();
+              result+=ch;
+              if(result.length===320) return result;
+            }
+          }
+          const snippet=result.trim().replace(/\s+/g," ");
+          if(snippet || root.matches('li,article,[data-card]')) return snippet;
+        }
+      };
+      const snippetFields=el=>{
+        if(!webSnippets) return {};
+        const snippet=snippetFor(el);
+        return snippet ? {snippet,snippetStatus:"observed"} : {snippet:null,snippetStatus:"not_present_in_card"};
       };
       const matchRouteItem = (el, witnessPt, selector, excludeSel) => {
         if (!media || hasCaptchaBarrier || !witnessPt || !selector || !el.matches(selector)) return null;
@@ -725,6 +773,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         const currentValue = editable ? String(el.value ?? el.textContent ?? "") : "";
         const itemFieldsJson = itemKey
           ? JSON.stringify({ key: itemKey, label:itemLabel, ...(media ? {query:currentUrl.searchParams.get(media.param)} : search ? {query} : {}),
+              ...snippetFields(el),
               ...(media?.engine ? {engine:media.engine,linkKind} : {}),
               ...(media?.more && goalSpec.loadMore===true ? {batch} : {}),
               ...(media && goalSpec.followNextPage===true ? {page:pageNumber} : {}) })
@@ -751,6 +800,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
             fieldsJson: JSON.stringify({
               key: looseMatch.itemKey,
               label: looseMatch.itemLabel,
+              ...snippetFields(el),
               query: currentUrl.searchParams.get(media.param),
               ...(media?.engine ? { engine: media.engine, linkKind: looseMatch.linkKind, matchTier: "loose", relevance: looseMatch.relevance } : {}),
               ...(media?.more && goalSpec.loadMore === true ? { batch } : {}),
