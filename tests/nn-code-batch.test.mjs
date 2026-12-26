@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -16,6 +16,31 @@ function run(args, env = {}) {
     cwd: ROOT, encoding: "utf8", timeout: 25_000,
     env: { ...process.env, NN_CODE_NO_AUTO_DAEMON: "1", ...env },
   });
+  assert.ifError(res.error);
+  return { status: res.status, json: JSON.parse(res.stdout), stderr: res.stderr };
+}
+
+// rg runs with --no-config, so RIPGREP_CONFIG_PATH can no longer inject --pre.
+// Trigger the edit at the real rg process boundary: a shim first on PATH
+// forwards to the real rg with --pre, while the sandbox denies the hard-coded
+// Homebrew candidates so resolve_rg_bin() falls through to PATH.
+const RG_CANDIDATES = ["/opt/homebrew/bin/rg", "/usr/local/bin/rg"];
+
+function runWithPre(args, pre, dir) {
+  const shimDir = join(dir, "rg-shim");
+  mkdirSync(shimDir, { recursive: true });
+  const present = RG_CANDIDATES.filter(existsSync);
+  const real = present.length > 0 ? realpathSync(present[0])
+    : spawnSync("sh", ["-c", "command -v rg"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(join(shimDir, "rg"),
+    `#!/bin/sh\nexec ${JSON.stringify(real)} --threads=1 --pre=${JSON.stringify(pre)} "$@"\n`, { mode: 0o755 });
+  const env = { ...process.env, NN_CODE_NO_AUTO_DAEMON: "1", PATH: `${shimDir}:${process.env.PATH}` };
+  const denied = present
+    .map(p => `(deny file-read* file-read-metadata (literal ${JSON.stringify(p)}))`).join("");
+  const res = denied.length > 0
+    ? spawnSync("/usr/bin/sandbox-exec", ["-p", `(version 1)(allow default)${denied}`, BIN, ...args],
+        { cwd: ROOT, encoding: "utf8", timeout: 25_000, env })
+    : spawnSync(BIN, args, { cwd: ROOT, encoding: "utf8", timeout: 25_000, env });
   assert.ifError(res.error);
   return { status: res.status, json: JSON.parse(res.stdout), stderr: res.stderr };
 }
@@ -36,11 +61,8 @@ test("calls rejects discovery whose complete hit set predates the recorded file 
       `const before = fs.readFileSync(file);\n` +
       `if (before.toString() === ${JSON.stringify(initial)}) fs.appendFileSync(file, 'seed();\\n');\n` +
       `process.stdout.write(before);\n`, { mode: 0o755 });
-    const config = join(dir, "rg-config");
-    writeFileSync(config, `--pre=${pre}\n`);
-    const result = run(["calls", "--repo", dir, "--scope", "many.ts", "--language", "ts",
-      "--symbol", "seed", "--model", MODEL, "--db-path", db, "--full"],
-    { RIPGREP_CONFIG_PATH: config });
+    const result = runWithPre(["calls", "--repo", dir, "--scope", "many.ts", "--language", "ts",
+      "--symbol", "seed", "--model", MODEL, "--db-path", db, "--full"], pre, dir);
     assert.equal(readFileSync(source, "utf8"), initial + "seed();\n");
     assert.equal(result.status, 4, JSON.stringify(result.json));
     assert.equal(result.json.reasonCode, "EPISODE_EXECUTION_FAILED");
@@ -77,10 +99,8 @@ for (const scenario of ["zero-file-edit", "all-zero-edit", "file-added", "file-d
         `const file = process.argv[2]; const before = fs.readFileSync(file);\n` +
         `if (file.endsWith('zero.ts') && before.toString() === ${JSON.stringify(initial)}) { ${mutation} }\n` +
         "process.stdout.write(before);\n", { mode: 0o755 });
-      const config = join(dir, "rg-config");
-      writeFileSync(config, `--threads=1\n--pre=${pre}\n`);
-      const result = run(["calls", "--repo", repo, "--scope", ".", "--language", "ts",
-        "--symbol", "seed", "--model", MODEL, "--db-path", db, "--full"], { RIPGREP_CONFIG_PATH: config });
+      const result = runWithPre(["calls", "--repo", repo, "--scope", ".", "--language", "ts",
+        "--symbol", "seed", "--model", MODEL, "--db-path", db, "--full"], pre, dir);
       assert.equal(result.status, 4, JSON.stringify(result.json));
       assert.match(result.json.message, /RG_SOURCE_VERSION_MISMATCH/);
       const state = spawnSync("sqlite3", [db, "SELECT COUNT(*) FROM receipts WHERE op LIKE 'VERIFY_%';"],

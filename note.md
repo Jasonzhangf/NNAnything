@@ -5483,3 +5483,15 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 - 整套浏览器回归、`test:full`、桌面与安装交付未在本轮再跑，仍以上一轮日志为准。
 
 后续证据目录：`/Volumes/extension/playground/proj-cb4a27fd/hands-run-20261226/rebuild/`，记录这次提交 HEAD 的构建、类型检查、Cargo release 与 `appsdk verify .`，并含版本、路径、命令与退出码。
+
+### 2026-12-26 batch 夹具经 rg 进程边界触发（BUG-proj-cb4a27fd-0016）
+
+独立复核 `task-84c8562c`（`/Users/fanzhang/.humanagent/reviews/task-84c8562c-task-84c8562c.md`）对 `42ddac6` 的总裁决为 REJECTED，集成未放行；冻结的夹具修正本身为 PASS。本次只修 CLI batch 的触发方式，不改产品代码、合同、权重或采用状态，未合并、未推送、未安装。
+
+- `tests/nn-code-batch.test.mjs`：`rg_exec.rs` 新增 `--no-config` 后，原 `RIPGREP_CONFIG_PATH` 注入 `--pre` 的写法不再生效。新增 `runWithPre` 在 rg 进程边界行使原语义：PATH 首位放 `rg` shim（转发真实 rg 加 `--threads=1 --pre=<pre>`），并用 `sandbox-exec` 拒绝写死的 Homebrew 候选路径，使 `resolve_rg_bin()` 回落到 PATH。六个拒绝断言（`EPISODE_EXECUTION_FAILED`、`RG_SOURCE_VERSION_MISMATCH`、零 `VERIFY_%` 回执）未改；差异只替换触发方式并新增 `assert.ifError(res.error)`，断言总数 76 → 77，未删改原断言，未放宽任何判定。
+- 红绿实证（`hands-run-20261226/batch-fix/`）：`red-repro.log` 以 HEAD 版测试文件重跑退出 1，6 项失败（`red.log`/`cli-diagnostic/logs/batch.log` 同 6 项，行号 23/44/60/84 与 HEAD 一致）；`green.log` 退出 0，13 通过、0 失败、0 跳过。两次均用 `TMPDIR=<batch-fix>/tmp`、`NN_CODE_USER_HOME=<batch-fix>/home`、`NN_CODE_NO_AUTO_DAEMON=1`，未改候选源码。
+- 已验证项（据该复核）：版本 `42ddac6`；两类 chips 隔离树与 snippet 期望；`rebuild` 构建、类型检查、release；`appsdk verify .` 无新增门禁。仍为基线 `FORBIDDEN_LAYER_DIR: lib/adapters` 退出 1，不是通过。
+- 剩余失败：CLI 其余失败（旧接口组顶层 48、repository-table 顶层 11、Rust 专项顶层 18）已按 `cli-base/BASELINE.md` 对照 `2e504b8` 基线，属既有非新增，本文件不据 batch 通过声称其修复。`relation-base/projection.tap` 记录 `tests/unified-encoder-projection.test.mjs` 25 项中 18 失败，与 `2e504b8` 该文件 diff=0，属基线既有。
+- 资产与隔离桌面依赖（`reassets/result.md`、`refull/preflight.log`）：`NN_HANDWIRED_ROOT`、`NN_CWD_RELATION_PROFILE` 可定位并校验；`NN_CLI_COMMAND_PROFILE` 仅历史 10×30 候选，需 `migrateCliCommandProfileToCurrent` 才过当前校验，`command/*/candidate.json` 未见原生 13×38；`NN_CODE_TEST_RUST_INNER_DOC_PACKAGE` 未定位。`tests/nn-computer.test.mjs` 未运行，未证实桌面隔离（有效 UID 与控制台用户一致，测试会枚举应用）。`npm run test:full` 未运行。
+
+构建、类型检查与 Cargo release 的日志另存 `hands-run-20261226/postbuild/`。
