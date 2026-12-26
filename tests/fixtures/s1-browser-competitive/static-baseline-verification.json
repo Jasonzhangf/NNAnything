@@ -1,0 +1,531 @@
+{
+  "scope": "offline evaluation baseline, not production policy",
+  "partition": "verification",
+  "rule": {
+    "denominator_name": "verification candidate-selection states, abstentions included",
+    "denominator": 21,
+    "correct": 21,
+    "abstained": 0,
+    "accuracy": 1
+  },
+  "model": {
+    "status": "unassessed",
+    "expected_states": 21,
+    "assessed_states": 0
+  },
+  "difference_classes_denominator": [
+    "fixed",
+    "regressed",
+    "retained",
+    "unresolved",
+    "unassessed"
+  ],
+  "difference_counts": {
+    "fixed": 0,
+    "regressed": 0,
+    "retained": 0,
+    "unresolved": 0,
+    "unassessed": 21
+  },
+  "rule_all_correct_groups": [
+    "form-split-review-verification",
+    "cards-masonry-verification__n3_0_a2",
+    "cards-masonry-verification__n3_1_a2",
+    "cards-masonry-verification__n4_0_a1",
+    "cards-masonry-verification__n4_3_a1",
+    "search-sticky-header-verification__6a",
+    "search-sticky-header-verification__6b"
+  ],
+  "learning_gain": {
+    "excluded_items": 21,
+    "excluded_denominator": 21,
+    "note": "rule-solved items must not be counted as FiLM learning gain"
+  },
+  "goal_flip": {
+    "correct": 15,
+    "denominator": 15,
+    "pairs": [
+      {
+        "pair_id": "form-split-review-verification::fill_account~fill_password",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "form-split-review-verification::fill_account~submit_form",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "form-split-review-verification::fill_password~submit_form",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "cards-masonry-verification__n3_0_a2::cards-masonry-verification__n3_0_a2__anchor_binding~cards-masonry-verification__n3_0_a2__container_binding_slot1",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "cards-masonry-verification__n3_1_a2::cards-masonry-verification__n3_1_a2__anchor_binding~cards-masonry-verification__n3_1_a2__container_binding_slot0",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "cards-masonry-verification__n4_0_a1::cards-masonry-verification__n4_0_a1__anchor_binding~cards-masonry-verification__n4_0_a1__container_binding_slot2",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "cards-masonry-verification__n4_0_a1::cards-masonry-verification__n4_0_a1__anchor_binding~cards-masonry-verification__n4_0_a1__container_binding_slot3",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "cards-masonry-verification__n4_3_a1::cards-masonry-verification__n4_3_a1__anchor_binding~cards-masonry-verification__n4_3_a1__container_binding_slot0",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "cards-masonry-verification__n4_3_a1::cards-masonry-verification__n4_3_a1__anchor_binding~cards-masonry-verification__n4_3_a1__container_binding_slot2",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "search-sticky-header-verification__6a::bind_search_input~submit_form",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "search-sticky-header-verification__6a::bind_search_input~confirm_new_results",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "search-sticky-header-verification__6a::confirm_new_results~observe_loading",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "search-sticky-header-verification__6b::bind_search_input~submit_form",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "search-sticky-header-verification__6b::bind_search_input~confirm_new_results",
+        "rule_pass": true,
+        "model": "unassessed"
+      },
+      {
+        "pair_id": "search-sticky-header-verification__6b::confirm_new_results~confirm_terminal",
+        "rule_pass": true,
+        "model": "unassessed"
+      }
+    ]
+  },
+  "permutation": {
+    "unchanged": 2100,
+    "denominator": 2100,
+    "measure": "selected cand_id or abstention"
+  },
+  "rows": [
+    {
+      "group_id": "form-split-review-verification",
+      "family_id": "form-split-review-verification",
+      "state_id": "fill_account",
+      "gold": "account",
+      "competing": true,
+      "rule": {
+        "prediction": "account",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "form-split-review-verification",
+      "family_id": "form-split-review-verification",
+      "state_id": "fill_password",
+      "gold": "password",
+      "competing": true,
+      "rule": {
+        "prediction": "password",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "form-split-review-verification",
+      "family_id": "form-split-review-verification",
+      "state_id": "submit_form",
+      "gold": "submit",
+      "competing": true,
+      "rule": {
+        "prediction": "submit",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "cards-masonry-verification__n3_0_a2",
+      "family_id": "cards-masonry-verification",
+      "state_id": "cards-masonry-verification__n3_0_a2__anchor_binding",
+      "gold": "card_0:button",
+      "competing": true,
+      "rule": {
+        "prediction": "card_0:button",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "cards-masonry-verification__n3_0_a2",
+      "family_id": "cards-masonry-verification",
+      "state_id": "cards-masonry-verification__n3_0_a2__container_binding_slot1",
+      "gold": "card_1:button",
+      "competing": true,
+      "rule": {
+        "prediction": "card_1:button",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "cards-masonry-verification__n3_1_a2",
+      "family_id": "cards-masonry-verification",
+      "state_id": "cards-masonry-verification__n3_1_a2__anchor_binding",
+      "gold": "card_1:button",
+      "competing": true,
+      "rule": {
+        "prediction": "card_1:button",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "cards-masonry-verification__n3_1_a2",
+      "family_id": "cards-masonry-verification",
+      "state_id": "cards-masonry-verification__n3_1_a2__container_binding_slot0",
+      "gold": "card_0:button",
+      "competing": true,
+      "rule": {
+        "prediction": "card_0:button",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "cards-masonry-verification__n4_0_a1",
+      "family_id": "cards-masonry-verification",
+      "state_id": "cards-masonry-verification__n4_0_a1__anchor_binding",
+      "gold": "card_0:button",
+      "competing": true,
+      "rule": {
+        "prediction": "card_0:button",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "cards-masonry-verification__n4_0_a1",
+      "family_id": "cards-masonry-verification",
+      "state_id": "cards-masonry-verification__n4_0_a1__container_binding_slot2",
+      "gold": "card_2:button",
+      "competing": true,
+      "rule": {
+        "prediction": "card_2:button",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "cards-masonry-verification__n4_0_a1",
+      "family_id": "cards-masonry-verification",
+      "state_id": "cards-masonry-verification__n4_0_a1__container_binding_slot3",
+      "gold": "card_3:button",
+      "competing": true,
+      "rule": {
+        "prediction": "card_3:button",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "cards-masonry-verification__n4_3_a1",
+      "family_id": "cards-masonry-verification",
+      "state_id": "cards-masonry-verification__n4_3_a1__anchor_binding",
+      "gold": "card_3:button",
+      "competing": true,
+      "rule": {
+        "prediction": "card_3:button",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "cards-masonry-verification__n4_3_a1",
+      "family_id": "cards-masonry-verification",
+      "state_id": "cards-masonry-verification__n4_3_a1__container_binding_slot0",
+      "gold": "card_0:button",
+      "competing": true,
+      "rule": {
+        "prediction": "card_0:button",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "cards-masonry-verification__n4_3_a1",
+      "family_id": "cards-masonry-verification",
+      "state_id": "cards-masonry-verification__n4_3_a1__container_binding_slot2",
+      "gold": "card_2:button",
+      "competing": true,
+      "rule": {
+        "prediction": "card_2:button",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "search-sticky-header-verification__6a",
+      "family_id": "search-sticky-header-verification",
+      "state_id": "bind_search_input",
+      "gold": "search_input",
+      "competing": true,
+      "rule": {
+        "prediction": "search_input",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "search-sticky-header-verification__6a",
+      "family_id": "search-sticky-header-verification",
+      "state_id": "submit_form",
+      "gold": "submit_btn",
+      "competing": true,
+      "rule": {
+        "prediction": "submit_btn",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "search-sticky-header-verification__6a",
+      "family_id": "search-sticky-header-verification",
+      "state_id": "confirm_new_results",
+      "gold": "new_results",
+      "competing": true,
+      "rule": {
+        "prediction": "new_results",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "search-sticky-header-verification__6a",
+      "family_id": "search-sticky-header-verification",
+      "state_id": "observe_loading",
+      "gold": "status_indicator",
+      "competing": true,
+      "rule": {
+        "prediction": "status_indicator",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "search-sticky-header-verification__6b",
+      "family_id": "search-sticky-header-verification",
+      "state_id": "bind_search_input",
+      "gold": "search_input",
+      "competing": true,
+      "rule": {
+        "prediction": "search_input",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "search-sticky-header-verification__6b",
+      "family_id": "search-sticky-header-verification",
+      "state_id": "submit_form",
+      "gold": "submit_btn",
+      "competing": true,
+      "rule": {
+        "prediction": "submit_btn",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "search-sticky-header-verification__6b",
+      "family_id": "search-sticky-header-verification",
+      "state_id": "confirm_new_results",
+      "gold": "new_results",
+      "competing": true,
+      "rule": {
+        "prediction": "new_results",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    },
+    {
+      "group_id": "search-sticky-header-verification__6b",
+      "family_id": "search-sticky-header-verification",
+      "state_id": "confirm_terminal",
+      "gold": "status_indicator",
+      "competing": true,
+      "rule": {
+        "prediction": "status_indicator",
+        "correct": true,
+        "status": "selected"
+      },
+      "model": {
+        "status": "unassessed",
+        "reason": "no BR-TRAIN verification prediction file was on disk at capture"
+      },
+      "difference": "unassessed",
+      "rule_already_correct": true,
+      "excluded_from_learning_gain": true
+    }
+  ]
+}

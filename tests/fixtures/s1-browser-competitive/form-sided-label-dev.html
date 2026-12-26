@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <title>form-sided-label-dev</title>
+  <style>html,body{margin:0;padding:0}body{width:1000px;height:800px;position:relative;font:14px system-ui}.container{box-sizing:border-box}.card{border:1px solid #ccd;border-radius:6px}.overlay{background:rgba(0,0,0,.55)}</style>
+</head>
+<body>
+  <div class="container" data-container="form" style="position:absolute;left:180px;top:150px;width:640px;height:440px" data-unit-rect="180,150,640,440">
+    <label for="cand-account" data-layout="form-sided-label-dev:label:account" style="position:absolute;left:16px;top:72px;width:140px;height:28px">账号</label>
+    <label for="cand-password" data-layout="form-sided-label-dev:label:password" style="position:absolute;left:16px;top:152px;width:140px;height:28px">密码</label>
+    <input id="cand-account" data-cand-id="account" data-role="input" style="position:absolute;left:180px;top:60px;width:320px;height:52px" type="text" aria-label="账号">
+    <input id="cand-password" data-cand-id="password" data-role="password_input" style="position:absolute;left:180px;top:140px;width:320px;height:52px" type="password" aria-label="密码">
+    <button id="cand-submit" data-cand-id="submit" data-role="button" style="position:absolute;left:180px;top:300px;width:320px;height:56px" type="button">提交</button>
+    <a id="cand-help" data-cand-id="help" data-role="link" style="position:absolute;left:520px;top:302px;width:110px;height:28px" href="#help">帮助</a>
+  </div>
+</body>
+</html>
