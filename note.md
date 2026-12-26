@@ -5431,3 +5431,25 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 后帧必须存在且属于同一运行的下一观测步。缺失、跨运行或错步时，保留动作回执，后帧引用与效果为 null。见[缺失后帧反例](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/frames/link-red.log)和[完整回归](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/frames/link-green.log)。
 
 本次获授权用默认登录态直接通过 Ego SDK 只读验证微博首页及滚动，在同一任务页验证[本地只读车次应用](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/ego-live/real-app.log)的输入回显、一次查询及两条结果。已释放任务页和本地服务。未保存账号资料或帖子正文。全局[采样来源](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/ego-live/provenance.txt)当时只含课程锚点和观测不完整任务。直接 SDK 验证不计入模型训练。候选 770e618 仍待独立 Profile 上同次模型运行的页面事件、run、trace 和清理证据，见[复核](/Volumes/extension/playground/nnanything-runs/query-reliability-20261211/ego-live-review/result.md)。
+
+### 2026-12-26 S1 与 H1–H3 本地集成候选
+
+基于 `origin/main` 的 `2e504b8`，快进至 `50648b1` 后合入 `0453bc1`（含 `689001a`）。仅 `scripts/native/nn_code.rs` 冲突：保留单符号写入前的统一迁移，在共享 `record_scan` 写入前也调用 `ensure_write_schema`，保留确定性扫描的回执与错误传播。未改合同、测试、权重或采用状态。未合主干、推送、安装或部署。
+
+证据目录：`/Volumes/extension/playground/proj-cb4a27fd/hands-run-20261226/`，命令、退出码与日志按 `.cmd`、`.exit`、`.log` 对应。`receipt.json` 记录芯片门禁。`b66.mjs` 以候选二进制和有效训练分区输入查询 `dispatchJob` 并标注，由原 `b66/collect.mjs` 的 `episode` 核对查询与库内状态、证据关联；不代表重新训练或晋升。
+
+- `npm ci`、构建、release、typecheck、H1/H2/H3 与 snippet、C-G1、b66 均通过。新库执行 `symbols --list --compact` 后可见 episode、冲突表与迁移列（`scanproof.log`）。Rust 库回归通过，保留 ignored 项。
+- `browser.log` 中 S1 数据与静态基线通过；旧 Browser 套件失败。`tests/nn-browser-chips.test.mjs:24,45` 与 `tests/nn-browser-single-table.test.mjs:39` 通过 `file://` 运行夹具，H3 `scripts/native/nn_browser.rs:1644` 在执行前返回 `ARGUMENTS_INVALID`。主仓升级文档 §1 明确要求拒绝该协议；未为旧夹具开放例外。需另行批准迁移测试夹具，再核对下游断言。
+- Rust `nn-code`、`nn-browser`、`nn-infer` 各 bin 的 cargo test 均退出 0；`nn-infer` bin 本身无用例。CU S1 IR 与缺失几何通过；真实桌面 `tests/nn-computer.test.mjs:82` 在 `window.list` 返回 `AX_READ_AXWindows_-25204`，桌面实证未通过，未干预宿主进程。
+- `appsdk verify .` 退出 1，仍为基线 `FORBIDDEN_LAYER_DIR: lib/adapters`；未移动或删除。
+
+#### 候选 `5fd499a` 的阻断与回执范围
+
+本地集成仍阻断。以下相对目录均以证据目录为起点。
+
+- `ci.exit=0` 只对应 `npm ci`，不是项目 CI 总结果。`blackbox.log` 最后记录 `not ok 31`（`tests/nn-browser-chips.test.mjs:45`，`ARGUMENTS_INVALID`），缺汇总和 `blackbox.exit`。未见 `npm run test:full` 回执，不能判定全套通过。
+- `browser.exit=1`：38 通过、21 失败、10 跳过。失败还涉及安装审计、条件账本、持久化、视口与监督；协议拒绝仅解释已定位的入口，不能推断所有失败同因。独立 H3、snippet 分别通过 14、5 项，不能替代旧套件。
+- `cu.exit=1`：18 通过、1 失败，失败项为上述真实桌面操作。`../hands-baseline-run-20261226/gaps.txt` 记录 `tests/nn-computer-ir.test.mjs` 和 `tests/s1-cu-missing-geometry.test.mjs` 在 `689001a`、`0453bc1` 缺失，在 `50648b1` 已存在；本次两项通过不等于桌面验收通过。
+- `b66.exit` 与 `b66-postrelease.exit` 均为 0。两次均从 `../s1-run-20261224/b66/collect.mjs` 取首条 train 任务，经 `dist/bin/nn-code` 实际查询、标注并核对 episode，结果 achieved、一致且证据关联。仅证明该样例，非全量采集；没有 `application/browser-runner/collect.mjs` 同参复验回执。
+- 前次 `3c488e2`（`../bug0016-gate-20261226/subreceipts.txt`）：typecheck 退出 2、build 退出 1，诊断含模块缺失和隐式 any。H1/H2/H3/snippet 合计 14 通过、50 失败，反复出现 `dist/bin/nn-code` 与 `dist/models/nn-browser-policy.nnbin` 缺失。本次构建后 H1-postrelease、H2 分别通过 9、40 项。前次 collect 退出 4、`INVALID_JSON`，不能用本次单样例结果认定该错误已修复。
+- `../hands-baseline-run-20261226/versions-and-results.log`：`2e504b8` 的 npm ci、npm build、Cargo release 均退出 0，`appsdk verify .` 退出 1，报同一 `lib/adapters` 层目录违规。该对照不证明其他失败也是基线问题。
