@@ -128,6 +128,11 @@ fn decide_rank<'a>(
     let Stage::Eligible(candidates) = state else {
         return Err("EXPECTED_ELIGIBLE".into());
     };
+    // §7 does not assign search/filter slot names to goal_roles. Never call
+    // the legacy ranker with a synthetic zero FiLM condition.
+    if d.model.film_flags != 0 && candidates.iter().any(|c| c.gate_allowed && c.gate_reason == "reveal_trigger") {
+        return Err("REVEAL_GOAL_CONDITION_MAPPING_REQUIRED".into());
+    }
     let index = rank_allowed(d.model, &candidates)?;
     Ok(Break((candidates, index)))
 }

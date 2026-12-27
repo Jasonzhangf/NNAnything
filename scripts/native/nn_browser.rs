@@ -863,6 +863,9 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
                 effective_opacity,
                 visible_label,
                 current_value: ev.field_str("currentValue").unwrap_or("").to_string(),
+                aria_expanded: ev.field_bool("ariaExpanded"),
+                aria_controls: ev.field_str("ariaControls").unwrap_or("").to_string(),
+                reveal_hint: ev.field_bool("revealHint") == Some(true),
                 target_slot_name: ev.field_str("targetSlotName").unwrap_or("").to_string(),
                 goal_match_score: ev.field_f64("goalMatchScore").unwrap_or(0.0),
                 item_key: ev.field_str("itemKey").unwrap_or("").trim().to_string(),
@@ -971,14 +974,14 @@ fn persist_frame_and_elements(
                 enabled, editable, focused, in_modal,
                 clipped_x, clipped_y, clipped_w, clipped_h, hit_x, hit_y,
                 effective_opacity, visible_label, current_value, target_slot_name,
-                goal_match_score, item_key, item_fields_json
+                goal_match_score, item_key, item_fields_json, aria_expanded, aria_controls, reveal_hint
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14,
                 ?15, ?16, ?17, ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27
+                ?25, ?26, ?27, ?28, ?29, ?30
             )",
             &[
                 SqlParam::Int(frame_id),
@@ -1008,6 +1011,8 @@ fn persist_frame_and_elements(
                 SqlParam::Float(el.goal_match_score),
                 SqlParam::Text(el.item_key.clone()),
                 SqlParam::Text(el.item_fields_json.clone()),
+                el.aria_expanded.map_or(SqlParam::Null, |v| SqlParam::Int(v as i64)),
+                SqlParam::Text(el.aria_controls.clone()), SqlParam::Int(el.reveal_hint as i64),
             ],
         )?;
     }
@@ -1160,12 +1165,14 @@ fn refresh_goal_ledger_from_observation(
 
 fn load_attempt_history(
     db: &BrowserDb,
+    doc_epoch: i64,
     run_id: &str,
 ) -> Result<(HashMap<String, TargetAttemptHistory>, HashSet<String>), String> {
     let rows = db.query(
         "SELECT chosen_op, target_elem_key, actuation_status, no_effect
-         FROM receipts WHERE run_id = ?1 ORDER BY receipt_id ASC",
-        &[SqlParam::Text(run_id.to_string())],
+         FROM receipts r JOIN viewport_frames f ON f.frame_id = r.before_frame_id
+         WHERE r.run_id = ?1 AND (r.target_elem_key = '' OR f.doc_epoch = ?2) ORDER BY receipt_id ASC",
+        &[SqlParam::Text(run_id.to_string()), SqlParam::Int(doc_epoch)],
     )?;
     let mut by_elem: HashMap<String, TargetAttemptHistory> = HashMap::new();
     let mut global_no_effect: HashSet<String> = HashSet::new();
@@ -1348,7 +1355,7 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
                 COALESCE(r.dom_added_count, 0),
                 COALESCE(r.extracted_delta, 0),
                 COALESCE(r.no_effect, 0), pre.frame_id, r.receipt_id, post.frame_id,
-                d.label_reason, p.progressed, d.decision_id, d.chosen_idx, d.candidates_json
+                COALESCE(p.sub_progress_reason,d.label_reason), p.progressed, d.decision_id, d.chosen_idx, d.candidates_json, p.sub_progress_reason IS NOT NULL
          FROM decision_steps d
          LEFT JOIN decision_progress p ON p.decision_id=d.decision_id
          LEFT JOIN viewport_frames pre ON pre.frame_id = d.frame_id
@@ -1383,8 +1390,8 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
             let count=browser_flywheel::deserialize_candidates_json(r[20].as_str())
                 .map(|(_,g,_)|g.iter().filter(|x|**x).count().to_string()).unwrap_or_else(|_|"null".into());
             format!(
-                "{{\"decisionId\":{},\"chosenIndex\":{},\"legalCount\":{},\"labelReason\":{},\"goalProgress\":{},\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{},\"beforeFrameId\":{},\"receiptId\":{},\"afterFrameId\":{}}}",
-                r[18].as_i64(),r[19].as_i64(),count,escape_json_str(r[16].as_str()),progress,
+                "{{\"decisionId\":{},\"chosenIndex\":{},\"legalCount\":{},\"labelReason\":{},\"goalProgress\":{},\"subProgress\":{},\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{},\"beforeFrameId\":{},\"receiptId\":{},\"afterFrameId\":{}}}",
+                r[18].as_i64(),r[19].as_i64(),count,escape_json_str(r[16].as_str()),progress,r[21].as_i64()!=0,
                 r[0].as_i64(),
                 escape_json_str(r[1].as_str()),
                 escape_json_str(r[2].as_str()),
@@ -1977,7 +1984,7 @@ fn run_steps(
         let obs_complete = !before_parsed.frame.unassessed_blocking_gap
             && !before_parsed.frame.has_captcha_barrier;
         let ledger = refresh_goal_ledger_from_observation(db, run_id, &before_parsed, goal, None)?;
-        let (history_by_elem, global_no_effect_ops) = load_attempt_history(db, run_id)?;
+        let (history_by_elem, global_no_effect_ops) = load_attempt_history(db, before_parsed.frame.doc_epoch, run_id)?;
         let collected_item_keys = load_collected_keys(db, run_id)?;
 
         set_episode_status(
@@ -2131,7 +2138,7 @@ fn run_steps(
 
         // 4. Dispatch physical humanized operation with live frame_rev & target witness check
         let act_req = format!(
-            "{{\"cmd\":\"ACTUATE\",\"op\":{},\"docEpoch\":{},\"frameRev\":{},\"targetElemKey\":{},\"hitX\":{:.2},\"hitY\":{:.2},\"expectedTag\":{},\"expectedRole\":{},\"expectedLabel\":{},\"textPayload\":{},\"comboPayload\":{},\"scrollDy\":{:.2},\"navKind\":{}}}",
+            "{{\"cmd\":\"ACTUATE\",\"op\":{},\"docEpoch\":{},\"frameRev\":{},\"targetElemKey\":{},\"hitX\":{:.2},\"hitY\":{:.2},\"expectedTag\":{},\"expectedRole\":{},\"expectedLabel\":{},\"textPayload\":{},\"comboPayload\":{},\"scrollDy\":{:.2},\"navKind\":{},\"revealTrigger\":{}}}",
             escape_json_str(chosen.op.as_str()),
             before_parsed.frame.doc_epoch,
             before_parsed.frame.frame_rev,
@@ -2145,6 +2152,7 @@ fn run_steps(
             escape_json_str(&chosen.combo_payload),
             chosen.scroll_dy,
             escape_json_str(&chosen.nav_kind),
+            chosen.gate_reason == "reveal_trigger",
         );
 
         let act_resp = match driver.request(&act_req) {
@@ -2237,7 +2245,13 @@ fn run_steps(
                     || after_parsed.frame.inflight_mutations == 0))
             || (chosen.op == BrowserOp::MouseClickAt && frame_rev_changed);
 
-        let no_effect = act_status != "executed" || !physical_effect;
+        let reveal = (chosen.gate_reason == "reveal_trigger").then(|| {
+            let missing = browser_features::missing_required_slots(&ctx.ledger, &before_parsed.elements);
+            let still_missing = browser_features::missing_required_slots(&ctx.ledger, &after_parsed.elements);
+            let opened = missing.difference(&still_missing).next().is_some();
+            browser_tables::reveal_progress(act_status == "executed" && opened, doc_epoch_changed)
+        }).transpose()?;
+        let no_effect = reveal.map_or(act_status != "executed" || !physical_effect, |r| r.no_effect);
 
         let receipt_id=db.execute_one(
             "INSERT INTO receipts (
@@ -2290,8 +2304,9 @@ fn run_steps(
         let progress=post.iter().any(|c|c.required && ctx.ledger.iter().any(|old|
             old.cond_id==c.cond_id && old.status!="satisfied" && c.current_count>old.current_count)
             && browser_tables::PROGRESS_LINKS.contains(&(chosen.op,c.cond_kind.as_str())));
-        db.execute_one("INSERT INTO decision_progress(decision_id,receipt_id,progressed) VALUES(?1,?2,?3)",
-            &[SqlParam::Int(decision_id),SqlParam::Int(receipt_id),SqlParam::Int(progress as i64)])?;
+        db.execute_one("INSERT INTO decision_progress(decision_id,receipt_id,progressed,sub_progress_reason) VALUES(?1,?2,?3,?4)",
+            &[SqlParam::Int(decision_id),SqlParam::Int(receipt_id),SqlParam::Int(progress as i64),
+              reveal.and_then(|r| r.label_reason).map_or(SqlParam::Null, |label| SqlParam::Text(label.into()))])?;
 
         step_idx += 1;
         set_episode_status(

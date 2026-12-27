@@ -150,6 +150,14 @@ impl BrowserDb {
              PRAGMA temp_store = MEMORY;",
         )?;
         db.exec_batch(BROWSER_SINGLE_TABLE_DDL)?;
+        db.exec_batch("BEGIN IMMEDIATE")?;
+        if db.query_i64("SELECT count(*) FROM pragma_table_info('viewport_elements') WHERE name='reveal_hint'", &[])? == 0 {
+            db.exec_batch("ALTER TABLE viewport_elements ADD COLUMN aria_expanded INTEGER;
+                ALTER TABLE viewport_elements ADD COLUMN aria_controls TEXT NOT NULL DEFAULT '';
+                ALTER TABLE viewport_elements ADD COLUMN reveal_hint INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE decision_progress ADD COLUMN sub_progress_reason TEXT;")?;
+        }
+        db.exec_batch("COMMIT")?;
         Ok(db)
     }
 
@@ -466,6 +474,7 @@ CREATE TABLE IF NOT EXISTS viewport_elements (
     visible_label TEXT NOT NULL DEFAULT '',
     current_value TEXT NOT NULL DEFAULT '',
     target_slot_name TEXT NOT NULL DEFAULT '',
+    aria_expanded INTEGER, aria_controls TEXT NOT NULL DEFAULT '', reveal_hint INTEGER NOT NULL DEFAULT 0,
     goal_match_score REAL NOT NULL DEFAULT 0.0,
     item_key TEXT NOT NULL DEFAULT '',
     item_fields_json TEXT NOT NULL DEFAULT '{}',
@@ -541,7 +550,8 @@ CREATE INDEX IF NOT EXISTS idx_decision_steps_label
 CREATE TABLE IF NOT EXISTS decision_progress (
     decision_id INTEGER PRIMARY KEY REFERENCES decision_steps(decision_id) ON DELETE CASCADE,
     receipt_id INTEGER NOT NULL UNIQUE REFERENCES receipts(receipt_id) ON DELETE CASCADE,
-    progressed INTEGER NOT NULL CHECK(progressed IN (0,1))
+    progressed INTEGER NOT NULL CHECK(progressed IN (0,1)),
+    sub_progress_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS extracted_items (

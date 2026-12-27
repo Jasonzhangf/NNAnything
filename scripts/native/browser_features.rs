@@ -191,6 +191,9 @@ pub struct ElementSnapshot {
     pub hit_y: f64,
     pub effective_opacity: f64,
     pub visible_label: String,
+    pub aria_expanded: Option<bool>,
+    pub aria_controls: String,
+    pub reveal_hint: bool,
     pub current_value: String,
     pub target_slot_name: String,
     pub goal_match_score: f64,
@@ -313,10 +316,17 @@ pub fn enumerate_candidates(ctx: &DecisionContext) -> Vec<ActionCandidate> {
     candidates_with_timer(ctx,false)
 }
 
+pub fn missing_required_slots<'a>(ledger: &'a [LedgerCondition], elements: &[ElementSnapshot]) -> HashSet<&'a str> {
+    ledger.iter().filter(|c| c.required && c.cond_kind == "fill_slot" && c.status != "satisfied")
+        .map(|c| c.slot_name.as_str()).filter(|slot| !elements.iter().any(|e|
+            e.editable && e.exposure_state == "exposed" && e.target_slot_name == *slot)).collect()
+}
+
 pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCandidate> {
     let vw = ctx.frame.vw.max(1.0);
     let vh = ctx.frame.vh.max(1.0);
 
+    let needs_reveal = !missing_required_slots(&ctx.ledger, &ctx.elements).is_empty();
     let mut pending_fill_by_slot: HashMap<String, String> = HashMap::new();
     let mut echoed_fill_slots: HashSet<String> = HashSet::new();
     let mut total_required = 0usize;
@@ -721,6 +731,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             (true, "open_modal_dismiss", 0.96)
         } else if el.editable && matches_pending_fill && !el.focused {
             (true, "open_focus_pending_input", 0.91)
+        } else if needs_reveal && !prior_clicked && el.reveal_hint && !el.editable
+            && !matches!(el.surface_kind.as_str(), "auth" | "payment" | "dismiss") {
+            (true, "reveal_trigger", el.goal_match_score)
         } else if pending_fill_count == 0 && matches_pending_click && container_confirmed && !prior_clicked {
             (true, "open_confirmed_container_click", (0.82 + 0.15 * el.goal_match_score).clamp(0.0, 0.97))
         } else if pending_fill_count == 0 && matches_pending_click && container_unbound && !prior_clicked {

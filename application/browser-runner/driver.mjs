@@ -695,6 +695,15 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           .trim()
           .slice(0, 160);
 
+        const expanded = el.getAttribute("aria-expanded");
+        const ariaExpanded = expanded === "true" ? true : expanded === "false" ? false : null;
+        const ariaControls = el.getAttribute("aria-controls") || "";
+        const revealHint = !editable && (tag === "button" || tag === "a" || tag === "summary" ||
+          ["button", "link", "menuitem"].includes(role)) && ariaExpanded !== true &&
+          (ariaExpanded === false || Boolean(ariaControls) || /\b(search|filter|menu|toggle)\b/i.test(label)) &&
+          !/(log ?in|sign ?in|sign ?up|register|登录|注册|checkout|purchase|buy|pay|下单|支付|购买|delete|remove|删除)/i.test(
+            `${label} ${el.getAttribute("aria-label") || ""} ${el.innerText || ""}`);
+
         const elemKey = keyFor(el);
         const focused = activeEl === el;
         if (focused) {
@@ -869,6 +878,10 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           hitY: Number((witnessPt ? witnessPt.y : top + ch * 0.5).toFixed(2)),
           effectiveOpacity: Number(op.toFixed(3)),
           visibleLabel: label,
+          ariaExpanded, ariaControls,
+          revealHint: revealHint && !['auth','payment','dismiss'].includes(surfaceKind) &&
+            (tag !== 'a' || (goalSpec.allowRevealNav !== false && el.origin === location.origin &&
+              !/login|signin|checkout|payment/i.test(el.pathname))),
           ariaLabel:statusTo?.relation && exposureState==="exposed" ? el.getAttribute("aria-label") : undefined,
           currentValue,
           targetSlotName,
@@ -1256,7 +1269,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           return { fresh: true, hitX: cx, hitY: cy, domCount: document.getElementsByTagName("*").length };
         }, cmd);
 
-        if (!liveCheck.fresh) {
+        if (!liveCheck.fresh || (cmd.revealTrigger && !frameNow.elements.some(e =>
+            e.elemKey === cmd.targetElemKey && e.revealHint && e.enabled && e.exposureState === "exposed"))) {
           const frame = await observeInPage();
           return {
             ok: true,
@@ -1321,6 +1335,14 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           if (submitting) submitted=true;
         }
         if(!loadingMore && !trigger) await sleepMs(timing.after);
+        if (cmd.revealTrigger) {
+          const navigation = await page.evaluate(() => ({newDocument: !window.__nnViewportState, origin: location.origin}));
+          if (navigation.newDocument) {
+            if (cmd.expectedTag !== "a" || goal.allowRevealNav === false || navigation.origin !== new URL(url).origin)
+              throw new Error("REVEAL_NAVIGATION_NOT_ALLOWED");
+            pageNumber++;
+          }
+        }
         const afterDomCount = await page.evaluate(() => document.getElementsByTagName("*").length);
         let frame = await observeInPage();
         if(trigger){
@@ -1527,6 +1549,8 @@ function parseViewportSpecFromHtml(html) {
       inputType: attr("type") || (tag === "input" ? "text" : ""),
       surfaceKind: attr("data-surface-kind") || "",
       label: attr("aria-label") || attr("placeholder") || inner,
+      ariaExpanded: attr("aria-expanded"), ariaControls: attr("aria-controls"),
+      inner, href: attr("href"),
       value: attr("value") || "",
       slotName: attr("data-slot") || attr("name") || "",
       itemKey: attr("data-item-key") || "",
@@ -1591,6 +1615,8 @@ async function openHttpViewportEngine(profileId, url, goal) {
       inputType: String(raw.inputType || ""),
       surfaceKind: String(raw.surfaceKind || ""),
       visibleLabel: String(raw.label ?? raw.visibleLabel ?? ""),
+      ariaExpanded: ({true:true,false:false})[raw.ariaExpanded] ?? null,
+      ariaControls: raw.ariaControls || "", inner: raw.inner || "", href: raw.href,
       currentValue: String(raw.value ?? raw.currentValue ?? ""),
       targetSlotName: String(raw.slotName ?? raw.targetSlotName ?? ""),
       itemKey: String(raw.itemKey || ""),
@@ -1773,6 +1799,12 @@ async function openHttpViewportEngine(profileId, url, goal) {
         hitY: Number((witness ? witness.y : clipped.y + clipped.h * 0.5).toFixed(2)),
         effectiveOpacity: Number(n.opacity.toFixed(3)),
         visibleLabel: n.visibleLabel,
+        ariaExpanded: n.ariaExpanded, ariaControls: n.ariaControls,
+        revealHint: !editable && !['auth','payment','dismiss'].includes(surfaceKind) &&
+          (n.tag === 'a' ? goal.allowRevealNav !== false && Boolean(n.href) && new URL(n.href,url).origin === new URL(url).origin && !/login|signin|checkout|payment/i.test(n.href) :
+            n.tag === 'button' || n.role === 'button' || n.tag === 'summary') &&
+          n.ariaExpanded !== true && (n.ariaExpanded === false || Boolean(n.ariaControls) || /\b(search|filter|menu|toggle)\b/i.test(n.visibleLabel)) &&
+          !/(log ?in|sign ?in|sign ?up|register|登录|注册|checkout|purchase|buy|pay|下单|支付|购买|delete|remove|删除)/i.test(`${n.visibleLabel} ${n.inner}`),
         currentValue: n.currentValue,
         targetSlotName: n.targetSlotName,
         goalMatchScore,
