@@ -29,7 +29,7 @@ test("literal search trace retains exact match coordinates after the source chan
     const db = join(dir, "state.sqlite3");
     const source = join(dir, "sample.txt");
     writeFileSync(source, "exact then exact\nexactly\n");
-    const search = run(["search", "--repo", dir, "--scope", "sample.txt", "--pattern", "exact", "--db-path", db]);
+    const search = run(["search", "--repo", dir, "--scope", "sample.txt", "--pattern", "exact", "--word", "--db-path", db]);
     assert.equal(search.status, 0, search.stdout);
     assert.deepEqual(search.json.matches.map(m => [m.line, m.col]), [[1, 1], [1, 12]]);
 

@@ -52,6 +52,44 @@ pub fn resolve_rg_bin() -> &'static str {
     "rg"
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RgMatchMode {
+    LiteralSubstring,
+    LiteralWord,
+    Regex,
+}
+
+// @table:protocols object=RgMatchMode module=nn-code protocol=rg-match-mode
+const RG_MATCH_MODES: &[((bool, bool), RgMatchMode, &str, &[&str])] = &[
+    ((false, false), RgMatchMode::LiteralSubstring, "literal_substring", &["-F"]),
+    ((false, true), RgMatchMode::LiteralWord, "literal_word", &["-F", "-w"]),
+    ((true, false), RgMatchMode::Regex, "regex", &[]),
+];
+
+impl RgMatchMode {
+    pub fn search(regex: bool, word: bool) -> Option<Self> {
+        RG_MATCH_MODES.iter().find(|row| row.0 == (regex, word)).map(|row| row.1)
+    }
+
+    fn spec(self) -> (&'static str, &'static [&'static str]) {
+        let (_, _, name, flags) = RG_MATCH_MODES.iter().find(|row| row.1 == self).unwrap();
+        (name, flags)
+    }
+}
+
+pub(crate) fn rg_trace(cmd: &Command, mode: RgMatchMode, scopes: &[String], code: Option<i32>) -> String {
+    let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    let globs: Vec<_> = args.windows(2).take_while(|w| !matches!(w[0].as_str(), "--" | "-e"))
+        .filter(|w| matches!(w[0].as_str(), "-g" | "--iglob") && !w[1].starts_with('!'))
+        .map(|w| w[1].clone()).collect();
+    let join = |xs: &[String]| xs.iter().map(|x| escape_json_str(x)).collect::<Vec<_>>().join(",");
+    let code = code.map(|c| c.to_string()).unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"backend\":\"rg\",\"mode\":{},\"args\":[{}],\"resolvedScopes\":[{}],\"languageGlobs\":[{}],\"respectsGitignore\":true,\"hiddenIncluded\":false,\"rgExitCode\":{}}}",
+        escape_json_str(mode.spec().0), join(&args), join(scopes), join(&globs), code
+    )
+}
+
 pub fn verify_confined_rel_path(repo_root: &Path, rel: &str) -> Result<PathBuf, String> {
     if rel.is_empty() || rel == "." {
         return Ok(repo_root.to_path_buf());
@@ -366,22 +404,22 @@ pub fn run_rg_json(
     repo_root: &Path,
     scope: &str,
     lang: Lang,
-    fixed_word: bool,
+    mode: RgMatchMode,
     pattern: &str,
-) -> Result<(Vec<RgHit>, bool, i32), String> {
-    let (mut hits, exit_code) = run_rg_json_complete(repo_root, scope, lang, fixed_word, pattern)?;
+) -> Result<(Vec<RgHit>, bool, i32, Command), String> {
+    let (mut hits, exit_code, cmd) = run_rg_json_complete(repo_root, scope, lang, mode, pattern)?;
     let truncated = hits.len() > RG_HIT_CAP;
     hits.truncate(RG_HIT_CAP);
-    Ok((hits, truncated, exit_code))
+    Ok((hits, truncated, exit_code, cmd))
 }
 
 fn run_rg_json_complete(
     repo_root: &Path,
     scope: &str,
     lang: Lang,
-    fixed_word: bool,
+    mode: RgMatchMode,
     pattern: &str,
-) -> Result<(Vec<RgHit>, i32), String> {
+) -> Result<(Vec<RgHit>, i32, Command), String> {
     let target = verify_confined_rel_path(repo_root, scope)?;
     let target_is_file = fs::symlink_metadata(&target).map(|m| m.is_file()).unwrap_or(false);
 
@@ -394,16 +432,12 @@ fn run_rg_json_complete(
 
     apply_rg_scope(&mut cmd, lang, target_is_file);
 
-    if fixed_word {
-        cmd.arg("-F").arg("-w").arg("--").arg(pattern);
-    } else {
-        cmd.arg("-e").arg(pattern).arg("--");
-    }
+    cmd.args(mode.spec().1).arg("--").arg(pattern);
     cmd.arg(if scope.is_empty() { "." } else { scope });
 
     let output = cmd.output().map_err(|e| format!("failed to spawn rg: {e}"))?;
-    let exit_code = output.status.code().unwrap_or(2);
-    Ok((parse_rg_hits(repo_root, &output.stdout, None)?, exit_code))
+    let exit_code = output.status.code().ok_or_else(|| format!("rg: {}", output.status))?;
+    Ok((parse_rg_hits(repo_root, &output.stdout, None)?, exit_code, cmd))
 }
 
 const LOOSE_MIN_RELEVANCE: f64 = 0.5;
@@ -481,7 +515,7 @@ pub fn run_rg_loose(
     let target_is_file = fs::symlink_metadata(&target).map(|m| m.is_file()).unwrap_or(false);
 
     if norm != raw_query.trim() && !norm.contains(char::is_whitespace) {
-        let (hits, _, _) = run_rg_json(repo_root, scope, lang, true, &norm)?;
+        let (hits, _, _, _) = run_rg_json(repo_root, scope, lang, RgMatchMode::LiteralWord, &norm)?;
         if !hits.is_empty() {
             return Ok(hits.into_iter().take(limit).map(|h| (h, 0.95)).collect());
         }
@@ -593,7 +627,7 @@ fn loose_query_normalization_and_tokens() {
 fn snapshot_hit_survives_missing_live_path() {
     // The source was removed after the caller read its bytes.
     let err = verify_rg_snapshot(Path::new("/"), "dev/null/removed.ts",
-        b"seed();\n", true, "seed", &[]).unwrap_err();
+        b"seed();\n", RgMatchMode::LiteralWord, "seed", &[]).unwrap_err();
     assert!(err.starts_with("RG_SOURCE_VERSION_MISMATCH:"), "{err}");
 }
 
@@ -603,17 +637,13 @@ fn verify_rg_snapshot(
     repo_root: &Path,
     file: &str,
     bytes: &[u8],
-    fixed_word: bool,
+    mode: RgMatchMode,
     pattern: &str,
     expected: &[&RgHit],
 ) -> Result<(), String> {
     let mut cmd = Command::new(resolve_rg_bin());
     cmd.current_dir(repo_root).args(["--no-config", "--json", "--line-number", "--column", "--no-messages"]);
-    if fixed_word {
-        cmd.args(["-F", "-w", "--", pattern]);
-    } else {
-        cmd.args(["-e", pattern, "--"]);
-    }
+    cmd.args(mode.spec().1).arg("--").arg(pattern);
     let mut child = cmd.arg("-").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("RG_SNAPSHOT_SEARCH_FAILED: {file}: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("RG_SNAPSHOT_STDIN_MISSING")?;
@@ -711,18 +741,18 @@ pub fn execute_atomic_operator(
             let scope = parsed_arg.field_str("scope").unwrap_or(".");
             let sym = parsed_arg.field_str("symbol").unwrap_or(ep.target_symbol.as_str());
             let hop = parsed_arg.field_i64("hop").unwrap_or(0).max(0);
-            let (fixed_word, pattern) = match op {
-                AtomicOp::RgExact => (true, sym.to_string()),
-                AtomicOp::RgDeclPattern => (false, decl_regex_for(ep.lang, sym)),
-                AtomicOp::RgImportExport => (false, import_export_regex_for(ep.lang, sym)),
-                AtomicOp::RgCallsite => (false, format!(r"\b{}\s*(\(|::<|!\()", regex_escape(sym))),
+            let (mode, pattern) = match op {
+                AtomicOp::RgExact => (RgMatchMode::LiteralWord, sym.to_string()),
+                AtomicOp::RgDeclPattern => (RgMatchMode::Regex, decl_regex_for(ep.lang, sym)),
+                AtomicOp::RgImportExport => (RgMatchMode::Regex, import_export_regex_for(ep.lang, sym)),
+                AtomicOp::RgCallsite => (RgMatchMode::Regex, format!(r"\b{}\s*(\(|::<|!\()", regex_escape(sym))),
                 _ => unreachable!(),
             };
 
             let scope_key = rg_scope_key(&ep.repo_root, scope, ep.lang)?;
             let file_versions = observe_rg_scope(&ep.repo_root, scope, ep.lang)?;
-            let (mut hits, exit_code) =
-                run_rg_json_complete(&ep.repo_root, scope, ep.lang, fixed_word, &pattern)?;
+            let (mut hits, exit_code, _) =
+                run_rg_json_complete(&ep.repo_root, scope, ep.lang, mode, &pattern)?;
 
             let mut checked = BTreeSet::new();
             for h in &hits {
@@ -732,7 +762,7 @@ pub fn execute_atomic_operator(
                         return Err(format!("RG_SOURCE_VERSION_MISMATCH: {}", h.rel_path));
                     }
                     let expected: Vec<_> = hits.iter().filter(|hit| hit.rel_path == h.rel_path).collect();
-                    verify_rg_snapshot(&ep.repo_root, &h.rel_path, &bytes, fixed_word, &pattern, &expected)?;
+                    verify_rg_snapshot(&ep.repo_root, &h.rel_path, &bytes, mode, &pattern, &expected)?;
                 }
             }
             // Even equal inventories can bracket a transient edit. Prove absence
@@ -752,7 +782,7 @@ pub fn execute_atomic_operator(
                     || std::str::from_utf8(bytes).is_ok_and(|text| !text.contains(sym)) {
                     return Ok(());
                 }
-                verify_rg_snapshot(&ep.repo_root, file, bytes, fixed_word, &pattern, &[])
+                verify_rg_snapshot(&ep.repo_root, file, bytes, mode, &pattern, &[])
             }).map_err(|e| format!("RG_SOURCE_VERSION_MISMATCH: {scope}: {e}"))?;
             if after != file_versions {
                 return Err(format!("RG_SOURCE_VERSION_MISMATCH: {scope}: scope inventory or bytes changed during search"));

@@ -11,7 +11,7 @@ const BYTE_LIMIT: u64 = 4 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const FAILED: &str = "SEARCH_RG_FAILED";
 type Failure = (&'static str, String);
-type Search = Result<(Vec<RgHit>, Option<&'static str>), Failure>;
+type Search = Result<(Vec<RgHit>, Option<&'static str>, String), Failure>;
 
 fn failed(e: impl ToString) -> Failure {
     (FAILED, e.to_string())
@@ -125,10 +125,10 @@ pub fn run(
         .map_err(failed)?;
     apply_rg_scope(&mut cmd, lang, paths.iter().all(|p| p.is_file()));
     cmd.arg("-e").arg(pattern).arg("--").args(paths);
-    execute(root, cmd, max_results, TIMEOUT)
+    execute(root, cmd, scopes, max_results, TIMEOUT)
 }
 
-fn execute(root: &Path, mut cmd: Command, max: usize, timeout: Duration) -> Search {
+fn execute(root: &Path, mut cmd: Command, scopes: &[String], max: usize, timeout: Duration) -> Search {
     let deadline = Instant::now() + timeout;
     let mut child = cmd
         .stdin(Stdio::null())
@@ -168,22 +168,22 @@ fn execute(root: &Path, mut cmd: Command, max: usize, timeout: Duration) -> Sear
         }
         if status.is_none() {
             let kill = child.kill();
-            child.wait().map_err(failed)?;
+            status = Some(child.wait().map_err(failed)?);
             kill.map_err(failed)?;
         }
         let summary = stderr.join().unwrap().map_err(failed)?;
         if let Some(handle) = reader {
             stream = Some(handle.join().unwrap());
         }
+        let code = status.unwrap().code();
         if truncated.is_some() {
-            return Ok(truncated);
+            return Ok((truncated, code));
         }
         if stream.unwrap()? {
-            return Ok(Some("RG_HIT_LIMIT"));
+            return Ok((Some("RG_HIT_LIMIT"), code));
         }
-        let code = status.unwrap().code();
         match code {
-            Some(0 | 1) => Ok(None),
+            Some(0 | 1) => Ok((None, code)),
             _ => {
                 let parse_error = ["rg: regex parse error:", "regex parse error:"]
                     .iter()
@@ -193,5 +193,5 @@ fn execute(root: &Path, mut cmd: Command, max: usize, timeout: Duration) -> Sear
             }
         }
     })
-    .map(|gap| (hits, gap))
+    .map(|(gap, code)| (hits, gap, crate::rg_exec::rg_trace(&cmd, crate::rg_exec::RgMatchMode::Regex, scopes, code)))
 }

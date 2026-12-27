@@ -92,10 +92,12 @@ for (const [cmd, flags, max] of [['symbols', ['--list'], 1000], ['search', ['--r
 }
 
 const sample = { 'a.ts': 'readBit\nreadXBit\nreadonly\n' };
-test('literal search is still whole-word, not regex, and preserves commas', t => {
+test('explicit --word is whole-word, not regex, and preserves commas', t => {
   const { run } = fixture(t, { 'a.txt': 'readXBit\nread.Bit\nread.BitMore\na,b\na\n' });
+  const substring = run(0, 'search', '.', ['--pattern', 'read.Bit']);
+  assert.deepEqual(substring.matches.map(m => m.line), [2, 3]);
   for (const [pattern, line] of [['read.Bit', 2], ['a,b', 4]]) {
-    const j = run(0, 'search', '.', ['--pattern', pattern]);
+    const j = run(0, 'search', '.', ['--pattern', pattern, '--word']);
     assert.deepEqual(j.matches.map(m => m.line), [line]);
   }
 });

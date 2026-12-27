@@ -18,7 +18,7 @@ use crate::nnbin::{
     save_unified_package_json_atomic, train_group_loss_inherited, Model, TrainCandidate,
     TrainGroup,
 };
-use crate::rg_exec::{observe_rg_scope, rg_scope_key, run_rg_json, verify_confined_rel_path};
+use crate::rg_exec::{observe_rg_scope, rg_scope_key, run_rg_json, verify_confined_rel_path, RgMatchMode};
 use crate::sha256::sha256_hex;
 use crate::load_nnbin;
 use crate::sqlite::{Db, SQLITE_ROW};
@@ -878,7 +878,7 @@ fn label_receipted_episode(
             if !visited_scope_sym.insert((scope_key.clone(), cur_sym.clone())) {
                 continue;
             }
-            let (hits, truncated, exit_code) = run_rg_json(&repo_root, &sc, lang, true, &cur_sym)
+            let (hits, truncated, exit_code, _) = run_rg_json(&repo_root, &sc, lang, RgMatchMode::LiteralWord, &cur_sym)
                 .map_err(|e| format!("LABEL_EVIDENCE_SEARCH_FAILED run={run_id} scope={sc}: {e}"))?;
             if exit_code != 0 && exit_code != 1 {
                 return Err(format!("LABEL_EVIDENCE_SEARCH_FAILED run={run_id} scope={sc} exit={exit_code}"));

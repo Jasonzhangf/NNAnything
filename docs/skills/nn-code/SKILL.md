@@ -1,6 +1,6 @@
 ---
 name: nn-code
-description: "代码搜索、Debug、重构和影响面核验。准备使用 grep、rg、git grep 列顶层符号、搜已知标识符、固定全词或正则表达式时使用。查定义、引用、调用者、值流，批量定位多个符号，核对旧接口是否还有消费者。支持 TS、JS、Rust、Python、C/C++、Swift。"
+description: "代码搜索、Debug、重构和影响面核验。准备使用 grep、rg、git grep 列顶层符号、搜已知标识符、字面量子串、全词或正则表达式时使用。查定义、引用、调用者、值流，批量定位多个符号，核对旧接口是否还有消费者。支持 TS、JS、Rust、Python、C/C++、Swift。"
 ---
 
 # nn-code 源码查询
@@ -35,7 +35,7 @@ description: "代码搜索、Debug、重构和影响面核验。准备使用 gre
 | 批量找声明，替代按名字逐个 grep | `nn-code symbols --repo "$PWD" --scope lib --language ts --symbol readBit,branch --declarations-only` |
 | 沿调用者向上查两层 | `nn-code calls --repo "$PWD" --scope lib --language ts --symbol readBit --max-depth 2` |
 | 追查变量写入来源或读取位置 | `nn-code value-flow --repo "$PWD" --scope src --language js --symbol amount --direction origin`，读取用 `sink` |
-| 按固定全词找文本，包括字符串或注释 | `nn-code search --repo "$PWD" --scope lib/core/conditions.ts --pattern readBit` |
+| 按固定全词找文本，包括字符串或注释 | `nn-code search --repo "$PWD" --scope lib/core/conditions.ts --pattern readBit --word` |
 | 复用已记录的位点或回放历史 | `nn-code table query --repo "$PWD" --symbol readBit` 或 `nn-code trace --run-id "$RUN_ID"`。详见[索引与审计](repository-table.md) |
 
 同一目标、同一范围的多个符号用逗号分隔，逐项检查结果。判断旧接口无消费者前，要覆盖调用方和测试目录，并核对引用角色与缺口。仅查声明或只查定义文件无法证明这一点。
@@ -73,7 +73,8 @@ nn-code calls --repo "$PWD" --scope src/engine.cc --language cpp --symbol perfor
 | `--language <lang>` | `discover-verify`, `symbols`, `calls`, `value-flow` | 可选 | 仅限 `ts`, `js`, `rust`, `python`, `cpp`, `swift` 及其别名 |
 | `--symbol <name[,name2]>` | `discover-verify`, `symbols`, `calls`, `value-flow` | 除 `symbols --list` 外必填 | 目标符号精确标识符（兼容别名 `--entry-symbol`, `--anchor-symbol`） |
 | `--list` | `symbols` | 可选 | 列顶层符号，不传此项且缺符号时返回 RC=4 `MISSING_SYMBOL` |
-| `--pattern <text>` | `search` | 必填 | 默认字面量全词（兼容 `--symbol`）；`--pattern` 中的逗号不拆分 |
+| `--pattern <text>` | `search` | 必填 | 默认字面量子串（`rg -F`，兼容 `--symbol`）；保留尾空格，不拆分逗号 |
+| `--word` | `search` | 可选 | 字面量全词（`rg -F -w`），与 `--regex` 互斥；不改变 `symbols`、`calls`、`value-flow` 的全词检索 |
 | `--regex` | `search` | 可选 | 使用 `rg` 正则；`.{1,4}` 至少匹配一个字符，允许零个用 `.{0,4}` |
 | `--max-results <n>` | `symbols --list`, `search --regex` | 可选 | 清单默认 200（1–1000），正则默认 100（1–500） |
 | `--auto-anchor` | `value-flow` | 可选 | 仅在声明绑定唯一时自动选择锚点 |
@@ -109,6 +110,8 @@ nn-code calls --repo "$PWD" --scope src/engine.cc --language cpp --symbol perfor
 - 目录模型查询未传 `--language` 和 `--anchor-file` 时自动分派。无支持文件返回 RC=4 `NO_SUPPORTED_LANGUAGE_FILES`；一种语言或显式指定语言或锚点文件时沿用单语言回执。多种语言读 `nnanything.nn-code.multi-lang-batch.v1` 的 `resultsByLanguage[]`、`skippedExtensions[]` 与按 `(file, line, col)` 去重的 `totalVerified`。`.ts/.tsx` 归 TS，`.js/.jsx/.mjs/.cjs` 归 JS，不双扫。某语言未完成时，不能因其他语言未找到就判零命中。
 - `value-flow --auto-anchor` 唯一绑定时核对 `resolvedAnchor` 的 `file, line, col, autoResolved: true`。多个同名绑定返回 RC=2，按 `candidateAnchors[]` 的 `file, line, col, snippet` 核对声明，再传显式锚点复查。
 - 模型查询读 `verifiedMatches[]` 的位置、角色和 `receiptId`，保留 `runId`。批量查询逐项读 `results[]` 内的状态和回执。
+- `search` 的 `achieved`、`not_found`、`incomplete` 内联 `executionTrace`。核对 `backend`、`mode`（`literal_substring` / `literal_word` / `regex`）、`args`、`resolvedScopes`、`languageGlobs`、`respectsGitignore`、`hiddenIncluded` 和 `rgExitCode`。多次执行时逐项查看 `invocations`。进程没有退出码时为 `null`。
+- 神经查询 `not_found` 检查 `executionTrace.steps` 中的 `op`、`scope`、`rgExitCode` 及 `declarationsOnly`、`astVerifiedSites`；非 rg 步骤不推断退出码。
 - 文本 `search` 读 `matches[]` 的 `file`、`line`、`col`、`snippet`，保留 `runId`。文本命中不能证明调用关系，不要求逐条 `receiptId`。
 - 值流读写位点不能证明跨变量传播。核验 TS/JS 同名成员时用声明锚点，并核对未绑定的接收者。
 

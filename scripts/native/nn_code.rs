@@ -29,7 +29,7 @@ fn load_nnbin(path: &std::path::Path) -> Result<Model, String> {
     nnbin::load_policy(path, CODE_MODEL_ID, nnbin::SINGLE_TABLE_ENCODER_VERSION)
 }
 use rg_exec::{
-    normalize_rel_path, run_rg_json, run_rg_loose,
+    normalize_rel_path, run_rg_json, run_rg_loose, RgMatchMode,
     verify_confined_rel_path, EpisodeMeta,
 };
 use sha256::short_id_hex;
@@ -79,7 +79,7 @@ const OUTPUT_MODE_SPECS: &[OutputSpec] = &[
     OutputSpec { flags: (true, false), trace: false, unverified: 10, loose_sample: 20, loose_display: 5, indexed_queries: &["calls"], fields: Some(&[
         "schema", "runId", "status", "queryKind", "symbol", "language", "stepsExecuted", "durationMs",
         "terminalReason", "verifiedCount", "verifiedMatches", "gaps", "unverifiedCandidates",
-        "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount", "matchTruncated", "regex", "resolvedAnchor", "candidateAnchors",
+        "executionTrace", "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount", "matchTruncated", "regex", "resolvedAnchor", "candidateAnchors",
     ]) },
 ];
 
@@ -360,7 +360,7 @@ Usage:
   nn-code symbols         --repo <dir> --scope <rel_path> [--language <lang>] --symbol <name[,name2]> [--declarations-only]
   nn-code calls           --repo <dir> --scope <rel_path> [--language <lang>] --symbol <callee> [--max-depth <n>]
   nn-code value-flow      --repo <dir> --scope <rel_path> [--language <lang>] --symbol <var> --direction <origin|sink>
-  nn-code search          --repo <dir> --scope <rel_path> --pattern <text> [--regex] [--language <lang>]
+  nn-code search          --repo <dir> --scope <rel_path> --pattern <text> [--regex | --word] [--language <lang>]
   nn-code symbols         --scope <rel_path> --list [--max-results <n>]
   nn-code trace           --run-id <run_id> [--db-path <sqlite>]
   nn-code table           <status|query|episodes|forget> [--repo <dir>] [--file <rel_path>] [--symbol <name>] [--limit <n>]
@@ -373,7 +373,8 @@ Core Query Options:
   --symbol <name[,name2]>        Target symbol name (aliases: --entry-symbol, --anchor-symbol, --pattern)
   --language <ts|js|rust|python|cpp|swift> (auto-detect by extension when omitted)
   --list                         List top-level symbols without a model
-  --regex                        Search by ripgrep regex instead of whole-word literal
+  --word                         Match whole words instead of literal substrings
+  --regex                        Search by ripgrep regex
   --max-results <n>              --list: 1..1000 (default 200); --regex: 1..500 (default 100)
   --auto-anchor                  Resolve a unique local declaration for value-flow
   --kind <symbols|calls|value-flow>
@@ -732,6 +733,7 @@ fn render_episode_response(
     let declarations_only = ep_st.col_opt_i64(13).map(|v| v != 0);
 
     let mut verified_items = Vec::new();
+    let mut ast_verified_sites = 0;
     let mut blocking_gaps = Vec::new();
     let mut unrelated_gaps = Vec::new();
     let mut unverified_cands = Vec::new();
@@ -763,6 +765,7 @@ fn render_episode_response(
 
             match fstate.as_str() {
                 "verified_match" => {
+                    ast_verified_sites += 1;
                     if declarations_only == Some(true) && ekind != "declaration" && ekind != "reexport_binding" {
                         continue;
                     }
@@ -859,6 +862,20 @@ fn render_episode_response(
         }
     }
 
+    let mut execution_trace = String::new();
+    if status == "not_found" && model_id != LITERAL_SEARCH_RECEIPT {
+        let st = db.prepare("SELECT op, target_arg, exit_code FROM receipts WHERE run_id = ?1 ORDER BY step_idx")?;
+        st.bind_text(1, run_id)?;
+        let mut steps = Vec::new();
+        while st.step()? == SQLITE_ROW {
+            let op = st.col_text(0);
+            let arg: Value = serde_json::from_str(&st.col_text(1)).map_err(|e| e.to_string())?;
+            let code = op.starts_with("RG_").then(|| st.col_opt_i64(2));
+            steps.push(object!({"op":op, "scope":arg["scope"], "rgExitCode":code}));
+        }
+        let trace = object!({"steps":steps, "declarationsOnly":declarations_only, "astVerifiedSites":ast_verified_sites});
+        execution_trace = format!(r#","executionTrace":{trace}"#);
+    }
     let mut receipts_out = Vec::new();
     if include_full_trace {
         let st = db.prepare(
@@ -896,7 +913,7 @@ fn render_episode_response(
     };
 
     Ok(format!(
-        "{{\"schema\":\"nnanything.nn-code.single-table.v1\",\"runId\":{},\"status\":{},\"queryKind\":{},\"symbol\":{},\"language\":{},\"authorizedScopes\":{scopes_json},\"resultMode\":{},\"repoRoot\":{},\"dbPath\":{},\"model\":{{\"modelId\":{},\"blake3\":{},\"encoderVersion\":\"nnanything.nn-code.single-table.encoder.v1\"}},\"stepsExecuted\":{steps_exec},\"durationMs\":{dur},\"terminalReason\":{},\"flywheelQueued\":{fw_queued},\"gateRefusals\":[{}],\"verifiedCount\":{},\"verifiedMatches\":[{}],\"gaps\":[{}],\"unrelatedGaps\":[{}],\"unverifiedCandidates\":[{}],\"decisionPath\":[{}]{receipts_field},\"provenanceCommand\":{}}}",
+        "{{\"schema\":\"nnanything.nn-code.single-table.v1\",\"runId\":{},\"status\":{},\"queryKind\":{},\"symbol\":{},\"language\":{},\"authorizedScopes\":{scopes_json},\"resultMode\":{},\"repoRoot\":{},\"dbPath\":{},\"model\":{{\"modelId\":{},\"blake3\":{},\"encoderVersion\":\"nnanything.nn-code.single-table.encoder.v1\"}},\"stepsExecuted\":{steps_exec},\"durationMs\":{dur},\"terminalReason\":{},\"flywheelQueued\":{fw_queued},\"gateRefusals\":[{}],\"verifiedCount\":{},\"verifiedMatches\":[{}],\"gaps\":[{}],\"unrelatedGaps\":[{}],\"unverifiedCandidates\":[{}],\"decisionPath\":[{}]{receipts_field}{execution_trace},\"provenanceCommand\":{}}}",
         escape_json_str(run_id),
         escape_json_str(&status),
         escape_json_str(recorded_query_kind(&qk, &model_id)),
@@ -1436,6 +1453,7 @@ fn main() -> ExitCode {
     let mut pattern_raw: Option<String> = None;
     let mut list = false;
     let mut regex = false;
+    let mut word = false;
     let mut auto_anchor = false;
     let mut max_results = None;
     let mut lang_raw: Option<String> = None;
@@ -1466,6 +1484,7 @@ fn main() -> ExitCode {
             }
             "--list" if sub == "symbols" => { list = true; i += 1; }
             "--regex" if sub == "search" => { regex = true; i += 1; }
+            "--word" if sub == "search" => { word = true; i += 1; }
             "--auto-anchor" if sub == "value-flow" => { auto_anchor = true; i += 1; }
             "--max-results" if i + 1 < argv.len() && max_results.is_none() => {
                 let raw = &argv[i + 1];
@@ -1580,7 +1599,10 @@ fn main() -> ExitCode {
         return reject_json("UNSUPPORTED_LANGUAGE", "supported: ts, js, rust, python, cpp, swift");
     }
     let db_path = resolve_db_path(db_raw.as_deref());
-    if list || regex {
+    let Some(match_mode) = RgMatchMode::search(regex, word) else {
+        return reject_json("ARGUMENTS_INVALID", "--word conflicts with --regex");
+    };
+    if list || match_mode == RgMatchMode::Regex {
         let started = now_ms();
         let lang = explicit_lang.unwrap_or(Lang::ConfigOrOther);
         let target = symbols.first().map(String::as_str).unwrap_or("");
@@ -1594,14 +1616,15 @@ fn main() -> ExitCode {
         } else if symbols.len() != 1 {
             Err(("ARGUMENTS_INVALID", "--regex requires one pattern".to_string()))
         } else {
-            regex_search::run(&repo_canon, &norm_scopes, lang, target, limit).and_then(|(hits, gap)| {
+            regex_search::run(&repo_canon, &norm_scopes, lang, target, limit).and_then(|(hits, gap, trace)| {
                 let &(_, status, exit) = SEARCH_OUTCOMES.iter().find(|r| r.0 == (gap.is_some(), hits.is_empty())).unwrap();
                 let rows: Vec<_> = hits.iter().map(|h| object!({
                     "file": h.rel_path, "line": h.line, "col": h.col, "snippet": h.snippet,
                 })).collect();
                 let gaps: Vec<_> = gap.into_iter().map(|code| object!({"code":code})).collect();
+                let trace: Value = serde_json::from_str(&trace).map_err(|e| ("SEARCH_RG_FAILED", e.to_string()))?;
                 let raw = object!({
-                    "schema":"nnanything.nn-code.search.v1", "status":status, "pattern":target, "regex":true,
+                    "schema":"nnanything.nn-code.search.v1", "status":status, "pattern":target, "regex":true, "executionTrace":trace,
                     "matches":rows, "matchCount":rows.len(), "matchTruncated":gap.is_some(),
                     "gaps":gaps, "durationMs":(now_ms() - started).max(0),
                 });
@@ -1657,19 +1680,21 @@ fn main() -> ExitCode {
         let started = now_ms();
         let mut all_hits = Vec::new();
         let mut truncated = false;
-        let mut rg_exit = 1;
+        let mut executions = Vec::new();
         for sc in &norm_scopes {
-            let (hits, scope_truncated, scope_exit) = match run_rg_json(&repo_canon, sc, lang, true, sym) {
+            let (hits, scope_truncated, scope_exit, cmd) = match run_rg_json(&repo_canon, sc, lang, match_mode, sym) {
                 Ok(observation) => observation,
                 Err(e) => return reject_json("SEARCH_RG_FAILED", &e),
             };
             all_hits.extend(hits);
             truncated |= scope_truncated;
-            rg_exit = match (rg_exit, scope_exit) {
-                (0 | 1, 0 | 1) => rg_exit.min(scope_exit),
-                (0 | 1, failure) => failure,
-                (failure, _) => failure,
-            };
+            executions.push((scope_exit, rg_exec::rg_trace(&cmd, match_mode, std::slice::from_ref(sc), Some(scope_exit))));
+        }
+        let rg_exit = executions.iter().map(|(c, _)| *c).max_by_key(|c| (*c > 1, *c == 0)).unwrap_or(1);
+        let mut trace: Value = serde_json::from_str(&executions[0].1).map_err(|e| e.to_string()).unwrap_or(Value::Null);
+        if executions.len() > 1 {
+            trace["resolvedScopes"] = object!(norm_scopes);
+            trace["invocations"] = executions.iter().map(|(_, t)| serde_json::from_str::<Value>(t).unwrap_or(Value::Null)).collect();
         }
         let gap_codes = [
             (!matches!(rg_exit, 0 | 1)).then_some("RG_SEARCH_NONZERO_EXIT"),
@@ -1707,7 +1732,7 @@ fn main() -> ExitCode {
             format!(",\"looseCount\":{},\"looseMatches\":[{}]", loose_items.len(), loose_items.join(","))
         };
         let raw = format!(
-            "{{\"schema\":\"nnanything.nn-code.search.v1\",\"runId\":{},\"status\":{},\"pattern\":{},\"dbPath\":{},\"matchCount\":{},\"matches\":[{matches_json}],\"gaps\":[{gaps_json}]{loose_field},\"durationMs\":{dur}}}",
+            "{{\"schema\":\"nnanything.nn-code.search.v1\",\"runId\":{},\"status\":{},\"pattern\":{},\"dbPath\":{},\"matchCount\":{},\"matches\":[{matches_json}],\"gaps\":[{gaps_json}]{loose_field},\"executionTrace\":{trace},\"durationMs\":{dur}}}",
             escape_json_str(&run_id),
             escape_json_str(status),
             escape_json_str(sym),
