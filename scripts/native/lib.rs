@@ -1,4 +1,6 @@
 pub mod chip_registry;
+pub mod cua;
+pub mod daemon;
 pub mod gui_io;
 pub mod gui_l1_perceive;
 pub mod gui_l2_plan;

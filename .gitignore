@@ -41,4 +41,7 @@ training/weights/**
 # AppSDK governance runtime state written by the owning agent session
 .appsdk-control/
 
+# Rust native build artifacts
+scripts/native/target/
+
 !**/.gitkeep

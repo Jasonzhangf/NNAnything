@@ -1,0 +1,736 @@
+//! Selective SQLite WAL persistence for `nn-daemon` (`<data-dir>/state.sqlite3`).
+//!
+//! Stores ONLY:
+//! - Executed action `episodes`
+//! - `decision_steps` (numeric `features[64]`, `cand_id`, `legal`, `gold_idx` for Teacher flywheel)
+//! - `flywheel_cycles` (5-gate training & promotion audit trail)
+//! - `event_receipts` (allowlisted metadata hashes for subscribed semantic events)
+//!
+//! NEVER persists passive screen text, chat messages, full AX trees, or OCR dumps.
+
+use crate::sha256::short_id_hex;
+use serde_json::{json, Map, Value};
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::os::raw::{c_char, c_double, c_int, c_void};
+use std::path::Path;
+use std::ptr;
+
+#[repr(C)]
+struct sqlite3 {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct sqlite3_stmt {
+    _private: [u8; 0],
+}
+
+const SQLITE_OK: c_int = 0;
+const SQLITE_ROW: c_int = 100;
+const SQLITE_DONE: c_int = 101;
+const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
+const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
+const SQLITE_OPEN_FULLMUTEX: c_int = 0x0001_0000;
+
+const SQLITE_INTEGER: c_int = 1;
+const SQLITE_FLOAT: c_int = 2;
+const SQLITE_TEXT: c_int = 3;
+const SQLITE_NULL: c_int = 5;
+
+type SqliteDestructor = Option<unsafe extern "C" fn(*mut c_void)>;
+
+fn sqlite_transient() -> SqliteDestructor {
+    // SAFETY: SQLITE_TRANSIENT is defined as ((sqlite3_destructor_type)-1) in sqlite3.h.
+    unsafe { std::mem::transmute::<isize, SqliteDestructor>(-1isize) }
+}
+
+#[link(name = "sqlite3")]
+extern "C" {
+    fn sqlite3_open_v2(
+        filename: *const c_char,
+        pp_db: *mut *mut sqlite3,
+        flags: c_int,
+        z_vfs: *const c_char,
+    ) -> c_int;
+    fn sqlite3_close_v2(db: *mut sqlite3) -> c_int;
+    fn sqlite3_exec(
+        db: *mut sqlite3,
+        sql: *const c_char,
+        callback: Option<
+            unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int,
+        >,
+        arg: *mut c_void,
+        errmsg: *mut *mut c_char,
+    ) -> c_int;
+    fn sqlite3_free(ptr: *mut c_void);
+    fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char;
+    fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int;
+    fn sqlite3_last_insert_rowid(db: *mut sqlite3) -> i64;
+    fn sqlite3_prepare_v2(
+        db: *mut sqlite3,
+        z_sql: *const c_char,
+        n_byte: c_int,
+        pp_stmt: *mut *mut sqlite3_stmt,
+        pz_tail: *mut *const c_char,
+    ) -> c_int;
+    fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int;
+    fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int;
+    fn sqlite3_bind_int64(stmt: *mut sqlite3_stmt, idx: c_int, val: i64) -> c_int;
+    fn sqlite3_bind_double(stmt: *mut sqlite3_stmt, idx: c_int, val: c_double) -> c_int;
+    fn sqlite3_bind_null(stmt: *mut sqlite3_stmt, idx: c_int) -> c_int;
+    fn sqlite3_bind_text(
+        stmt: *mut sqlite3_stmt,
+        idx: c_int,
+        val: *const c_char,
+        n: c_int,
+        destructor: SqliteDestructor,
+    ) -> c_int;
+    fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> c_int;
+    fn sqlite3_column_type(stmt: *mut sqlite3_stmt, i_col: c_int) -> c_int;
+    fn sqlite3_column_int64(stmt: *mut sqlite3_stmt, i_col: c_int) -> i64;
+    fn sqlite3_column_double(stmt: *mut sqlite3_stmt, i_col: c_int) -> c_double;
+    fn sqlite3_column_text(stmt: *mut sqlite3_stmt, i_col: c_int) -> *const u8;
+    fn sqlite3_column_bytes(stmt: *mut sqlite3_stmt, i_col: c_int) -> c_int;
+}
+
+const DAEMON_DDL: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS episodes (
+  run_id             TEXT PRIMARY KEY,
+  domain             TEXT NOT NULL,
+  source_family      TEXT NOT NULL,
+  split_bucket       TEXT NOT NULL CHECK (split_bucket IN ('runtime','train','dev','verification')),
+  goal_kind          TEXT NOT NULL,
+  goal_hash          TEXT NOT NULL,
+  status             TEXT NOT NULL,
+  stop_reason        TEXT,
+  bound_model_digest TEXT NOT NULL,
+  step_count         INTEGER NOT NULL DEFAULT 1,
+  created_at_ms      INTEGER NOT NULL,
+  updated_at_ms      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS decision_steps (
+  decision_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id             TEXT NOT NULL REFERENCES episodes(run_id) ON DELETE CASCADE,
+  step_idx           INTEGER NOT NULL,
+  source_family      TEXT NOT NULL,
+  split_bucket       TEXT NOT NULL CHECK (split_bucket IN ('train','dev','verification')),
+  is_anchor          INTEGER NOT NULL DEFAULT 0,
+  bound_model_digest TEXT NOT NULL,
+  chosen_idx         INTEGER NOT NULL,
+  chosen_op          TEXT NOT NULL,
+  chosen_elem_key    TEXT NOT NULL,
+  candidates_json    TEXT NOT NULL,
+  gold_idx           INTEGER NOT NULL,
+  label_status       TEXT NOT NULL CHECK (label_status IN ('labeled','unlabeled','rejected')),
+  label_reason       TEXT NOT NULL,
+  created_at_ms      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS flywheel_cycles (
+  cycle_id               TEXT PRIMARY KEY,
+  started_at_ms          INTEGER NOT NULL,
+  finished_at_ms         INTEGER NOT NULL,
+  prior_model_digest     TEXT NOT NULL,
+  candidate_model_digest TEXT NOT NULL,
+  train_groups           INTEGER NOT NULL,
+  dev_groups             INTEGER NOT NULL,
+  verification_groups    INTEGER NOT NULL,
+  collision_count        INTEGER NOT NULL,
+  prior_anchor_acc       REAL NOT NULL,
+  cand_anchor_acc        REAL NOT NULL,
+  prior_verif_acc        REAL NOT NULL,
+  cand_verif_acc         REAL NOT NULL,
+  reload_parity_ok       INTEGER NOT NULL,
+  cas_ok                 INTEGER NOT NULL,
+  outcome                TEXT NOT NULL,
+  reason                 TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS event_receipts (
+  seq           INTEGER PRIMARY KEY,
+  domain        TEXT NOT NULL,
+  event_kind    TEXT NOT NULL,
+  target_id     TEXT,
+  epoch         INTEGER NOT NULL,
+  receipt_hash  TEXT NOT NULL,
+  meta_json     TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_decision_steps_label ON decision_steps(label_status, split_bucket);
+CREATE INDEX IF NOT EXISTS idx_event_receipts_domain ON event_receipts(domain, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_flywheel_cycles_time ON flywheel_cycles(started_at_ms DESC);
+";
+
+/// Allowlist of non-sensitive metadata keys permitted inside `event_receipts.meta_json`.
+/// Any passive text field (`text`, `replyText`, `message`, `body`, `prompt`, `axTree`, etc.)
+/// is strictly stripped and hashed into `receipt_hash` instead.
+const RECEIPT_META_ALLOWLIST: &[&str] = &[
+    "state",
+    "prevState",
+    "reason",
+    "source",
+    "optionCount",
+    "mentionCount",
+    "unreadDelta",
+    "windowId",
+    "errorCode",
+    "bundleId",
+    "hasStop",
+    "hasCopy",
+    "notification",
+    "op",
+    "status",
+    "qualityStatus",
+    "interactiveCount",
+    "folderAttached",
+    "method",
+];
+
+#[derive(Clone, Debug)]
+pub enum SqlParam {
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+impl SqlParam {
+    pub fn as_i64(&self) -> i64 {
+        match self {
+            SqlParam::Int(v) => *v,
+            SqlParam::Float(v) => *v as i64,
+            SqlParam::Text(s) => s.parse::<i64>().unwrap_or(0),
+            SqlParam::Null => 0,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            SqlParam::Text(s) => s.as_str(),
+            _ => "",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredLabeledStep {
+    pub decision_id: i64,
+    pub split_bucket: String,
+    pub is_anchor: bool,
+    pub candidates_json: String,
+    pub gold_idx: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct EpisodeRecord {
+    pub run_id: String,
+    pub domain: String,
+    pub source_family: String,
+    pub split_bucket: String,
+    pub goal_kind: String,
+    pub goal_hash: String,
+    pub status: String,
+    pub stop_reason: String,
+    pub bound_model_digest: String,
+    pub step_count: i64,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlywheelCycleRecord {
+    pub cycle_id: String,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+    pub prior_model_digest: String,
+    pub candidate_model_digest: String,
+    pub train_groups: i64,
+    pub dev_groups: i64,
+    pub verification_groups: i64,
+    pub collision_count: i64,
+    pub prior_anchor_acc: f64,
+    pub cand_anchor_acc: f64,
+    pub prior_verif_acc: f64,
+    pub cand_verif_acc: f64,
+    pub reload_parity_ok: bool,
+    pub cas_ok: bool,
+    pub outcome: String,
+    pub reason: String,
+}
+
+pub struct DaemonStore {
+    raw: *mut sqlite3,
+}
+
+// SAFETY: Opened with SQLITE_OPEN_FULLMUTEX and always wrapped in Mutex<DaemonStore>.
+unsafe impl Send for DaemonStore {}
+
+impl DaemonStore {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create daemon db dir {}: {e}", parent.display()))?;
+            }
+        }
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| "nul byte in daemon db path".to_string())?;
+        let mut raw: *mut sqlite3 = ptr::null_mut();
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
+        let rc = unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut raw, flags, ptr::null()) };
+        if rc != SQLITE_OK || raw.is_null() {
+            let msg = if raw.is_null() {
+                format!("sqlite3_open_v2 failed ({rc})")
+            } else {
+                let s = unsafe { CStr::from_ptr(sqlite3_errmsg(raw)) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { sqlite3_close_v2(raw) };
+                s
+            };
+            return Err(msg);
+        }
+        unsafe { sqlite3_busy_timeout(raw, 5000) };
+        let store = Self { raw };
+        store.exec(DAEMON_DDL)?;
+        Ok(store)
+    }
+
+    fn last_error(&self) -> String {
+        unsafe { CStr::from_ptr(sqlite3_errmsg(self.raw)) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub fn exec(&self, sql: &str) -> Result<(), String> {
+        let c_sql = CString::new(sql).map_err(|_| "nul byte in sql".to_string())?;
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            sqlite3_exec(self.raw, c_sql.as_ptr(), None, ptr::null_mut(), &mut err_ptr)
+        };
+        if rc != SQLITE_OK {
+            let msg = if !err_ptr.is_null() {
+                let s = unsafe { CStr::from_ptr(err_ptr) }.to_string_lossy().into_owned();
+                unsafe { sqlite3_free(err_ptr as *mut c_void) };
+                s
+            } else {
+                self.last_error()
+            };
+            return Err(format!("sqlite exec ({rc}): {msg}"));
+        }
+        Ok(())
+    }
+
+    fn execute_params(&self, sql: &str, params: &[SqlParam]) -> Result<i64, String> {
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        let rc = unsafe {
+            sqlite3_prepare_v2(
+                self.raw,
+                sql.as_ptr() as *const c_char,
+                sql.len() as c_int,
+                &mut stmt,
+                ptr::null_mut(),
+            )
+        };
+        if rc != SQLITE_OK || stmt.is_null() {
+            return Err(format!("sqlite prepare ({rc}): {}", self.last_error()));
+        }
+        let result = (|| {
+            for (i, p) in params.iter().enumerate() {
+                let idx = (i + 1) as c_int;
+                let brc = match p {
+                    SqlParam::Null => unsafe { sqlite3_bind_null(stmt, idx) },
+                    SqlParam::Int(v) => unsafe { sqlite3_bind_int64(stmt, idx, *v) },
+                    SqlParam::Float(v) => unsafe { sqlite3_bind_double(stmt, idx, *v) },
+                    SqlParam::Text(s) => unsafe {
+                        sqlite3_bind_text(
+                            stmt,
+                            idx,
+                            s.as_ptr() as *const c_char,
+                            s.len() as c_int,
+                            sqlite_transient(),
+                        )
+                    },
+                };
+                if brc != SQLITE_OK {
+                    return Err(format!("sqlite bind({idx}) ({brc}): {}", self.last_error()));
+                }
+            }
+            let src = unsafe { sqlite3_step(stmt) };
+            if src != SQLITE_DONE && src != SQLITE_ROW {
+                return Err(format!("sqlite step ({src}): {}", self.last_error()));
+            }
+            Ok(unsafe { sqlite3_last_insert_rowid(self.raw) })
+        })();
+        unsafe { sqlite3_finalize(stmt) };
+        result
+    }
+
+    fn query_params(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<SqlParam>>, String> {
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        let rc = unsafe {
+            sqlite3_prepare_v2(
+                self.raw,
+                sql.as_ptr() as *const c_char,
+                sql.len() as c_int,
+                &mut stmt,
+                ptr::null_mut(),
+            )
+        };
+        if rc != SQLITE_OK || stmt.is_null() {
+            return Err(format!("sqlite prepare ({rc}): {}", self.last_error()));
+        }
+        let result = (|| {
+            for (i, p) in params.iter().enumerate() {
+                let idx = (i + 1) as c_int;
+                let brc = match p {
+                    SqlParam::Null => unsafe { sqlite3_bind_null(stmt, idx) },
+                    SqlParam::Int(v) => unsafe { sqlite3_bind_int64(stmt, idx, *v) },
+                    SqlParam::Float(v) => unsafe { sqlite3_bind_double(stmt, idx, *v) },
+                    SqlParam::Text(s) => unsafe {
+                        sqlite3_bind_text(
+                            stmt,
+                            idx,
+                            s.as_ptr() as *const c_char,
+                            s.len() as c_int,
+                            sqlite_transient(),
+                        )
+                    },
+                };
+                if brc != SQLITE_OK {
+                    return Err(format!("sqlite bind({idx}) ({brc}): {}", self.last_error()));
+                }
+            }
+            let col_count = unsafe { sqlite3_column_count(stmt) };
+            let mut rows = Vec::new();
+            loop {
+                let src = unsafe { sqlite3_step(stmt) };
+                if src == SQLITE_DONE {
+                    break;
+                }
+                if src != SQLITE_ROW {
+                    return Err(format!("sqlite query step ({src}): {}", self.last_error()));
+                }
+                let mut row = Vec::with_capacity(col_count as usize);
+                for c in 0..col_count {
+                    let ty = unsafe { sqlite3_column_type(stmt, c) };
+                    let val = match ty {
+                        SQLITE_INTEGER => SqlParam::Int(unsafe { sqlite3_column_int64(stmt, c) }),
+                        SQLITE_FLOAT => SqlParam::Float(unsafe { sqlite3_column_double(stmt, c) }),
+                        SQLITE_TEXT => {
+                            let ptr = unsafe { sqlite3_column_text(stmt, c) };
+                            let len = unsafe { sqlite3_column_bytes(stmt, c) };
+                            if ptr.is_null() || len <= 0 {
+                                SqlParam::Text(String::new())
+                            } else {
+                                let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+                                SqlParam::Text(String::from_utf8_lossy(slice).into_owned())
+                            }
+                        }
+                        SQLITE_NULL | _ => SqlParam::Null,
+                    };
+                    row.push(val);
+                }
+                rows.push(row);
+            }
+            Ok(rows)
+        })();
+        unsafe { sqlite3_finalize(stmt) };
+        result
+    }
+
+    pub fn record_episode(&self, ep: &EpisodeRecord) -> Result<(), String> {
+        self.execute_params(
+            "INSERT OR REPLACE INTO episodes (
+                run_id, domain, source_family, split_bucket, goal_kind, goal_hash,
+                status, stop_reason, bound_model_digest, step_count, created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                SqlParam::Text(ep.run_id.clone()),
+                SqlParam::Text(ep.domain.clone()),
+                SqlParam::Text(ep.source_family.clone()),
+                SqlParam::Text(ep.split_bucket.clone()),
+                SqlParam::Text(ep.goal_kind.clone()),
+                SqlParam::Text(ep.goal_hash.clone()),
+                SqlParam::Text(ep.status.clone()),
+                SqlParam::Text(ep.stop_reason.clone()),
+                SqlParam::Text(ep.bound_model_digest.clone()),
+                SqlParam::Int(ep.step_count),
+                SqlParam::Int(ep.timestamp_ms),
+                SqlParam::Int(ep.timestamp_ms),
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_decision_step(
+        &self,
+        run_id: &str,
+        step_idx: i64,
+        source_family: &str,
+        split_bucket: &str,
+        is_anchor: bool,
+        bound_model_digest: &str,
+        chosen_idx: i64,
+        chosen_op: &str,
+        chosen_elem_key: &str,
+        candidates_json: &str,
+        gold_idx: i64,
+        label_reason: &str,
+        created_at_ms: i64,
+    ) -> Result<i64, String> {
+        self.execute_params(
+            "INSERT INTO decision_steps (
+                run_id, step_idx, source_family, split_bucket, is_anchor,
+                bound_model_digest, chosen_idx, chosen_op, chosen_elem_key,
+                candidates_json, gold_idx, label_status, label_reason, created_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'labeled', ?, ?)",
+            &[
+                SqlParam::Text(run_id.to_string()),
+                SqlParam::Int(step_idx),
+                SqlParam::Text(source_family.to_string()),
+                SqlParam::Text(split_bucket.to_string()),
+                SqlParam::Int(if is_anchor { 1 } else { 0 }),
+                SqlParam::Text(bound_model_digest.to_string()),
+                SqlParam::Int(chosen_idx),
+                SqlParam::Text(chosen_op.to_string()),
+                SqlParam::Text(chosen_elem_key.to_string()),
+                SqlParam::Text(candidates_json.to_string()),
+                SqlParam::Int(gold_idx),
+                SqlParam::Text(label_reason.to_string()),
+                SqlParam::Int(created_at_ms),
+            ],
+        )
+    }
+
+    pub fn load_labeled_steps(&self) -> Result<Vec<StoredLabeledStep>, String> {
+        let rows = self.query_params(
+            "SELECT decision_id, split_bucket, is_anchor, candidates_json, gold_idx
+             FROM decision_steps
+             WHERE label_status = 'labeled' AND gold_idx >= 0
+             ORDER BY decision_id ASC",
+            &[],
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            if r.len() < 5 {
+                continue;
+            }
+            out.push(StoredLabeledStep {
+                decision_id: r[0].as_i64(),
+                split_bucket: r[1].as_str().to_string(),
+                is_anchor: r[2].as_i64() != 0,
+                candidates_json: r[3].as_str().to_string(),
+                gold_idx: r[4].as_i64(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn record_flywheel_cycle(&self, c: &FlywheelCycleRecord) -> Result<(), String> {
+        self.execute_params(
+            "INSERT INTO flywheel_cycles (
+                cycle_id, started_at_ms, finished_at_ms, prior_model_digest, candidate_model_digest,
+                train_groups, dev_groups, verification_groups, collision_count,
+                prior_anchor_acc, cand_anchor_acc, prior_verif_acc, cand_verif_acc,
+                reload_parity_ok, cas_ok, outcome, reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                SqlParam::Text(c.cycle_id.clone()),
+                SqlParam::Int(c.started_at_ms),
+                SqlParam::Int(c.finished_at_ms),
+                SqlParam::Text(c.prior_model_digest.clone()),
+                SqlParam::Text(c.candidate_model_digest.clone()),
+                SqlParam::Int(c.train_groups),
+                SqlParam::Int(c.dev_groups),
+                SqlParam::Int(c.verification_groups),
+                SqlParam::Int(c.collision_count),
+                SqlParam::Float(c.prior_anchor_acc),
+                SqlParam::Float(c.cand_anchor_acc),
+                SqlParam::Float(c.prior_verif_acc),
+                SqlParam::Float(c.cand_verif_acc),
+                SqlParam::Int(if c.reload_parity_ok { 1 } else { 0 }),
+                SqlParam::Int(if c.cas_ok { 1 } else { 0 }),
+                SqlParam::Text(c.outcome.clone()),
+                SqlParam::Text(c.reason.clone()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Persist a sanitized receipt for a subscribed semantic event.
+    /// Raw text payloads are hashed into `receipt_hash` and stripped from `meta_json`.
+    pub fn record_event_receipt(
+        &self,
+        seq: u64,
+        domain: &str,
+        event_kind: &str,
+        target_id: Option<&str>,
+        epoch: u64,
+        raw_payload: &Value,
+        created_at_ms: i64,
+    ) -> Result<(), String> {
+        let receipt_hash = short_id_hex(raw_payload.to_string().as_bytes());
+        let meta = sanitize_receipt_meta(raw_payload);
+        let meta_json = meta.to_string();
+        self.execute_params(
+            "INSERT OR REPLACE INTO event_receipts (
+                seq, domain, event_kind, target_id, epoch, receipt_hash, meta_json, created_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                SqlParam::Int(seq as i64),
+                SqlParam::Text(domain.to_string()),
+                SqlParam::Text(event_kind.to_string()),
+                match target_id {
+                    Some(t) => SqlParam::Text(t.to_string()),
+                    None => SqlParam::Null,
+                },
+                SqlParam::Int(epoch as i64),
+                SqlParam::Text(receipt_hash),
+                SqlParam::Text(meta_json),
+                SqlParam::Int(created_at_ms),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn counts(&self) -> Value {
+        let count = |table: &str| -> i64 {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            self.query_params(&sql, &[])
+                .ok()
+                .and_then(|rows| rows.into_iter().next())
+                .and_then(|r| r.into_iter().next())
+                .map(|p| p.as_i64())
+                .unwrap_or(0)
+        };
+        json!({
+            "episodes": count("episodes"),
+            "decisionSteps": count("decision_steps"),
+            "flywheelCycles": count("flywheel_cycles"),
+            "eventReceipts": count("event_receipts"),
+        })
+    }
+}
+
+/// Filters an event payload down to allowlisted non-text scalar/short metadata fields.
+pub fn sanitize_receipt_meta(payload: &Value) -> Value {
+    let mut out = Map::new();
+    if let Some(obj) = payload.as_object() {
+        for &key in RECEIPT_META_ALLOWLIST {
+            if let Some(v) = obj.get(key) {
+                match v {
+                    Value::Null | Value::Bool(_) | Value::Number(_) => {
+                        out.insert(key.to_string(), v.clone());
+                    }
+                    Value::String(s) if s.len() <= 128 => {
+                        out.insert(key.to_string(), v.clone());
+                    }
+                    Value::String(s) => {
+                        out.insert(
+                            format!("{key}Hash"),
+                            Value::String(short_id_hex(s.as_bytes())),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(opts) = obj.get("options").and_then(|v| v.as_array()) {
+            out.entry("optionCount".to_string())
+                .or_insert_with(|| Value::from(opts.len()));
+        }
+    }
+    Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_receipt_strips_passive_text() {
+        let raw = json!({
+            "state": "needs_choice",
+            "prevState": "generating",
+            "replyText": "SUPER_SECRET_PRIVATE_CHAT_BODY",
+            "question": "Which option?",
+            "text": "DO_NOT_PERSIST_ME",
+            "options": [{"optionId": "1", "label": "PRIVATE_LABEL"}],
+            "source": "ax",
+            "windowId": 42
+        });
+        let meta = sanitize_receipt_meta(&raw);
+        let serialized = meta.to_string();
+        assert!(!serialized.contains("SUPER_SECRET_PRIVATE_CHAT_BODY"));
+        assert!(!serialized.contains("DO_NOT_PERSIST_ME"));
+        assert!(!serialized.contains("PRIVATE_LABEL"));
+        assert!(!serialized.contains("Which option?"));
+        assert_eq!(meta["state"], "needs_choice");
+        assert_eq!(meta["prevState"], "generating");
+        assert_eq!(meta["optionCount"], 1);
+        assert_eq!(meta["windowId"], 42);
+    }
+
+    #[test]
+    fn store_roundtrip_wal_and_no_passive_text() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nn_daemon_store_test_{}.sqlite3",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let store = DaemonStore::open(&tmp).expect("open store");
+        store
+            .record_episode(&EpisodeRecord {
+                run_id: "ep_1".into(),
+                domain: "cua".into(),
+                source_family: "test".into(),
+                split_bucket: "runtime".into(),
+                goal_kind: "ai.ask_turn".into(),
+                goal_hash: "abc".into(),
+                status: "completed".into(),
+                stop_reason: "ok".into(),
+                bound_model_digest: "deadbeef".into(),
+                step_count: 1,
+                timestamp_ms: 1000,
+            })
+            .expect("record episode");
+        store
+            .record_event_receipt(
+                1,
+                "cua",
+                "cua.ai.needs_choice",
+                Some("com.work.pc.doubao"),
+                7,
+                &json!({
+                    "state": "needs_choice",
+                    "replyText": "PRIVATE_TEXT_MUST_NOT_APPEAR_IN_DB",
+                    "options": [{"optionId": "a", "label": "secret"}]
+                }),
+                1001,
+            )
+            .expect("record receipt");
+
+        let counts = store.counts();
+        assert_eq!(counts["episodes"], 1);
+        assert_eq!(counts["eventReceipts"], 1);
+
+        let rows = store
+            .query_params("SELECT meta_json FROM event_receipts WHERE seq = 1", &[])
+            .expect("query receipt");
+        let meta_json = rows[0][0].as_str();
+        assert!(!meta_json.contains("PRIVATE_TEXT_MUST_NOT_APPEAR_IN_DB"));
+        assert!(!meta_json.contains("secret"));
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{}", tmp.display(), suffix));
+        }
+    }
+}
