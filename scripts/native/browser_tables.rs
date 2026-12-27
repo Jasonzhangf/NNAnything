@@ -1007,6 +1007,8 @@ pub fn reveal_progress(slot_revealed: bool, navigated: bool) -> Result<RevealPro
 }
 
 // Only the matching required condition can supervise a successful actuation.
+pub const FILL_PREREQUISITE_CLICKS: &[&str] = &["reveal_trigger", "open_focus_pending_input"];
+
 pub const PROGRESS_LINKS:&[(BrowserOp,&str)]=&[
     (BrowserOp::MouseClickAt,"click_target"),
     (BrowserOp::MouseClickAt,"dismiss_modal"),

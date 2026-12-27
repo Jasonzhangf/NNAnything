@@ -2291,7 +2291,10 @@ fn run_steps(
             consecutive_waits = 0;
         }
 
-        let clicked_ok = if chosen.op == BrowserOp::MouseClickAt && !no_effect {
+        // A reveal or focus click is a prerequisite, not evidence of submission.
+        let clicked_ok = if chosen.op == BrowserOp::MouseClickAt && !no_effect
+            && !browser_tables::FILL_PREREQUISITE_CLICKS.contains(&chosen.gate_reason.as_str())
+        {
             Some((
                 chosen.target_elem_key.as_str(),
                 chosen.expected_label.as_str(),

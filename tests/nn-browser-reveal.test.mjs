@@ -7,12 +7,27 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {resolve} from 'node:path';
 
-for (const opens of [true,false]) test(`collapsed search: ${opens?'matching input':'unrelated mutation'}`,async t=>{
-  assert.ok(process.env.NN_BROWSER_PLAYWRIGHT,'Set NN_BROWSER_PLAYWRIGHT for real Chrome');
+const bin=process.env.NN_BROWSER_BIN || resolve('scripts/native/target/debug/nn-browser');
+const env={...process.env,NN_BROWSER_BACKEND:'http-viewport',
+  NN_BROWSER_PLAYWRIGHT:process.env.NN_BROWSER_PLAYWRIGHT || '/opt/homebrew/lib/node_modules/playwright',
+  NN_BROWSER_DRIVER_PATH:resolve('application/browser-runner/driver.mjs')};
+const modelArgs=env.NN_BROWSER_MODEL ? ['--model-path',env.NN_BROWSER_MODEL] : [];
+
+for (const scenario of ['matching input','unrelated mutation','anchor and submit']) test(`collapsed search: ${scenario}`,async t=>{
+  const opens=scenario!=='unrelated mutation';
+  const submit=scenario==='anchor and submit';
+  const results=[];
   const dir=await mkdtemp(resolve(tmpdir(),'iso-reveal-'));
   t.after(()=>rm(dir,{recursive:true}));
-  const server=createServer((_,res)=>{
+  const server=createServer((req,res)=>{
     res.setHeader('Content-Type','text/html');
+    if(req.url.startsWith('/results?')){
+      results.push(req.url);
+      return res.end('<main>Search results for loopback</main>');
+    }
+    if(submit) return res.end(`<nav><a href="/search" aria-expanded="false" onclick="this.parentElement.hidden=true;formBox.hidden=false;return false">Search</a>
+      <a href="https://example.org/search">Search</a><a href="/login">Search</a></nav>
+      <form hidden id="formBox" action="/results"><input aria-label="Search" name="search"><button>Search</button></form>`);
     res.end(`<button aria-expanded="false" aria-controls="box" onclick="${opens?'box.hidden=false;box.focus()':'document.title=\'changed\';document.body.append(\'other\')'}">Search</button>
       <button aria-expanded="false">Filter</button><button aria-expanded="false">Delete</button>
       <button aria-label="Log in" aria-expanded="false">Search</button>
@@ -20,26 +35,37 @@ for (const opens of [true,false]) test(`collapsed search: ${opens?'matching inpu
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(()=>server.close());
-  const goal={profileId:'iso-reveal',url:`http://127.0.0.1:${server.address().port}/`,maxSteps:6,
+  const goal={profileId:'iso-reveal',url:`http://127.0.0.1:${server.address().port}/`,maxSteps:submit?8:6,
     conditions:[{kind:'fill_slot',slotName:'search',expectedValue:'loopback'}]};
-  const {stdout}=await promisify(execFile)(process.env.NN_BROWSER_BIN,['run','--db-path',resolve(dir,'state.db'),
-    '--model-path',process.env.NN_BROWSER_MODEL,'--goal',JSON.stringify(goal)],{env:{...process.env,
-      NN_BROWSER_DRIVER_PATH:resolve('application/browser-runner/driver.mjs'),NN_BROWSER_BACKEND:'http-viewport'}}).catch(err=>{
+  if(submit) goal.conditions.push({kind:'click_target',expectedValue:'Search'});
+  const {stdout}=await promisify(execFile)(bin,['run','--db-path',resolve(dir,'state.db'),
+    ...modelArgs,'--goal',JSON.stringify(goal)],{env}).catch(err=>{
         if(err.code===3) return err;
         throw err;
       });
-  const trace=await promisify(execFile)(process.env.NN_BROWSER_BIN,['trace','--db-path',resolve(dir,'state.db'),'--run-id',JSON.parse(stdout).runId]);
+  const trace=await promisify(execFile)(bin,['trace','--db-path',resolve(dir,'state.db'),'--run-id',JSON.parse(stdout).runId]);
   const report=JSON.parse(trace.stdout);
   console.log(JSON.stringify({status:report.status,ledger:report.goalLedger,steps:report.steps}));
   assert.ok(report.steps.length,report.stopReason);
   const first=report.steps[0];
   assert.equal(first.op,'MOUSE_CLICK_AT');
-  assert.equal(first.legalCount,2);
+  assert.equal(first.legalCount,submit?1:2);
   assert.equal(first.noEffect,!opens);
   assert.equal(first.subProgress,opens);
   assert.equal(first.goalProgress,false);
   assert.equal(report.steps.filter(s=>s.op===first.op && s.targetElemKey===first.targetElemKey).length,1);
   assert.equal(report.goalLedger[0].currentCount,Number(opens));
+  if(submit){
+    const actions=report.steps.filter(s=>s.op!=='WAIT_VISUAL_SETTLE');
+    assert.deepEqual(actions.map(s=>s.op),['MOUSE_CLICK_AT','MOUSE_CLICK_AT','KEY_TYPE_TEXT','MOUSE_CLICK_AT','STOP_ACHIEVED']);
+    const [,focus,type,click]=actions;
+    assert.equal(focus.goalProgress,false);
+    assert.equal(focus.targetElemKey,type.targetElemKey);
+    assert.equal(click.goalProgress,true);
+    assert.notEqual(click.targetElemKey,focus.targetElemKey);
+    assert.equal(report.goalLedger[1].evidence,`clicked_live_target:${click.targetElemKey}`);
+    assert.deepEqual(results,['/results?search=loopback']);
+  }
   if(opens){
     assert.equal(first.labelReason,'reveal_trigger_opened_slot');
     assert.ok(report.steps.some(s=>s.op==='KEY_TYPE_TEXT' && s.echoMatched));

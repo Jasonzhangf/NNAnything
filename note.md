@@ -1,5 +1,19 @@
 # 当前任务
 
+### 2026-12-27 H5 复测：不再提前成功，Wikipedia 尚未提交
+
+证据 `/Volumes/extension/playground/proj-cb4a27fd/h5-retest-20261227/`。Chrome `red.log` 复现同名展开链接被计入提交。修复后前置展开和输入框聚焦均不记为 click_target。`default.log` 中同源 `<a href="/search">` 可展开，跨源和登录链接未开放，首步 legalCount=1，无需修改 HTMLAnchorElement 的 origin/pathname 判断。输入回显后点击独立按钮，服务端收到 `/results?search=loopback`。Rust 测试和本树 debug 构建通过。
+
+`wiki.sh` 使用独立 iso-search、本树 run/trace、默认库；`viewport.log` 实测 innerWidth=1015。`run-1798370247117-76b71155daee8fdace5737a7` 的 `trace.json`、`witness.csv`：首帧 el-2 展开，subProgress=true、goalProgress=false、reveal_trigger_opened_slot；el-63 输入，el-65 回显 Neuro-symbolic AI，按钮从 el-64 重绘到 el-88。`witness.csv` 与 `../h5-submit-20261227/candidate-audit.csv` 对照：决策 133–135 连续三帧，Search 按钮 el-88 均可见且合法，但均未选中。随后等待两次、滚动两次，含终止步 legalCount=2/2/3/3/3/1/1，原预算耗尽，RC=3，submit pending，无提交点击与结果页。未改排序、未训练，429 未测，FiLM 未验，候选未采用（uncalibrated/not_applied）。会话关闭见 run.err。
+
+### 2026-12-27 H5 Wikipedia：窄屏未测，宽屏提交误判
+
+`ebb2d5d` 本树 debug nn-browser，证据 `/Volumes/extension/playground/proj-cb4a27fd/h5-run-20261227/`。`engineering/loopback.log` 为本地展开和无效点击对照；`engineering/commands.txt` 所列 NNBIN001 v1 仅供工程诊断。缺 H5 v2 目标角色与候选映射、获审 recipe，不计模型成绩，未训练或采用。
+
+`wiki/doctor.json`：http-viewport doctor 返回 `EGO_RUNTIME_REQUIRED`；`wiki/ego.json`：独立 iso-search 检查通过。真实首页 `wiki/goal.json` → `run.json` / `trace.json` / `witness.csv`：实测 1360×884，首帧已有暴露的 search 输入框，非要求的 vw=1015 折叠态。点击输入框 el-2 → 输入 Neuro-symbolic AI 并回显 → STOP_ACHIEVED，legalCount 依次 2/2/1。首击 subProgress=false，无 reveal_trigger_opened_slot；提交条件却以 clicked_live_target:el-2 满足，未点击 Search 按钮 el-3，无结果页证据。RC=0 不能认定完成提交。需在实测宽度 1015 下另验；本次会话关闭见 `wiki/run.err`。
+
+`wiki1015/`：同一 `ebb2d5d` 二进制在独立 iso-search（Profile 3）内用 CDP `Browser.setWindowBounds` 设 1015×800，实测 innerWidth=1015、innerHeight=724、dpr=1（`wiki1015/viewport-control.mjs`、`viewport-probe-wiki.mjs`）。`runId run-1798369646460-ce7bc934ed66d47f064d30fd`，status Achieved，RC=0，3 帧均 vw=1015 vh=724，无 captcha/auth/payment/modal，unassessedCount=0。step0 MOUSE_CLICK_AT el-2（a link Search，reveal_hint=1）legalCount=2、labelReason=reveal_trigger_opened_slot、subProgress=true、domAddedCount=3，帧 1 无 input，帧 2 出现 input el-63（search）与 button el-64（Search）；step1 KEY_TYPE_TEXT el-63 echoMatched=true，帧 3 current_value=Neuro-symbolic AI；step2 STOP_ACHIEVED labelReason=NO_CAUSAL_PROGRESS_WITNESS。提交仍未发生：全程未点击 el-64，`navigation_witnesses` 为空，submit 证据仍为 clicked_live_target:el-2。折叠→输入在 1015 下真实成立，提前 STOP_ACHIEVED 缺陷保留。无 429 与登录风控；未强选、未站点硬编码。非模型成绩，候选保持 `uncalibrated/not_applied`。回执与命令见 `wiki1015/evidence.md`。
+
 ### 2026-12-25 S1-A：同集对照仅在 Browser 本地夹具上成立
 
 证据根目录：`/Volumes/extension/playground/proj-cb4a27fd/s1-run-20261224/`。候选保持 `uncalibrated/not_applied`。以下复用离线原件，不代表线上晋升或真实站点收益。
