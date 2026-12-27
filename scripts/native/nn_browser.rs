@@ -2178,9 +2178,17 @@ fn cmd_trace(args: &[String]) -> i32 {
             return EXIT_USAGE_OR_ERROR;
         }
     };
-    match build_trace_json(&db, &rid, include_items) {
-        Ok(s) => {
-            println!("{}", s);
+    match build_trace_json(&db, &rid, include_items)
+        .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
+    {
+        Ok(mut body) => {
+            body["telemetry"] = browser_telemetry::receipt(
+                &paths,
+                body["callerApp"].as_str().expect("trace caller"),
+                body["modelSource"].as_str().expect("trace model source"),
+                Ok(()),
+            );
+            println!("{body}");
             EXIT_OK
         }
         Err(e) => {

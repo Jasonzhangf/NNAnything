@@ -28,12 +28,7 @@ impl Caller {
         written: Result<(), String>,
     ) -> i32 {
         r.stamp(&mut body);
-        let mut info = json!({"dbPath":paths.db_path,"callerApp":self.app,"modelSource":r.source,"status":"persisted"});
-        if let Err(error) = written {
-            info["status"] = json!("write_failed");
-            info["error"] = json!(error);
-        }
-        body["telemetry"] = info;
+        body["telemetry"] = receipt(paths, &self.app, r.source, written);
         if exit == EXIT_USAGE_OR_ERROR && body["errorCode"] != "INVALID_GOAL_SPEC" {
             eprintln!("{body}");
         } else {
@@ -41,6 +36,20 @@ impl Caller {
         }
         exit
     }
+}
+
+pub fn receipt(
+    paths: &ResolvedPaths,
+    app: &str,
+    source: &str,
+    written: Result<(), String>,
+) -> Value {
+    let mut info = json!({"dbPath":paths.db_path,"callerApp":app,"modelSource":source,"status":"persisted"});
+    if let Err(error) = written {
+        info["status"] = json!("write_failed");
+        info["error"] = json!(error);
+    }
+    info
 }
 
 fn top(counts: BTreeMap<String, usize>) -> Value {
