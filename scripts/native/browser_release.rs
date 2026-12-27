@@ -16,19 +16,29 @@ pub fn driver(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 fn cached_driver() -> std::io::Result<PathBuf> {
     let cache = default_nn_home().join("cache");
+    fs::create_dir_all(&cache)?;
+    // Static sibling import in driver.mjs; verify it even on driver hits.
+    let routes = include_bytes!("../../application/browser-runner/search-routes.mjs");
+    materialize(
+        cache.join("search-routes.mjs"),
+        routes,
+        sha256::sha256_hex(routes),
+    )?;
     let hash = sha256::sha256_hex(DRIVER.as_bytes());
     let path = cache.join(format!("driver-{}.mjs", &hash[..12]));
+    materialize(path, DRIVER.as_bytes(), hash)
+}
+fn materialize(path: PathBuf, bytes: &[u8], hash: String) -> std::io::Result<PathBuf> {
     if fs::read(&path).is_ok_and(|b| sha256::sha256_hex(&b) == hash) {
         return Ok(path);
     }
-    fs::create_dir_all(cache)?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.write_all(DRIVER.as_bytes())
+    file.write_all(bytes)
         .and_then(|_| fs::rename(&tmp, &path))
         .inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
