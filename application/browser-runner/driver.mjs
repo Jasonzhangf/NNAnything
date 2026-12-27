@@ -196,21 +196,80 @@ async function isolatedChrome() {
   }
 }
 
+function isLoopbackHost(hostname) {
+  const h = (hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "127.0.0.1" || h === "::1" || h === "localhost" || h.endsWith(".localhost") || /^127\./.test(h);
+}
+
+function isPrivateOrUnsafeHost(hostname) {
+  const h = (hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h || isLoopbackHost(h) || h === "0.0.0.0" || h === "::") return true;
+  if (/^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) return true;
+  const m172 = /^172\.(\d+)\./.exec(h);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  if (/^(fe80:|fc|fd|::ffff:127\.|::ffff:10\.|::ffff:192\.168\.|::ffff:169\.254\.)/.test(h)) return true;
+  return false;
+}
+
 async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
   const space = await spaceFn({
     profile: profileId,
     url, goal,
     headless: process.env.NN_BROWSER_HEADLESS === "1",
   });
+  if (!space.media && goal?.allowLoopbackFixture === true && isWebSearch(goal) && goal?.fixtureEngine && isLoopbackHost(new URL(url).hostname)) {
+    space.media = searchRoutes.find(([, r]) => r.engine === goal.fixtureEngine)?.[1];
+  }
   const page = space.page || (typeof space.newPage === "function" ? await space.newPage() : null);
   if (!page) {
     await (space.finish?.({ keep: [] }) || space.close?.());
     throw new Error("ego-browser taskSpace did not expose a page handle");
   }
+  let ssrfBlocked = false;
+  if (goal?.goalKind === "page_read" && goal?.ssrfGuard === true) {
+    await page.route("**/*", async route => {
+      try {
+        const reqUrl = new URL(route.request().url());
+        const unsafeScheme = !["http:", "https:"].includes(reqUrl.protocol) || reqUrl.username || reqUrl.password;
+        const unsafeHost = isPrivateOrUnsafeHost(reqUrl.hostname)
+          && !(goal?.allowLoopbackFixture === true && isLoopbackHost(reqUrl.hostname));
+        if (unsafeScheme || unsafeHost) {
+          ssrfBlocked = true;
+          return route.abort("blockedbyclient");
+        }
+      } catch {
+        ssrfBlocked = true;
+        return route.abort("blockedbyclient");
+      }
+      return route.continue();
+    });
+  }
   try {
-    await page.goto(url, { waitUntil: "domcontentloaded", ...(space.media?.engine ? {timeout:30000} : {}) });
+    const response = await page.goto(url, { waitUntil: "domcontentloaded", ...(space.media?.engine ? {timeout:30000} : {}) });
+    if (ssrfBlocked) {
+      throw new Error("REDIRECT_SSRF_BLOCKED");
+    }
+    if (goal?.goalKind === "page_read") {
+      if (response && response.status() >= 400) {
+        throw new Error(`HTTP_STATUS_${response.status()}`);
+      }
+      let finalUrl;
+      try {
+        finalUrl = new URL(page.url());
+      } catch {
+        throw new Error("REDIRECT_SSRF_BLOCKED");
+      }
+      if (!["http:", "https:"].includes(finalUrl.protocol) || finalUrl.username || finalUrl.password) {
+        throw new Error("REDIRECT_SSRF_BLOCKED");
+      }
+      if (goal?.ssrfGuard === true && isPrivateOrUnsafeHost(finalUrl.hostname)
+          && !(goal?.allowLoopbackFixture === true && isLoopbackHost(finalUrl.hostname))) {
+        throw new Error("REDIRECT_SSRF_BLOCKED");
+      }
+    }
   } catch (error) {
     await (space.finish?.({ keep: [] }) || space.close?.());
+    if (ssrfBlocked) throw new Error("REDIRECT_SSRF_BLOCKED");
     throw error;
   }
   let cursorPos = { x: 64, y: 64 };
@@ -2412,7 +2471,10 @@ async function runDriverLoop(input,output,pageHost) {
             writeJsonLine({ok:true});
             continue;
           }
-          if ((gate.profileId==="media-default" || isWebSearch(msg.goal)) && !egoRuntime)
+          const loopbackSearchFixture = msg.goal?.allowLoopbackFixture === true
+            && isWebSearch(msg.goal)
+            && (() => { try { return isLoopbackHost(new URL(msg.url).hostname); } catch { return false; } })();
+          if ((gate.profileId==="media-default" || (isWebSearch(msg.goal) && !loopbackSearchFixture)) && !egoRuntime)
             throw new Error("EGO_RUNTIME_REQUIRED");
           if (Object.hasOwn(msg.goal ?? {}, "searchResults")) {
             const spec=msg.goal.searchResults;

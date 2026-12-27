@@ -5521,3 +5521,18 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 - 资产与隔离桌面依赖（`reassets/result.md`、`refull/preflight.log`）：`NN_HANDWIRED_ROOT`、`NN_CWD_RELATION_PROFILE` 可定位并校验；`NN_CLI_COMMAND_PROFILE` 仅历史 10×30 候选，需 `migrateCliCommandProfileToCurrent` 才过当前校验，`command/*/candidate.json` 未见原生 13×38；`NN_CODE_TEST_RUST_INNER_DOC_PACKAGE` 未定位。`tests/nn-computer.test.mjs` 未运行，未证实桌面隔离（有效 UID 与控制台用户一致，测试会枚举应用）。`npm run test:full` 未运行。
 
 构建、类型检查与 Cargo release 的日志另存 `hands-run-20261226/postbuild/`。
+
+### 2026-12-27 H6：nn-browser L2 受控两跳组合（search -> read-top K）与双“手”实战验收（BUG-proj-cb4a27fd-0015）
+
+基于 H5 提交 `87d89ff` 在分支 `feat/nn-browser-h6-20261227` 完成 H6：
+
+- **SESE 编排图**：新增 `workflows/browser-search-read.graph.json`（4 节点 4 边 4 波次），经 `dagpipe graph validate` 与 `dagpipe graph inspect` 校验通过。
+- **核心实现**：
+  - `scripts/native/browser_schema.rs`：为 `episodes` 表增加 `parent_run_id` 列及幂等迁移，确保同一 `search` 与其派生 `page_read` 会话共用唯一库并保留父子关联。
+  - `scripts/native/nn_browser.rs`：打通 `nn-browser search --read-top K`（`K` 限制 `1..=5`、URL 去重、loopback/私网 SSRF 拦截、逐 URL 隔离会话读取、单条失败/风控/4xx 记为 `unassessed`/`paused_human` 且不阻塞后续条目、`MergeReport` 单一 JSON 汇总），并支持测试专用 `--allow-loopback-fixture` / `--fixture-search-url`。
+  - `application/browser-runner/driver.mjs`：在 `page_read` 模式增加 HTTP `>= 400` 状态拒收与 `ssrfGuard` 重定向拦截（`page.route` + 终态 URL 校验）。
+- **验证回执**：
+  - `cargo test --bin nn-browser`：1 passed, 0 failed。
+  - `tests/nn-browser-h6.test.mjs`：5/5 通过（非法 `--read-top`/未授权夹具参数拒收、去重 + `--read-top 2` + 404 隔离 + `parent_run_id` 入库、验证码 + `169.254.169.254` SSRF 隔离不阻塞后续有效页、`ssrfGuard` 重定向拦截）。
+  - `tests/nn-browser-h4.test.mjs`：12/12 通过；`tests/nn-browser-reveal.test.mjs`（`NN_TEST_PLAYWRIGHT`）：4/4 通过。
+  - §8.2 矩阵：`nn-code` 4 项（865B / 3415B / `symbolCount=79` + 正则 / 多语言 `discover-verify`）与折叠控件 4/4 全部实测通过；公网 Bing live 观察在无 `ego-browser` 守护的无头环境返回 `EGO_RUNTIME_FAILED`（非阻断观察，已用本地 Bing 夹具密封验证）。

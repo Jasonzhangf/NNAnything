@@ -157,6 +157,9 @@ impl BrowserDb {
                 ALTER TABLE viewport_elements ADD COLUMN reveal_hint INTEGER NOT NULL DEFAULT 0;
                 ALTER TABLE decision_progress ADD COLUMN sub_progress_reason TEXT;")?;
         }
+        if db.query_i64("SELECT count(*) FROM pragma_table_info('episodes') WHERE name='parent_run_id'", &[])? == 0 {
+            db.exec_batch("ALTER TABLE episodes ADD COLUMN parent_run_id TEXT NOT NULL DEFAULT '';")?;
+        }
         db.exec_batch("COMMIT")?;
         Ok(db)
     }
@@ -389,6 +392,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     split_bucket TEXT NOT NULL DEFAULT 'train',
     goal_kind TEXT NOT NULL,
     goal_json TEXT NOT NULL,
+    parent_run_id TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     stop_reason TEXT NOT NULL DEFAULT '',
     bound_model_digest TEXT NOT NULL,

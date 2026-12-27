@@ -1,0 +1,56 @@
+{
+  "id": "browser-search-read",
+  "version": "0.1.0",
+  "inputs": [
+    { "id": "search_read_request", "schema": "Object" }
+  ],
+  "nodes": [
+    {
+      "id": "执行关键词检索",
+      "operator": "nn-browser.search.execute",
+      "operator_version": "0.1.0",
+      "inputs": ["search_read_request"],
+      "output": { "id": "search_results", "schema": "Object" },
+      "input_selector": { "include": [], "exclude": [] },
+      "output_selector": { "include": [], "exclude": [] },
+      "iterator": "Whole"
+    },
+    {
+      "id": "筛选去重与安全URL校验",
+      "operator": "nn-browser.search.select-top-k",
+      "operator_version": "0.1.0",
+      "inputs": ["search_results"],
+      "output": { "id": "selected_targets", "schema": "Array" },
+      "input_selector": { "include": [], "exclude": [] },
+      "output_selector": { "include": [], "exclude": [] },
+      "iterator": "Whole"
+    },
+    {
+      "id": "隔离会话逐页提取正文",
+      "operator": "nn-browser.page-read.batch-isolated",
+      "operator_version": "0.1.0",
+      "inputs": ["selected_targets"],
+      "output": { "id": "page_read_outcomes", "schema": "Array" },
+      "input_selector": { "include": [], "exclude": [] },
+      "output_selector": { "include": [], "exclude": [] },
+      "iterator": "Whole"
+    },
+    {
+      "id": "合并检索与正文回执",
+      "operator": "nn-browser.search-read.merge-report",
+      "operator_version": "0.1.0",
+      "inputs": ["search_results", "page_read_outcomes"],
+      "output": { "id": "search_read_report", "schema": "Object" },
+      "input_selector": { "include": [], "exclude": [] },
+      "output_selector": { "include": [], "exclude": [] },
+      "iterator": "Whole"
+    }
+  ],
+  "edges": [
+    { "from": "执行关键词检索", "to": "筛选去重与安全URL校验", "arc_id": "search_results" },
+    { "from": "筛选去重与安全URL校验", "to": "隔离会话逐页提取正文", "arc_id": "selected_targets" },
+    { "from": "执行关键词检索", "to": "合并检索与正文回执", "arc_id": "search_results" },
+    { "from": "隔离会话逐页提取正文", "to": "合并检索与正文回执", "arc_id": "page_read_outcomes" }
+  ],
+  "outputs": ["search_read_report"]
+}
