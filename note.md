@@ -1,6 +1,14 @@
 # 当前任务
 
-### 2026-12-27 H5 复测：不再提前成功，Wikipedia 尚未提交
+### 2026-12-27 H5 独审：工程整改通过，整体 rejected
+
+独审 `rev-124d2f4609`（deliveryVersion=14）对应 `832a35dde0af7b163e485fe8bfa4bcc873c936ce`，依赖 H4 `3e17e6c`。见 `/Users/fanzhang/.humanagent/reviews/task-bee170f2-task-bee170f2.md` 和 `../h5-review-832a35d/ReviewReceipt.md`。这是技术审查，不是 Alice 采用审计。
+
+- 工程整改：白盒与黑盒在 `ebb2d5d` 均退出 1，在 `9a5865a` 均退出 0。默认测试改用 `dist/bin/nn-browser`，缺依赖时跳过不算通过；显式环境通过。`git check-ignore` 命中 `scripts/native/target/`。这些结果仅证明本地工程路径。
+- Wikipedia 未提交。`../h5-wiki-driver-20261227/` 的 `evidence.md`、`legal.txt` 和 `witness.csv` 记录运行视口 `vw=1015, vh=724, docEpoch=1`，帧 138–144 的 `legalCount` 依次为 `2,2,2,1,1,1,1`。138 点击 `el-2` 展开，仅算子进展；139 在空的 `el-63` 输入，`echoMatched=true`。140 回显 `Neuro-symbolic AI`，首次偏离：`el-64` Search 已合法，却选择滚动。141–143 仅可滚动；144 预算耗尽，`STOP_UNACHIEVABLE`，`submit` 仍为 `pending`。`navigation.csv` 仅有表头，无结果页证据。
+- FiLM：缺获审的 GoalCond 槽位映射和增量后训练配方。启用 FiLM 且存在合法展开候选时返回 `REVEAL_GOAL_CONDITION_MAPPING_REQUIRED`。未执行 Goal 翻转配对、100 次置换、校准或静态基线对照。候选仍为 `uncalibrated/not_applied`。
+
+#### 前期工程回放与实站记录
 
 工程复审 Defect-2：`9a5865a65993734b2ffe398dff4e64acf35e2fc4`。从归档目录执行 `node --test ../nn-browser-h5-20261226/tests/nn-browser-reveal.test.mjs`，无环境变量时跳过 3、失败 0；设置 NN_TEST_PLAYWRIGHT 与 NN_BROWSER_MODEL 后默认 dist/bin/nn-browser 通过 3、失败 0。`cargo test --manifest-path scripts/native/Cargo.toml` 主套件 213 passed / 0 failed / 1 ignored，另 1 + 15 passed。回执和日志在 `../h5-submit-20261227/`，red/bound/verified/gate.json 记录红绿 SHA。
 
