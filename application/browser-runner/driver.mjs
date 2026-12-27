@@ -1305,6 +1305,15 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           await sleepMs(timing.move);
         }
         cursorPos = targetPt;
+        if (op === "MOUSE_CLICK_AT" && cmd.revealTrigger) {
+          const hit = await page.evaluate(({x,y,key}) => {
+            const node = window.__nnViewportState?.keyToWeak.get(key)?.deref();
+            return node?.contains(document.elementFromPoint(x,y)) === true;
+          }, {...targetPt,key:cmd.targetElemKey});
+          if (!hit)
+            return {ok:true,actuationStatus:"refused_stale",refusalCode:"TARGET_STALE_AT_ACTUATION",
+              frame:await observeInPage(),extractedItems:[],latencyMs:Date.now()-t0};
+        }
         if (op === "MOUSE_CLICK_AT") {
           if (statusTo || loadingMore) {
             const fresh = await observeInPage();

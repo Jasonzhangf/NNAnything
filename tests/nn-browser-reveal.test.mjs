@@ -21,8 +21,9 @@ const env={...process.env,NN_BROWSER_BACKEND:'http-viewport',
   NN_BROWSER_DRIVER_PATH:resolve(ROOT,'application/browser-runner/driver.mjs')};
 const modelArgs=env.NN_BROWSER_MODEL ? ['--model-path',env.NN_BROWSER_MODEL] : [];
 
-for (const scenario of ['matching input','unrelated mutation','anchor and submit']) test(`collapsed search: ${scenario}`,{skip},async t=>{
-  const opens=scenario!=='unrelated mutation';
+for (const scenario of ['matching input','unrelated mutation','anchor and submit','moving reveal']) test(`collapsed search: ${scenario}`,{skip},async t=>{
+  const moving=scenario==='moving reveal';
+  const opens=!moving && scenario!=='unrelated mutation';
   const submit=scenario==='anchor and submit';
   const results=[];
   const dir=await mkdtemp(resolve(tmpdir(),'iso-reveal-'));
@@ -33,6 +34,11 @@ for (const scenario of ['matching input','unrelated mutation','anchor and submit
       results.push(req.url);
       return res.end('<main>Search results for loopback</main>');
     }
+    if(moving) return res.end(`<a id="anchor" href="/search" aria-expanded="false"
+      style="position:absolute;left:705px;top:11px;width:44px;height:44px"
+      onclick="box.hidden=false;return false">Search</a><input hidden name="search" id="box">
+      <script>addEventListener('pointermove',()=>anchor.style.left='653px',{once:true});
+      addEventListener('pointerdown',e=>{if(box.hidden && !anchor.contains(e.target)) navigator.sendBeacon('/results?miss')})</script>`);
     if(submit) return res.end(`<nav><a href="/search" aria-expanded="false" onclick="this.parentElement.hidden=true;formBox.hidden=false;return false">Search</a>
       <a href="https://example.org/search">Search</a><a href="/login">Search</a></nav>
       <form hidden id="formBox" action="/results"><input aria-label="Search" name="search"><button>Search</button></form>`);
@@ -57,6 +63,19 @@ for (const scenario of ['matching input','unrelated mutation','anchor and submit
   assert.ok(report.steps.length,report.stopReason);
   const first=report.steps[0];
   assert.equal(first.op,'MOUSE_CLICK_AT');
+  if(moving){
+    assert.equal(first.actuationStatus,'refused_stale');
+    assert.equal(first.refusalCode,'TARGET_STALE_AT_ACTUATION');
+    assert.deepEqual(results,[]);
+    const reveal=report.steps.find(s=>s.op==='MOUSE_CLICK_AT' && s.actuationStatus==='executed');
+    assert.ok(reveal,'reveal click after refusal must execute');
+    assert.equal(reveal.targetElemKey,first.targetElemKey);
+    assert.equal(reveal.labelReason,'reveal_trigger_opened_slot');
+    assert.ok(report.steps.some(s=>s.op==='KEY_TYPE_TEXT' && s.echoMatched));
+    assert.equal(report.status,'Achieved');
+    assert.deepEqual(results,[]);
+    return;
+  }
   assert.equal(first.legalCount,submit?1:2);
   assert.equal(first.noEffect,!opens);
   assert.equal(first.subProgress,opens);
