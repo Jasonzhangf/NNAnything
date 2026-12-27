@@ -295,3 +295,22 @@ for (const [file, head, tail] of [
   assert.equal(hit.body, text);
   assert.equal(hit.bodyStatus, 'ok');
 });
+
+test('search episodes distinguish rg-literal-receipt from rg-regex-receipt without touching flywheel exclusion', t => {
+  const { dir, run } = fixture(t, { 'a.ts': 'export function needle() {}\n' });
+  run(0, 'search', '.', ['--pattern', 'needle']);
+  run(0, 'search', '.', ['--pattern', 'needle', '--regex']);
+  run(0, 'search', '.', ['--pattern', 'needle', '--word']);
+  const db = join(dir, 'state.db');
+  const sql = "SELECT e.query_kind, e.model_id, e.model_blake3, e.flywheel_queued, r.op FROM episodes e JOIN receipts r USING(run_id) ORDER BY e.started_at_ms, e.run_id";
+  const out = spawnSync('sqlite3', ['-json', db, sql], { encoding: 'utf8' });
+  assert.ifError(out.error);
+  assert.equal(out.status, 0, out.stderr);
+  const rows = JSON.parse(out.stdout);
+  assert.deepEqual(rows.map(r => [r.model_id, r.model_blake3, r.flywheel_queued, r.op]), [
+    ['rg-literal-receipt', 'literal', 0, 'RG_EXACT'],
+    ['rg-regex-receipt', 'regex', 0, 'RG_REGEX'],
+    ['rg-literal-receipt', 'literal', 0, 'RG_EXACT'],
+  ]);
+  for (const row of rows) assert.equal(row.query_kind, 'symbols');
+});

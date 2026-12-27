@@ -50,6 +50,7 @@ const RESULT_LIMITS: &[((bool, bool), usize, usize)] = &[
 
 const CLI_VERSION: &str = "2.0.0-single-table";
 const LITERAL_SEARCH_RECEIPT: &str = "rg-literal-receipt";
+const REGEX_SEARCH_RECEIPT: &str = "rg-regex-receipt";
 
 use serde_json::{json as object, Value};
 
@@ -341,8 +342,14 @@ impl OutputView {
     }
 }
 
+const SCAN_RECEIPTS: &[&str] = &[LITERAL_SEARCH_RECEIPT, REGEX_SEARCH_RECEIPT];
+
+fn is_scan_receipt(model_id: &str) -> bool {
+    SCAN_RECEIPTS.contains(&model_id)
+}
+
 fn recorded_query_kind<'a>(kind: &'a str, model_id: &str) -> &'a str {
-    if model_id == LITERAL_SEARCH_RECEIPT { "search" } else { kind }
+    if is_scan_receipt(model_id) { "search" } else { kind }
 }
 
 fn now_ms() -> i64 {
@@ -494,7 +501,7 @@ Self-Evolving Flywheel Options:
 // (query kind, model id, non-model marker), receipt operation
 const SCAN_MODES: &[ScanMode] = &[
     ("symbols", LITERAL_SEARCH_RECEIPT, "literal", "RG_EXACT"),
-    ("symbols", LITERAL_SEARCH_RECEIPT, "regex", "RG_REGEX"),
+    ("symbols", REGEX_SEARCH_RECEIPT, "regex", "RG_REGEX"),
     ("symbol_list", "deterministic_scan", "deterministic_scan", "SYMBOL_LIST"),
     ("calls", "deterministic_scan", "deterministic_scan", "CALL_CALLEES"),
 ];
@@ -503,6 +510,7 @@ const LITERAL_SCAN: ScanMode = SCAN_MODES[0];
 const REGEX_SCAN: ScanMode = SCAN_MODES[1];
 const SYMBOL_SCAN: ScanMode = SCAN_MODES[2];
 const CALLEE_SCAN: ScanMode = SCAN_MODES[3];
+const SEARCH_SCAN_BY_REGEX: [(bool, ScanMode); 2] = [(false, LITERAL_SCAN), (true, REGEX_SCAN)];
 
 fn record_scan(
     context: &telemetry::Context,
@@ -1252,7 +1260,7 @@ fn render_episode_response(
     }
 
     let mut execution_trace = String::new();
-    if status == "not_found" && model_id != LITERAL_SEARCH_RECEIPT {
+    if status == "not_found" && !is_scan_receipt(&model_id) {
         let st = db.prepare("SELECT op, target_arg, exit_code FROM receipts WHERE run_id = ?1 ORDER BY step_idx")?;
         st.bind_text(1, run_id)?;
         let mut steps = Vec::new();
@@ -2059,7 +2067,7 @@ fn main() -> ExitCode {
     let db=match context.open(){Ok(db)=>db, Err(e)=>return reject_json("DB_OPEN_FAILED",&e)};
     let fail=|context:&mut telemetry::Context,code:&str,error:&str| {
         let out=rejection(code,error);
-        let mode:ScanMode=if sub=="search" { LITERAL_SCAN } else { (query_kind.as_str(),"unavailable","unavailable","QUERY_ERROR") };
+        let mode:ScanMode=if sub=="search" { SEARCH_SCAN_BY_REGEX[usize::from(match_mode == RgMatchMode::Regex)].1 } else { (query_kind.as_str(),"unavailable","unavailable","QUERY_ERROR") };
         if let Err(e)=record_scan(context,&db,mode,&repo_id,&repo_canon,&norm_scopes,explicit_lang.unwrap_or(Lang::ConfigOrOther),symbols.first().map(String::as_str).unwrap_or(""),now_ms(),"rejected",Some(code),false,4,&object!({}),&out){context.failure=Some(e);}
         context.emit(&out);ExitCode::from(4)
     };
