@@ -289,6 +289,7 @@ fn run_single_symbol_episode<'a>(
             .exec_done()?;
     }
 
+    flywheel::record_worktree(db, &run_id, repo_root)?;
     let ep = EpisodeMeta {
         run_id: run_id.clone(),
         repo_id: repo_id.to_string(),

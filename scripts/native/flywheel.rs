@@ -595,7 +595,66 @@ const REPLAY_RULES: [ReplayRule; 2] = [
     ReplayRule { fact: "periodic_daemon", op: ReplayOp::ReadyOnly },
 ];
 
+// A linked checkout has a private Git admin directory. A missing ordinary
+// repository, a renamed checkout, or an unavailable volume is retryable.
+pub fn record_worktree(db: &Db, run_id: &str, root: &Path) -> Result<(), String> {
+    let marker = root.join(".git");
+    if !marker.symlink_metadata().is_ok_and(|m| m.is_file()) { return Ok(()); }
+    let text = fs::read_to_string(marker).map_err(|e| e.to_string())?;
+    let Some(dir) = text.trim().strip_prefix("gitdir: ") else { return Ok(()); };
+    let admin = root.join(dir);
+    if admin.join("commondir").is_file() {
+        db.prepare("INSERT INTO flywheel_worktrees(run_id,git_dir) VALUES(?1,?2)")?
+            .bind_text(1,run_id)?.bind_text(2,&admin.to_string_lossy())?.exec_done()?;
+    }
+    Ok(())
+}
+
+fn retired_checkout(root: &Path, admin: Option<String>) -> Result<bool, String> {
+    let gone = |p: &Path| p.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let legacy = || root.strip_prefix("/Volumes/extension/playground").is_ok_and(|rel| {
+        rel.components().count() == 2 && root.parent().is_some_and(Path::is_dir)
+            && root.file_name().and_then(|n| n.to_str())
+                .and_then(|n| n.rsplit_once('-')).is_some_and(|(_,date)| date.len()==8 && date.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let retired = admin.map_or_else(legacy, |dir| {
+        let path = Path::new(&dir);
+        gone(path) && path.parent().and_then(Path::parent).is_some_and(|common| common.join("HEAD").is_file())
+    });
+    let fact = (gone(root), retired);
+    Ok(appsdk_table_engine::decide(REPLAY_DISPOSITION, appsdk_table_engine::Mode::Unique,
+        |r| r.0 == fact, |r| Ok(r.1))?[0])
+}
+
+// @table:decisions object=ReplayDisposition module=flywheel
+const REPLAY_DISPOSITION: &[((bool, bool), bool)] = &[
+    ((false, false), false), ((false, true), false),
+    ((true, false), false), ((true, true), true),
+];
+
+fn archive_retired(db: &Db, only: Option<&str>) -> Result<(), String> {
+    let rows = db.prepare("SELECT e.run_id,e.repo_root,w.git_dir FROM episodes e LEFT JOIN flywheel_worktrees w USING(run_id)
+        WHERE w.archived_at_ms IS NULL AND ((?1 IS NULL AND e.flywheel_queued=1) OR e.run_id=?1)")?;
+    rows.bind_opt_text(1,only)?;
+    let mut retired = Vec::new();
+    while rows.step()? == SQLITE_ROW {
+        let archive = retired_checkout(Path::new(&rows.col_text(1)), rows.col_opt_text(2))?;
+        retired.extend(archive.then(|| rows.col_text(0)));
+    }
+    drop(rows);
+    for id in retired {
+        db.with_tx(|| {
+            db.prepare("INSERT INTO flywheel_worktrees(run_id,archived_at_ms) VALUES(?1,?2) ON CONFLICT(run_id) DO UPDATE SET archived_at_ms=excluded.archived_at_ms WHERE archived_at_ms IS NULL")?
+                .bind_text(1,&id)?.bind_i64(2,now_ms())?.exec_done()?;
+            db.prepare("UPDATE episodes SET flywheel_queued=0 WHERE run_id=?1")?.bind_text(1,&id)?.exec_done()?;
+            db.prepare("DELETE FROM flywheel_replay_failures WHERE run_id=?1")?.bind_text(1,&id)?.exec_done()
+        })?;
+    }
+    Ok(())
+}
+
 fn replay_batch(db: &Db, trigger: &ReplayRule) -> Result<(usize, Vec<String>), String> {
+    archive_retired(db, None)?;
     let st = db.prepare(&format!("{REPLAY_QUEUE} ORDER BY e.run_id"))?;
     let mut total = 0;
     let mut ids = Vec::new();
@@ -1117,10 +1176,11 @@ pub fn run_flywheel_label(
     force_train_bucket: bool,
 ) -> Result<String, String> {
     let ids = if let Some(id) = only_run_id {
-        let st = db.prepare("SELECT run_id FROM episodes WHERE run_id = ?1")?;
+        archive_retired(db, Some(id))?;
+        let st = db.prepare("SELECT archived_at_ms IS NULL FROM episodes LEFT JOIN flywheel_worktrees USING(run_id) WHERE run_id = ?1")?;
         st.bind_text(1, id)?;
         if st.step()? != SQLITE_ROW { return Err("LABEL_EVIDENCE_RUN_NOT_FOUND".into()); }
-        vec![id.to_owned()]
+        (st.col_i64(0) != 0).then(|| id.to_owned()).into_iter().collect()
     } else {
         replay_batch(db, &REPLAY_RULES[ReplayTrigger::Manual as usize])?.1
     };
@@ -2032,10 +2092,30 @@ pub fn query_flywheel_status(
     };
 
     let daemon_json = daemon_status_json(db, db_path);
+    let archives = db.prepare("SELECT COUNT(archived_at_ms) FROM flywheel_worktrees")?;
+    archives.step()?;
+    let archived = archives.col_i64(0);
     let replay_failures = replay_failures_json(db)?;
 
     Ok(format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-status.v1\",\"totalEpisodes\":{total_ep},\"queuedEpisodes\":{queued_ep},\"readyEpisodes\":{ready_ep},\"gateRefusals\":{ref_steps},\"labeledCandidateRows\":{labeled_rows},\"buckets\":{{\"trainGroups\":{},\"devGroups\":{},\"verificationGroups\":{}}},\"sourceIsolation\":{isolation},\"incomplete\":{incomplete},\"activeModel\":{model_json},\"daemon\":{daemon_json},\"replayFailures\":{replay_failures}}}",
+        "{{\"schema\":\"nnanything.nn-code.flywheel-status.v1\",\"totalEpisodes\":{total_ep},\"archivedWorktreeEpisodes\":{archived},\"queuedEpisodes\":{queued_ep},\"readyEpisodes\":{ready_ep},\"gateRefusals\":{ref_steps},\"labeledCandidateRows\":{labeled_rows},\"buckets\":{{\"trainGroups\":{},\"devGroups\":{},\"verificationGroups\":{}}},\"sourceIsolation\":{isolation},\"incomplete\":{incomplete},\"activeModel\":{model_json},\"daemon\":{daemon_json},\"replayFailures\":{replay_failures}}}",
         counts.col_i64(0), counts.col_i64(1), counts.col_i64(2),
     ))
+}
+
+#[test]
+fn deleted_worktree_replay() {
+    db_recovery_for_ordinary_repo();
+    if !Path::new("/Volumes/extension/playground/proj-cb4a27fd").is_dir() { return; }
+    let db = Db::open_unified(Path::new(":memory:")).unwrap();
+    db.exec("INSERT INTO episodes(run_id,repo_id,repo_root,query_kind,target_symbol,language_filter,authorized_scopes,result_mode,max_depth,max_steps,steps_executed,model_id,model_blake3,status,flywheel_queued,started_at_ms,duration_ms) VALUES ('legacy','id','/Volumes/extension/playground/proj-cb4a27fd/gone-20000101','symbols','a','ts','[]','all',1,2,1,'id','digest','incomplete',1,0,0); INSERT INTO flywheel_replay_failures VALUES('legacy',0,'LABEL_EVIDENCE_SEARCH_FAILED run=legacy: repository missing','restore','pending_evidence')").unwrap();
+    assert_eq!(replay_batch(&db, &REPLAY_RULES[1]).unwrap(), (0, vec![]));
+    assert_eq!(replay_batch(&db, &REPLAY_RULES[0]).unwrap(), (0, vec![]));
+}
+
+#[cfg(test)]
+fn db_recovery_for_ordinary_repo() {
+    let db = Db::open_unified(Path::new(":memory:")).unwrap();
+    db.exec("INSERT INTO episodes(run_id,repo_id,repo_root,query_kind,target_symbol,language_filter,authorized_scopes,result_mode,max_depth,max_steps,steps_executed,model_id,model_blake3,status,flywheel_queued,started_at_ms,duration_ms) VALUES ('normal','id','/home/ci/missing-20000101','symbols','a','ts','[]','all',1,2,1,'id','digest','incomplete',1,0,0)").unwrap();
+    assert_eq!(replay_batch(&db, &REPLAY_RULES[0]).unwrap(), (1, vec!["normal".to_owned()]));
 }
