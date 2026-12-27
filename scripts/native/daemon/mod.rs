@@ -4,6 +4,7 @@ pub mod ai_apps;
 pub mod domain;
 pub mod flywheel;
 pub mod ipc;
+pub mod router;
 pub mod state;
 pub mod store;
 

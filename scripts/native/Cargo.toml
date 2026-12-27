@@ -28,6 +28,10 @@ path = "nn_gui.rs"
 name = "nn-daemon"
 path = "nn_daemon.rs"
 
+[[bin]]
+name = "nn"
+path = "nn_cli.rs"
+
 [dependencies]
 pipeline_runtime = { git = "https://github.com/Jasonzhangf/appsdk.git", rev = "c553ed2b2489c0f9f5ae3fde929b6b48402f2f5c" }
 png = "0.18"

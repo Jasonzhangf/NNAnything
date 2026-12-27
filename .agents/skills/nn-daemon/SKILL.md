@@ -5,6 +5,8 @@ description: "常驻单写者（Single-Writer）本地节点守护进程 `nn-dae
 
 # `nn-daemon`
 
+> 统一入口提示：优先使用统一路由入口 `nn`（[~/.agents/skills/nn/SKILL.md](../nn/SKILL.md)），例如 `nn status` / `nn computer state` / `nn ai ask_turn '{...}'`；下文保留底层 `nn-daemon` 直调细则。
+
 `nn-daemon` is the standalone `Single-Writer` local node daemon under `~/.nn-node/`. It owns macOS Accessibility (`AX`), event-driven `AXObserver` + `NSWorkspace` watches, on-demand `Vision.framework` OCR, monotonic `epoch` fencing (`Fencing Token`), per-domain `ActionLease` serialization, `EventBus` SSE push, selective SQLite WAL persistence, and in-process `NNBIN v2` (FiLM) inference with 5-gate `Automated Blessing Gate` hot-swap.
 
 ## 1. Hard Red Lines (Fail-Closed)

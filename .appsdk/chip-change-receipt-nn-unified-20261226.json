@@ -1,0 +1,63 @@
+{
+  "schema": "appsdk-chip-change-receipt/v1",
+  "kind": "bugfix",
+  "repo_root": "/Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226",
+  "phase": "verified_green",
+  "bug_id": "BUG-NN-UNIFIED-001",
+  "root_cause_layer": "chip_operator",
+  "covered_files": [
+    "scripts/native/daemon/router.rs"
+  ],
+  "whitebox_repro": {
+    "cmd": "git cat-file -e HEAD:scripts/native/daemon/router.rs",
+    "exit_code": 128,
+    "stdout_tail": "",
+    "stderr_tail": "fatal: path 'scripts/native/daemon/router.rs' exists on disk, but not in 'HEAD'\n",
+    "ran_at": "2026-12-27T01:41:22Z"
+  },
+  "blackbox_repro": {
+    "cmd": "git cat-file -e HEAD:scripts/native/nn_cli.rs",
+    "exit_code": 128,
+    "stdout_tail": "",
+    "stderr_tail": "fatal: path 'scripts/native/nn_cli.rs' exists on disk, but not in 'HEAD'\n",
+    "ran_at": "2026-12-27T01:41:22Z"
+  },
+  "whitebox_green": {
+    "cmd": "CARGO_TARGET_DIR=/Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/scripts/native/target cargo test --manifest-path /Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/scripts/native/Cargo.toml --lib -- router::",
+    "exit_code": 0,
+    "stdout_tail": "\nrunning 5 tests\ntest daemon::router::tests::routes_global_train_and_trace_verbs ... ok\ntest daemon::router::tests::routes_cua_computer_alias_ai_and_call_envelope ... ok\ntest daemon::router::tests::rejects_unknown_domain_and_maps_exit_codes_uniformly ... ok\ntest daemon::router::tests::routes_code_symbols_and_rejects_unknown_or_conflicting_params ... ok\ntest daemon::router::tests::routes_browser_reach_text_extract_items_and_requires_profile_id ... ok\n\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 128 filtered out; finished in 0.00s\n\n",
+    "stderr_tail": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s\n     Running unittests lib.rs (scripts/native/target/debug/deps/nn_native-081c7eaba52d6db8)\n",
+    "ran_at": "2026-12-27T01:41:22Z"
+  },
+  "blackbox_green": {
+    "cmd": "/Users/fanzhang/.local/bin/nn code symbols '{\"repo\":\"/Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226\",\"scope\":\"scripts/native/daemon/router.rs\",\"list\":true,\"compact\":true}' && /Users/fanzhang/.local/bin/nn browser doctor '{\"profileId\":\"iso-search\"}'",
+    "exit_code": 0,
+    "stdout_tail": "ol\":8,\"exported\":true,\"file\":\"scripts/native/daemon/router.rs\",\"kind\":\"fn\",\"line\":991,\"name\":\"route_domain_op\"},{\"col\":8,\"exported\":true,\"file\":\"scripts/native/daemon/router.rs\",\"kind\":\"fn\",\"line\":1114,\"name\":\"parse_call_envelope\"},{\"col\":8,\"exported\":true,\"file\":\"scripts/native/daemon/router.rs\",\"kind\":\"fn\",\"line\":1159,\"name\":\"parse_cli_invocation\"},{\"col\":4,\"exported\":false,\"file\":\"scripts/native/daemon/router.rs\",\"kind\":\"fn\",\"line\":1341,\"name\":\"extract_error_fields\"},{\"col\":8,\"exported\":true,\"file\":\"scripts/native/daemon/router.rs\",\"kind\":\"fn\",\"line\":1367,\"name\":\"wrap_facade_response\"},{\"col\":8,\"exported\":true,\"file\":\"scripts/native/daemon/router.rs\",\"kind\":\"fn\",\"line\":1411,\"name\":\"wrap_daemon_response\"},{\"col\":5,\"exported\":false,\"file\":\"scripts/native/daemon/router.rs\",\"kind\":\"mod\",\"line\":1453,\"name\":\"tests\"}],\"truncated\":false},\"domain\":\"code\",\"epoch\":null,\"error\":null,\"errorCode\":null,\"exitCode\":0,\"httpStatus\":null,\"ok\":true,\"op\":\"symbols\",\"transport\":\"cli_facade\"}\n{\"backendExitCode\":0,\"data\":{\"check\":\"ego_isolated_profile\",\"ok\":true},\"domain\":\"browser\",\"epoch\":null,\"error\":null,\"errorCode\":null,\"exitCode\":0,\"httpStatus\":null,\"ok\":true,\"op\":\"doctor\",\"transport\":\"cli_facade\"}\n",
+    "stderr_tail": "",
+    "ran_at": "2026-12-27T01:41:22Z"
+  },
+  "netlist_summary": {
+    "files_scanned": 669,
+    "circuits": 15,
+    "chips": 51,
+    "registered_chips": 23,
+    "circuit_pure_files": 0,
+    "objects": 20,
+    "relations": 19,
+    "transitions": 128,
+    "permissions": 42,
+    "sealed_refs": 4,
+    "indexed_files": 20,
+    "reused_step_fns": 0,
+    "single_chip_circuits": 0,
+    "empty_cold_circuits": 0,
+    "topology_errors": 0,
+    "registry_errors": 0,
+    "reuse_errors": 0,
+    "zero_branch_errors": 0,
+    "spec_warnings": 0
+  },
+  "updated_at": "2026-12-27T01:41:23Z",
+  "bug_bound_at": "2026-12-27T01:41:22Z",
+  "verified_at": "2026-12-27T01:41:23Z"
+}
