@@ -146,13 +146,14 @@ Requires at least one of `optionId`, `optionLabel`, or `text`. Pass `--expected-
 
 ### Cross-Agent Session Registration & Delivery (`ai.register_session` / `ai.deliver`)
 
-- `session_routes` table in `~/.nn-node/state.sqlite3` stores routing metadata only (`session_id`, `app_bundle_id`, `app_display_name`, `session_title`, `search_query`, `project`, `conversation_id`, `sidebar_element_id`, `match_mode`, timestamps). Zero message body is persisted.
-- `ai.register_session`: `{ app, id?, sessionTitle?, searchQuery?, project?, conversationId?, sidebarElementId?, captureActive?, matchMode? }` -> returns `callbackCommand` (`nn reply <sessionId> '<MESSAGE>'`).
-- `ai.list_sessions`: `{ app? }` -> lists persisted routes with `callbackCommand`.
+- `session_routes` table in `~/.nn-node/state.sqlite3` stores routing metadata only (`session_id`, `app_bundle_id`, `app_display_name`, `session_title`, `search_query`, `project`, `conversation_id`, `sidebar_element_id`, `match_mode`, `one_shot`, `ttl_sec`, `expires_at_ms`, timestamps). Zero message body is persisted. Legacy 11-column tables auto-migrate via `ALTER TABLE`.
+- `ai.register_session`: `{ app, id?, sessionTitle?, searchQuery?, project?, conversationId?, sidebarElementId?, captureActive?, matchMode?, oneShot?, ttlSec? }` (`oneShot` default `false`; `ttlSec` default `86400`, `0` = no expiry) -> returns `callbackCommand` (`nn reply <sessionId> '<MESSAGE>'`).
+- `ai.list_sessions`: `{ app?, includeExpired? }` -> lazily prunes expired routes (unless `includeExpired: true`) and lists active routes with `callbackCommand`.
+- `ai.prune_sessions`: `{}` -> deletes all expired routes (`expires_at_ms <= now`) and returns `{ ok: true, prunedCount }`.
 - `ai.unregister_session`: `{ id }` -> deletes a route.
-- `ai.session_status`: `{ to, focus? }` -> checks `activeSessionMatched`, 7-state FSM `state`, `composerEmpty`, `hasStop`, and Antigravity `nativeRunState`.
-- `ai.deliver`: `{ to, message, waitIdleMs?, pollMs?, verifyTimeoutMs?, waitForReply?, timeoutMs?, allowOverwriteDraft? }` -> locates/focuses target (`already_active` | `sidebar_click` | `sidebar_search`), enforces state/draft gates, submits, verifies delivery (`message_echo` | `state_generating` | `ax_delta`), emits metadata-only `cua.ai.delivered`.
-- Fail-closed error codes: `SESSION_NOT_REGISTERED`, `SESSION_NOT_FOUND`, `SESSION_AMBIGUOUS`, `SESSION_FOCUS_UNVERIFIED`, `TARGET_BUSY_GENERATING`, `TARGET_AWAITING_USER`, `COMPOSER_NOT_EMPTY`, `DELIVERY_UNVERIFIED`.
+- `ai.session_status`: `{ to, focus? }` -> checks expiry (`SESSION_EXPIRED`), `activeSessionMatched`, 7-state FSM `state`, `composerEmpty`, `hasStop`, and Antigravity `nativeRunState`.
+- `ai.deliver`: `{ to, message, waitIdleMs?, pollMs?, verifyTimeoutMs?, waitForReply?, timeoutMs?, allowOverwriteDraft? }` -> checks expiry (`SESSION_EXPIRED`), locates/focuses target (`already_active` | `sidebar_click` | `sidebar_search`), enforces state/draft gates, submits, verifies delivery (`message_echo` | `state_generating` | `ax_delta`), consumes `oneShot` route only on verified `delivered: true` (or slides `expires_at_ms` for reusable routes), emits metadata-only `cua.ai.delivered`.
+- Fail-closed error codes: `SESSION_NOT_REGISTERED`, `SESSION_EXPIRED`, `SESSION_NOT_FOUND`, `SESSION_AMBIGUOUS`, `SESSION_FOCUS_UNVERIFIED`, `TARGET_BUSY_GENERATING`, `TARGET_AWAITING_USER`, `COMPOSER_NOT_EMPTY`, `DELIVERY_UNVERIFIED`.
 
 ## 6. Desktop CUA & WeChat Operations
 

@@ -710,6 +710,7 @@ impl DaemonRuntime {
                         let store_guard = self.store.lock().map_err(|_| {
                             CuaError::new(CuaErrorCode::InternalError, "store_lock_poisoned")
                         })?;
+                        let _ = store_guard.prune_expired_session_routes(now_ms());
                         store_guard
                             .upsert_session_route(&rec)
                             .map_err(|e| CuaError::new(CuaErrorCode::InternalError, e))?;
@@ -717,6 +718,10 @@ impl DaemonRuntime {
                     })
                 }
                 "ai.list_sessions" => {
+                    let include_expired = args
+                        .get("includeExpired")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let app_filter = args
                         .get("app")
                         .and_then(|v| v.as_str())
@@ -736,6 +741,9 @@ impl DaemonRuntime {
                             CuaError::new(CuaErrorCode::InternalError, "store_lock_poisoned")
                         })
                         .and_then(|db| {
+                            if !include_expired {
+                                let _ = db.prune_expired_session_routes(now_ms());
+                            }
                             db.list_session_routes(app_filter.as_deref())
                                 .map_err(|e| CuaError::new(CuaErrorCode::InternalError, e))
                         })
@@ -745,6 +753,17 @@ impl DaemonRuntime {
                             json!({ "ok": true, "sessions": sessions })
                         })
                 }
+                "ai.prune_sessions" => self
+                    .store
+                    .lock()
+                    .map_err(|_| {
+                        CuaError::new(CuaErrorCode::InternalError, "store_lock_poisoned")
+                    })
+                    .and_then(|db| {
+                        db.prune_expired_session_routes(now_ms())
+                            .map_err(|e| CuaError::new(CuaErrorCode::InternalError, e))
+                    })
+                    .map(|pruned| json!({ "ok": true, "prunedCount": pruned })),
                 "ai.unregister_session" => {
                     let sid = args
                         .get("id")
@@ -798,8 +817,17 @@ impl DaemonRuntime {
                                 });
                             match maybe_route {
                                 Ok(Some(route)) => {
-                                    let agy_env = AntigravityEnv::from_process_env();
-                                    handle_session_status(&route, focus, &mut *cua, &agy_env)
+                                    if route.is_expired(now_ms()) {
+                                        if let Ok(db) = self.store.lock() {
+                                            let _ = db.delete_session_route(id);
+                                        }
+                                        Err(CuaError::invalid(format!(
+                                            "SESSION_EXPIRED: session `{id}` expired"
+                                        )))
+                                    } else {
+                                        let agy_env = AntigravityEnv::from_process_env();
+                                        handle_session_status(&route, focus, &mut *cua, &agy_env)
+                                    }
                                 }
                                 Ok(None) => Err(CuaError::invalid(format!(
                                     "SESSION_NOT_REGISTERED: session `{id}` is not registered"
@@ -810,6 +838,13 @@ impl DaemonRuntime {
                     }
                 }
                 "ai.deliver" => {
+                    let is_persisted = args
+                        .get("to")
+                        .or_else(|| args.get("sessionId"))
+                        .or_else(|| args.get("id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
                     let route_res: Result<SessionRouteRecord, CuaError> =
                         if let Some(id) = args
                             .get("to")
@@ -825,15 +860,21 @@ impl DaemonRuntime {
                                     CuaError::new(CuaErrorCode::InternalError, "store_lock_poisoned")
                                 })
                                 .and_then(|db| {
-                                    db.get_session_route(id)
-                                        .map_err(|e| CuaError::new(CuaErrorCode::InternalError, e))
-                                })
-                                .and_then(|opt| {
-                                    opt.ok_or_else(|| {
-                                        CuaError::invalid(format!(
+                                    let opt = db
+                                        .get_session_route(id)
+                                        .map_err(|e| CuaError::new(CuaErrorCode::InternalError, e))?;
+                                    match opt {
+                                        None => Err(CuaError::invalid(format!(
                                             "SESSION_NOT_REGISTERED: session `{id}` is not registered"
-                                        ))
-                                    })
+                                        ))),
+                                        Some(r) if r.is_expired(now_ms()) => {
+                                            let _ = db.delete_session_route(id);
+                                            Err(CuaError::invalid(format!(
+                                                "SESSION_EXPIRED: session `{id}` expired"
+                                            )))
+                                        }
+                                        Some(r) => Ok(r),
+                                    }
                                 })
                         } else if args.get("app").is_some() && args.get("sessionTitle").is_some() {
                             let agy_env = AntigravityEnv::from_process_env();
@@ -843,15 +884,41 @@ impl DaemonRuntime {
                                 "SESSION_NOT_REGISTERED: provide registered `to` (sessionId) or inline `{app, sessionTitle}`",
                             ))
                         };
-                    route_res.and_then(|route| {
+                    route_res.and_then(|mut route| {
                         let agy_env = AntigravityEnv::from_process_env();
-                        let res = handle_deliver(
+                        let mut res = handle_deliver(
                             &route,
                             args,
                             &mut *cua,
                             &|v| self.flywheel.decide_in_process(v),
                             &agy_env,
                         )?;
+                        let delivered_ok = res.get("delivered") == Some(&Value::Bool(true));
+                        let mut consumed = false;
+                        if delivered_ok && is_persisted {
+                            if route.one_shot {
+                                if let Ok(db) = self.store.lock() {
+                                    let _ = db.delete_session_route(&route.session_id);
+                                }
+                                consumed = true;
+                                res["oneShot"] = Value::Bool(true);
+                                res["consumed"] = Value::Bool(true);
+                            } else {
+                                if route.ttl_sec > 0 {
+                                    let now = now_ms();
+                                    route.updated_at_ms = now;
+                                    route.expires_at_ms = Some(
+                                        now.saturating_add((route.ttl_sec as i64).saturating_mul(1000)),
+                                    );
+                                    if let Ok(db) = self.store.lock() {
+                                        let _ = db.upsert_session_route(&route);
+                                    }
+                                }
+                                res["oneShot"] = Value::Bool(false);
+                                res["consumed"] = Value::Bool(false);
+                                res["expiresAtMs"] = json!(route.expires_at_ms);
+                            }
+                        }
                         delivered_event_meta = Some((
                             route.session_id.clone(),
                             json!({
@@ -861,6 +928,8 @@ impl DaemonRuntime {
                                 "bundleId": route.app_bundle_id,
                                 "focusMethod": res.get("focusMethod"),
                                 "verifiedBy": res.get("verifiedBy"),
+                                "oneShot": route.one_shot,
+                                "consumed": consumed,
                             }),
                         ));
                         Ok(res)
@@ -959,6 +1028,9 @@ fn session_route_response(rec: &SessionRouteRecord) -> Value {
         "conversationId": rec.conversation_id,
         "sidebarElementId": rec.sidebar_element_id,
         "matchMode": rec.match_mode,
+        "oneShot": rec.one_shot,
+        "ttlSec": rec.ttl_sec,
+        "expiresAtMs": rec.expires_at_ms,
         "createdAtMs": rec.created_at_ms,
         "updatedAtMs": rec.updated_at_ms,
         "callbackCommand": format!("nn reply {} '<MESSAGE>'", rec.session_id),
@@ -1073,6 +1145,66 @@ mod tests {
         assert_eq!(ok_code, 200);
         assert_eq!(ok_body["ok"], true);
         assert!(ok_body["epoch"].as_u64().unwrap() > ep);
+
+        rt.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_runtime_session_ttl_expiry_and_prune() {
+        let dir = std::env::temp_dir().join(format!("nn_daemon_ttl_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = DaemonConfig::with_defaults(dir.clone());
+        let rt = DaemonRuntime::new(cfg).expect("new runtime");
+
+        let past = now_ms() - 5000;
+        let expired_rec = SessionRouteRecord {
+            session_id: "ttl_exp_status".into(),
+            app_bundle_id: "com.work.pc.doubao".into(),
+            app_display_name: "豆包工作".into(),
+            session_title: "Expired Status".into(),
+            search_query: Some("Expired Status".into()),
+            project: None,
+            conversation_id: None,
+            sidebar_element_id: None,
+            match_mode: "contains".into(),
+            created_at_ms: past - 1000,
+            updated_at_ms: past - 1000,
+            one_shot: false,
+            ttl_sec: 1,
+            expires_at_ms: Some(past),
+        };
+        let mut expired_deliv = expired_rec.clone();
+        expired_deliv.session_id = "ttl_exp_deliver".into();
+        let mut expired_prune = expired_rec.clone();
+        expired_prune.session_id = "ttl_exp_prune".into();
+        {
+            let db = rt.store.lock().unwrap();
+            db.upsert_session_route(&expired_rec).unwrap();
+            db.upsert_session_route(&expired_deliv).unwrap();
+            db.upsert_session_route(&expired_prune).unwrap();
+        }
+
+        let (st_code, st_body) = rt.execute_act(&json!({
+            "op": "ai.session_status",
+            "args": { "to": "ttl_exp_status" }
+        }));
+        assert_eq!(st_code, 400);
+        assert!(st_body["message"].as_str().unwrap().contains("SESSION_EXPIRED"));
+
+        let (dl_code, dl_body) = rt.execute_act(&json!({
+            "op": "ai.deliver",
+            "args": { "to": "ttl_exp_deliver", "message": "late" }
+        }));
+        assert_eq!(dl_code, 400);
+        assert!(dl_body["message"].as_str().unwrap().contains("SESSION_EXPIRED"));
+
+        let (pr_code, pr_body) = rt.execute_act(&json!({
+            "op": "ai.prune_sessions",
+            "args": {}
+        }));
+        assert_eq!(pr_code, 200);
+        assert_eq!(pr_body["data"]["prunedCount"], 1);
 
         rt.stop();
         let _ = fs::remove_dir_all(&dir);

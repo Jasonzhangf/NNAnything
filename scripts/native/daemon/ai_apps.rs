@@ -25,6 +25,7 @@ const DEFAULT_POLL_MS: u64 = 800;
 const MAX_ASK_TIMEOUT_MS: u64 = 600_000;
 const MIN_POLL_MS: u64 = 50;
 const MAX_POLL_MS: u64 = 5_000;
+pub const DEFAULT_SESSION_TTL_SEC: u64 = 86_400;
 const MIN_QUIET_TICKS_FOR_COMPLETION: u32 = 2;
 const COPY_SETTLE_MS: u64 = 120;
 const PANEL_SETTLE_MS: u64 = 250;
@@ -4163,6 +4164,13 @@ pub fn resolve_registration_payload<B: PlatformBackend>(
     })?;
     let search_query = opt_str(args, "searchQuery").or_else(|| Some(final_title.clone()));
     let now = now_epoch_ms();
+    let one_shot = opt_bool(args, "oneShot").unwrap_or(false);
+    let ttl_sec = opt_u64(args, "ttlSec").unwrap_or(DEFAULT_SESSION_TTL_SEC);
+    let expires_at_ms = if ttl_sec == 0 {
+        None
+    } else {
+        Some(now.saturating_add((ttl_sec as i64).saturating_mul(1000)))
+    };
     let session_id = opt_str(args, "id")
         .or_else(|| opt_str(args, "sessionId"))
         .unwrap_or_else(|| {
@@ -4184,6 +4192,9 @@ pub fn resolve_registration_payload<B: PlatformBackend>(
         match_mode,
         created_at_ms: now,
         updated_at_ms: now,
+        one_shot,
+        ttl_sec,
+        expires_at_ms,
     })
 }
 
@@ -5376,6 +5387,9 @@ mod tests {
             match_mode: "contains".into(),
             created_at_ms: 1,
             updated_at_ms: 1,
+            one_shot: false,
+            ttl_sec: DEFAULT_SESSION_TTL_SEC,
+            expires_at_ms: None,
         }
     }
 
@@ -5398,6 +5412,22 @@ mod tests {
         assert_eq!(rec.session_id, "r1");
         assert_eq!(rec.session_title, "Alpha Task");
         assert_eq!(rec.sidebar_element_id.as_deref(), Some("sidebar.conversation.c_alpha"));
+        assert!(!rec.one_shot);
+        assert_eq!(rec.ttl_sec, DEFAULT_SESSION_TTL_SEC);
+        assert!(rec.expires_at_ms.is_some());
+
+        let mut eng_opts = CuaEngine::new(
+            MockAiBackend::new("com.google.GeminiMacOS", vec![t_alpha.clone()]),
+            CuaConfig::default(),
+        ).unwrap();
+        let rec_os = resolve_registration_payload(
+            &json!({"app":"com.google.GeminiMacOS","captureActive":true,"id":"r_os","oneShot":true,"ttlSec":0}),
+            &mut eng_opts,
+            &empty_env,
+        ).unwrap();
+        assert!(rec_os.one_shot);
+        assert_eq!(rec_os.ttl_sec, 0);
+        assert_eq!(rec_os.expires_at_ms, None);
 
         // Deliver when already active -> focusMethod=already_active, verifiedBy=message_echo.
         let t_pasted = gemini_session_tree("sidebar.conversation.c_alpha", Some("ping hello world"), Some("Prev reply"), vec![]);

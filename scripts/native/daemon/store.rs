@@ -68,6 +68,7 @@ extern "C" {
     fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char;
     fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int;
     fn sqlite3_last_insert_rowid(db: *mut sqlite3) -> i64;
+    fn sqlite3_changes(db: *mut sqlite3) -> c_int;
     fn sqlite3_prepare_v2(
         db: *mut sqlite3,
         z_sql: *const c_char,
@@ -179,7 +180,10 @@ CREATE TABLE IF NOT EXISTS session_routes (
   sidebar_element_id TEXT,
   match_mode         TEXT NOT NULL DEFAULT 'contains' CHECK (match_mode IN ('exact','contains')),
   created_at_ms      INTEGER NOT NULL,
-  updated_at_ms      INTEGER NOT NULL
+  updated_at_ms      INTEGER NOT NULL,
+  one_shot           INTEGER NOT NULL DEFAULT 0,
+  ttl_sec            INTEGER NOT NULL DEFAULT 86400,
+  expires_at_ms      INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_session_routes_app ON session_routes(app_bundle_id, updated_at_ms DESC);
@@ -213,6 +217,8 @@ const RECEIPT_META_ALLOWLIST: &[&str] = &[
     "delivered",
     "focusMethod",
     "verifiedBy",
+    "oneShot",
+    "consumed",
 ];
 
 #[derive(Clone, Debug)]
@@ -283,6 +289,16 @@ pub struct SessionRouteRecord {
     pub match_mode: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    pub one_shot: bool,
+    pub ttl_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+}
+
+impl SessionRouteRecord {
+    pub fn is_expired(&self, now_ms: i64) -> bool {
+        matches!(self.expires_at_ms, Some(exp) if exp <= now_ms)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -341,7 +357,31 @@ impl DaemonStore {
         unsafe { sqlite3_busy_timeout(raw, 5000) };
         let store = Self { raw };
         store.exec(DAEMON_DDL)?;
+        store.migrate_session_routes_schema()?;
         Ok(store)
+    }
+
+    fn migrate_session_routes_schema(&self) -> Result<(), String> {
+        let rows = self.query_params("PRAGMA table_info(session_routes)", &[])?;
+        let mut cols = std::collections::HashSet::new();
+        for row in rows {
+            if let Some(name) = row.get(1) {
+                cols.insert(name.as_str().to_string());
+            }
+        }
+        if !cols.contains("one_shot") {
+            self.exec("ALTER TABLE session_routes ADD COLUMN one_shot INTEGER NOT NULL DEFAULT 0")?;
+        }
+        if !cols.contains("ttl_sec") {
+            self.exec("ALTER TABLE session_routes ADD COLUMN ttl_sec INTEGER NOT NULL DEFAULT 86400")?;
+        }
+        if !cols.contains("expires_at_ms") {
+            self.exec("ALTER TABLE session_routes ADD COLUMN expires_at_ms INTEGER")?;
+        }
+        self.exec(
+            "CREATE INDEX IF NOT EXISTS idx_session_routes_expires ON session_routes(expires_at_ms)",
+        )?;
+        Ok(())
     }
 
     fn last_error(&self) -> String {
@@ -663,13 +703,18 @@ impl DaemonStore {
     }
 
     fn row_to_session_route(row: &[SqlParam]) -> Option<SessionRouteRecord> {
-        if row.len() < 11 {
+        if row.len() < 14 {
             return None;
         }
         let opt_text = |p: &SqlParam| match p {
             SqlParam::Null => None,
             SqlParam::Text(s) if s.is_empty() => None,
             SqlParam::Text(s) => Some(s.clone()),
+            _ => None,
+        };
+        let expires_at_ms = match &row[13] {
+            SqlParam::Null => None,
+            SqlParam::Int(v) => Some(*v),
             _ => None,
         };
         Some(SessionRouteRecord {
@@ -684,6 +729,9 @@ impl DaemonStore {
             match_mode: row[8].as_str().to_string(),
             created_at_ms: row[9].as_i64(),
             updated_at_ms: row[10].as_i64(),
+            one_shot: row[11].as_i64() != 0,
+            ttl_sec: row[12].as_i64().max(0) as u64,
+            expires_at_ms,
         })
     }
 
@@ -692,12 +740,17 @@ impl DaemonStore {
             Some(s) if !s.trim().is_empty() => SqlParam::Text(s.clone()),
             _ => SqlParam::Null,
         };
+        let expires_param = match rec.expires_at_ms {
+            Some(v) => SqlParam::Int(v),
+            None => SqlParam::Null,
+        };
         self.execute_params(
             "INSERT INTO session_routes (
                 session_id, app_bundle_id, app_display_name, session_title,
                 search_query, project, conversation_id, sidebar_element_id,
-                match_mode, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                match_mode, created_at_ms, updated_at_ms,
+                one_shot, ttl_sec, expires_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(session_id) DO UPDATE SET
                 app_bundle_id = excluded.app_bundle_id,
                 app_display_name = excluded.app_display_name,
@@ -707,7 +760,10 @@ impl DaemonStore {
                 conversation_id = excluded.conversation_id,
                 sidebar_element_id = excluded.sidebar_element_id,
                 match_mode = excluded.match_mode,
-                updated_at_ms = excluded.updated_at_ms",
+                updated_at_ms = excluded.updated_at_ms,
+                one_shot = excluded.one_shot,
+                ttl_sec = excluded.ttl_sec,
+                expires_at_ms = excluded.expires_at_ms",
             &[
                 SqlParam::Text(rec.session_id.clone()),
                 SqlParam::Text(rec.app_bundle_id.clone()),
@@ -720,6 +776,9 @@ impl DaemonStore {
                 SqlParam::Text(rec.match_mode.clone()),
                 SqlParam::Int(rec.created_at_ms),
                 SqlParam::Int(rec.updated_at_ms),
+                SqlParam::Int(if rec.one_shot { 1 } else { 0 }),
+                SqlParam::Int(rec.ttl_sec.min(i64::MAX as u64) as i64),
+                expires_param,
             ],
         )
         .map(|_| ())
@@ -729,7 +788,8 @@ impl DaemonStore {
         let rows = self.query_params(
             "SELECT session_id, app_bundle_id, app_display_name, session_title,
                     search_query, project, conversation_id, sidebar_element_id,
-                    match_mode, created_at_ms, updated_at_ms
+                    match_mode, created_at_ms, updated_at_ms,
+                    one_shot, ttl_sec, expires_at_ms
              FROM session_routes WHERE session_id = ?1 LIMIT 1",
             &[SqlParam::Text(session_id.to_string())],
         )?;
@@ -744,7 +804,8 @@ impl DaemonStore {
             Some(bid) => self.query_params(
                 "SELECT session_id, app_bundle_id, app_display_name, session_title,
                         search_query, project, conversation_id, sidebar_element_id,
-                        match_mode, created_at_ms, updated_at_ms
+                        match_mode, created_at_ms, updated_at_ms,
+                        one_shot, ttl_sec, expires_at_ms
                  FROM session_routes
                  WHERE app_bundle_id = ?1
                  ORDER BY updated_at_ms DESC",
@@ -753,7 +814,8 @@ impl DaemonStore {
             None => self.query_params(
                 "SELECT session_id, app_bundle_id, app_display_name, session_title,
                         search_query, project, conversation_id, sidebar_element_id,
-                        match_mode, created_at_ms, updated_at_ms
+                        match_mode, created_at_ms, updated_at_ms,
+                        one_shot, ttl_sec, expires_at_ms
                  FROM session_routes
                  ORDER BY updated_at_ms DESC",
                 &[],
@@ -775,6 +837,15 @@ impl DaemonStore {
             &[SqlParam::Text(session_id.to_string())],
         )?;
         Ok(true)
+    }
+
+    pub fn prune_expired_session_routes(&self, now_ms: i64) -> Result<usize, String> {
+        self.execute_params(
+            "DELETE FROM session_routes WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+            &[SqlParam::Int(now_ms)],
+        )?;
+        let n = unsafe { sqlite3_changes(self.raw) };
+        Ok(n.max(0) as usize)
     }
 }
 
@@ -911,6 +982,9 @@ mod tests {
             match_mode: "contains".into(),
             created_at_ms: 1000,
             updated_at_ms: 1000,
+            one_shot: true,
+            ttl_sec: 3600,
+            expires_at_ms: Some(1000 + 3_600_000),
         };
         {
             let store = DaemonStore::open(&tmp).expect("open store");
@@ -926,6 +1000,8 @@ mod tests {
                 .expect("list routes");
             assert_eq!(list.len(), 1);
             assert_eq!(list[0].sidebar_element_id.as_deref(), Some("sidebar.conversation.c_abc123"));
+            assert!(list[0].one_shot);
+            assert_eq!(list[0].ttl_sec, 3600);
             assert!(store.list_session_routes(Some("com.work.pc.doubao")).unwrap().is_empty());
 
             let mut updated = route.clone();
@@ -941,6 +1017,87 @@ mod tests {
             assert!(!store.delete_session_route("sess_gemini_1").unwrap());
             assert!(store.get_session_route("sess_gemini_1").unwrap().is_none());
         }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{}", tmp.display(), suffix));
+        }
+    }
+
+    #[test]
+    fn session_routes_ttl_expiration_and_legacy_migration() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nn_daemon_routes_mig_{}.sqlite3",
+            std::process::id()
+        ));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{}", tmp.display(), suffix));
+        }
+        // Seed legacy 11-column session_routes table without one_shot/ttl_sec/expires_at_ms.
+        {
+            let c_path = CString::new(tmp.to_string_lossy().as_bytes()).unwrap();
+            let mut raw: *mut sqlite3 = ptr::null_mut();
+            let rc = unsafe {
+                sqlite3_open_v2(
+                    c_path.as_ptr(),
+                    &mut raw,
+                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                    ptr::null(),
+                )
+            };
+            assert_eq!(rc, SQLITE_OK);
+            let legacy = DaemonStore { raw };
+            legacy
+                .exec(
+                    "CREATE TABLE session_routes (
+                        session_id TEXT PRIMARY KEY,
+                        app_bundle_id TEXT NOT NULL,
+                        app_display_name TEXT NOT NULL,
+                        session_title TEXT NOT NULL,
+                        search_query TEXT,
+                        project TEXT,
+                        conversation_id TEXT,
+                        sidebar_element_id TEXT,
+                        match_mode TEXT NOT NULL DEFAULT 'contains',
+                        created_at_ms INTEGER NOT NULL,
+                        updated_at_ms INTEGER NOT NULL
+                    );
+                    INSERT INTO session_routes VALUES (
+                        'legacy_1', 'com.work.pc.doubao', '豆包工作', 'Legacy Title',
+                        'Legacy Title', NULL, NULL, NULL, 'contains', 500, 500
+                    );",
+                )
+                .unwrap();
+        }
+
+        // Reopen with current DaemonStore -> migrates cleanly and preserves legacy row.
+        let store = DaemonStore::open(&tmp).expect("migrate legacy store");
+        let legacy_row = store.get_session_route("legacy_1").unwrap().unwrap();
+        assert!(!legacy_row.one_shot);
+        assert_eq!(legacy_row.ttl_sec, 86_400);
+        assert_eq!(legacy_row.expires_at_ms, None);
+        assert!(!legacy_row.is_expired(9_999_999));
+
+        // Add expired and active routes, then prune.
+        let mut expired = legacy_row.clone();
+        expired.session_id = "exp_1".into();
+        expired.ttl_sec = 1;
+        expired.expires_at_ms = Some(1000);
+        store.upsert_session_route(&expired).unwrap();
+        assert!(expired.is_expired(1000));
+        assert!(expired.is_expired(1500));
+        assert!(!expired.is_expired(999));
+
+        let mut active = legacy_row.clone();
+        active.session_id = "act_1".into();
+        active.ttl_sec = 60;
+        active.expires_at_ms = Some(5000);
+        store.upsert_session_route(&active).unwrap();
+
+        let pruned = store.prune_expired_session_routes(2000).unwrap();
+        assert_eq!(pruned, 1);
+        assert!(store.get_session_route("exp_1").unwrap().is_none());
+        assert!(store.get_session_route("act_1").unwrap().is_some());
+        assert!(store.get_session_route("legacy_1").unwrap().is_some());
+        drop(store);
         for suffix in ["", "-wal", "-shm"] {
             let _ = fs::remove_file(format!("{}{}", tmp.display(), suffix));
         }

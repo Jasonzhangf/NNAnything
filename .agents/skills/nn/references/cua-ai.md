@@ -74,17 +74,20 @@ Because Doubao, Gemini Desktop, and Antigravity do not expose external callback 
 
 ```sh
 # 1) Register originating session (3 options):
-#    a. Live active capture (Gemini captures both title & sidebarElementId)
+#    a. Live active capture (Gemini captures both title & sidebarElementId; reusable 24h sliding TTL)
 nn ai register_session '{"app":"com.google.GeminiMacOS","captureActive":true}'
-#    b. Explicit title (Doubao / Gemini / Antigravity)
-nn ai register_session '{"app":"com.work.pc.doubao","sessionTitle":"架构评审","searchQuery":"架构评审","matchMode":"contains"}'
-#    c. Antigravity native ConversationService lookup (uses ANTIGRAVITY_CONVERSATION_ID or explicit conversationId)
+#    b. One-shot callback (auto-deleted ONLY after verified delivered: true; retries kept on failure)
+nn ai register_session '{"app":"com.google.GeminiMacOS","captureActive":true,"oneShot":true,"ttlSec":14400}'
+#    c. Explicit title (Doubao / Gemini / Antigravity) or no-expiry (ttlSec: 0)
+nn ai register_session '{"app":"com.work.pc.doubao","sessionTitle":"架构评审","searchQuery":"架构评审","matchMode":"contains","ttlSec":86400}'
+#    d. Antigravity native ConversationService lookup (uses ANTIGRAVITY_CONVERSATION_ID or explicit conversationId)
 nn ai register_session '{"app":"com.google.antigravity","conversationId":"<uuid>","project":"NNAnything"}'
 
-# 2) Inspect / manage registered routes
+# 2) Inspect / manage / prune registered routes
 nn ai list_sessions '{}'
 nn ai session_status '{"to":"<sessionId>","focus":false}'
 nn ai unregister_session '{"id":"<sessionId>"}'
+nn ai prune_sessions '{}'
 
 # 3) Remote agent callback — ONE CLI command (also MCP tool `nn_reply`)
 nn reply <sessionId> "Build passed on commit abc1234"
@@ -93,7 +96,9 @@ nn reply <sessionId> "Please review PR #42" --wait-idle-ms 30000 --wait-for-repl
 nn ai deliver '{"to":"<sessionId>","message":"Build passed","waitIdleMs":30000,"waitForReply":false}'
 ```
 
-Success receipt returns `ok: true`, `delivered: true`, `deliveryId`, `to`, `app`, `sessionTitle`, `focusMethod` (`already_active` | `sidebar_click` | `sidebar_search`), `verifiedBy` (`message_echo` | `state_generating` | `ax_delta`), and `sessionStateAfter`. It also emits SSE event `cua.ai.delivered` with metadata only (zero raw message text).
+Success receipt returns `ok: true`, `delivered: true`, `deliveryId`, `to`, `app`, `sessionTitle`, `focusMethod` (`already_active` | `sidebar_click` | `sidebar_search`), `verifiedBy` (`message_echo` | `state_generating` | `ax_delta`), `sessionStateAfter`, `oneShot`, `consumed`, and `expiresAtMs` (for reusable routes with `ttlSec > 0`). It also emits SSE event `cua.ai.delivered` with metadata only (zero raw message text).
+
+Lifecycle defaults: `oneShot` defaults to `false` (multi-turn callbacks allowed; `true` deletes the route only after verified `delivered: true`). `ttlSec` defaults to `86400` (24h sliding window refreshed on each verified delivery; `0` disables expiry). Expired routes are lazily purged on `register_session`, `list_sessions`, `session_status`, `deliver`, or explicitly via `ai.prune_sessions`.
 
 ## 5. Desktop CUA & WeChat Operations (`nn cua` / `nn computer`)
 
@@ -127,7 +132,7 @@ Candidates failing any gate remain `uncalibrated / not_applied`.
 
 - Exit `2` (`DAEMON_UNREACHABLE`): start `nn-daemon serve` with the matching `--socket`.
 - Exit `3` (`409 STALE_EPOCH`, `TARGET_BUSY_GENERATING`, `TARGET_AWAITING_USER`): target epoch moved, session still generating after `waitIdleMs`, or session waiting on `needs_choice` / `needs_input` / `needs_approval`. Re-read `nn ai session_status '{"to":"<id>"}'` and retry/escalate.
-- Exit `4` (`SESSION_NOT_REGISTERED`, `SESSION_AMBIGUOUS`, `COMPOSER_NOT_EMPTY`, `GUARD_TEXT_MISMATCH`): policy or route error; verify registration via `nn ai list_sessions '{}'` or refine `sessionTitle` / `matchMode: "exact"`.
+- Exit `4` (`SESSION_NOT_REGISTERED`, `SESSION_EXPIRED`, `SESSION_AMBIGUOUS`, `COMPOSER_NOT_EMPTY`, `GUARD_TEXT_MISMATCH`): policy or route error; expired routes are deleted lazily—re-register or check `nn ai list_sessions '{}'`, or refine `sessionTitle` / `matchMode: "exact"`.
 - `SESSION_NOT_FOUND` / `SESSION_FOCUS_UNVERIFIED`: CUA could not locate or confirm the registered session in sidebar/search; never types into an unverified session.
 - `DELIVERY_UNVERIFIED`: submitted text did not clear composer with positive echo/generating/delta signal within `verifyTimeoutMs`.
 - `BLANK_SESSION_NOT_CONFIRMED`: `ai.new_topic` could not verify a blank session; abort before calling `ai.ask_turn`.

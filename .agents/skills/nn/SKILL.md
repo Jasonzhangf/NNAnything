@@ -19,7 +19,7 @@ nn call '{"domain":"<d>","op":"<op>","params":{...}}' [--socket <path>]
 | `code` | `nn-code` CLI facade | `symbols`, `discover_verify`, `calls`, `value_flow`, `search`, `trace`, `table`, `flywheel` | [references/code.md](references/code.md) |
 | `browser` | `nn-browser` CLI facade | `run`, `reach_text`, `extract_items`, `doctor`, `trace`, `table`, `verify_features`, `flywheel` | [references/browser.md](references/browser.md) |
 | `cua` / `computer` | `nn-daemon` Unix socket | `run_goal`, `observe_ir`, `teach_and_act`, `read_chat_messages`, `detect_mentions`, `state`, `watch`, `train` | [references/cua-ai.md](references/cua-ai.md) |
-| `ai` | `nn-daemon` Unix socket (`ai.*`) | `new_topic`, `ask_turn`, `answer_choice`, `attach_folder`, `register_session`, `list_sessions`, `session_status`, `deliver`, `unregister_session` | [references/cua-ai.md](references/cua-ai.md) |
+| `ai` | `nn-daemon` Unix socket (`ai.*`) | `new_topic`, `ask_turn`, `answer_choice`, `attach_folder`, `register_session`, `list_sessions`, `session_status`, `deliver`, `unregister_session`, `prune_sessions` | [references/cua-ai.md](references/cua-ai.md) |
 
 Global cross-domain verbs:
 
@@ -39,8 +39,8 @@ Global cross-domain verbs:
 CLI agents (such as HumanAgent) already expose CLI request and state-sensing interfaces. Doubao, Gemini Desktop, and Antigravity do not expose external callback CLIs, so `nn-daemon` bridges them with CUA session routing:
 
 1. Register the originating session once (pass its `sessionTitle`, Antigravity `conversationId`, or `captureActive: true`):
-   `nn ai register_session '{"app":"com.google.GeminiMacOS","captureActive":true}'`
-   This persists routing metadata in `~/.nn-node/state.sqlite3` (`session_routes`) and returns a single-line `callbackCommand` (`nn reply <sessionId> '<MESSAGE>'`).
+   `nn ai register_session '{"app":"com.google.GeminiMacOS","captureActive":true,"oneShot":false,"ttlSec":86400}'`
+   This persists routing metadata in `~/.nn-node/state.sqlite3` (`session_routes`) and returns `callbackCommand` (`nn reply <sessionId> '<MESSAGE>'`). Default TTL is 24h sliding (`ttlSec: 86400`; `0` disables expiry); `oneShot: true` auto-deletes the route only after verified `delivered: true` (failed attempts keep it for retry). Expired routes return exit `4` (`SESSION_EXPIRED`) and are lazily purged (or via `nn ai prune_sessions '{}'`).
 2. Pass that single `callbackCommand` to the remote agent alongside your task prompt.
 3. When the remote agent finishes, it runs ONLY that one CLI command. `nn-daemon` searches/focuses the registered session, checks turn state (waits if generating, fails closed if awaiting user or draft present), delivers the text, verifies delivery, and returns `delivered: true` with `focusMethod` and `verifiedBy`.
 

@@ -1,0 +1,63 @@
+{
+  "schema": "appsdk-chip-change-receipt/v1",
+  "kind": "bugfix",
+  "repo_root": "/Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226",
+  "phase": "verified_green",
+  "bug_id": "BUG-NN-CALLBACK-002",
+  "root_cause_layer": "chip_operator",
+  "covered_files": [
+    "scripts/native/daemon/ai_apps.rs"
+  ],
+  "whitebox_repro": {
+    "cmd": "git show HEAD:scripts/native/daemon/ai_apps.rs | grep -q DEFAULT_SESSION_TTL_SEC",
+    "exit_code": 1,
+    "stdout_tail": "",
+    "stderr_tail": "",
+    "ran_at": "2026-12-27T02:23:59Z"
+  },
+  "blackbox_repro": {
+    "cmd": "git show HEAD:scripts/native/daemon/mod.rs | grep -q ai.prune_sessions",
+    "exit_code": 1,
+    "stdout_tail": "",
+    "stderr_tail": "",
+    "ran_at": "2026-12-27T02:23:59Z"
+  },
+  "whitebox_green": {
+    "cmd": "CARGO_TARGET_DIR=/Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/scripts/native/target cargo test --manifest-path /Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/scripts/native/Cargo.toml --lib -- daemon::store::tests::session_routes_ttl_expiration_and_legacy_migration daemon::tests::daemon_runtime_session_ttl_expiry_and_prune daemon::ai_apps::tests::register_capture_active_and_deliver_via_active_and_sidebar_click",
+    "exit_code": 0,
+    "stdout_tail": "\nrunning 3 tests\ntest daemon::store::tests::session_routes_ttl_expiration_and_legacy_migration ... ok\ntest daemon::tests::daemon_runtime_session_ttl_expiry_and_prune ... ok\ntest daemon::ai_apps::tests::register_capture_active_and_deliver_via_active_and_sidebar_click ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 1.20s\n\n",
+    "stderr_tail": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s\n     Running unittests lib.rs (scripts/native/target/debug/deps/nn_native-081c7eaba52d6db8)\n",
+    "ran_at": "2026-12-27T02:24:00Z"
+  },
+  "blackbox_green": {
+    "cmd": "/Users/fanzhang/.local/bin/nn --help >/dev/null 2>&1 && grep -q 'prune_sessions' /Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/.agents/skills/nn/SKILL.md && grep -q 'SESSION_EXPIRED' /Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/.agents/skills/nn/references/cua-ai.md",
+    "exit_code": 0,
+    "stdout_tail": "",
+    "stderr_tail": "",
+    "ran_at": "2026-12-27T02:24:01Z"
+  },
+  "netlist_summary": {
+    "files_scanned": 669,
+    "circuits": 15,
+    "chips": 51,
+    "registered_chips": 23,
+    "circuit_pure_files": 0,
+    "objects": 20,
+    "relations": 19,
+    "transitions": 128,
+    "permissions": 42,
+    "sealed_refs": 4,
+    "indexed_files": 20,
+    "reused_step_fns": 0,
+    "single_chip_circuits": 0,
+    "empty_cold_circuits": 0,
+    "topology_errors": 0,
+    "registry_errors": 0,
+    "reuse_errors": 0,
+    "zero_branch_errors": 0,
+    "spec_warnings": 0
+  },
+  "updated_at": "2026-12-27T02:24:02Z",
+  "bug_bound_at": "2026-12-27T02:23:59Z",
+  "verified_at": "2026-12-27T02:24:02Z"
+}
