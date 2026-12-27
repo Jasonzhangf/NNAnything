@@ -15,6 +15,19 @@ import { appendFile, readFile, mkdtemp, rm } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
+const revealWord = /\b(search|filter|menu|toggle)\b/i;
+const riskText = /(log ?in|sign ?in|sign ?up|register|登录|注册|checkout|purchase|buy|pay|下单|支付|购买|delete|remove|删除)/i;
+const riskPath = /login|signin|checkout|payment/i;
+
+// Recheck the observations that Rust saw, without re-deciding eligibility.
+function sameRevealTarget(previous, elements, key) {
+  const before = previous?.find(e => e.elemKey === key);
+  const now = elements.find(e => e.elemKey === key);
+  return before && now && now.enabled && now.exposureState === "exposed" &&
+    ["tag", "role", "surfaceKind", "editable", "ariaExpanded", "ariaControls", "visibleLabel",
+     "revealWord", "riskText", "sameOrigin", "riskPath", "allowRevealNav"].every(k => before[k] === now[k]);
+}
+
 // Standalone foreground prompts only. Never inspect the challenge image.
 const riskPrompt = /^(?:请(?:先)?(?:拖动滑块完成拼图|完成安全验证|进行身份验证)|访问异常|账号异常|网络环境存在风险|(?:请求|操作|访问)(?:过于频繁|频繁|频次过高|次数过多)|正在(?:进行安全验证|检查您的浏览器|验证您是否是真人)|checking your browser|verifying you are human|安全验证|验证码|captcha|verify (?:you are )?human|too many requests)(?:[，,。！!：:.…\s]|$)/i;
 
@@ -215,6 +228,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
   const query = search && goal.conditions.find(c=>c.kind==="fill_slot" && c.slotName===search.slotName).expectedValue;
   const submit = search && goal.conditions.find(c=>c.id===search.submitId);
 
+  let lastElements;
   const captureFrame = async (watchMs = 0) => {
     if (watchMs) {
       // Wake on a page change or the next bounded stability check. No input events.
@@ -226,7 +240,10 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
       }),{ms:watchMs,revision});
     }
-    const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber,batch}) => {
+    const snapshot = await page.evaluate(async ({goalSpec, wordSource, textSource, pathSource, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber,batch}) => {
+      const revealWord = new RegExp(wordSource, "i");
+      const riskText = new RegExp(textSource, "i");
+      const riskPath = new RegExp(pathSource, "i");
       let challenge=false;
       const checkLocation=()=>{
         if (!media) return;
@@ -698,11 +715,6 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         const expanded = el.getAttribute("aria-expanded");
         const ariaExpanded = expanded === "true" ? true : expanded === "false" ? false : null;
         const ariaControls = el.getAttribute("aria-controls") || "";
-        const revealHint = !editable && (tag === "button" || tag === "a" || tag === "summary" ||
-          ["button", "link", "menuitem"].includes(role)) && ariaExpanded !== true &&
-          (ariaExpanded === false || Boolean(ariaControls) || /\b(search|filter|menu|toggle)\b/i.test(label)) &&
-          !/(log ?in|sign ?in|sign ?up|register|登录|注册|checkout|purchase|buy|pay|下单|支付|购买|delete|remove|删除)/i.test(
-            `${label} ${el.getAttribute("aria-label") || ""} ${el.innerText || ""}`);
 
         const elemKey = keyFor(el);
         const focused = activeEl === el;
@@ -879,9 +891,11 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           effectiveOpacity: Number(op.toFixed(3)),
           visibleLabel: label,
           ariaExpanded, ariaControls,
-          revealHint: revealHint && !['auth','payment','dismiss'].includes(surfaceKind) &&
-            (tag !== 'a' || (goalSpec.allowRevealNav !== false && el.origin === location.origin &&
-              !/login|signin|checkout|payment/i.test(el.pathname))),
+          domObservation: true, revealWord: revealWord.test(label),
+          riskText: riskText.test(`${label} ${el.getAttribute("aria-label") || ""} ${el.innerText || ""}`),
+          allowRevealNav: goalSpec.allowRevealNav !== false,
+          sameOrigin: tag === "a" && el.origin === location.origin,
+          riskPath: tag === "a" && riskPath.test(el.pathname),
           ariaLabel:statusTo?.relation && exposureState==="exposed" ? el.getAttribute("aria-label") : undefined,
           currentValue,
           targetSlotName,
@@ -1080,7 +1094,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         seenBeforeSubmit,
         elements,
       };
-    }, {goalSpec: goal, riskSource: riskPrompt.source, statusTo, startUrl:expectedUrl, submitted, query,pageNumber,
+    }, {goalSpec: goal, wordSource: revealWord.source, textSource: riskText.source,
+      pathSource: riskPath.source, riskSource: riskPrompt.source, statusTo, startUrl:expectedUrl, submitted, query,pageNumber,
         prior:[...priorLinks],media:space.media,batch});
     if(goal.goalKind==="page_read") {
       let available=remainingChars;
@@ -1136,6 +1151,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
     for (const link of links) delete link.nextHref;
     for (const key of snapshot.seenBeforeSubmit) priorLinks.add(key);
     delete snapshot.seenBeforeSubmit;
+    lastElements = snapshot.elements;
     lastEdge = snapshot.edge;
     return snapshot;
   };
@@ -1172,6 +1188,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       if (goal.goalKind==="page_read" && !SEARCH_READ_OPS.has(op)) throw new Error("PAGE_READ_ONLY");
       if (space.media && !SEARCH_READ_OPS.has(op) && !next && !loadingMore) throw new Error("MEDIA_READ_ONLY");
       const previous=nextWitness;
+      const priorElements = lastElements;
       const boundEdge = lastEdge;
       const frameNow = await observeInPage();
       if (frameNow.hasCaptchaBarrier || (goal.goalKind==="page_read" && (frameNow.hasAuthBarrier || frameNow.hasPaymentBarrier))) {
@@ -1269,8 +1286,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           return { fresh: true, hitX: cx, hitY: cy, domCount: document.getElementsByTagName("*").length };
         }, cmd);
 
-        if (!liveCheck.fresh || (cmd.revealTrigger && !frameNow.elements.some(e =>
-            e.elemKey === cmd.targetElemKey && e.revealHint && e.enabled && e.exposureState === "exposed"))) {
+        if (!liveCheck.fresh || (cmd.revealTrigger && !sameRevealTarget(priorElements, frameNow.elements, cmd.targetElemKey))) {
           const frame = await observeInPage();
           return {
             ok: true,
@@ -1680,6 +1696,7 @@ async function openHttpViewportEngine(profileId, url, goal) {
     return winner;
   };
 
+  let lastElements;
   const observeViewport = () => {
     frameRev += 1;
     const maxScrollY = maxScrollYOf();
@@ -1800,11 +1817,11 @@ async function openHttpViewportEngine(profileId, url, goal) {
         effectiveOpacity: Number(n.opacity.toFixed(3)),
         visibleLabel: n.visibleLabel,
         ariaExpanded: n.ariaExpanded, ariaControls: n.ariaControls,
-        revealHint: !editable && !['auth','payment','dismiss'].includes(surfaceKind) &&
-          (n.tag === 'a' ? goal.allowRevealNav !== false && Boolean(n.href) && new URL(n.href,url).origin === new URL(url).origin && !/login|signin|checkout|payment/i.test(n.href) :
-            n.tag === 'button' || n.role === 'button' || n.tag === 'summary') &&
-          n.ariaExpanded !== true && (n.ariaExpanded === false || Boolean(n.ariaControls) || /\b(search|filter|menu|toggle)\b/i.test(n.visibleLabel)) &&
-          !/(log ?in|sign ?in|sign ?up|register|登录|注册|checkout|purchase|buy|pay|下单|支付|购买|delete|remove|删除)/i.test(`${n.visibleLabel} ${n.inner}`),
+        domObservation: false, revealWord: revealWord.test(n.visibleLabel),
+        riskText: riskText.test(`${n.visibleLabel} ${n.inner}`),
+        allowRevealNav: goal.allowRevealNav !== false,
+        sameOrigin: n.tag === "a" && Boolean(n.href) && new URL(n.href,url).origin === new URL(url).origin,
+        riskPath: n.tag === "a" && riskPath.test(n.href),
         currentValue: n.currentValue,
         targetSlotName: n.targetSlotName,
         goalMatchScore,
@@ -1823,6 +1840,7 @@ async function openHttpViewportEngine(profileId, url, goal) {
           activeNodeObj.tag === "textarea"),
     );
 
+    lastElements = elements;
     return {
       docEpoch,
       frameRev,
@@ -1946,6 +1964,7 @@ async function openHttpViewportEngine(profileId, url, goal) {
         if (
           !target ||
           !target.connected ||
+          (cmd.revealTrigger && !sameRevealTarget(lastElements, observeViewport().elements, cmd.targetElemKey)) ||
           (cmd.expectedTag && target.tag !== cmd.expectedTag) ||
           (cmd.expectedLabel && target.visibleLabel !== cmd.expectedLabel)
         ) {

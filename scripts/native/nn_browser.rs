@@ -865,12 +865,19 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
                 current_value: ev.field_str("currentValue").unwrap_or("").to_string(),
                 aria_expanded: ev.field_bool("ariaExpanded"),
                 aria_controls: ev.field_str("ariaControls").unwrap_or("").to_string(),
-                reveal_hint: ev.field_bool("revealHint") == Some(true),
+                reveal_hint: false,
                 target_slot_name: ev.field_str("targetSlotName").unwrap_or("").to_string(),
                 goal_match_score: ev.field_f64("goalMatchScore").unwrap_or(0.0),
                 item_key: ev.field_str("itemKey").unwrap_or("").trim().to_string(),
                 item_fields_json: ev.field_str("itemFieldsJson").unwrap_or("").to_string(),
-            });
+            }.with_reveal_clues(browser_features::RevealClues {
+                dom_observation: ev.field_bool("domObservation"),
+                word: ev.field_bool("revealWord") == Some(true),
+                risk_text: ev.field_bool("riskText"),
+                allow_nav: ev.field_bool("allowRevealNav") == Some(true),
+                same_origin: ev.field_bool("sameOrigin") == Some(true),
+                risk_path: ev.field_bool("riskPath"),
+            })?);
         }
     }
 
