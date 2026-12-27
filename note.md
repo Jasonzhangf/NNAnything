@@ -2,6 +2,10 @@
 
 ### 2026-12-27 H5 复测：不再提前成功，Wikipedia 尚未提交
 
+工程复审 Defect-2：`9a5865a65993734b2ffe398dff4e64acf35e2fc4`。从归档目录执行 `node --test ../nn-browser-h5-20261226/tests/nn-browser-reveal.test.mjs`，无环境变量时跳过 3、失败 0；设置 NN_TEST_PLAYWRIGHT 与 NN_BROWSER_MODEL 后默认 dist/bin/nn-browser 通过 3、失败 0。`cargo test --manifest-path scripts/native/Cargo.toml` 主套件 213 passed / 0 failed / 1 ignored，另 1 + 15 passed。回执和日志在 `../h5-submit-20261227/`，red/bound/verified/gate.json 记录红绿 SHA。
+
+从归档目录运行 `../nn-browser-h5-20261226/tests/replay/h5-reveal/replay.sh`（需 npm run build、Playwright 和本机模型）。单路执行同目录 `run.sh red white`、`run.sh red black`，`ebb2d5dc1b2e86de56eb8d2c8f06464fcfbcfaed` 分别报 `true !== false`、`[]` 而非 `['/results?search=loopback']`，各 fail 1。换 `green white`、`green black` 各 pass 1、fail 0。未提交项仅外部证据和本机构建缓存，无待提交源码。未复测 Wikipedia，未调整排名或采用状态。
+
 证据 `/Volumes/extension/playground/proj-cb4a27fd/h5-retest-20261227/`。Chrome `red.log` 复现同名展开链接被计入提交。修复后前置展开和输入框聚焦均不记为 click_target。`default.log` 中同源 `<a href="/search">` 可展开，跨源和登录链接未开放，首步 legalCount=1，无需修改 HTMLAnchorElement 的 origin/pathname 判断。输入回显后点击独立按钮，服务端收到 `/results?search=loopback`。Rust 测试和本树 debug 构建通过。
 
 `wiki.sh` 使用独立 iso-search、本树 run/trace、默认库；`viewport.log` 实测 innerWidth=1015。`run-1798370247117-76b71155daee8fdace5737a7` 的 `trace.json`、`witness.csv`：首帧 el-2 展开，subProgress=true、goalProgress=false、reveal_trigger_opened_slot；el-63 输入，el-65 回显 Neuro-symbolic AI，按钮从 el-64 重绘到 el-88。`witness.csv` 与 `../h5-submit-20261227/candidate-audit.csv` 对照：决策 133–135 连续三帧，Search 按钮 el-88 均可见且合法，但均未选中。随后等待两次、滚动两次，含终止步 legalCount=2/2/3/3/3/1/1，原预算耗尽，RC=3，submit pending，无提交点击与结果页。未改排序、未训练，429 未测，FiLM 未验，候选未采用（uncalibrated/not_applied）。会话关闭见 run.err。
