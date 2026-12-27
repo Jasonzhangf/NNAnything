@@ -1893,7 +1893,7 @@ fn main() -> ExitCode {
                 Ok(out) => out,
                 Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
             };
-            let mode: ScanMode = (query_kind.as_str(), "deterministic_scan", "deterministic_scan", "AUTO_ANCHOR");
+            let mode: ScanMode = ("AUTO_ANCHOR", "deterministic_scan", "deterministic_scan", query_kind.as_str());
             let args = object!({"symbol":symbols[0], "scopes":norm_scopes, "autoAnchor":true});
             if let Err(e) = record_scan(&context, &db, mode, &repo_id, &repo_canon, &norm_scopes, lang, &symbols[0],
                 started, "incomplete", Some("BLOCKING_SITE_GAP_PRESENT"), false, 2, &args, &projected) {
