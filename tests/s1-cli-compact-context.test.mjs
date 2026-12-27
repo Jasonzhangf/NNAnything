@@ -59,8 +59,10 @@ test('body and context limits', () => {
   assert.equal(out.contextTruncated,true);
   assert.equal(out.verifiedMatches.reduce((n,x) => n+(x.contextLines?.length ?? 0),0),400);
 });
-test('search without a receipt digest never claims verified context', () => {
-  const result = run(['search','--scope',file,'--pattern','readBit','--context-lines','3','--compact']);
-  assert.equal(result.matches[0].contextStatus,'digest_unavailable');
-  assert.ok(!('contextLines' in result.matches[0]));
+for (const flags of [[], ['--regex']]) test(`search returns source context (${flags[0] ?? 'literal'})`, () => {
+  const lines = readFileSync(join(root,file),'utf8').split('\n');
+  const result = run(['search','--scope',file,'--pattern','readBit',...flags,'--context-lines','3','--compact']);
+  const [hit] = result.matches;
+  assert.notEqual(hit.contextStatus,'digest_unavailable');
+  assert.deepEqual(hit.contextLines,lines.slice(hit.line - 4,hit.line + 3));
 });
