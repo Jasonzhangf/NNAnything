@@ -8,6 +8,10 @@ mod browser_chips;
 mod browser_features;
 mod browser_flywheel;
 mod browser_memory;
+mod browser_release;
+mod browser_telemetry;
+use browser_release::{Release,VERSION};
+use serde_json::{Value,json};
 mod browser_schema;
 mod browser_tables;
 use nn_native::{json, nnbin, sha256};
@@ -27,7 +31,7 @@ use browser_features::{
     BROWSER_FEATURE_SLOT_NAMES, NN_BROWSER_POLICY_ENCODER_VERSION,
 };
 use browser_flywheel::{
-    bootstrap_browser_model, ensure_model_loaded, label_unlabeled_decisions, load_labeled_groups,
+    bootstrap_browser_model, label_unlabeled_decisions, load_labeled_groups,
     now_ms, run_flywheel_tick, serialize_candidates_json, split_bucket_for_family,
 };
 use browser_schema::{BrowserDb, SqlParam};
@@ -37,8 +41,7 @@ use browser_tables::{
     ElementProperty, ELEMENT_PROPERTIES, ElementRelation, ELEMENT_RELATIONS,
 };
 use json::{escape_json_str, parse_json, JsonVal};
-use browser_flywheel::load_nnbin;
-use sha256::short_id_hex;
+
 
 const EXIT_OK: i32 = 0;
 const EXIT_USAGE_OR_ERROR: i32 = 1;
@@ -50,44 +53,12 @@ struct ResolvedPaths {
     home_dir: PathBuf,
     db_path: PathBuf,
     model_path: PathBuf,
-    driver_path: Result<PathBuf, String>,
+    driver_path: Option<PathBuf>,
+    explicit_model: bool,
 }
-
-fn default_nn_home() -> PathBuf {
-    if let Ok(v) = env::var("NN_BROWSER_HOME") {
-        if !v.trim().is_empty() {
-            return PathBuf::from(v);
-        }
-    }
-    if let Ok(home) = env::var("HOME") {
-        if let Some(idx) = home.find("/.gemini/") {
-            let real_home = &home[..idx];
-            if Path::new(real_home).exists() {
-                return PathBuf::from(real_home).join(".nn-node");
-            }
-        }
-        return PathBuf::from(home).join(".nn-node");
-    }
-    PathBuf::from(".nn-node")
-}
-
-fn resolve_driver_default() -> Result<PathBuf, String> {
-    if let Ok(v) = env::var("NN_BROWSER_DRIVER_PATH") {
-        if !v.trim().is_empty() {
-            return Ok(PathBuf::from(v));
-        }
-    }
-    // macOS can return the launcher symlink. Resolve it before deriving the
-    // installation prefix. Never execute a driver relative to the caller's cwd.
-    let exe = env::current_exe().and_then(fs::canonicalize)
-        .map_err(|e| format!("cannot resolve nn-browser executable: {e}"))?;
-    let prefix = exe.ancestors().nth(2).ok_or("missing nn-browser prefix")?;
-    let shared = prefix.join("share/nn-browser/driver.mjs");
-    if prefix.ends_with("dist") && !shared.is_file() {
-        let repo = prefix.parent().ok_or("missing nn-browser repository")?;
-        return Ok(repo.join("application/browser-runner/driver.mjs"));
-    }
-    Ok(shared)
+fn default_nn_home()->PathBuf {
+    env::var_os("NN_NODE_HOME").filter(|v|!v.is_empty()).map(PathBuf::from)
+        .unwrap_or_else(||PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".nn-node"))
 }
 
 fn resolve_paths(
@@ -105,21 +76,12 @@ fn resolve_paths(
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| home_dir.join("nn_browser_state.sqlite3"));
-    let model_path = model_flag
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var("NN_BROWSER_MODEL_PATH")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| home_dir.join("models").join("nn-browser-policy.nnbin"));
-    let driver_path = driver_flag
-        .map(PathBuf::from)
-        .map(Ok)
-        .unwrap_or_else(resolve_driver_default);
+    let model=model_flag.map(PathBuf::from).or_else(||env::var_os("NN_BROWSER_MODEL_PATH").map(PathBuf::from));
+    let explicit_model=model.is_some();
+    let model_path=model.unwrap_or_else(||home_dir.join("models/nn-browser-policy.nnbin"));
+    let driver_path=driver_flag.map(PathBuf::from).or_else(||["NN_BROWSER_DRIVER","NN_BROWSER_DRIVER_PATH"].into_iter().find_map(env::var_os).map(PathBuf::from));
     ResolvedPaths {
-        home_dir,
+        explicit_model, home_dir,
         db_path,
         model_path,
         driver_path,
@@ -1231,7 +1193,7 @@ fn cmd_doctor(args:&[String]) -> i32 {
         println!(r#"{{"ok":false,"errorCode":{}}}"#,escape_json_str(err.code()));
         return EXIT_PROFILE_GATE_REFUSED;
     }
-    let result=resolve_driver_default().and_then(|p| BrowserDriverGuard::spawn(&p))
+    let result=browser_release::driver(resolve_paths(None,None,None).driver_path.as_deref()).and_then(|p| BrowserDriverGuard::spawn(&p))
         .and_then(|mut driver| driver.request(&format!(r#"{{"cmd":"DOCTOR","profileId":{}}}"#,escape_json_str(profile))));
     match result {
         Ok(resp) if resp.field_bool("ok")==Some(true) => {
@@ -1266,7 +1228,8 @@ fn record_observation_failure(db: &BrowserDb, id: &str, phase: &str, code: &str,
 fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result<String, String> {
     let ep_rows = db.query(
         "SELECT profile_id, source_family, split_bucket, goal_kind, status, stop_reason,
-                bound_model_digest, max_steps, step_count, refusal_count, observation_complete
+                bound_model_digest, max_steps, step_count, refusal_count, observation_complete,
+                model_source,binary_version,driver_source,caller_app,error_code
          FROM episodes WHERE run_id = ?1",
         &[SqlParam::Text(run_id.to_string())],
     )?;
@@ -1457,133 +1420,100 @@ fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result
         ledger_json.join(","),
         steps_json.join(","),
         frame_json.join(","),
-        format!(r#"{item_suffix},"observationFailure":{failure}"#),
+        format!(r#"{item_suffix},"observationFailure":{failure},"modelDigest":{},"modelSource":{},"binaryVersion":{},"driverSource":{},"callerApp":{},"errorCode":{}"#,
+            json!((ep[6].as_str().len()==64).then_some(ep[6].as_str())),json!(ep[11].as_str()),json!(ep[12].as_str()),json!(ep[13].as_str()),json!(ep[14].as_str()),json!((!ep[15].as_str().is_empty()).then(||ep[15].as_str()))),
     ))
 }
 
-fn cmd_run(args: &[String]) -> i32 {
-    let mut goal_arg: Option<String> = None;
-    let mut run_id_arg: Option<String> = None;
-    let mut db_flag: Option<String> = None;
-    let mut model_flag: Option<String> = None;
-    let mut driver_flag: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--goal" if i + 1 < args.len() => {
-                goal_arg = Some(args[i + 1].clone());
-                i += 2;
+fn cmd_run(args: &[String], version: bool) -> i32 {
+    let mut opts = HashMap::new();
+    let mut args = args.iter();
+    let mut invalid = None;
+    while let Some(k) = args.next() {
+        let key = match k.as_str() {
+            "--json" => continue,
+            "--model-path" => "--model",
+            "--driver-path" => "--driver",
+            "--model" | "--driver" | "--db-path" | "--caller" | "--goal" | "--run-id" => k.as_str(),
+            _ => {
+                invalid = Some(k);
+                break;
             }
-            "--run-id" if i + 1 < args.len() => {
-                run_id_arg = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--db-path" if i + 1 < args.len() => {
-                db_flag = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--model-path" if i + 1 < args.len() => {
-                model_flag = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--driver-path" if i + 1 < args.len() => {
-                driver_flag = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--json" => {
-                i += 1;
-            }
-            other => {
-                eprintln!(
-                    "{{\"ok\":false,\"errorCode\":\"INVALID_FLAG\",\"message\":{}}}",
-                    escape_json_str(&format!("unknown flag: {}", other))
-                );
-                return EXIT_USAGE_OR_ERROR;
-            }
-        }
+        };
+        let Some(v) = args.next() else {
+            invalid = Some(k);
+            break;
+        };
+        opts.insert(key, v.as_str());
     }
-
-    let Some(goal_input) = goal_arg else {
-        eprintln!("{{\"ok\":false,\"errorCode\":\"MISSING_GOAL\",\"message\":\"--goal <json-or-file> is required\"}}");
-        return EXIT_USAGE_OR_ERROR;
+    let get = |key: &str| opts.get(key).copied();
+    let paths = resolve_paths(get("--db-path"), get("--model"), get("--driver"));
+    let release = Release::resolve(&paths);
+    let caller = browser_telemetry::Caller::new(get("--caller").map(String::from));
+    let reject = |code: &str, message: &str, exit| {
+        caller.emit(
+            &paths,
+            &release,
+            json!({"ok":false,"status":"Rejected","errorCode":code,"message":message}),
+            exit,
+            Err("preflight rejected before episode creation".into()),
+        )
     };
-
-    let raw_goal = if goal_input.trim_start().starts_with('{') {
-        goal_input
+    if let Some(k) = invalid {
+        return reject("INVALID_FLAG", k, 1);
+    }
+    if version {
+        let mut body = match &release.model {
+            Err(e) => json!({"ok":false,"errorCode":"POLICY_MODEL_INVALID","message":e}),
+            Ok(_) => match browser_release::driver(paths.driver_path.as_deref()) {
+                Ok(_) => json!({"ok":true}),
+                Err(e) => json!({"ok":false,"errorCode":"DRIVER_UNAVAILABLE","message":e}),
+            },
+        };
+        release.stamp(&mut body);
+        println!("{body}");
+        return i32::from(body["ok"] != true);
+    }
+    let Some(input) = get("--goal") else {
+        return reject("MISSING_GOAL", "--goal required", 1);
+    };
+    let raw = if input.trim_start().starts_with('{') {
+        input.to_owned()
     } else {
-        match fs::read_to_string(&goal_input) {
+        match fs::read_to_string(input) {
             Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "{{\"ok\":false,\"errorCode\":\"GOAL_READ_ERROR\",\"message\":{}}}",
-                    escape_json_str(&format!("failed to read {}: {}", goal_input, e))
-                );
-                return EXIT_USAGE_OR_ERROR;
-            }
+            Err(e) => return reject("GOAL_READ_ERROR", &e.to_string(), 1),
         }
     };
-
-    let goal = match parse_goal_spec(&raw_goal) {
+    let goal = match parse_goal_spec(&raw) {
         Ok(g) => g,
-        Err(msg) => {
-            println!(
-                "{{\"ok\":false,\"errorCode\":\"INVALID_GOAL_SPEC\",\"message\":{}}}",
-                escape_json_str(&msg)
-            );
-            return EXIT_USAGE_OR_ERROR;
-        }
+        Err(e) => return reject("INVALID_GOAL_SPEC", &e, 1),
     };
-
-    // Hard profile gate BEFORE touching driver or browser!
     let verified_profile = match validate_isolated_profile_id(&goal.profile_id) {
         Ok(p) => p,
-        Err(gate_err) => {
-            println!(
-                "{{\"ok\":false,\"status\":\"Rejected\",\"errorCode\":{},\"message\":{}}}",
-                escape_json_str(gate_err.code()),
-                escape_json_str(&gate_err.message())
-            );
-            return EXIT_PROFILE_GATE_REFUSED;
-        }
+        Err(e) => return reject(e.code(), &e.message(), EXIT_PROFILE_GATE_REFUSED),
     };
-
-    let paths = resolve_paths(
-        db_flag.as_deref(),
-        model_flag.as_deref(),
-        driver_flag.as_deref(),
-    );
-    let db = match BrowserDb::open(&paths.db_path) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!(
-                "{{\"ok\":false,\"errorCode\":\"DB_OPEN_ERROR\",\"message\":{}}}",
-                escape_json_str(&e)
-            );
-            return EXIT_USAGE_OR_ERROR;
-        }
-    };
-
-    let bound_model = match ensure_model_loaded(&db, &paths.model_path) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!(
-                "{{\"ok\":false,\"errorCode\":\"MODEL_LOAD_ERROR\",\"message\":{}}}",
-                escape_json_str(&e)
-            );
-            return EXIT_USAGE_OR_ERROR;
-        }
-    };
-
     let ts = now_ms();
-    let run_id = run_id_arg.unwrap_or_else(|| {
-        format!(
-            "run-{}-{}",
-            ts,
-            short_id_hex(format!("{}:{}:{}", ts, verified_profile, goal.url).as_bytes())
-        )
-    });
-
+    let run_id = get("--run-id")
+        .map(String::from)
+        .unwrap_or_else(|| format!("run-{ts}-{}", std::process::id()));
+    // A read-only host can still execute with the complete causal ledger in memory.
+    // Never replay after dispatch or bypass a rejected ledger transaction.
+    let (db, write) = match BrowserDb::open(&paths.db_path) {
+        Ok(db) => (db, Ok(())),
+        Err(error) => match BrowserDb::open(Path::new(":memory:")) {
+            Ok(db) => (db, Err(error)),
+            Err(e) => {
+                return caller.emit(
+                    &paths,
+                    &release,
+                    json!({"ok":false,"errorCode":"DB_OPEN_ERROR","message":e}),
+                    1,
+                    Err(error),
+                )
+            }
+        },
+    };
     // A run is executable only after all conditions have been committed together.
     let create_episode = || -> Result<(), String> {
         db.exec_batch("BEGIN IMMEDIATE;")?;
@@ -1591,8 +1521,9 @@ fn cmd_run(args: &[String]) -> i32 {
             "INSERT INTO episodes (
                 run_id, profile_id, source_family, split_bucket, goal_kind, goal_json,
                 status, stop_reason, bound_model_digest, max_steps, step_count,
-                refusal_count, consecutive_waits, observation_complete, created_at_ms, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Created', '', ?7, ?8, 0, 0, 0, 1, ?9, ?9)",
+                refusal_count, consecutive_waits, observation_complete, created_at_ms, updated_at_ms,
+                caller_app,caller_task_id,binary_version,model_source,driver_source
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Created', '', ?7, ?8, 0, 0, 0, 1, ?9, ?9,?10,?11,?12,?13,?14)",
             &[
                 SqlParam::Text(run_id.clone()),
                 SqlParam::Text(verified_profile.clone()),
@@ -1600,9 +1531,10 @@ fn cmd_run(args: &[String]) -> i32 {
                 SqlParam::Text(goal.split_bucket.clone()),
                 SqlParam::Text(goal.goal_kind.clone()),
                 SqlParam::Text(goal.raw_json.clone()),
-                SqlParam::Text(bound_model.digest.clone()),
-                SqlParam::Int(goal.max_steps),
-                SqlParam::Int(ts),
+                SqlParam::Text(release.digest.clone().unwrap_or_default()),
+                SqlParam::Int(goal.max_steps), SqlParam::Int(ts),
+                SqlParam::Text(caller.app.clone()),caller.task.clone(),SqlParam::Text(VERSION.into()),
+                SqlParam::Text(release.source.into()),SqlParam::Text(release.driver_source.into()),
             ],
         )?;
         for cond in &goal.conditions {
@@ -1625,38 +1557,88 @@ fn cmd_run(args: &[String]) -> i32 {
         db.exec_batch("COMMIT;")
     };
     if let Err(e) = create_episode() {
-        // Returning drops this connection and rolls back any open transaction.
-        eprintln!(
-            "{{\"ok\":false,\"errorCode\":\"EPISODE_INSERT_ERROR\",\"message\":{}}}",
-            escape_json_str(&e)
+        return caller.emit(
+            &paths,
+            &release,
+            json!({"ok":false,"errorCode":"EPISODE_INSERT_ERROR","message":e}),
+            1,
+            Err(e),
         );
-        return EXIT_USAGE_OR_ERROR;
     }
-
-    let code=execute_episode(&db,&paths,&goal,&bound_model,&run_id,&verified_profile);
-    // The operation may already have effects. Never request a retry for an index failure.
-    if browser_memory::episode(&db,&paths.db_path,&run_id,true).is_err() {
-        eprintln!(r#"{{"errorCode":"MEMORY_INDEX_WRITE_ERROR","recovery":"memory --split {} --rebuild"}}"#,goal.split_bucket);
-    }
-    code
-}
-
-fn execute_episode(db:&BrowserDb, paths:&ResolvedPaths, goal:&ParsedGoalSpec,
-    bound_model:&nnbin::Model, run_id:&str, verified_profile:&str) -> i32 {
-    let startup_failure = |phase: &str, code: &str, message: &str| {
-        if let Err(e) = record_observation_failure(&db, &run_id, phase, code,
-            "OBSERVATION_INCOMPLETE", 0, 0, 0) {
-            eprintln!(r#"{{"ok":false,"runId":{},"errorCode":"EVIDENCE_WRITE_ERROR","message":{}}}"#,
-                escape_json_str(&run_id), escape_json_str(&e));
-            return EXIT_USAGE_OR_ERROR;
+    let (exit, mut body) = match &release.model {
+        Err(e) => {
+            let code = "POLICY_MODEL_INVALID";
+            let result = set_episode_status(&db, &run_id, "Rejected", code, 0, 0, 0, false);
+            let status = result.and_then(|_| record_error(&db, &run_id, code));
+            return caller.emit(
+                &paths,
+                &release,
+                json!({"ok":false,"runId":run_id,"errorCode":code,"message":e}),
+                1,
+                write.and(status),
+            );
         }
-        println!(r#"{{"ok":false,"runId":{},"status":"Unachievable","errorCode":{},"message":{},"observationFailure":{}}}"#,
-            escape_json_str(&run_id), escape_json_str(code), escape_json_str(message), failure_json(phase,code));
-        EXIT_UNACHIEVABLE_OR_PAUSED
+        Ok(model) => execute_episode(&db, &paths, &goal, model, &run_id, &verified_profile),
     };
-    let mut driver = match paths.driver_path.as_deref().map_err(Clone::clone).and_then(BrowserDriverGuard::spawn) {
+    let mut saved = write;
+    if body["errorCode"] == "EVIDENCE_WRITE_ERROR" {
+        saved = Err(body["message"].to_string())
+    }
+    if exit != EXIT_OK {
+        let code = body["errorCode"]
+            .as_str()
+            .or_else(|| body["observationFailure"]["errorCode"].as_str())
+            .or_else(|| body["stopReason"].as_str())
+            .unwrap_or("OBSERVATION_INCOMPLETE")
+            .to_owned();
+        saved = saved.and(record_error(&db, &run_id, &code));
+        body["errorCode"] = json!(code);
+    }
+    if saved.is_ok() && browser_memory::episode(&db, &paths.db_path, &run_id, true).is_err() {
+        eprintln!(
+            r#"{{"errorCode":"MEMORY_INDEX_WRITE_ERROR","recovery":"memory --split {} --rebuild"}}"#,
+            goal.split_bucket
+        );
+    }
+    caller.emit(&paths, &release, body, exit, saved)
+}
+fn record_error(db: &BrowserDb, id: &str, code: &str) -> Result<(), String> {
+    db.execute_one(
+        "UPDATE episodes SET error_code=?1 WHERE run_id=?2",
+        &[SqlParam::Text(code.into()), SqlParam::Text(id.into())],
+    )
+    .map(|_| ())
+}
+fn execute_episode(
+    db: &BrowserDb,
+    paths: &ResolvedPaths,
+    goal: &ParsedGoalSpec,
+    bound_model: &nnbin::Model,
+    run_id: &str,
+    verified_profile: &str,
+) -> (i32, Value) {
+    let failure = |code: &str, message: String| {
+        (
+            EXIT_USAGE_OR_ERROR,
+            json!({"ok":false,"runId":run_id,"errorCode":code,"message":message}),
+        )
+    };
+    let startup_failure = |phase: &str, code: &str, message: &str| {
+        if let Err(e) =
+            record_observation_failure(db, run_id, phase, code, "OBSERVATION_INCOMPLETE", 0, 0, 0)
+        {
+            return failure("EVIDENCE_WRITE_ERROR", e);
+        }
+        (
+            EXIT_UNACHIEVABLE_OR_PAUSED,
+            json!({"ok":false,"runId":run_id,"status":"Unachievable","errorCode":code,"message":message,"observationFailure":{"phase":phase,"errorCode":code}}),
+        )
+    };
+    let mut driver = match browser_release::driver(paths.driver_path.as_deref())
+        .and_then(|p| BrowserDriverGuard::spawn(&p))
+    {
         Ok(d) => d,
-        Err(e) => return startup_failure("DRIVER_SPAWN","DRIVER_SPAWN_ERROR",&e),
+        Err(e) => return startup_failure("DRIVER_SPAWN", "DRIVER_SPAWN_ERROR", &e),
     };
 
     let open_req = format!(
@@ -1664,30 +1646,34 @@ fn execute_episode(db:&BrowserDb, paths:&ResolvedPaths, goal:&ParsedGoalSpec,
         escape_json_str(&run_id),
         escape_json_str(&verified_profile),
         escape_json_str(&goal.url),
-        goal.status_condition.as_ref().map_or_else(|| "null".to_string(), StatusCondition::driver_target),
+        goal.status_condition
+            .as_ref()
+            .map_or_else(|| "null".to_string(), StatusCondition::driver_target),
         goal.raw_json
     );
     match driver.request(&open_req) {
         Ok(resp) if resp.field_bool("ok") == Some(true) => {}
         Ok(resp) => {
             let err_code = resp.field_str("errorCode").unwrap_or("OPEN_FAILED");
-            let msg = resp.field_str("message").unwrap_or("driver failed to open session");
+            let msg = resp
+                .field_str("message")
+                .unwrap_or("driver failed to open session");
             if err_code == "MISSING_ISOLATED_PROFILE" || err_code == "FORBIDDEN_DEFAULT_PROFILE" {
-                let _ = set_episode_status(&db, &run_id, "Rejected", err_code, 0, 0, 0, false);
-                println!(
-                    "{{\"ok\":false,\"runId\":{},\"status\":\"Rejected\",\"errorCode\":{},\"message\":{}}}",
-                    escape_json_str(&run_id),
-                    escape_json_str(err_code),
-                    escape_json_str(msg)
+                if let Err(e) = set_episode_status(db, run_id, "Rejected", err_code, 0, 0, 0, false)
+                {
+                    return failure("EVIDENCE_WRITE_ERROR", e);
+                }
+                return (
+                    EXIT_PROFILE_GATE_REFUSED,
+                    json!({"ok":false,"runId":run_id,"status":"Rejected","errorCode":err_code,"message":msg}),
                 );
-                return EXIT_PROFILE_GATE_REFUSED;
             }
             return startup_failure("OPEN", open_error(&resp), msg);
         }
         Err(e) => return startup_failure("OPEN", "DRIVER_IO_ERROR", &e),
     }
 
-    let achieved = match run_steps(&db, &run_id, &goal, &bound_model, &mut driver) {
+    let achieved = match run_steps(db, run_id, goal, bound_model, &mut driver) {
         Ok(achieved) => achieved,
         Err(error) => {
             // Preserve the original write failure even if the database remains unavailable.
@@ -1700,28 +1686,25 @@ fn execute_episode(db:&BrowserDb, paths:&ResolvedPaths, goal:&ParsedGoalSpec,
                 Ok(_) => error,
                 Err(reason) => format!("{}; recording failure: {}", error, reason),
             };
-            eprintln!(
-                "{{\"ok\":false,\"runId\":{},\"errorCode\":\"EVIDENCE_WRITE_ERROR\",\"message\":{}}}",
-                escape_json_str(&run_id), escape_json_str(&message)
-            );
-            return EXIT_USAGE_OR_ERROR;
+            return failure("EVIDENCE_WRITE_ERROR", message);
         }
     };
-    if let Err(err)=label_unlabeled_decisions(&db) {
-        eprintln!(r#"{{"errorCode":"LABEL_WRITE_ERROR","runId":{},"message":{}}}"#,escape_json_str(run_id),escape_json_str(&err));
-        return EXIT_USAGE_OR_ERROR;
+    if let Err(err) = label_unlabeled_decisions(db) {
+        return failure("LABEL_WRITE_ERROR", err);
     }
-    match build_trace_json(&db, &run_id, false) {
-        Ok(json_out) => println!("{}", json_out),
-        Err(e) => {
-            eprintln!(
-                "{{\"ok\":false,\"runId\":{},\"message\":{}}}",
-                escape_json_str(&run_id), escape_json_str(&e)
-            );
-            return EXIT_USAGE_OR_ERROR;
-        }
+    match build_trace_json(db, run_id, false)
+        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+    {
+        Ok(body) => (
+            if achieved {
+                EXIT_OK
+            } else {
+                EXIT_UNACHIEVABLE_OR_PAUSED
+            },
+            body,
+        ),
+        Err(e) => failure("TRACE_ERROR", e),
     }
-    if achieved { EXIT_OK } else { EXIT_UNACHIEVABLE_OR_PAUSED }
 }
 
 // The pause remains terminal. Only OBSERVE is legal here, even after clearance.
@@ -2226,7 +2209,7 @@ fn cmd_verify_features(args: &[String]) -> i32 {
                 db_flag = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--model-path" if i + 1 < args.len() => {
+            "--model-path" | "--model" if i + 1 < args.len() => {
                 model_flag = Some(args[i + 1].clone());
                 i += 2;
             }
@@ -2246,7 +2229,7 @@ fn cmd_verify_features(args: &[String]) -> i32 {
         }
     };
     if !no_seed {
-        if let Err(error) = ensure_model_loaded(&db, &paths.model_path) {
+        if let Err(error) = Release::resolve(&paths).model {
             eprintln!("{}", error);
             return EXIT_USAGE_OR_ERROR;
         }
@@ -2338,7 +2321,7 @@ fn cmd_table_status(args: &[String]) -> i32 {
                 db_flag = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--model-path" if i + 1 < args.len() => {
+            "--model-path" | "--model" if i + 1 < args.len() => {
                 model_flag = Some(args[i + 1].clone());
                 i += 2;
             }
@@ -2353,12 +2336,10 @@ fn cmd_table_status(args: &[String]) -> i32 {
             return EXIT_USAGE_OR_ERROR;
         }
     };
-    let model_digest = if paths.model_path.exists() {
-        load_nnbin(&paths.model_path)
-            .map(|m| m.digest)
-            .unwrap_or_else(|_| "unreadable".to_string())
-    } else {
-        "missing".to_string()
+    let release=Release::resolve(&paths);
+    let model_digest=match &release.model {
+        Ok(model)=>&model.digest,
+        Err(e)=>{let mut body=json!({"ok":false,"errorCode":"POLICY_MODEL_INVALID","message":e});release.stamp(&mut body);eprintln!("{body}");return EXIT_USAGE_OR_ERROR;}
     };
 
     let episodes = db.query_i64("SELECT COUNT(*) FROM episodes", &[]).unwrap_or(0);
@@ -2371,7 +2352,7 @@ fn cmd_table_status(args: &[String]) -> i32 {
     let cycles = db.query_i64("SELECT COUNT(*) FROM flywheel_cycles", &[]).unwrap_or(0);
     let conflicts = db.query_i64("SELECT COUNT(*) FROM conflict_records", &[]).unwrap_or(0);
 
-    println!(
+    let raw=format!(
         "{{\"ok\":true,\"homeDir\":{},\"dbPath\":{},\"modelPath\":{},\"activeModelDigest\":{},\"declaredObjects\":{},\"declaredConfigKeys\":{},\"operators\":12,\"tables\":{{\"episodes\":{},\"viewport_frames\":{},\"viewport_elements\":{},\"goal_ledger\":{},\"receipts\":{},\"decision_steps\":{},\"extracted_items\":{},\"flywheel_cycles\":{},\"conflict_records\":{}}}}}",
         escape_json_str(&paths.home_dir.to_string_lossy()),
         escape_json_str(&paths.db_path.to_string_lossy()),
@@ -2389,6 +2370,9 @@ fn cmd_table_status(args: &[String]) -> i32 {
         cycles,
         conflicts,
     );
+    let mut body: Value=serde_json::from_str(&raw).expect("table status JSON");
+    release.stamp(&mut body);
+    println!("{body}");
     EXIT_OK
 }
 
@@ -2407,7 +2391,7 @@ fn cmd_flywheel(args: &[String]) -> i32 {
                 db_flag = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--model-path" if i + 1 < args.len() => {
+            "--model-path" | "--model" if i + 1 < args.len() => {
                 model_flag = Some(args[i + 1].clone());
                 i += 2;
             }
@@ -2594,22 +2578,14 @@ fn cmd_flywheel(args: &[String]) -> i32 {
             let conflicts = db
                 .query_i64("SELECT COUNT(*) FROM conflict_records", &[])
                 .unwrap_or(0);
-            let model_digest = if paths.model_path.exists() {
-                load_nnbin(&paths.model_path)
-                    .map(|m| m.digest)
-                    .unwrap_or_else(|_| "unreadable".to_string())
-            } else {
-                "missing".to_string()
-            };
-            println!(
-                "{{\"ok\":true,\"activeModelDigest\":{},\"labeledSteps\":{},\"unlabeledSteps\":{},\"incompleteSteps\":{},\"cyclesRun\":{},\"conflictRecords\":{},\"scheduleIntervalSec\":7200,\"scheduleMode\":\"launchd_single_shot_tick\"}}",
-                escape_json_str(&model_digest),
-                labeled,
-                unlabeled,
-                incomplete,
-                cycles,
-                conflicts,
-            );
+            let release=Release::resolve(&paths);
+            let mut body=json!({"labeledSteps":labeled,"unlabeledSteps":unlabeled,"incompleteSteps":incomplete,"cyclesRun":cycles,"conflictRecords":conflicts,"scheduleIntervalSec":7200,"scheduleMode":"launchd_single_shot_tick"});
+            release.stamp(&mut body);
+            if let Err(e)=release.model {
+                body["ok"]=json!(false);body["errorCode"]=json!("POLICY_MODEL_INVALID");body["message"]=json!(e);
+                eprintln!("{body}");return EXIT_USAGE_OR_ERROR;
+            }
+            body["ok"]=json!(true);body["activeModelDigest"]=json!(release.digest);println!("{body}");
             EXIT_OK
         }
     }
@@ -2619,7 +2595,7 @@ fn print_help() {
     println!(
         "nn-browser (single-table pure-viewport browser engine)
 Usage:
-  nn-browser run --goal <json-or-file> [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
+  nn-browser --version [--model <p>] [--driver <p>]\n  nn-browser telemetry summary [--since-hours 24] [--caller <app>]\n  nn-browser run --goal <json-or-file> [--caller <app>] [--model <p>] [--driver <p>] [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
   nn-browser trace --run-id <id> [--db-path <p>] [--items]
   nn-browser memory --split <train|dev|verification> [--db-path <p>] [--rebuild]
   nn-browser doctor --profile-id <isolated-alias>
@@ -2646,7 +2622,12 @@ fn main() {
     }
     let code = match argv[1].as_str() {
         "doctor" => cmd_doctor(&argv[2..]),
-        "run" => cmd_run(&argv[2..]),
+        "run" => cmd_run(&argv[2..],false),
+        "--version" => cmd_run(&argv[2..],true),
+        "telemetry" if argv.get(2).map(String::as_str)==Some("summary") => match browser_telemetry::summary(&argv[3..]) {
+            Ok(report)=>{println!("{report}");EXIT_OK},
+            Err(e)=>{eprintln!("{}",json!({"errorCode":"SUMMARY_ERROR","message":e}));EXIT_USAGE_OR_ERROR}
+        },
         "trace" => cmd_trace(&argv[2..]),
         "memory" => match browser_memory::recall(&argv[2..]) {
             Ok(report) => {println!("{}",report); EXIT_OK}
