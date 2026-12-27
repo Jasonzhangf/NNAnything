@@ -34,7 +34,7 @@ use rg_exec::{
 };
 use sha256::short_id_hex;
 use sqlite::{Db, SQLITE_ROW};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -123,13 +123,45 @@ struct OutputView {
     remaining: usize,
 }
 
-// Only emit bytes from the same snapshot as the verifying receipt. Literal search
-// has no per-file verification digest; hashing a later read would not prove it.
+fn confined_bytes(root: &Path, file: &str) -> Result<Vec<u8>, &'static str> {
+    let path = verify_confined_rel_path(root, file).map_err(|_| "stale_since_verify")?;
+    fs::read(path).map_err(|_| "stale_since_verify")
+}
+
+// rg supplies full matching lines, not file digests. Bind each group to a single
+// confined snapshot only if its reported lines still agree with that snapshot.
+fn bind_search_snapshots(root: &Path, items: &mut [Value]) {
+    let mut files = BTreeMap::<String, Vec<&mut Value>>::new();
+    for item in items {
+        if let Some(file) = item["file"].as_str() {
+            files.entry(file.to_owned()).or_default().push(item);
+        }
+    }
+    for (file, hits) in files {
+        let snapshot = confined_bytes(root, &file).and_then(|bytes| {
+            let text = std::str::from_utf8(&bytes).map_err(|_| "span_unavailable")?;
+            let lines: Vec<_> = text.lines().collect();
+            for hit in &hits {
+                let index = hit["line"].as_u64().and_then(|n| n.checked_sub(1)).ok_or("span_unavailable")?;
+                let line = lines.get(index as usize).ok_or("stale_since_verify")?;
+                if Some(line.trim_end_matches('\r')) != hit["snippet"].as_str() {
+                    return Err("stale_since_verify");
+                }
+            }
+            Ok(sha256::sha256_hex(&bytes))
+        });
+        for hit in hits {
+            match &snapshot {
+                Ok(digest) => hit["fileBlake3"] = digest.as_str().into(),
+                Err(status) => hit["contextStatus"] = (*status).into(),
+            }
+        }
+    }
+}
+
 fn verified_source(root: &Path, item: &Value) -> Result<String, &'static str> {
     let digest = item["fileBlake3"].as_str().filter(|s| !s.is_empty()).ok_or("digest_unavailable")?;
-    let path = verify_confined_rel_path(root, item["file"].as_str().ok_or("span_unavailable")?)
-        .map_err(|_| "stale_since_verify")?;
-    let bytes = fs::read(path).map_err(|_| "stale_since_verify")?;
+    let bytes = confined_bytes(root, item["file"].as_str().ok_or("span_unavailable")?)?;
     (sha256::sha256_hex(&bytes) == digest).then_some(()).ok_or("stale_since_verify")?;
     String::from_utf8(bytes).map_err(|_| "span_unavailable")
 }
@@ -171,9 +203,12 @@ impl OutputView {
             item["bodyStatus"] = status.into();
         }
         if !context { return Ok(false); }
-        let first = start.saturating_sub(self.radius + 1);
+        let search = item.get("snippet").is_some() && item.get("kind").is_none();
+        let before = if search { self.radius.min(20) } else { self.radius };
+        let first = start.saturating_sub(before + 1);
         let requested = (end.max(start) + self.radius).min(lines.len());
-        let last = requested.min(first + self.remaining);
+        let budget = if search { self.remaining.min(40) } else { self.remaining };
+        let last = requested.min(first + budget);
         if first < last {
             item["contextStartLine"] = (first + 1).into();
             item["contextEndLine"] = last.into();
@@ -203,8 +238,10 @@ impl OutputView {
         }
         for &(key, inline, short) in OUTPUT_ROWS {
             let Some(items) = out.get_mut(key).and_then(Value::as_array_mut) else { continue };
+            let search = key == "matches" && self.radius > 0;
+            if search { bind_search_snapshots(root, items); }
             for item in items {
-                if inline { truncated |= self.inline(root, item)?; }
+                if inline && item.get("contextStatus").is_none() { truncated |= self.inline(root, item)?; }
                 if self.spec.fields.is_none() { continue; }
                 let row = item.as_object_mut().unwrap();
                 row.remove("receiptId");
@@ -1938,4 +1975,18 @@ mod output_tests {
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_search_projection() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut view = OutputView { spec: &OUTPUT_MODE_SPECS[0], body: false, radius: 2, remaining: CONTEXT_LIMIT };
+    let raw = object!({"matches": [{"file":"Cargo.toml", "line":1, "snippet":"[package]"}]});
+    let result: Value = serde_json::from_str(&view.project(root, raw.to_string()).unwrap()).unwrap();
+    let hit = &result["matches"][0];
+    assert_eq!(hit["contextLines"][0], "[package]");
+    let mut stale = hit.clone();
+    stale["fileBlake3"] = "different".into();
+    assert_eq!(verified_source(root, &stale), Err("stale_since_verify"));
 }

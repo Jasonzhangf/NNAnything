@@ -240,3 +240,58 @@ test('two bindings report both declarations without guessing', t => {
   assert.deepEqual(j.verifiedMatches, []);
   assert.deepEqual(j.candidateAnchors.map(a => [a.file, ...position(a), a.snippet.trim()]).sort(), [2, 8].map(line => ['flow.ts', line, 7, 'let amount = 1;']));
 });
+
+for (const flags of [[], ['--regex']]) test(`snapshot context ${flags[0] ?? 'literal'}`, t => {
+  const lines = ['// a', '// b', '  fn needle() {}', '// c', '// d'];
+  const { run } = fixture(t, { 'a.rs': lines.join('\n') });
+  const [hit] = run(0, 'search', '.', ['--pattern', 'needle', ...flags, '--context-lines', '2']).matches;
+  assert.notEqual(hit.contextStatus, 'digest_unavailable');
+  assert.deepEqual(hit.contextLines, lines);
+});
+
+test('snapshot context respects per-hit and shared budgets', t => {
+  const text = ['// pad\n'.repeat(50), '// needle\n'.repeat(12), '// pad\n'.repeat(50)].join('');
+  const { run } = fixture(t, { 'a.rs': text });
+  const result = run(0, 'search', '.', ['--pattern', 'needle', '--context-lines', '40']);
+  const counts = result.matches.map(hit => hit.contextLines?.length ?? 0);
+  assert.ok(counts.every(count => count <= 40));
+  assert.equal(counts.reduce((a, b) => a + b), 400);
+  assert.equal(result.contextTruncated, true);
+});
+
+const signature = `pub async fn long_task<T>(
+    a: T,
+    b: usize,
+    c: usize,
+    d: usize,
+) -> usize
+where
+    T: Fn() -> usize,
+{
+    a() + b + c + d
+}
+`;
+for (const [status, text] of [['ok', signature], ['span_unavailable', signature.replace('{', '\n'.repeat(65) + '{')]]) {
+  test(`snapshot body ${status}`, t => {
+    const { run } = fixture(t, { 'a.rs': text });
+    const [hit] = run(0, 'symbols', 'a.rs', ['--symbol', 'long_task', '--declarations-only', '--include-body']).verifiedMatches;
+    assert.equal(hit.bodyStatus, status);
+    assert.equal(hit.bodyTruncated, false);
+    if (status === 'ok') {
+      assert.equal(hit.bodyEndLine, 11);
+      assert.equal(hit.body, text);
+    } else assert.equal(hit.body, undefined);
+  });
+}
+
+for (const [file, head, tail] of [
+  ['a.ts', 'export function task<T>(', 'a: T): { value: T } {\n  return { value: a };\n}'],
+  ['a.swift', 'func task<T>(', '_ a: T) -> T {\n  return a\n}'],
+  ['a.cpp', 'int task(', 'int a) {\n  return a;\n}'],
+]) test(`snapshot long signature ${file}`, t => {
+  const text = head + '\n'.repeat(8) + tail;
+  const { run } = fixture(t, { [file]: text });
+  const [hit] = run(0, 'symbols', file, ['--symbol', 'task', '--declarations-only', '--include-body']).verifiedMatches;
+  assert.equal(hit.body, text);
+  assert.equal(hit.bodyStatus, 'ok');
+});

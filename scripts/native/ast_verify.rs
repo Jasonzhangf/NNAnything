@@ -30,6 +30,10 @@ pub struct SiteAnalysis {
 }
 
 fn find_matching_delim(tokens: &[Token], open_idx: usize, open_ch: char, close_ch: char) -> usize {
+    matching_close(tokens, open_idx, open_ch, close_ch).unwrap_or_else(|| tokens.len().saturating_sub(1))
+}
+
+fn matching_close(tokens: &[Token], open_idx: usize, open_ch: char, close_ch: char) -> Option<usize> {
     let mut depth = 0i32;
     for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
         if tok.kind == TokKind::Punct(open_ch) {
@@ -37,11 +41,51 @@ fn find_matching_delim(tokens: &[Token], open_idx: usize, open_ch: char, close_c
         } else if tok.kind == TokKind::Punct(close_ch) {
             depth -= 1;
             if depth <= 0 {
-                return idx;
+                return Some(idx);
             }
         }
     }
-    tokens.len().saturating_sub(1)
+    None
+}
+
+// Bound signature lookahead, not the body: the output layer owns body truncation.
+fn signature_window(tokens: &[Token], name: usize) -> &[Token] {
+    let tail = &tokens[name + 1..tokens.len().min(name + 1025)];
+    &tail[..tail.partition_point(|t| t.line <= tokens[name].line + 64)]
+}
+
+fn parameters(sig: &[Token]) -> Option<std::ops::Range<usize>> {
+    let open = match sig.first()?.kind {
+        TokKind::Punct('<') => matching_close(sig, 0, '<', '>')? + 1,
+        _ => 0,
+    };
+    (sig.get(open)?.kind == TokKind::Punct('(')).then_some(())?;
+    Some(open + 1..matching_close(sig, open, '(', ')')?)
+}
+
+fn function_span(tokens: &[Token], name: usize, lang: Lang) -> Option<(usize, usize)> {
+    let sig = signature_window(tokens, name);
+    let mut i = parameters(sig)?.end + 1;
+    while let Some(token) = sig.get(i) {
+        i = match &token.kind {
+            TokKind::Punct('(') => matching_close(sig, i, '(', ')')? + 1,
+            TokKind::Punct('[') => matching_close(sig, i, '[', ']')? + 1,
+            TokKind::Punct('<') => matching_close(sig, i, '<', '>')? + 1,
+            TokKind::Punct('{') if lang == Lang::Ts && matches!(sig[i - 1].kind,
+                TokKind::Punct(':' | '|' | '&') | TokKind::Arrow) => matching_close(sig, i, '{', '}')? + 1,
+            TokKind::Punct('{') => {
+                let open = name + 1 + i;
+                return Some((open, matching_close(tokens, open, '{', '}')?));
+            }
+            TokKind::Punct(';') => return Some((name + 1 + i, name + 1 + i)),
+            TokKind::Punct('}') => return None,
+            TokKind::Ident(next) if matches!(next.as_str(), "function" | "func")
+                || (lang == Lang::Rust && next == "fn" && matches!(sig.get(i+1)?.kind, TokKind::Ident(_)))
+                || (lang == Lang::Swift && matches!(next.as_str(), "var" | "let" | "init" | "deinit" | "subscript" | "typealias" | "associatedtype")) => return None,
+            _ => i + 1,
+        };
+    }
+    None
 }
 
 pub fn resolve_module_candidates(
@@ -571,26 +615,22 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
                     let s_line = tokens[i].line;
                     let mut params_and_locals = BTreeMap::<String, Vec<usize>>::new();
                     let mut p_idx = i + 2;
-                    while p_idx < tokens.len() && tokens[p_idx].line <= s_line + 4 {
-                        if tokens[p_idx].kind == TokKind::Punct('(') {
-                            let close_p = find_matching_delim(&tokens, p_idx, '(', ')');
-                            for k in p_idx + 1..close_p {
-                                if let TokKind::Ident(id) = &tokens[k].kind {
-                                    let prev = tokens.get(k.saturating_sub(1)).map(|t| &t.kind);
-                                    let is_type_annot = matches!(prev, Some(TokKind::Punct(':')) | Some(TokKind::Arrow));
-                                    if !is_type_annot && id != "self" && id != "mut" && id != "ref" {
-                                        params_and_locals.entry(id.clone()).or_default().push(k);
-                                    }
+                    if let Some(params) = parameters(signature_window(&tokens, i + 1)) {
+                        p_idx += params.end + 1;
+                        for k in i + 2 + params.start..i + 2 + params.end {
+                            if let TokKind::Ident(id) = &tokens[k].kind {
+                                let prev = tokens.get(k.saturating_sub(1)).map(|t| &t.kind);
+                                let is_type_annot = matches!(prev, Some(TokKind::Punct(':')) | Some(TokKind::Arrow));
+                                if !is_type_annot && id != "self" && id != "mut" && id != "ref" {
+                                    params_and_locals.entry(id.clone()).or_default().push(k);
                                 }
                             }
-                            p_idx = close_p + 1;
-                            break;
                         }
-                        p_idx += 1;
                     }
 
-                    let mut e_line = s_line;
+                    let mut e_line = 0;
                     if lang == Lang::Python {
+                        e_line = s_line;
                         let base_indent = tokens[i].indent;
                         for tok in tokens.iter().skip(p_idx) {
                             if tok.line > s_line && !matches!(tok.kind, TokKind::Newline) && tok.indent <= base_indent {
@@ -598,47 +638,29 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
                             }
                             e_line = e_line.max(tok.line);
                         }
-                    } else {
-                        let mut b_idx = p_idx;
-                        while b_idx < tokens.len() && tokens[b_idx].line <= s_line + 6 {
-                            // Swift protocol requirements end before the next member or closing brace.
-                            if lang == Lang::Swift && (tokens[b_idx].kind == TokKind::Punct('}')
-                                || matches!(&tokens[b_idx].kind, TokKind::Ident(next) if matches!(next.as_str(),
-                                    "func" | "var" | "let" | "init" | "deinit" | "subscript" | "typealias" | "associatedtype")))
-                            {
-                                break;
-                            }
-                            if tokens[b_idx].kind == TokKind::Punct('{') {
-                                let close_b = find_matching_delim(&tokens, b_idx, '{', '}');
-                                e_line = tokens[close_b].line;
-                                for k in b_idx + 1..close_b {
-                                    if let TokKind::Ident(lk) = &tokens[k].kind {
-                                        if lk == "var" || (!matches!(lang, Lang::Ts | Lang::Js)
-                                            && matches!(lk.as_str(), "let" | "const")) {
-                                            let next_idx = if tokens
-                                                .get(k + 1)
-                                                .and_then(|t| match &t.kind {
-                                                    TokKind::Ident(s) if s == "mut" => Some(()),
-                                                    _ => None,
-                                                })
-                                                .is_some()
-                                            {
-                                                k + 2
-                                            } else {
-                                                k + 1
-                                            };
-                                            if let Some(TokKind::Ident(var_name)) = tokens.get(next_idx).map(|t| &t.kind) {
-                                                params_and_locals.entry(var_name.clone()).or_default().push(next_idx);
-                                            }
-                                        }
+                    } else if let Some((b_idx, close_b)) = function_span(&tokens, i + 1, lang) {
+                        e_line = tokens[close_b].line;
+                        for k in b_idx + 1..close_b {
+                            if let TokKind::Ident(lk) = &tokens[k].kind {
+                                if lk == "var" || (!matches!(lang, Lang::Ts | Lang::Js)
+                                    && matches!(lk.as_str(), "let" | "const")) {
+                                    let next_idx = if tokens
+                                        .get(k + 1)
+                                        .and_then(|t| match &t.kind {
+                                            TokKind::Ident(s) if s == "mut" => Some(()),
+                                            _ => None,
+                                        })
+                                        .is_some()
+                                    {
+                                        k + 2
+                                    } else {
+                                        k + 1
+                                    };
+                                    if let Some(TokKind::Ident(var_name)) = tokens.get(next_idx).map(|t| &t.kind) {
+                                        params_and_locals.entry(var_name.clone()).or_default().push(next_idx);
                                     }
                                 }
-                                break;
-                            } else if tokens[b_idx].kind == TokKind::Punct(';') {
-                                e_line = tokens[b_idx].line;
-                                break;
                             }
-                            b_idx += 1;
                         }
                     }
 
@@ -1009,7 +1031,12 @@ pub fn verify_prepared_site_ast(
         .iter()
         .find(|b| b.start_line == line && b.name == target_symbol)
         .map(|b| b.end_line)
-        .unwrap_or(line);
+        .unwrap_or_else(|| {
+            if is_top_or_type_decl && (method_head || lang == Lang::Cpp) {
+                return function_span(tokens, t_idx, lang).map_or(0, |(_, close)| tokens[close].line);
+            }
+            line
+        });
 
     match query_kind {
         QueryKind::Symbols => SiteAnalysis {
@@ -1102,4 +1129,12 @@ pub fn verify_prepared_site_ast(
             unrelated_macro_lines: unrelated_macros,
         },
     }
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_signature_span() {
+    let src = "pub async fn task<T>(\n a: T,\n b: usize,\n c: usize,\n d: usize,\n) -> usize\nwhere\n T: Fn() -> usize,\n{\n a()+b+c+d\n}";
+    let ast = prepare_site_ast(src, Lang::Rust);
+    assert_eq!(ast.blocks.iter().find(|b| b.name == "task").unwrap().end_line, 11);
 }
