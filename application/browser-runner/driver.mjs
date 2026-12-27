@@ -207,6 +207,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
   let pageNumber=1, expectedUrl=url, nextWitness;
   const more=goal?.loadMore===true && space.media?.more;
   const extracted=new Set();
+  let remainingChars=goal.maxChars ?? 12000;
   let loadedThrough=0, batch=1;
   let submitted = false;
   const priorLinks = new Set();
@@ -357,9 +358,34 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       let activeEditable = false;
 
       const observeProperties = statusTo?.relation || statusTo?.names?.some(n=>typeof n==="object");
+      const reading = goalSpec.goalKind === "page_read";
+      const BLOCK_ROLE_SPECS = {h1:"heading",h2:"heading",h3:"heading",h4:"heading",h5:"heading",h6:"heading",
+        p:"paragraph",blockquote:"paragraph",pre:"code",table:"table",li:"list_item"};
+      const blockSelector = Object.keys(BLOCK_ROLE_SPECS).join(",");
+      const exclude = 'nav,header,footer,aside,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[hidden],[aria-hidden="true"],[data-ad],[role="dialog"],[aria-modal="true"],.ad,.advertisement,[aria-label="advertisement" i]';
+      const bodyRoot = reading && (["article","main",'[role="main"]'].map(sel=>document.querySelector(sel)).find(Boolean) || document.body);
+      const occurrences = new Map();
+      const blockFor = el => {
+        const blockKind = BLOCK_ROLE_SPECS[el.localName];
+        if (!blockKind || !bodyRoot.contains(el) || el.closest(exclude) || el.parentElement?.closest("pre,table,blockquote") ||
+            (el.localName==="li" && el.querySelector(blockSelector))) return;
+        const raw = el.innerText;
+        const norm = raw.trim().replace(/\s+/g," ");
+        if (norm.length<2) return;
+        const identity = blockKind+"|"+norm;
+        const index = occurrences.get(identity) ?? 0;
+        occurrences.set(identity,index+1);
+        let hash=2166136261;
+        for(const ch of identity+"|"+index) hash=Math.imul(hash ^ ch.codePointAt(0),16777619);
+        const text = ["code","table"].includes(blockKind) ? raw : norm;
+        return {key:"block:"+(hash>>>0).toString(16),blockKind,text,
+          ...(blockKind==="heading" ? {level:Number(el.localName[1])} : {}),
+          ...(bodyRoot===document.body ? {contentFallback:"body"} : {})};
+      };
       const allNodes = Array.from(
         document.querySelectorAll(
           "button, a[href], input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='menuitem'], [data-surface-kind], [data-item-key], article, h1, h2, h3, [role='status']" +
+          (reading ? ", "+blockSelector : "") +
           (observeProperties ? ", [aria-label]" : ""),
         ),
       );
@@ -480,6 +506,11 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         return parts.filter((_, i) => visible[i]).map(t => t.data.trim());
       }));
       hasCaptchaBarrier = challenge || foreground.some(text => text.some(s => prompt.test(s)) || prompt.test(text.join("")));
+      if (reading) {
+        const notices=foreground.map(parts=>parts.join(" "));
+        hasAuthBarrier=notices.some(s=>/^(?:sign in|log in|login) to (?:continue|read)|登录后继续/i.test(s));
+        hasPaymentBarrier=notices.some(s=>/^(?:subscribe|pay) to (?:continue|read)|付费阅读/i.test(s));
+      }
       const recovery = goalSpec?.riskRecovery;
       let recoveryWitness;
       if (recovery) {
@@ -607,6 +638,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         };
       };
       for (const el of allNodes) {
+        const block = reading && blockFor(el);
         const op = effOpacity(el);
         if (op <= 0.05) continue;
         const r = el.getBoundingClientRect();
@@ -725,7 +757,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
             else if (onResults && !link.search && itemLabel && !oldLinks.has(key)) itemKey = key;
           }
         }
-        let surfaceKind = nextHref ? "next_page" : explicitKind;
+        if (reading) itemKey = block?.key ?? "";
+        let surfaceKind = reading ? (itemKey ? "item" : "control") : nextHref ? "next_page" : explicitKind;
         // CSS capitalization changes innerText but leaves the witnessed text nodes unchanged.
         if(witnessPt && moreText.has(el) &&
             moreText.get(el).trim().replace(/\s+/g," ").toLowerCase()===media.more.label.toLowerCase() &&
@@ -777,7 +810,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
 
         const targetSlotName = el.getAttribute("data-slot") || el.getAttribute("name") || "";
         const currentValue = editable ? String(el.value ?? el.textContent ?? "") : "";
-        const itemFieldsJson = itemKey
+        const itemFieldsJson = block ? JSON.stringify(block) : itemKey
           ? JSON.stringify({ key: itemKey, label:itemLabel, ...(media ? {query:currentUrl.searchParams.get(media.param)} : search ? {query} : {}),
               ...snippetFields(el),
               ...(media?.engine ? {engine:media.engine,linkKind} : {}),
@@ -1036,6 +1069,25 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       };
     }, {goalSpec: goal, riskSource: riskPrompt.source, statusTo, startUrl:expectedUrl, submitted, query,pageNumber,
         prior:[...priorLinks],media:space.media,batch});
+    if(goal.goalKind==="page_read") {
+      let available=remainingChars;
+      let slots=(goal.conditions[0].targetCount ?? 60)-extracted.size;
+      for(const row of snapshot.elements) {
+        if(!row.itemKey || row.exposureState!=="exposed") continue;
+        if(extracted.has(row.itemKey) || !available || !slots) {
+          row.itemKey=""; row.surfaceKind="control"; row.itemFieldsJson="{}";
+          continue;
+        }
+        const fields=JSON.parse(row.itemFieldsJson);
+        const chars=Array.from(fields.text);
+        const limit=Math.min(available,["code","table"].includes(fields.blockKind)?4000:available);
+        fields.truncated=chars.length>limit;
+        fields.text=chars.slice(0,limit).join("");
+        available-=Math.min(limit,chars.length);
+        slots--;
+        row.itemFieldsJson=JSON.stringify(fields);
+      }
+    }
     if(trigger){
       started??=performance.now();
       proofOwner??=snapshot.proofOwner;
@@ -1104,11 +1156,12 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       const timing=TIMING[op];
       const next=op==="BROWSER_NAV_OP" && cmd.navKind==="next";
       const loadingMore=more && op==="MOUSE_CLICK_AT";
+      if (goal.goalKind==="page_read" && !SEARCH_READ_OPS.has(op)) throw new Error("PAGE_READ_ONLY");
       if (space.media && !SEARCH_READ_OPS.has(op) && !next && !loadingMore) throw new Error("MEDIA_READ_ONLY");
       const previous=nextWitness;
       const boundEdge = lastEdge;
       const frameNow = await observeInPage();
-      if (frameNow.hasCaptchaBarrier) {
+      if (frameNow.hasCaptchaBarrier || (goal.goalKind==="page_read" && (frameNow.hasAuthBarrier || frameNow.hasPaymentBarrier))) {
         return {ok:true, actuationStatus:"refused_risk", refusalCode:"RISK_CONTROL_DETECTED",
           frame:frameNow, extractedItems:[], latencyMs:Date.now() - t0};
       }
@@ -1149,6 +1202,10 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         const extractedItems = frame.elements
           .filter((e) => e.exposureState === "exposed" && e.surfaceKind === "item" && e.itemKey)
           .map((e) => ({ itemKey: e.itemKey, fieldsJson: e.itemFieldsJson }));
+        if(goal.goalKind==="page_read") for(const item of extractedItems) {
+          remainingChars-=Array.from(JSON.parse(item.fieldsJson).text).length;
+          extracted.add(item.itemKey);
+        }
         if(more) for(const item of extractedItems) extracted.add(item.itemKey);
         return {
           ok: true,
@@ -2283,6 +2340,12 @@ async function runDriverLoop(input,output,pageHost) {
           break;
         }
         try {
+          if (msg.cmd==="OPEN" && msg.goal?.goalKind==="page_read") {
+            const url=new URL(msg.url);
+            if(!/^https?:\/\/[^/@?#\\\s]+(?:[/?#]|$)/i.test(msg.url) || url.username || url.password)
+              throw new Error("INVALID_READ_URL");
+            if(typeof pageHost!=="function") throw new Error("PAGE_BACKEND_REQUIRED");
+          }
           if (msg.cmd==="DOCTOR") {
             if (!egoRuntime) throw new Error("EGO_RUNTIME_REQUIRED");
             await egoProfile({profile:gate.profileId},bindings);

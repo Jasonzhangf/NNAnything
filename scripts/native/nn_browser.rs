@@ -239,6 +239,7 @@ impl Drop for BrowserDriverGuard {
 
 #[derive(Clone, Debug)]
 struct ParsedGoalSpec {
+    max_chars: i64,
     recovery_ms: Option<u64>,
     status_condition: Option<StatusCondition>,
     profile_id: String,
@@ -502,6 +503,12 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         .or_else(|| val.field_str("goal_kind"))
         .unwrap_or("browser_goal")
         .to_string();
+    let read = goal_kind == "page_read";
+    let max_chars = val.field_i64("maxChars").unwrap_or(12000);
+    if read && (!safe_http_url(&url) || !(1..=60000).contains(&max_chars)
+        || val.field("riskRecovery").is_some() || val.field("searchResults").is_some()) {
+        return Err("invalid page_read URL, options or maxChars".into());
+    }
     let follow_next_page = val.field_bool("followNextPage") == Some(true);
     let load_more = val.field_bool("loadMore") == Some(true);
     if load_more && (goal_kind != "web_search" || follow_next_page) {
@@ -515,7 +522,7 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         .or_else(|| val.field_i64("max_steps"))
         .unwrap_or(DEFAULT_MAX_STEPS)
         .clamp(1, if follow_next_page { browser_tables::MAX_PAGED_SEARCH_STEPS } else { 200 });
-    let stop_before_pay = val.field_bool("stopBeforePay").unwrap_or(true);
+    let stop_before_pay = read || val.field_bool("stopBeforePay").unwrap_or(true);
     let allow_nav_back = val.field_bool("allowNavBack").unwrap_or(false);
     let submit_on_enter = val.field_bool("submitOnEnter").unwrap_or(false);
 
@@ -537,7 +544,7 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
                 .to_string();
             let slot_name = c.field_str("slotName").unwrap_or("").to_string();
             let expected_value = c.field_str("expectedValue").unwrap_or("").to_string();
-            let target_count = c.field_i64("targetCount").unwrap_or(1).max(1);
+            let target_count = if read { c.field_i64("targetCount").unwrap_or(60) } else { c.field_i64("targetCount").unwrap_or(1).max(1) };
             let required = c.field_bool("required").unwrap_or(true);
             conditions.push(LedgerCondition {
                 cond_id,
@@ -551,6 +558,10 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
                 evidence: String::new(),
             });
         }
+    }
+    if read && (conditions.len()!=1 || conditions[0].cond_kind!="extract_items"
+        || !conditions[0].required || !(1..=200).contains(&conditions[0].target_count)) {
+        return Err("page_read requires one extract_items condition (1..200)".into());
     }
     if conditions.is_empty() {
         return Err("BrowserGoalSpec requires at least one entry in 'conditions'".to_string());
@@ -566,6 +577,7 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
             .ok_or("invalid riskRecovery timeoutMs")? as u64)
     } else { None };
     Ok(ParsedGoalSpec {
+        max_chars,
         recovery_ms,
         status_condition: StatusCondition::parse(&val, &conditions)?,
         profile_id,
@@ -1017,6 +1029,7 @@ fn refresh_goal_ledger_from_observation(
     db: &BrowserDb,
     run_id: &str,
     parsed: &ParsedDriverFrame,
+    goal: &ParsedGoalSpec,
     clicked_label_ok: Option<(&str, &str, bool)>,
 ) -> Result<Vec<LedgerCondition>, String> {
     let extracted_total = db.query_i64(
@@ -1057,6 +1070,22 @@ fn refresh_goal_ledger_from_observation(
                 if current_count >= target_count {
                     status = "satisfied".to_string();
                     evidence = format!("extracted_{}_of_{}", current_count, target_count);
+                } else if goal.goal_kind == "page_read" && current_count > 0 {
+                    let chars = db.query_i64("SELECT SUM(length(json_extract(fields_json,'$.text'))) FROM extracted_items WHERE run_id=?1", &[SqlParam::Text(run_id.into())])?;
+                    let f = &parsed.frame;
+                    let keys = load_collected_keys(db, run_id)?;
+                    let exhausted = f.scroll_y >= f.max_scroll_y - 2.0 && !f.visual_loading && f.inflight_mutations == 0
+                        && !parsed.elements.iter().any(|el| el.surface_kind == "item" && el.exposure_state == "exposed" && !keys.contains(&el.item_key));
+                    if chars >= goal.max_chars {
+                        status = "satisfied".into();
+                        evidence = "max_chars".into();
+                    } else if exhausted {
+                        status = "satisfied_at_bottom".into();
+                        evidence = "no_new_blocks".into();
+                    } else {
+                        status = "pending".into();
+                        evidence.clear();
+                    }
                 }
             }
             "dismiss_modal" => {
@@ -1439,6 +1468,10 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
             item_suffix.push_str(&format!(r#","navigation":[{}]"#, navigation.join(",")));
         }
     }
+    if ep[3].as_str()=="page_read" {
+        let regions=db.query("SELECT DISTINCT j.value FROM viewport_frames f, json_each(f.unassessed_json) j WHERE f.run_id=?1", &[SqlParam::Text(run_id.into())])?;
+        item_suffix.push_str(&format!(r#","unassessedRegions":[{}]"#,regions.iter().map(|r|r[0].as_str()).collect::<Vec<_>>().join(",")));
+    }
     if matches!(output, ItemOutput::Inline { compact:true, .. }) {
         return Ok(format!(r#"{{"ok":true,"runId":{},"status":{},"stopReason":{},"extractedItemsCount":{},"observationFailure":{}{} }}"#,
             escape_json_str(run_id), escape_json_str(ep[4].as_str()), escape_json_str(ep[5].as_str()), extracted_count, failure, item_suffix));
@@ -1528,7 +1561,10 @@ fn shortcut(kind: &str, allowed: &[&str], args: &[String]) -> Result<i32, &'stat
                 goal[field] = value.parse::<u32>().ok().filter(|n| *n>0).ok_or(INVALID)?.into();
             }
         }
-        return Err(FUTURE);
+        goal["conditions"] = serde_json::json!([{"id":"blocks","kind":"extract_items","targetCount":60}]);
+        run.push(goal.to_string());
+        if let Some(path) = flags.get("--db-path") { run.extend(["--db-path".into(), (*path).into()]); }
+        return Ok(cmd_run(&run, Some((60, flags.contains_key("--compact")))));
     }
     if flags.contains_key("--read-top") { return Err(FUTURE); }
     let top = flags.get("--top").unwrap_or(&"10").parse::<usize>().ok()
@@ -1642,7 +1678,7 @@ fn cmd_run(args: &[String], search: Option<(usize,bool)>) -> i32 {
     };
 
     if !safe_http_url(&goal.url) { return argument_error("ARGUMENTS_INVALID"); }
-    if goal.goal_kind == "page_read" { return argument_error("NOT_IMPLEMENTED_YET"); }
+    inline |= goal.goal_kind == "page_read";
     // Hard profile gate BEFORE touching driver or browser!
     let verified_profile = match validate_isolated_profile_id(&goal.profile_id) {
         Ok(p) => p,
@@ -1940,7 +1976,7 @@ fn run_steps(
 
         let obs_complete = !before_parsed.frame.unassessed_blocking_gap
             && !before_parsed.frame.has_captcha_barrier;
-        let ledger = refresh_goal_ledger_from_observation(db, run_id, &before_parsed, None)?;
+        let ledger = refresh_goal_ledger_from_observation(db, run_id, &before_parsed, goal, None)?;
         let (history_by_elem, global_no_effect_ops) = load_attempt_history(db, run_id)?;
         let collected_item_keys = load_collected_keys(db, run_id)?;
 
@@ -2041,7 +2077,14 @@ fn run_steps(
 
         // 3. Check terminal operators
         if chosen.op.is_terminal() {
+            let bottom_stop = goal.goal_kind == "page_read"
+                && ctx.ledger.iter().any(|c| c.status == "satisfied_at_bottom");
+            let empty_read = goal.goal_kind == "page_read"
+                && ctx.ledger.iter().all(|c| c.current_count == 0)
+                && ctx.frame.scroll_y >= ctx.frame.max_scroll_y - 2.0
+                && !ctx.frame.visual_loading;
             let (term_state, stop_reason) = match chosen.op {
+                BrowserOp::StopAchieved if bottom_stop => ("Achieved", "PAGE_BOTTOM_REACHED"),
                 BrowserOp::StopAchieved => ("Achieved", "GOAL_ACHIEVED"),
                 BrowserOp::PauseNeedsHuman if before_parsed.frame.has_captcha_barrier => {
                     let risk = match goal.recovery_ms {
@@ -2050,6 +2093,15 @@ fn run_steps(
                     };
                     ("PausedHuman",risk.reason())
                 }
+                BrowserOp::PauseNeedsHuman
+                    if goal.goal_kind == "page_read"
+                        && (before_parsed.frame.has_auth_barrier
+                            || before_parsed.frame.has_payment_barrier) =>
+                {
+                    ("PausedHuman", "HUMAN_HANDOFF_REQUIRED")
+                }
+                BrowserOp::PauseNeedsHuman if empty_read => ("Unachievable", "EMPTY_CONTENT"),
+                BrowserOp::StopUnachievable if empty_read => ("Unachievable", "EMPTY_CONTENT"),
                 BrowserOp::PauseNeedsHuman => ("PausedHuman", "HUMAN_HANDOFF_REQUIRED"),
                 _ => ("Unachievable", chosen.gate_reason.as_str()),
             };
@@ -2234,7 +2286,7 @@ fn run_steps(
         } else {
             None
         };
-        let post=refresh_goal_ledger_from_observation(db, run_id, &after_parsed, clicked_ok)?;
+        let post=refresh_goal_ledger_from_observation(db, run_id, &after_parsed, goal, clicked_ok)?;
         let progress=post.iter().any(|c|c.required && ctx.ledger.iter().any(|old|
             old.cond_id==c.cond_id && old.status!="satisfied" && c.current_count>old.current_count)
             && browser_tables::PROGRESS_LINKS.contains(&(chosen.op,c.cond_kind.as_str())));
@@ -2733,7 +2785,7 @@ fn print_help() {
         "nn-browser (single-table pure-viewport browser engine)
 Usage:
   nn-browser search --engine <engine> --query <text> [--top <1..50>] [--follow-next-page|--load-more] [--compact] [--db-path <p>]
-  nn-browser read --url <http(s)://...> (not implemented yet)
+  nn-browser read --url <http(s)://...> [--max-chars <n>] [--max-steps <n>] [--db-path <p>]
   nn-browser run --goal <json-or-file> [--inline-items] [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
   nn-browser trace --run-id <id> [--db-path <p>] [--items]
   nn-browser memory --split <train|dev|verification> [--db-path <p>] [--rebuild]

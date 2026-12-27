@@ -329,7 +329,7 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
     for cond in &ctx.ledger {
         if cond.required {
             total_required += 1;
-            if cond.status == "satisfied" {
+            if matches!(cond.status.as_str(), "satisfied" | "satisfied_at_bottom") {
                 satisfied_required += 1;
             }
         }
@@ -357,7 +357,7 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
     }
 
     let all_required_satisfied = total_required > 0 && satisfied_required == total_required;
-    let pending_extract_needed = extract_target_total > extract_current_total;
+    let pending_extract_needed = !all_required_satisfied && extract_target_total > extract_current_total;
 
     let named_target=|el:&ElementSnapshot,exact| el.in_modal && el.exposure_state=="exposed"
         && ctx.ledger.iter().any(|c|c.required && c.cond_kind=="click_target"
