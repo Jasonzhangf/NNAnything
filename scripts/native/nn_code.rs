@@ -1691,11 +1691,24 @@ fn main() -> ExitCode {
             executions.push((scope_exit, rg_exec::rg_trace(&cmd, match_mode, std::slice::from_ref(sc), Some(scope_exit))));
         }
         let rg_exit = executions.iter().map(|(c, _)| *c).max_by_key(|c| (*c > 1, *c == 0)).unwrap_or(1);
-        let mut trace: Value = serde_json::from_str(&executions[0].1).map_err(|e| e.to_string()).unwrap_or(Value::Null);
-        if executions.len() > 1 {
-            trace["resolvedScopes"] = object!(norm_scopes);
-            trace["invocations"] = executions.iter().map(|(_, t)| serde_json::from_str::<Value>(t).unwrap_or(Value::Null)).collect();
-        }
+        let trace = (|| -> Result<Value, String> {
+            let invocations: Result<Vec<Value>, String> = executions.iter().map(|(_, raw_trace)|
+                serde_json::from_str(raw_trace).map_err(|error| error.to_string())).collect();
+            let invocations = invocations?;
+            let mut trace = invocations.first().cloned().ok_or_else(|| "rg produced no invocations".to_string())?;
+            if invocations.len() > 1 {
+                trace["resolvedScopes"] = object!(norm_scopes);
+                trace["args"] = Value::Array(invocations.iter().flat_map(|item| item["args"].as_array().into_iter().flatten().cloned()).collect());
+                trace["languageGlobs"] = Value::Array(invocations.iter().flat_map(|item| item["languageGlobs"].as_array().into_iter().flatten().cloned()).fold(Vec::new(), |mut acc, glob| {
+                    if !acc.contains(&glob) { acc.push(glob); }
+                    acc
+                }));
+                trace["rgExitCode"] = Value::from(rg_exit);
+                trace["invocations"] = Value::Array(invocations);
+            }
+            Ok(trace)
+        })();
+        let trace = match trace { Ok(value) => value, Err(error) => return reject_json("SEARCH_TRACE_FAILED", &error) };
         let gap_codes = [
             (!matches!(rg_exit, 0 | 1)).then_some("RG_SEARCH_NONZERO_EXIT"),
             truncated.then_some("RG_HIT_LIMIT"),

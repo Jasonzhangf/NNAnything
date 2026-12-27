@@ -77,16 +77,30 @@ impl RgMatchMode {
     }
 }
 
+// @table:protocols object=RgSelectionPolicy module=nn-code protocol=rg-selection-policy
+const RG_SELECTION_POLICIES: &[((bool, bool), bool, bool)] = &[
+    ((false, false), true, false), // directory recursion without positive globs: rg defaults
+    ((true, false), false, true),  // positive globs override ignore and include hidden entries
+    ((false, true), false, true),  // explicit file targets bypass ignore and hidden filters
+    ((true, true), false, true),
+];
+
+
 pub(crate) fn rg_trace(cmd: &Command, mode: RgMatchMode, scopes: &[String], code: Option<i32>) -> String {
     let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     let globs: Vec<_> = args.windows(2).take_while(|w| !matches!(w[0].as_str(), "--" | "-e"))
         .filter(|w| matches!(w[0].as_str(), "-g" | "--iglob") && !w[1].starts_with('!'))
         .map(|w| w[1].clone()).collect();
+    let targets = scopes;
+    let cwd = cmd.get_current_dir().map(Path::to_path_buf).unwrap_or_default();
+    let all_targets_are_files = !targets.is_empty() && targets.iter().all(|t|
+        fs::symlink_metadata(cwd.join(t)).map(|m| m.is_file()).unwrap_or(false));
     let join = |xs: &[String]| xs.iter().map(|x| escape_json_str(x)).collect::<Vec<_>>().join(",");
+    let selection = RG_SELECTION_POLICIES.iter().find(|row| row.0 == (!globs.is_empty(), all_targets_are_files)).unwrap();
     let code = code.map(|c| c.to_string()).unwrap_or_else(|| "null".to_string());
     format!(
-        "{{\"backend\":\"rg\",\"mode\":{},\"args\":[{}],\"resolvedScopes\":[{}],\"languageGlobs\":[{}],\"respectsGitignore\":true,\"hiddenIncluded\":false,\"rgExitCode\":{}}}",
-        escape_json_str(mode.spec().0), join(&args), join(scopes), join(&globs), code
+        "{{\"backend\":\"rg\",\"mode\":{},\"args\":[{}],\"resolvedScopes\":[{}],\"languageGlobs\":[{}],\"respectsGitignore\":{},\"hiddenIncluded\":{},\"rgExitCode\":{}}}",
+        escape_json_str(mode.spec().0), join(&args), join(scopes), join(&globs), selection.1, selection.2, code
     )
 }
 

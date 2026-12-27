@@ -64,10 +64,47 @@ for (const [pattern, source, mode, status, count] of cases) {
       : ['--json', '--line-number', '--column', '--no-messages', '--no-config', ...flags, '--', pattern, file];
     assert.deepEqual(result.executionTrace, {
       backend: 'rg', mode, args, resolvedScopes: [file], languageGlobs: [],
-      respectsGitignore: true, hiddenIncluded: false, rgExitCode: count ? 0 : 1,
+      respectsGitignore: false, hiddenIncluded: true, rgExitCode: count ? 0 : 1,
     });
   });
 }
+
+test('explicit ignored and hidden file scopes match argv behavior', t => {
+  const { repo, run } = fixture(t, 'visible.rs', 'needle visible\n');
+  mkdirSync(join(repo, '.git'));
+  writeFileSync(join(repo, '.gitignore'), 'ignored.rs\n');
+  writeFileSync(join(repo, '.hidden.rs'), 'needle hidden\n');
+  writeFileSync(join(repo, 'ignored.rs'), 'needle ignored\n');
+  for (const file of ['.hidden.rs', 'ignored.rs']) {
+    const result = run(0, 'search', file, '--pattern', 'needle');
+    assert.deepEqual(result.matches.map(hit => hit.file), [file]);
+    assert.equal(result.executionTrace.respectsGitignore, false);
+    assert.equal(result.executionTrace.hiddenIncluded, true);
+  }
+});
+
+test('explicit language glob trace matches observed hidden and gitignored files', t => {
+  const { repo, run } = fixture(t, 'vis.rs', 'needle visible\n');
+  mkdirSync(join(repo, '.git'));
+  writeFileSync(join(repo, '.gitignore'), 'ignored.rs\n');
+  writeFileSync(join(repo, '.hidden.rs'), 'needle hidden\n');
+  writeFileSync(join(repo, 'ignored.rs'), 'needle ignored\n');
+  const result = run(0, 'search', '.', '--language', 'rust', '--pattern', 'needle');
+  assert.deepEqual(result.matches.map(hit => hit.file).sort(), ['.hidden.rs', 'ignored.rs', 'vis.rs']);
+  assert.equal(result.executionTrace.respectsGitignore, false);
+  assert.equal(result.executionTrace.hiddenIncluded, true);
+  assert.deepEqual(result.executionTrace.languageGlobs, ['*.rs']);
+});
+
+test('explicit language glob facts agree when no hidden or ignored paths exist', t => {
+  const { repo, run } = fixture(t, 'vis.rs', 'needle visible\n');
+  mkdirSync(join(repo, '.git'));
+  writeFileSync(join(repo, '.gitignore'), 'ignored.rs\n');
+  const result = run(0, 'search', '.', '--language', 'rust', '--pattern', 'needle');
+  assert.deepEqual(result.matches.map(hit => hit.file), ['vis.rs']);
+  assert.equal(result.executionTrace.respectsGitignore, false);
+  assert.equal(result.executionTrace.hiddenIncluded, true);
+});
 
 for (const declarationsOnly of [true, false]) {
   test(`symbols not_found records real steps (declarationsOnly=${declarationsOnly})`, t => {
