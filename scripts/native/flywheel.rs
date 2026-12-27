@@ -762,7 +762,7 @@ fn label_receipted_episode(
                             return Err(format!("LABEL_EVIDENCE_CPP_CALL_DISCOVERY_INCOMPLETE run={run_id}"));
                         }
                     }
-                    if st.col_i64(3) != 0 {
+                    if st.col_i64(3) != 0 || payload.field_bool("payloadTruncated") == Some(true) {
                         return Err(format!("LABEL_EVIDENCE_TRUNCATED run={run_id}"));
                     }
                     if ![0, 1].contains(&st.col_i64(4)) {
@@ -1843,8 +1843,23 @@ pub fn daemon_start(
     ))
 }
 
+#[cfg(unix)]
+fn is_daemon_pid_alive(db_path: &Path) -> bool {
+    let (Some(pid), _) = read_daemon_pid_meta(db_path) else {
+        return false;
+    };
+    if !(2..=i32::MAX as i64).contains(&pid) {
+        return false;
+    }
+    unsafe { unix_sys::kill(pid as std::os::raw::c_int, 0) == 0 }
+}
+
 pub fn ensure_periodic_daemon_alive(db_path: &Path, base_model_path: &Path) {
     if env::var_os("NN_CODE_NO_AUTO_DAEMON").is_some() {
+        return;
+    }
+    #[cfg(unix)]
+    if is_daemon_pid_alive(db_path) {
         return;
     }
     if !is_daemon_running(db_path) && base_model_path.is_file() {

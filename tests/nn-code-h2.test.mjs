@@ -117,7 +117,7 @@ test('real rg comma quantifier matches only readXBit with compact context', t =>
   const j = fixture(t, sample).regex(0, 'read.{1,4}Bit', '--compact', '--context-lines', '1');
   assert.equal(j.compact, true);
   assert.equal(j.pattern, 'read.{1,4}Bit');
-  assert.deepEqual(j.matches.map(m => [m.file, m.line, m.col]), [['a.ts', 2, 1]]);
+  assert.deepEqual(j.matches.map(m => [j.files[m.f], m.l, m.c]), [['a.ts', 2, 1]]);
   const [m] = j.matches;
   if (m.contextStatus !== 'digest_unavailable') assert.deepEqual(m.contextLines, ['readBit', 'readXBit', 'readonly']);
 });

@@ -73,12 +73,48 @@ struct OutputSpec {
     indexed_queries: &'static [&'static str],
 }
 
+// @table:protocols object=DirectionPolicy module=nn-code protocol=direction-support
+// (effective kind, allowed directions, default direction)
+const DIRECTION_TARGETS: &[(&str, &[&str], &str)] = &[
+    ("calls", &["callers", "callees", "both"], "callers"),
+    ("call-depth", &["callers", "callees", "both"], "callers"),
+    ("value-flow", &["origin", "sink", "both"], "origin"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallDirection {
+    Callers,
+    Callees,
+    Both,
+}
+
+// @table:protocols object=CallDirection module=nn-code protocol=direction
+const CALL_DIRECTIONS: &[(&str, CallDirection)] = &[
+    ("callers", CallDirection::Callers),
+    ("callees", CallDirection::Callees),
+    ("both", CallDirection::Both),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlowDirection {
+    Origin,
+    Sink,
+    Both,
+}
+
+// @table:protocols object=FlowDirection module=nn-code protocol=direction
+const VALUE_FLOW_DIRECTIONS: &[(&str, FlowDirection)] = &[
+    ("origin", FlowDirection::Origin),
+    ("sink", FlowDirection::Sink),
+    ("both", FlowDirection::Both),
+];
+
 // @table:protocols object=OutputSpec module=nn-code protocol=output-mode
 const OUTPUT_MODE_SPECS: &[OutputSpec] = &[
     OutputSpec { flags: (false, false), trace: false, fields: None, unverified: usize::MAX, loose_sample: 20, loose_display: 20, indexed_queries: &[] },
     OutputSpec { flags: (false, true), trace: true, fields: None, unverified: usize::MAX, loose_sample: 20, loose_display: 20, indexed_queries: &[] },
-    OutputSpec { flags: (true, false), trace: false, unverified: 10, loose_sample: 20, loose_display: 5, indexed_queries: &["calls"], fields: Some(&[
-        "schema", "runId", "status", "queryKind", "symbol", "language", "stepsExecuted", "durationMs",
+    OutputSpec { flags: (true, false), trace: false, unverified: 10, loose_sample: 20, loose_display: 5, indexed_queries: &["calls", "symbols", "value_flow_origin", "value_flow_sink", "value_flow_both"], fields: Some(&[
+        "schema", "runId", "calleeRunId", "status", "queryKind", "direction", "symbol", "language", "stepsExecuted", "durationMs",
         "terminalReason", "verifiedCount", "verifiedMatches", "gaps", "unverifiedCandidates",
         "executionTrace", "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount", "matchTruncated", "regex", "resolvedAnchor", "candidateAnchors",
     ]) },
@@ -94,7 +130,7 @@ const CONTEXT_LIMIT: usize = 400;
 // @table:protocols object=OutputView module=nn-code protocol=output-rows
 // collection, inline source, short keys
 const OUTPUT_ROWS: &[(&str, bool, bool)] = &[
-    ("verifiedMatches", true, true), ("matches", true, false),
+    ("verifiedMatches", true, true), ("matches", true, true),
     ("gaps", false, false), ("unverifiedCandidates", false, false),
 ];
 
@@ -223,17 +259,39 @@ impl OutputView {
         if self.spec.fields.is_none() && !self.body && self.radius == 0 { return Ok(raw); }
         let mut out: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         let indexed = out["queryKind"].as_str().is_some_and(|q| self.spec.indexed_queries.contains(&q));
+        let indexed_matches = self.spec.fields.is_some() && out.get("matches").and_then(Value::as_array).is_some();
+        let compact_indexed = indexed || indexed_matches;
         let mut truncated = false;
         let mut dictionaries = [Vec::new(), Vec::new(), Vec::new()];
         if let Some(fields) = self.spec.fields {
-            out.as_object_mut().unwrap().retain(|key, _| fields.contains(&key.as_str()));
-            out["compact"] = true.into();
+            let achieved = out["status"].as_str() == Some("achieved");
+            let obj = out.as_object_mut().unwrap();
+            obj.retain(|key, _| fields.contains(&key.as_str()));
+            obj.insert("compact".into(), true.into());
             for (key, flag, limit) in [("unverifiedCandidates", "unverifiedTruncated", self.spec.unverified),
                                         ("looseMatches", "looseTruncated", self.spec.loose_display)] {
-                if let Some(items) = out.get_mut(key).and_then(Value::as_array_mut) {
+                if let Some(items) = obj.get_mut(key).and_then(Value::as_array_mut) {
                     let cut = items.len() > limit;
                     items.truncate(limit);
-                    out[flag] = cut.into();
+                    obj.insert(flag.into(), cut.into());
+                }
+            }
+            if achieved {
+                for key in ["executionTrace", "schema", "provenanceCommand"] {
+                    obj.remove(key);
+                }
+                if obj.get("terminalReason").is_some_and(Value::is_null) {
+                    obj.remove("terminalReason");
+                }
+                for key in ["gaps", "unverifiedCandidates", "looseMatches"] {
+                    if obj.get(key).and_then(Value::as_array).is_some_and(Vec::is_empty) {
+                        obj.remove(key);
+                    }
+                }
+                for key in ["unverifiedTruncated", "looseTruncated", "matchTruncated"] {
+                    if obj.get(key).and_then(Value::as_bool) == Some(false) {
+                        obj.remove(key);
+                    }
                 }
             }
         }
@@ -248,25 +306,36 @@ impl OutputView {
                 row.remove("receiptId");
                 row.remove("fileBlake3");
                 if !short { continue; }
-                if row["endLine"] == row["line"] { row.remove("endLine"); row.remove("endCol"); }
-                for (long, short) in [("line", "l"), ("col", "c")] {
-                    let value = row.remove(long).unwrap();
-                    row.insert(short.into(), value);
+                if row.get("endLine").is_some() && row.get("endLine") == row.get("line") {
+                    row.remove("endLine");
+                    row.remove("endCol");
                 }
-                for ((long, short), dict) in [("file", "f"), ("kind", "k"), ("caller", "fn")].into_iter().zip(&mut dictionaries) {
-                    let value = row.remove(long).unwrap();
+                for (long, short_key) in [("line", "l"), ("col", "c"), ("snippet", "s")] {
+                    if let Some(value) = row.remove(long) {
+                        row.insert(short_key.into(), value);
+                    }
+                }
+                for ((long, short_key), dict) in [("file", "f"), ("kind", "k"), ("caller", "fn")].into_iter().zip(&mut dictionaries) {
+                    let Some(value) = row.remove(long) else { continue };
                     if value.is_null() { continue; }
-                    let wire = if indexed {
+                    let wire = if compact_indexed {
                         dict.iter().position(|v| v == &value).unwrap_or_else(|| { dict.push(value); dict.len() - 1 }).into()
                     } else { value };
-                    row.insert(short.into(), wire);
+                    row.insert(short_key.into(), wire);
                 }
             }
         }
         if truncated { out["contextTruncated"] = true.into(); }
-        if indexed {
+        if compact_indexed {
             out["compactFormat"] = "short_keys_indexed".into();
-            for (key, values) in ["files", "kinds", "callers"].into_iter().zip(dictionaries) { out[key] = values.into(); }
+            out["files"] = std::mem::take(&mut dictionaries[0]).into();
+            if indexed {
+                for (key, values) in ["kinds", "callers"].into_iter().zip(dictionaries[1..].iter()) {
+                    if !values.is_empty() {
+                        out[key] = values.clone().into();
+                    }
+                }
+            }
         }
         Ok(out.to_string())
     }
@@ -373,8 +442,8 @@ fn print_help() {
 Usage:
   nn-code discover-verify --repo <dir> --scope <rel_path> [--language <lang>] --symbol <name[,name2]> [options]
   nn-code symbols         --repo <dir> --scope <rel_path> [--language <lang>] --symbol <name[,name2]> [--declarations-only]
-  nn-code calls           --repo <dir> --scope <rel_path> [--language <lang>] --symbol <callee> [--max-depth <n>]
-  nn-code value-flow      --repo <dir> --scope <rel_path> [--language <lang>] --symbol <var> --direction <origin|sink>
+  nn-code calls           --repo <dir> --scope <rel_path> [--language <lang>] --symbol <callee> [--direction <callers|callees|both>] [--max-depth <n>]
+  nn-code value-flow      --repo <dir> --scope <rel_path> [--language <lang>] --symbol <var> [--direction <origin|sink|both>]
   nn-code search          --repo <dir> --scope <rel_path> --pattern <text> [--regex | --word] [--language <lang>]
   nn-code symbols         --scope <rel_path> --list [--max-results <n>]
   nn-code trace           --run-id <run_id> [--db-path <sqlite>]
@@ -394,7 +463,7 @@ Core Query Options:
   --max-results <n>              --list: 1..1000 (default 200); --regex: 1..500 (default 100)
   --auto-anchor                  Resolve a unique local declaration for value-flow
   --kind <symbols|calls|value-flow>
-  --direction <origin|sink>      Value-flow direction (default: origin)
+  --direction <dir>              calls: callers|callees|both (default callers); value-flow: origin|sink|both (default origin)
   --result-mode <all|one>        Closure mode (default: all)
   --anchor-file <rel_path>       Optional repo-relative anchor file
   --anchor-line <line>           Optional 1-based anchor line
@@ -427,11 +496,13 @@ const SCAN_MODES: &[ScanMode] = &[
     ("symbols", LITERAL_SEARCH_RECEIPT, "literal", "RG_EXACT"),
     ("symbols", LITERAL_SEARCH_RECEIPT, "regex", "RG_REGEX"),
     ("symbol_list", "deterministic_scan", "deterministic_scan", "SYMBOL_LIST"),
+    ("calls", "deterministic_scan", "deterministic_scan", "CALL_CALLEES"),
 ];
 type ScanMode = (&'static str, &'static str, &'static str, &'static str);
 const LITERAL_SCAN: ScanMode = SCAN_MODES[0];
 const REGEX_SCAN: ScanMode = SCAN_MODES[1];
 const SYMBOL_SCAN: ScanMode = SCAN_MODES[2];
+const CALLEE_SCAN: ScanMode = SCAN_MODES[3];
 
 fn record_scan(
     context: &telemetry::Context,
@@ -528,7 +599,7 @@ fn save_policy_state(db: &Db, run: &str, boundary: usize, g: &encoder64::TableGl
         .bind_text(1, run)?.bind_i64(2, boundary as i64)?.bind_text(3, &stats)?.exec_done()
 }
 
-fn run_single_symbol_episode<'a>(
+fn run_single_symbol_episode_raw<'a>(
     context: &telemetry::Context,
     inference: &code_chips::Inference<'a>,
     db: &'a Db,
@@ -548,8 +619,7 @@ fn run_single_symbol_episode<'a>(
     max_steps: usize,
     declarations_only: bool,
     resolved_anchor: Option<(usize, usize)>,
-    batch_sites: Option<&mut BTreeSet<(String, u64, u64)>>,
-    view: &mut OutputView,
+    view: &OutputView,
 ) -> Result<(String, u8), String> {
     let started = now_ms();
     let seed_bytes = format!("{started}:{}:{symbol}:{}:{}", std::process::id(), query_kind.as_str(), lang.as_str());
@@ -682,15 +752,314 @@ fn run_single_symbol_episode<'a>(
             ));
         }
     }
-    // Merge coordinates before compact projection indexes file names per episode.
+    Ok((json_out, exit_u8))
+}
+
+fn run_single_symbol_episode<'a>(
+    context: &telemetry::Context,
+    inference: &code_chips::Inference<'a>,
+    db: &'a Db,
+    db_path: &Path,
+    model: &'a Model,
+    repo_root: &Path,
+    repo_id: &str,
+    query_kind: QueryKind,
+    symbol: &str,
+    lang: Lang,
+    scopes: &[String],
+    result_mode_all: bool,
+    anchor_file: Option<String>,
+    anchor_line: Option<usize>,
+    anchor_col: Option<usize>,
+    max_depth: usize,
+    max_steps: usize,
+    declarations_only: bool,
+    resolved_anchor: Option<(usize, usize)>,
+    batch_sites: Option<&mut BTreeSet<(String, u64, u64)>>,
+    view: &mut OutputView,
+) -> Result<(String, u8), String> {
+    let (mut json_out, exit_u8) = run_single_symbol_episode_raw(
+        context, inference, db, db_path, model, repo_root, repo_id, query_kind, symbol, lang,
+        scopes, result_mode_all, anchor_file, anchor_line, anchor_col, max_depth, max_steps,
+        declarations_only, resolved_anchor, view,
+    )?;
     if let Some(sites) = batch_sites {
         let mut entry: Value = serde_json::from_str(&json_out).map_err(|e| e.to_string())?;
-        let rows = entry["verifiedMatches"].as_array_mut().ok_or("missing verifiedMatches")?;
-        rows.retain(|m| sites.insert((m["file"].to_string(), m["line"].as_u64().unwrap(), m["col"].as_u64().unwrap())));
-        entry["verifiedCount"] = rows.len().into();
-        json_out = entry.to_string();
+        if let Some(rows) = entry.get_mut("verifiedMatches").and_then(Value::as_array_mut) {
+            rows.retain(|m| sites.insert((m["file"].to_string(), m["line"].as_u64().unwrap(), m["col"].as_u64().unwrap())));
+            entry["verifiedCount"] = rows.len().into();
+            json_out = entry.to_string();
+        }
     }
     Ok((view.project(repo_root, json_out)?, exit_u8))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_callees_raw(
+    context: &telemetry::Context,
+    db: &Db,
+    repo_id: &str,
+    repo_canon: &Path,
+    norm_scopes: &[String],
+    lang: Lang,
+    sym: &str,
+    norm_anchor_file: Option<&str>,
+    anchor_line: Option<usize>,
+    max_depth: usize,
+    max_steps: usize,
+) -> Result<(String, u8), String> {
+    let started = now_ms();
+    let depth_cap = max_depth.max(1);
+    let expansion_cap = max_steps.min(32).max(1);
+    let mut file_cache: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut visited_syms: BTreeSet<String> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<(String, Option<usize>, usize)> = std::collections::VecDeque::new();
+    let mut seen_edges: BTreeSet<(String, usize, usize, String)> = BTreeSet::new();
+    let mut rows: Vec<Value> = Vec::new();
+    let mut trace_steps: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    let mut steps_executed: usize = 0;
+
+    visited_syms.insert(sym.to_string());
+    queue.push_back((sym.to_string(), anchor_line, 0));
+
+    while let Some((cur_sym, cur_anchor, depth)) = queue.pop_front() {
+        let mut candidate_files: BTreeSet<String> = BTreeSet::new();
+        if depth == 0 {
+            if let Some(af) = norm_anchor_file {
+                candidate_files.insert(af.to_string());
+            }
+        }
+        if candidate_files.is_empty() {
+            for sc in norm_scopes {
+                steps_executed += 1;
+                let (hits, sc_trunc, sc_exit, _) = run_rg_json(repo_canon, sc, lang, RgMatchMode::LiteralWord, &cur_sym)?;
+                truncated |= sc_trunc;
+                trace_steps.push(object!({"op": "RG_EXACT", "scope": sc, "symbol": cur_sym, "rgExitCode": sc_exit}));
+                for h in hits {
+                    candidate_files.insert(h.rel_path);
+                }
+            }
+        }
+        for rel in candidate_files {
+            if !file_cache.contains_key(&rel) {
+                let path = match verify_confined_rel_path(repo_canon, &rel) {
+                    Ok(p) if p.is_file() => p,
+                    _ => continue,
+                };
+                let bytes = match fs::read(&path) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                let text = match String::from_utf8(bytes) {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                };
+                let digest = sha256::sha256_hex(text.as_bytes());
+                file_cache.insert(rel.clone(), (text, digest));
+            }
+            let Some((text, digest)) = file_cache.get(&rel) else { continue };
+            let detected = Lang::detect_from_path(&rel);
+            let file_lang = if detected == Lang::ConfigOrOther { lang } else { detected };
+            let sites = ast_verify::extract_callees_in_fn(text, file_lang, &cur_sym, cur_anchor);
+            if sites.is_empty() {
+                continue;
+            }
+            for s in sites {
+                if !seen_edges.insert((rel.clone(), s.line, s.col, s.callee.clone())) {
+                    continue;
+                }
+                if depth + 1 < depth_cap
+                    && visited_syms.len() < expansion_cap
+                    && visited_syms.insert(s.callee.clone())
+                {
+                    queue.push_back((s.callee.clone(), None, depth + 1));
+                }
+                rows.push(object!({
+                    "file": rel,
+                    "line": s.line,
+                    "col": s.col,
+                    "endLine": s.end_line,
+                    "endCol": s.end_col,
+                    "kind": "callee_edge",
+                    "caller": s.caller,
+                    "callee": s.callee,
+                    "fileBlake3": digest,
+                }));
+            }
+        }
+    }
+
+    let (status, term_reason, exit_u8) = if !rows.is_empty() {
+        ("achieved", None, 0u8)
+    } else if truncated {
+        ("incomplete", Some("RG_HIT_LIMIT"), 2u8)
+    } else {
+        ("not_found", None, 1u8)
+    };
+    let gaps = if truncated {
+        vec![object!({"code": "RG_HIT_LIMIT"})]
+    } else {
+        Vec::new()
+    };
+    let args = object!({"symbol": sym, "scopes": norm_scopes, "direction": "callees", "maxDepth": depth_cap});
+    let receipt_payload = object!({"hitCount": rows.len(), "matches": rows, "gaps": gaps}).to_string();
+    let run_id = record_scan(
+        context,
+        db,
+        CALLEE_SCAN,
+        repo_id,
+        repo_canon,
+        norm_scopes,
+        lang,
+        sym,
+        started,
+        status,
+        term_reason,
+        truncated,
+        i64::from(exit_u8),
+        &args,
+        &receipt_payload,
+    )?;
+    let rec_id = format!("{run_id}:step-0:CALL_CALLEES");
+    for row in &mut rows {
+        row["receiptId"] = rec_id.as_str().into();
+    }
+    let dur = (now_ms() - started).max(0);
+    let mut out = object!({
+        "schema": "nnanything.nn-code.single-table.v1",
+        "runId": run_id,
+        "status": status,
+        "queryKind": "calls",
+        "direction": "callees",
+        "symbol": sym,
+        "language": lang.as_str(),
+        "stepsExecuted": steps_executed,
+        "durationMs": dur,
+        "terminalReason": term_reason,
+        "verifiedCount": rows.len(),
+        "verifiedMatches": rows,
+        "gaps": gaps,
+        "unverifiedCandidates": [],
+        "provenanceCommand": format!("nn-code trace --run-id {run_id}"),
+    });
+    if status != "achieved" {
+        out["executionTrace"] = object!({"steps": trace_steps, "direction": "callees"});
+    }
+    Ok((out.to_string(), exit_u8))
+}
+
+fn merge_direction_payloads(
+    primary_raw: String,
+    primary_exit: u8,
+    secondary_raw: String,
+    secondary_exit: u8,
+    merged_query_kind: &str,
+    direction_label: &str,
+    secondary_run_id_key: Option<&str>,
+    dedup_include_callee: bool,
+) -> Result<(String, u8), String> {
+    let mut p: Value = serde_json::from_str(&primary_raw).map_err(|e| e.to_string())?;
+    let s: Value = serde_json::from_str(&secondary_raw).map_err(|e| e.to_string())?;
+
+    let mut seen_m: BTreeSet<(String, u64, u64, String, String)> = BTreeSet::new();
+    let mut merged_matches: Vec<Value> = Vec::new();
+    for src in [&p, &s] {
+        if let Some(arr) = src.get("verifiedMatches").and_then(Value::as_array) {
+            for item in arr {
+                let key = (
+                    item["file"].as_str().unwrap_or("").to_string(),
+                    item["line"].as_u64().unwrap_or(0),
+                    item["col"].as_u64().unwrap_or(0),
+                    item["kind"].as_str().unwrap_or("").to_string(),
+                    if dedup_include_callee {
+                        item["callee"].as_str().unwrap_or("").to_string()
+                    } else {
+                        String::new()
+                    },
+                );
+                if seen_m.insert(key) {
+                    merged_matches.push(item.clone());
+                }
+            }
+        }
+    }
+
+    let mut seen_g: BTreeSet<(String, u64, u64, String)> = BTreeSet::new();
+    let mut merged_gaps: Vec<Value> = Vec::new();
+    for src in [&p, &s] {
+        if let Some(arr) = src.get("gaps").and_then(Value::as_array) {
+            for item in arr {
+                let key = (
+                    item["file"].as_str().unwrap_or("").to_string(),
+                    item["line"].as_u64().unwrap_or(0),
+                    item["col"].as_u64().unwrap_or(0),
+                    item["code"].as_str().unwrap_or("").to_string(),
+                );
+                if seen_g.insert(key) {
+                    merged_gaps.push(item.clone());
+                }
+            }
+        }
+    }
+
+    let mut seen_u: BTreeSet<(String, u64, u64)> = BTreeSet::new();
+    let mut merged_unverified: Vec<Value> = Vec::new();
+    for src in [&p, &s] {
+        if let Some(arr) = src.get("unverifiedCandidates").and_then(Value::as_array) {
+            for item in arr {
+                let key = (
+                    item["file"].as_str().unwrap_or("").to_string(),
+                    item["line"].as_u64().unwrap_or(0),
+                    item["col"].as_u64().unwrap_or(0),
+                );
+                if seen_u.insert(key) {
+                    merged_unverified.push(item.clone());
+                }
+            }
+        }
+    }
+
+    let exit_u8 = EXIT_PRIORITY
+        .iter()
+        .rev()
+        .find(|c| **c == primary_exit || **c == secondary_exit)
+        .copied()
+        .unwrap_or(primary_exit);
+    let status = match exit_u8 {
+        0 => "achieved",
+        1 => "not_found",
+        2 => "incomplete",
+        _ => "rejected",
+    };
+
+    p["queryKind"] = merged_query_kind.into();
+    p["direction"] = direction_label.into();
+    p["status"] = status.into();
+    p["verifiedCount"] = merged_matches.len().into();
+    p["verifiedMatches"] = Value::Array(merged_matches);
+    p["gaps"] = Value::Array(merged_gaps);
+    p["unverifiedCandidates"] = Value::Array(merged_unverified);
+    p["stepsExecuted"] = (p["stepsExecuted"].as_u64().unwrap_or(0) + s["stepsExecuted"].as_u64().unwrap_or(0)).into();
+    p["durationMs"] = (p["durationMs"].as_u64().unwrap_or(0) + s["durationMs"].as_u64().unwrap_or(0)).into();
+    if status == "achieved" {
+        p["terminalReason"] = Value::Null;
+    } else if p.get("terminalReason").is_none_or(Value::is_null) {
+        if let Some(r) = s.get("terminalReason").filter(|v| !v.is_null()) {
+            p["terminalReason"] = r.clone();
+        }
+    }
+    if p.get("executionTrace").is_none() && status != "achieved" {
+        if let Some(t) = s.get("executionTrace") {
+            p["executionTrace"] = t.clone();
+        }
+    }
+    if let Some(key) = secondary_run_id_key {
+        if let Some(rid) = s.get("runId").filter(|v| !v.is_null()) {
+            p[key] = rid.clone();
+        }
+    }
+    Ok((p.to_string(), exit_u8))
 }
 
 fn collect_loose_matches_json(
@@ -1490,7 +1859,7 @@ fn main() -> ExitCode {
     let mut max_results = None;
     let mut lang_raw: Option<String> = None;
     let mut kind_raw: Option<String> = None;
-    let mut direction = "origin".to_string();
+    let mut direction_raw: Option<String> = None;
     let mut result_mode_all = true;
     let mut anchor_file: Option<String> = None;
     let mut anchor_line: Option<usize> = None;
@@ -1533,7 +1902,7 @@ fn main() -> ExitCode {
             }
             "--language" if i + 1 < argv.len() => { lang_raw = Some(argv[i + 1].clone()); i += 2; }
             "--kind" if i + 1 < argv.len() => { kind_raw = Some(argv[i + 1].clone()); i += 2; }
-            "--direction" if i + 1 < argv.len() => { direction = argv[i + 1].clone(); i += 2; }
+            "--direction" if i + 1 < argv.len() => { direction_raw = Some(argv[i + 1].clone()); i += 2; }
             "--result-mode" if i + 1 < argv.len() => {
                 result_mode_all = argv[i + 1] != "one";
                 i += 2;
@@ -1641,16 +2010,49 @@ fn main() -> ExitCode {
         "value-flow" => "value-flow",
         _ => "symbols",
     });
+    let direction_norm = match DIRECTION_TARGETS.iter().find(|r| r.0 == effective_kind_str) {
+        Some(&(_, allowed, default_dir)) => {
+            let chosen = direction_raw
+                .as_deref()
+                .unwrap_or(default_dir)
+                .to_ascii_lowercase();
+            if !allowed.contains(&chosen.as_str()) {
+                return reject_json(
+                    "ARGUMENTS_INVALID",
+                    &format!("invalid --direction '{chosen}' for {effective_kind_str} (valid: {})", allowed.join(", ")),
+                );
+            }
+            Some(chosen)
+        }
+        None => {
+            if direction_raw.is_some() {
+                return reject_json(
+                    "ARGUMENTS_INVALID",
+                    &format!("--direction is not supported for {sub}"),
+                );
+            }
+            None
+        }
+    };
+    let call_dir = if matches!(effective_kind_str, "calls" | "call-depth") {
+        let d = direction_norm.as_deref().unwrap_or("callers");
+        CALL_DIRECTIONS.iter().find(|r| r.0 == d).map(|r| r.1)
+    } else {
+        None
+    };
+    let flow_dir = if effective_kind_str == "value-flow" {
+        let d = direction_norm.as_deref().unwrap_or("origin");
+        VALUE_FLOW_DIRECTIONS.iter().find(|r| r.0 == d).map(|r| r.1)
+    } else {
+        None
+    };
     let query_kind = match effective_kind_str {
         "symbols" => QueryKind::Symbols,
         "calls" | "call-depth" => QueryKind::Calls,
-        "value-flow" => {
-            if direction.eq_ignore_ascii_case("sink") {
-                QueryKind::ValueFlowSink
-            } else {
-                QueryKind::ValueFlowOrigin
-            }
-        }
+        "value-flow" => match flow_dir.unwrap_or(FlowDirection::Origin) {
+            FlowDirection::Sink => QueryKind::ValueFlowSink,
+            FlowDirection::Origin | FlowDirection::Both => QueryKind::ValueFlowOrigin,
+        },
         other => return reject_json("INVALID_QUERY_KIND", &format!("unsupported --kind: {other}")),
     };
     let mut context=telemetry::Context::new(db_path.clone(),caller);
@@ -1661,15 +2063,22 @@ fn main() -> ExitCode {
         if let Err(e)=record_scan(context,&db,mode,&repo_id,&repo_canon,&norm_scopes,explicit_lang.unwrap_or(Lang::ConfigOrOther),symbols.first().map(String::as_str).unwrap_or(""),now_ms(),"rejected",Some(code),false,4,&object!({}),&out){context.failure=Some(e);}
         context.emit(&out);ExitCode::from(4)
     };
-    let (source,model_path)=policy_file(model_raw.as_deref());
-    let supplied=source=="explicit_file";
-    let model=if supplied || model_path.is_file() || (!list && sub!="search") {
-        context.source=source;
-        match load_nnbin(&model_path){
-            Ok(m)=>{context.digest=Some(m.digest.clone());Some(m)},
-            Err(e)=>return fail(&mut context,"POLICY_MODEL_INVALID",&e),
+    let deterministic_scan = list || sub == "search";
+    let (source, model_path) = if deterministic_scan && model_raw.is_none() {
+        ("unknown", PathBuf::new())
+    } else {
+        policy_file(model_raw.as_deref())
+    };
+    let supplied = source == "explicit_file";
+    let model = if supplied || !deterministic_scan {
+        context.source = source;
+        match load_nnbin(&model_path) {
+            Ok(m) => { context.digest = Some(m.digest.clone()); Some(m) }
+            Err(e) => return fail(&mut context, "POLICY_MODEL_INVALID", &e),
         }
-    } else {None};
+    } else {
+        None
+    };
     if list || match_mode == RgMatchMode::Regex {
         let started = now_ms();
         let lang = explicit_lang.unwrap_or(Lang::ConfigOrOther);
@@ -1721,7 +2130,7 @@ fn main() -> ExitCode {
             Err(error) => return reject_json("INVALID_QUERY_POLICY", &error),
         }
     };
-    if is_using_default_global_db(db_raw.as_deref()) && !supplied && model.is_some() && context.failure.is_none() {
+    if !deterministic_scan && is_using_default_global_db(db_raw.as_deref()) && !supplied && model.is_some() && context.failure.is_none() {
         ensure_periodic_daemon_alive(&db_path, &model_path);
     }
 
@@ -1888,13 +2297,96 @@ fn main() -> ExitCode {
             let scopes: Vec<_> = norm_scopes.iter().filter(|scope| !auto_language || repo_canon.join(scope).is_dir()
                 || Lang::detect_from_path(scope) == lang).cloned().collect();
             for sym in &symbols {
-                let (text, code) = match run_single_symbol_episode(
-                    &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, query_kind, sym, lang,
-                    &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
-                    max_depth, max_steps, declarations_only, resolved_anchor, multi.then_some(&mut sites), &mut view,
-                ) {
-                    Ok(result) => result,
-                    Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
+                let (text, code) = match (call_dir, flow_dir) {
+                    (Some(CallDirection::Callees), _) => {
+                        match collect_callees_raw(
+                            &context, &db, &repo_id, &repo_canon, &scopes, lang, sym,
+                            norm_anchor_file.as_deref(), anchor_line, max_depth, max_steps,
+                        ).and_then(|(raw, c)| {
+                            let mut raw = raw;
+                            if multi {
+                                let mut entry: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                                if let Some(rows) = entry.get_mut("verifiedMatches").and_then(Value::as_array_mut) {
+                                    rows.retain(|m| sites.insert((m["file"].to_string(), m["line"].as_u64().unwrap_or(0), m["col"].as_u64().unwrap_or(0))));
+                                    entry["verifiedCount"] = rows.len().into();
+                                    raw = entry.to_string();
+                                }
+                            }
+                            view.project(&repo_canon, raw).map(|out| (out, c))
+                        }) {
+                            Ok(result) => result,
+                            Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
+                        }
+                    }
+                    (Some(CallDirection::Both), _) => {
+                        let callers_res = run_single_symbol_episode_raw(
+                            &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, QueryKind::Calls, sym, lang,
+                            &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
+                            max_depth, max_steps, declarations_only, resolved_anchor, &view,
+                        );
+                        let callees_res = collect_callees_raw(
+                            &context, &db, &repo_id, &repo_canon, &scopes, lang, sym,
+                            norm_anchor_file.as_deref(), anchor_line, max_depth, max_steps,
+                        );
+                        match callers_res.and_then(|(pr, pe)| {
+                            callees_res.and_then(|(sr, se)| {
+                                merge_direction_payloads(pr, pe, sr, se, "calls", "both", Some("calleeRunId"), true)
+                            })
+                        }).and_then(|(mut merged, c)| {
+                            if multi {
+                                let mut entry: Value = serde_json::from_str(&merged).map_err(|e| e.to_string())?;
+                                if let Some(rows) = entry.get_mut("verifiedMatches").and_then(Value::as_array_mut) {
+                                    rows.retain(|m| sites.insert((m["file"].to_string(), m["line"].as_u64().unwrap_or(0), m["col"].as_u64().unwrap_or(0))));
+                                    entry["verifiedCount"] = rows.len().into();
+                                    merged = entry.to_string();
+                                }
+                            }
+                            view.project(&repo_canon, merged).map(|out| (out, c))
+                        }) {
+                            Ok(result) => result,
+                            Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
+                        }
+                    }
+                    (_, Some(FlowDirection::Both)) => {
+                        let origin_res = run_single_symbol_episode_raw(
+                            &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, QueryKind::ValueFlowOrigin, sym, lang,
+                            &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
+                            max_depth, max_steps, declarations_only, resolved_anchor, &view,
+                        );
+                        let sink_res = run_single_symbol_episode_raw(
+                            &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, QueryKind::ValueFlowSink, sym, lang,
+                            &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
+                            max_depth, max_steps, declarations_only, resolved_anchor, &view,
+                        );
+                        match origin_res.and_then(|(pr, pe)| {
+                            sink_res.and_then(|(sr, se)| {
+                                merge_direction_payloads(pr, pe, sr, se, "value_flow_both", "both", Some("sinkRunId"), false)
+                            })
+                        }).and_then(|(mut merged, c)| {
+                            if multi {
+                                let mut entry: Value = serde_json::from_str(&merged).map_err(|e| e.to_string())?;
+                                if let Some(rows) = entry.get_mut("verifiedMatches").and_then(Value::as_array_mut) {
+                                    rows.retain(|m| sites.insert((m["file"].to_string(), m["line"].as_u64().unwrap_or(0), m["col"].as_u64().unwrap_or(0))));
+                                    entry["verifiedCount"] = rows.len().into();
+                                    merged = entry.to_string();
+                                }
+                            }
+                            view.project(&repo_canon, merged).map(|out| (out, c))
+                        }) {
+                            Ok(result) => result,
+                            Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
+                        }
+                    }
+                    _ => {
+                        match run_single_symbol_episode(
+                            &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, query_kind, sym, lang,
+                            &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
+                            max_depth, max_steps, declarations_only, resolved_anchor, multi.then_some(&mut sites), &mut view,
+                        ) {
+                            Ok(result) => result,
+                            Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
+                        }
+                    }
                 };
                 codes.insert(code);
                 entries.push(text);

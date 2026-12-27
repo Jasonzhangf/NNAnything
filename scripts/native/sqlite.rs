@@ -23,6 +23,8 @@ pub const SQLITE_ROW: c_int = 100;
 pub const SQLITE_DONE: c_int = 101;
 const SQLITE_NULL: c_int = 5;
 
+pub const NN_CODE_SCHEMA_VERSION: i64 = 4;
+
 #[link(name = "sqlite3")]
 extern "C" {
     fn sqlite3_open_v2(filename: *const c_char, pp_db: *mut *mut sqlite3, flags:c_int, vfs:*const c_char) -> c_int;
@@ -233,6 +235,10 @@ impl Db {
             fs::create_dir_all(parent).map_err(|e| format!("create db dir {}: {e}", parent.display()))?;
         }
         let db = Self::connect(path, 2 | 4)?; // READWRITE | CREATE
+        if db.user_version()? >= NN_CODE_SCHEMA_VERSION {
+            db.exec("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
+            return Ok(db);
+        }
         db.exec(SINGLE_TABLE_DDL)?;
         if db.episode_upgrades()? != (false, false) {
             // DROP must not cascade to receipts. This pragma is connection-local
@@ -248,11 +254,29 @@ impl Db {
                 if legacy_kind {
                     db.rebuild_episodes()?;
                 }
+                if db.user_version()? < NN_CODE_SCHEMA_VERSION {
+                    db.exec(&format!("PRAGMA user_version = {NN_CODE_SCHEMA_VERSION};"))?;
+                }
                 Ok(())
             })?;
             db.exec("PRAGMA foreign_keys = ON")?;
+        } else {
+            db.with_tx(|| {
+                if db.user_version()? < NN_CODE_SCHEMA_VERSION {
+                    db.exec(&format!("PRAGMA user_version = {NN_CODE_SCHEMA_VERSION};"))?;
+                }
+                Ok(())
+            })?;
         }
         Ok(db)
+    }
+
+    pub fn user_version(&self) -> Result<i64, String> {
+        let st = self.prepare("PRAGMA user_version")?;
+        if st.step()? != SQLITE_ROW {
+            return Err("failed to read PRAGMA user_version".into());
+        }
+        Ok(st.col_i64(0))
     }
 
     pub fn open_readonly(path:&Path) -> Result<Self,String> {
@@ -300,12 +324,39 @@ impl Db {
                 objects.push(st.col_text(0));
             }
         }
+        // Preserve any additive telemetry columns already present on episodes.
+        const EXTRA_EPISODE_COLUMNS: &[(&str, &str)] = &[
+            ("caller_app", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("caller_task_id", "TEXT"),
+            ("binary_version", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("model_source", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("error_code", "TEXT"),
+        ];
+        let mut preserved_extra = Vec::new();
+        {
+            let st = self.prepare("SELECT name FROM pragma_table_info('episodes')")?;
+            let mut existing = Vec::new();
+            while st.step()? == SQLITE_ROW {
+                existing.push(st.col_text(0));
+            }
+            for &(name, ddl) in EXTRA_EPISODE_COLUMNS {
+                if existing.iter().any(|c| c == name) {
+                    preserved_extra.push((name, ddl));
+                }
+            }
+        }
         self.exec(concat!("CREATE TABLE episodes_new ", episode_columns!()))?;
         const COLUMNS: &str = "rowid, run_id, repo_id, repo_root, query_kind, target_symbol,
             language_filter, authorized_scopes, result_mode, anchor_file, anchor_line, anchor_col,
             max_depth, max_steps, steps_executed, model_id, model_blake3, status, terminal_reason,
             flywheel_queued, started_at_ms, duration_ms, declarations_only";
-        self.exec(&format!("INSERT INTO episodes_new ({COLUMNS}) SELECT {COLUMNS} FROM episodes;
+        let mut cols = String::from(COLUMNS);
+        for &(name, ddl) in &preserved_extra {
+            self.exec(&format!("ALTER TABLE episodes_new ADD COLUMN {name} {ddl}"))?;
+            cols.push_str(", ");
+            cols.push_str(name);
+        }
+        self.exec(&format!("INSERT INTO episodes_new ({cols}) SELECT {cols} FROM episodes;
                             DROP TABLE episodes;
                             ALTER TABLE episodes_new RENAME TO episodes;"))?;
         for sql in objects {

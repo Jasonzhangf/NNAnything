@@ -15,7 +15,97 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const RG_HIT_CAP: usize = 512;
+const MAX_RECEIPT_PAYLOAD_BYTES: usize = 65_536;
 const CPP_CALL_DISCOVERY_LINE_SPLICE: &str = "CPP_CALL_DISCOVERY_LINE_SPLICE";
+
+#[allow(clippy::too_many_arguments)]
+fn cap_rg_receipt_payload(
+    full_payload: String,
+    pattern: &str,
+    scope: &str,
+    scope_key: &str,
+    hit_count: usize,
+    total_hits: usize,
+    file_versions: &BTreeMap<String, String>,
+    hit_files: &BTreeSet<&str>,
+    scope_gaps: &str,
+) -> String {
+    if full_payload.len() <= MAX_RECEIPT_PAYLOAD_BYTES {
+        return full_payload;
+    }
+    let original_bytes = full_payload.len();
+    let base_prefix = format!(
+        "{{\"pattern\":{},\"scope\":{},\"coverageVersion\":1,\"scopeKey\":{},\"hitCount\":{hit_count},\"totalHits\":{total_hits},\"truncated\":true,\"payloadTruncated\":true,\"originalBytes\":{original_bytes},\"fileVersions\":[",
+        escape_json_str(pattern),
+        escape_json_str(scope),
+        escape_json_str(scope_key),
+    );
+    let format_fv = |file: &str, version: &str| {
+        format!("{{\"file\":{},\"version\":{}}}", escape_json_str(file), escape_json_str(version))
+    };
+
+    let all_fv_suffix = format!("]{scope_gaps}}}");
+    if base_prefix.len() + all_fv_suffix.len() <= MAX_RECEIPT_PAYLOAD_BYTES {
+        let all_fv_budget = MAX_RECEIPT_PAYLOAD_BYTES - base_prefix.len() - all_fv_suffix.len();
+        let mut all_fv = String::new();
+        let mut all_fit = true;
+        for (idx, (file, version)) in file_versions.iter().enumerate() {
+            let item = format_fv(file, version);
+            let sep = usize::from(idx > 0);
+            if all_fv.len() + sep + item.len() > all_fv_budget {
+                all_fit = false;
+                break;
+            }
+            if sep == 1 {
+                all_fv.push(',');
+            }
+            all_fv.push_str(&item);
+        }
+        if all_fit {
+            return format!("{base_prefix}{all_fv}{all_fv_suffix}");
+        }
+    }
+
+    let trunc_suffix = format!(
+        "],\"fileVersionsCount\":{},\"fileVersionsTruncated\":true{scope_gaps}}}",
+        file_versions.len()
+    );
+    if base_prefix.len() + trunc_suffix.len() <= MAX_RECEIPT_PAYLOAD_BYTES {
+        let hit_budget = MAX_RECEIPT_PAYLOAD_BYTES - base_prefix.len() - trunc_suffix.len();
+        let mut hit_fv = String::new();
+        let mut count = 0usize;
+        for &file in hit_files {
+            let Some(version) = file_versions.get(file) else { continue };
+            let item = format_fv(file, version);
+            let sep = usize::from(count > 0);
+            if hit_fv.len() + sep + item.len() > hit_budget {
+                break;
+            }
+            if sep == 1 {
+                hit_fv.push(',');
+            }
+            hit_fv.push_str(&item);
+            count += 1;
+        }
+        return format!("{base_prefix}{hit_fv}{trunc_suffix}");
+    }
+
+    format!(
+        "{{\"coverageVersion\":1,\"hitCount\":{hit_count},\"totalHits\":{total_hits},\"truncated\":true,\"payloadTruncated\":true,\"originalBytes\":{original_bytes},\"fileVersions\":[],\"fileVersionsCount\":{},\"fileVersionsTruncated\":true}}",
+        file_versions.len()
+    )
+}
+
+fn cap_generic_receipt_payload(op: &str, full_payload: String, total_hits: usize) -> String {
+    if full_payload.len() <= MAX_RECEIPT_PAYLOAD_BYTES {
+        return full_payload;
+    }
+    let original_bytes = full_payload.len();
+    format!(
+        "{{\"op\":{},\"totalHits\":{total_hits},\"truncated\":true,\"payloadTruncated\":true,\"originalBytes\":{original_bytes}}}",
+        escape_json_str(op),
+    )
+}
 
 #[derive(Clone, Debug)]
 pub struct CandidateAction {
@@ -817,7 +907,8 @@ pub fn execute_atomic_operator(
             if after != file_versions {
                 return Err(format!("RG_SOURCE_VERSION_MISMATCH: {scope}: scope inventory or bytes changed during search"));
             }
-            let truncated = hits.len() > RG_HIT_CAP;
+            let total_hits = hits.len();
+            let truncated = total_hits > RG_HIT_CAP;
             hits.truncate(RG_HIT_CAP);
 
             let hits_json: Vec<String> = hits
@@ -856,6 +947,18 @@ pub fn execute_atomic_operator(
                 file_versions.iter().map(|(file, version)| format!(
                     "{{\"file\":{},\"version\":{}}}", escape_json_str(file), escape_json_str(version)
                 )).collect::<Vec<_>>().join(",")
+            );
+            let hit_files: BTreeSet<&str> = hits.iter().map(|h| h.rel_path.as_str()).collect();
+            let payload = cap_rg_receipt_payload(
+                payload,
+                &pattern,
+                scope,
+                &scope_key,
+                hits.len(),
+                total_hits,
+                &file_versions,
+                &hit_files,
+                &scope_gaps,
             );
 
             db.with_tx(|| {
@@ -940,10 +1043,14 @@ pub fn execute_atomic_operator(
                     ));
                 }
             }
-            let payload = format!(
-                "{{\"scope\":{},\"configs\":[{}]}}",
-                escape_json_str(scope),
-                hashed.join(",")
+            let payload = cap_generic_receipt_payload(
+                "RG_CONFIG",
+                format!(
+                    "{{\"scope\":{},\"configs\":[{}]}}",
+                    escape_json_str(scope),
+                    hashed.join(",")
+                ),
+                cfg_files.len(),
             );
             let ins_r = db.prepare(
                 "INSERT INTO receipts (receipt_id, run_id, step_idx, op, target_arg, file_blake3, truncated, exit_code, raw_payload, created_at_ms)
@@ -985,10 +1092,14 @@ pub fn execute_atomic_operator(
                 "{{\"macroCfg\":{},\"shadow\":{},\"star\":{},\"arityOk\":true}}",
                 has_macro_cfg, has_shadow, has_star
             );
-            let payload = format!(
-                "{{\"file\":{},\"startLine\":{start_l},\"endLine\":{end_l},\"meta\":{meta_json},\"excerpt\":{}}}",
-                escape_json_str(rel_path),
-                escape_json_str(&window_text)
+            let payload = cap_generic_receipt_payload(
+                "READ_SLICE",
+                format!(
+                    "{{\"file\":{},\"startLine\":{start_l},\"endLine\":{end_l},\"meta\":{meta_json},\"excerpt\":{}}}",
+                    escape_json_str(rel_path),
+                    escape_json_str(&window_text)
+                ),
+                1,
             );
 
             db.with_tx(|| {
@@ -1149,7 +1260,13 @@ pub fn execute_atomic_operator(
             )).collect();
             let anchor_version = anchor_version.map(|version| format!(",\"anchorVersion\":{}", escape_json_str(&version))).unwrap_or_default();
             let cpp_evidence = cpp_evidence.map(|value| format!(",\"cppCallEvidence\":{value}")).unwrap_or_default();
-            let payload = format!("{}{anchor_version}{cpp_evidence},\"parseCount\":1,\"sites\":[{}]}}", payload.trim_end_matches('}'), site_payloads.join(","));
+            // Preserve full `sites[]` on VERIFY_* receipts so batch provenance checks
+            // (`tests/nn-code-batch.test.mjs`) never lose verified site coordinates.
+            let payload = format!(
+                "{}{anchor_version}{cpp_evidence},\"parseCount\":1,\"sites\":[{}]}}",
+                payload.trim_end_matches('}'),
+                site_payloads.join(","),
+            );
 
             db.with_tx(|| {
                 let ins_r = db.prepare(

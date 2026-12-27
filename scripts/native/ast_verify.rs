@@ -10,10 +10,118 @@ use std::path::{Path, PathBuf};
 struct ItemBlock {
     kind: &'static str, // "fn" | "type"
     name: String,
+    name_tok_idx: usize,
     start_line: usize,
     end_line: usize,
+    body_range: Option<(usize, usize)>,
     cfg_conditional_non_test: bool,
     params_and_locals: BTreeMap<String, Vec<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalleeSite {
+    pub callee: String,
+    pub caller: String,
+    pub line: usize,
+    pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+}
+
+// Static lexical keyword exclusion list for callee extraction (not a protocol table).
+const CALLEE_EXCLUDED_KEYWORDS: &[&str] = &[
+    // Control / statement keywords
+    "if", "else", "for", "while", "loop", "match", "switch", "case", "return",
+    "yield", "throw", "catch", "try", "with", "elif", "except", "finally",
+    "assert", "guard", "defer", "repeat", "do",
+    // Declaration / modifier / type / operator keywords
+    "let", "const", "var", "fn", "pub", "async", "await", "def", "func",
+    "function", "class", "struct", "enum", "trait", "impl", "interface", "type",
+    "mod", "use", "import", "from", "export", "where", "mut", "ref", "move",
+    "unsafe", "extern", "static", "dyn", "in", "as", "is", "not", "and", "or",
+    "lambda", "del", "pass", "break", "continue", "new", "delete", "typeof",
+    "sizeof", "alignof", "instanceof", "void", "decltype", "namespace",
+    "template", "typename", "operator", "protocol", "extension", "typealias",
+    "init", "deinit", "subscript",
+    // Wrapper / receiver / literal keywords
+    "Some", "None", "Ok", "Err", "self", "Self", "super", "crate", "this",
+    "true", "false", "null", "nil", "True", "False",
+];
+
+// Static declaration-prefix keyword list used to skip nested item headers.
+const CALLEE_DECL_KEYWORDS: &[&str] = &[
+    "fn", "def", "func", "function", "class", "struct", "enum", "trait",
+    "interface", "type", "protocol", "typealias", "namespace",
+];
+
+fn is_callee_call_token(tokens: &[Token], idx: usize) -> bool {
+    let next1 = tokens.get(idx + 1).map(|t| &t.kind);
+    let next2 = tokens.get(idx + 2).map(|t| &t.kind);
+    let prev1 = idx.checked_sub(1).and_then(|p| tokens.get(p)).map(|t| &t.kind);
+    let preceded_by_decl = matches!(
+        prev1,
+        Some(TokKind::Ident(k)) if CALLEE_DECL_KEYWORDS.contains(&k.as_str())
+    );
+    !preceded_by_decl
+        && (matches!(next1, Some(TokKind::Punct('(')))
+            || (matches!(next1, Some(TokKind::DoubleColon))
+                && matches!(next2, Some(TokKind::Punct('<')))))
+}
+
+/// Extracts call sites inside matching `fn` blocks of `text`.
+/// Reuses `PreparedSiteAst::new` and filters by `kind == "fn"`, `name == target_symbol`,
+/// and `anchor_line` (when `Some`, requiring `start_line <= anchor_line <= end_line`).
+/// Excludes control/declaration/wrapper keywords via `CALLEE_EXCLUDED_KEYWORDS` and
+/// excludes the declaration header token of the enclosing function.
+/// Deduplicates by `(callee, line, col)` preserving source order.
+pub fn extract_callees_in_fn(
+    text: &str,
+    lang: Lang,
+    target_symbol: &str,
+    anchor_line: Option<usize>,
+) -> Vec<CalleeSite> {
+    let prepared = PreparedSiteAst::new(text, lang);
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(String, usize, usize)> = BTreeSet::new();
+    for block in &prepared.blocks {
+        if block.kind != "fn" || block.name != target_symbol {
+            continue;
+        }
+        if let Some(al) = anchor_line {
+            if al < block.start_line || al > block.end_line {
+                continue;
+            }
+        }
+        let Some((body_start, body_end)) = block.body_range else {
+            continue;
+        };
+        for idx in body_start..body_end.min(prepared.tokens.len()) {
+            if idx == block.name_tok_idx {
+                continue;
+            }
+            let tok = &prepared.tokens[idx];
+            let TokKind::Ident(name) = &tok.kind else {
+                continue;
+            };
+            if CALLEE_EXCLUDED_KEYWORDS.contains(&name.as_str()) {
+                continue;
+            }
+            if !is_callee_call_token(&prepared.tokens, idx) {
+                continue;
+            }
+            if seen.insert((name.clone(), tok.line, tok.col)) {
+                out.push(CalleeSite {
+                    callee: name.clone(),
+                    caller: block.name.clone(),
+                    line: tok.line,
+                    col: tok.col,
+                    end_line: tok.line,
+                    end_col: tok.col + name.chars().count(),
+                });
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -629,17 +737,33 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
                     }
 
                     let mut e_line = 0;
+                    let mut body_range = None;
                     if lang == Lang::Python {
                         e_line = s_line;
                         let base_indent = tokens[i].indent;
-                        for tok in tokens.iter().skip(p_idx) {
+                        let body_start = tokens
+                            .iter()
+                            .enumerate()
+                            .skip(p_idx)
+                            .find(|(_, tok)| tok.kind == TokKind::Punct(':'))
+                            .map(|(idx, _)| idx + 1)
+                            .unwrap_or(p_idx);
+                        let mut body_end = tokens.len();
+                        for (t_i, tok) in tokens.iter().enumerate().skip(p_idx) {
                             if tok.line > s_line && !matches!(tok.kind, TokKind::Newline) && tok.indent <= base_indent {
+                                body_end = t_i;
                                 break;
                             }
                             e_line = e_line.max(tok.line);
                         }
+                        if body_start < body_end {
+                            body_range = Some((body_start, body_end));
+                        }
                     } else if let Some((b_idx, close_b)) = function_span(&tokens, i + 1, lang) {
                         e_line = tokens[close_b].line;
+                        if b_idx < close_b && tokens[b_idx].kind == TokKind::Punct('{') {
+                            body_range = Some((b_idx + 1, close_b));
+                        }
                         for k in b_idx + 1..close_b {
                             if let TokKind::Ident(lk) = &tokens[k].kind {
                                 if lk == "var" || (!matches!(lang, Lang::Ts | Lang::Js)
@@ -667,8 +791,10 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
                     blocks.push(ItemBlock {
                         kind: "fn",
                         name: fn_name.clone(),
+                        name_tok_idx: i + 1,
                         start_line: s_line,
                         end_line: e_line,
+                        body_range,
                         cfg_conditional_non_test: pending_cfg_non_test,
                         params_and_locals,
                     });
@@ -697,8 +823,10 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
                     blocks.push(ItemBlock {
                         kind: "type",
                         name: item_name.clone(),
+                        name_tok_idx: i + 1,
                         start_line: s_line,
                         end_line: e_line,
+                        body_range: None,
                         cfg_conditional_non_test: pending_cfg_non_test,
                         params_and_locals: BTreeMap::new(),
                     });
@@ -1132,9 +1260,106 @@ pub fn verify_prepared_site_ast(
 }
 
 #[cfg(test)]
-#[test]
-fn snapshot_signature_span() {
-    let src = "pub async fn task<T>(\n a: T,\n b: usize,\n c: usize,\n d: usize,\n) -> usize\nwhere\n T: Fn() -> usize,\n{\n a()+b+c+d\n}";
-    let ast = prepare_site_ast(src, Lang::Rust);
-    assert_eq!(ast.blocks.iter().find(|b| b.name == "task").unwrap().end_line, 11);
+mod ast_verify_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_signature_span() {
+        let src = "pub async fn task<T>(\n a: T,\n b: usize,\n c: usize,\n d: usize,\n) -> usize\nwhere\n T: Fn() -> usize,\n{\n a()+b+c+d\n}";
+        let ast = prepare_site_ast(src, Lang::Rust);
+        assert_eq!(ast.blocks.iter().find(|b| b.name == "task").unwrap().end_line, 11);
+    }
+
+    #[test]
+    fn extract_callees_rust_modes_and_exclusions() {
+        let src = "\
+pub async fn entry(x: Option<usize>) -> Result<usize, ()> {
+    if check(x) {
+        let v = self.method_call(x);
+        let w = Helper::assoc_call(v);
+        let z = turbo::<i32>(w);
+        let _s = format!(\"{}\", z);
+        fn inner_decl(a: usize) -> usize { a }
+        match Some(z) {
+            Ok(n) => return Ok(inner_decl(n)),
+            Err(_) => return Err(()),
+        }
+    }
+    None.unwrap_or(0);
+    Ok(0)
+}
+pub fn after_entry() {
+    not_included();
+}
+";
+        let sites = extract_callees_in_fn(src, Lang::Rust, "entry", None);
+        let names: Vec<&str> = sites.iter().map(|s| s.callee.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["check", "method_call", "assoc_call", "turbo", "inner_decl", "unwrap_or"]
+        );
+        for site in &sites {
+            assert_eq!(site.caller, "entry");
+            assert_eq!(site.end_line, site.line);
+            assert_eq!(site.end_col, site.col + site.callee.chars().count());
+        }
+        assert_eq!(sites[0].line, 2);
+        assert_eq!(sites[0].col, 8);
+        assert_eq!(sites[0].end_col, 13);
+        assert!(!names.contains(&"entry"));
+        assert!(!names.contains(&"format"));
+        assert!(!names.contains(&"not_included"));
+        assert!(!names.contains(&"Helper"));
+        assert!(!names.contains(&"Some"));
+        assert!(!names.contains(&"Ok"));
+        assert!(!names.contains(&"Err"));
+        assert!(!names.contains(&"if"));
+        assert!(!names.contains(&"match"));
+        assert!(!names.contains(&"self"));
+    }
+
+    #[test]
+    fn extract_callees_anchor_line_and_trait_sig() {
+        let src = "\
+trait T {
+    fn target(&self);
+}
+fn target() {
+    first_call();
+}
+fn other() {
+    fn target() {
+        second_call();
+    }
+    outside();
+}
+";
+        let all = extract_callees_in_fn(src, Lang::Rust, "target", None);
+        assert_eq!(all.iter().map(|s| s.callee.as_str()).collect::<Vec<_>>(), vec!["first_call", "second_call"]);
+
+        let first = extract_callees_in_fn(src, Lang::Rust, "target", Some(4));
+        assert_eq!(first.iter().map(|s| s.callee.as_str()).collect::<Vec<_>>(), vec!["first_call"]);
+
+        let second = extract_callees_in_fn(src, Lang::Rust, "target", Some(9));
+        assert_eq!(second.iter().map(|s| s.callee.as_str()).collect::<Vec<_>>(), vec!["second_call"]);
+
+        let none = extract_callees_in_fn(src, Lang::Rust, "target", Some(2));
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn extract_callees_python_indent_scope() {
+        let src = "\
+def target(a: int) -> int:
+    if check(a):
+        return self.helper(a)
+    return wrap(a)
+
+def neighbor():
+    skip_me()
+";
+        let sites = extract_callees_in_fn(src, Lang::Python, "target", None);
+        assert_eq!(sites.iter().map(|s| s.callee.as_str()).collect::<Vec<_>>(), vec!["check", "helper", "wrap"]);
+        assert_eq!(sites[0].end_col, sites[0].col + "check".len());
+    }
 }

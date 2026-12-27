@@ -194,8 +194,18 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
             col += 3;
             while i < n {
                 if chars[i] == '\\' && i + 1 < n {
-                    i += 2;
-                    col += 2;
+                    if chars[i + 1] == '\n' {
+                        i += 2;
+                        line += 1;
+                        col = 1;
+                    } else if chars[i + 1] == '\r' && i + 2 < n && chars[i + 2] == '\n' {
+                        i += 3;
+                        line += 1;
+                        col = 1;
+                    } else {
+                        i += 2;
+                        col += 2;
+                    }
                     continue;
                 }
                 if chars[i] == q && i + 2 < n && chars[i + 1] == q && chars[i + 2] == q {
@@ -221,8 +231,18 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
             col += 1;
             while i < n {
                 if chars[i] == '\\' && i + 1 < n {
-                    i += 2;
-                    col += 2;
+                    if chars[i + 1] == '\n' {
+                        i += 2;
+                        line += 1;
+                        col = 1;
+                    } else if chars[i + 1] == '\r' && i + 2 < n && chars[i + 2] == '\n' {
+                        i += 3;
+                        line += 1;
+                        col = 1;
+                    } else {
+                        i += 2;
+                        col += 2;
+                    }
                     continue;
                 }
                 if chars[i] == '`' {
@@ -258,8 +278,18 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
             col += 1;
             while i < n {
                 if chars[i] == '\\' && i + 1 < n {
-                    i += 2;
-                    col += 2;
+                    if chars[i + 1] == '\n' {
+                        i += 2;
+                        line += 1;
+                        col = 1;
+                    } else if chars[i + 1] == '\r' && i + 2 < n && chars[i + 2] == '\n' {
+                        i += 3;
+                        line += 1;
+                        col = 1;
+                    } else {
+                        i += 2;
+                        col += 2;
+                    }
                     continue;
                 }
                 if chars[i] == '`' {
@@ -293,8 +323,18 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
             col += 1;
             while i < n {
                 if chars[i] == '\\' && i + 1 < n {
-                    i += 2;
-                    col += 2;
+                    if chars[i + 1] == '\n' {
+                        i += 2;
+                        line += 1;
+                        col = 1;
+                    } else if chars[i + 1] == '\r' && i + 2 < n && chars[i + 2] == '\n' {
+                        i += 3;
+                        line += 1;
+                        col = 1;
+                    } else {
+                        i += 2;
+                        col += 2;
+                    }
                     continue;
                 }
                 if chars[i] == q {
