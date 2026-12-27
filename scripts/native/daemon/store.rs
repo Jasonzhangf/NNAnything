@@ -9,6 +9,7 @@
 //! NEVER persists passive screen text, chat messages, full AX trees, or OCR dumps.
 
 use crate::sha256::short_id_hex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -166,6 +167,22 @@ CREATE TABLE IF NOT EXISTS event_receipts (
 CREATE INDEX IF NOT EXISTS idx_decision_steps_label ON decision_steps(label_status, split_bucket);
 CREATE INDEX IF NOT EXISTS idx_event_receipts_domain ON event_receipts(domain, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_flywheel_cycles_time ON flywheel_cycles(started_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS session_routes (
+  session_id         TEXT PRIMARY KEY,
+  app_bundle_id      TEXT NOT NULL,
+  app_display_name   TEXT NOT NULL,
+  session_title      TEXT NOT NULL,
+  search_query       TEXT,
+  project            TEXT,
+  conversation_id    TEXT,
+  sidebar_element_id TEXT,
+  match_mode         TEXT NOT NULL DEFAULT 'contains' CHECK (match_mode IN ('exact','contains')),
+  created_at_ms      INTEGER NOT NULL,
+  updated_at_ms      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_routes_app ON session_routes(app_bundle_id, updated_at_ms DESC);
 ";
 
 /// Allowlist of non-sensitive metadata keys permitted inside `event_receipts.meta_json`.
@@ -191,6 +208,11 @@ const RECEIPT_META_ALLOWLIST: &[&str] = &[
     "interactiveCount",
     "folderAttached",
     "method",
+    "sessionId",
+    "deliveryId",
+    "delivered",
+    "focusMethod",
+    "verifiedBy",
 ];
 
 #[derive(Clone, Debug)]
@@ -241,6 +263,26 @@ pub struct EpisodeRecord {
     pub bound_model_digest: String,
     pub step_count: i64,
     pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRouteRecord {
+    pub session_id: String,
+    pub app_bundle_id: String,
+    pub app_display_name: String,
+    pub session_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_element_id: Option<String>,
+    pub match_mode: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -616,7 +658,123 @@ impl DaemonStore {
             "decisionSteps": count("decision_steps"),
             "flywheelCycles": count("flywheel_cycles"),
             "eventReceipts": count("event_receipts"),
+            "sessionRoutes": count("session_routes"),
         })
+    }
+
+    fn row_to_session_route(row: &[SqlParam]) -> Option<SessionRouteRecord> {
+        if row.len() < 11 {
+            return None;
+        }
+        let opt_text = |p: &SqlParam| match p {
+            SqlParam::Null => None,
+            SqlParam::Text(s) if s.is_empty() => None,
+            SqlParam::Text(s) => Some(s.clone()),
+            _ => None,
+        };
+        Some(SessionRouteRecord {
+            session_id: row[0].as_str().to_string(),
+            app_bundle_id: row[1].as_str().to_string(),
+            app_display_name: row[2].as_str().to_string(),
+            session_title: row[3].as_str().to_string(),
+            search_query: opt_text(&row[4]),
+            project: opt_text(&row[5]),
+            conversation_id: opt_text(&row[6]),
+            sidebar_element_id: opt_text(&row[7]),
+            match_mode: row[8].as_str().to_string(),
+            created_at_ms: row[9].as_i64(),
+            updated_at_ms: row[10].as_i64(),
+        })
+    }
+
+    pub fn upsert_session_route(&self, rec: &SessionRouteRecord) -> Result<(), String> {
+        let opt_param = |v: &Option<String>| match v {
+            Some(s) if !s.trim().is_empty() => SqlParam::Text(s.clone()),
+            _ => SqlParam::Null,
+        };
+        self.execute_params(
+            "INSERT INTO session_routes (
+                session_id, app_bundle_id, app_display_name, session_title,
+                search_query, project, conversation_id, sidebar_element_id,
+                match_mode, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(session_id) DO UPDATE SET
+                app_bundle_id = excluded.app_bundle_id,
+                app_display_name = excluded.app_display_name,
+                session_title = excluded.session_title,
+                search_query = excluded.search_query,
+                project = excluded.project,
+                conversation_id = excluded.conversation_id,
+                sidebar_element_id = excluded.sidebar_element_id,
+                match_mode = excluded.match_mode,
+                updated_at_ms = excluded.updated_at_ms",
+            &[
+                SqlParam::Text(rec.session_id.clone()),
+                SqlParam::Text(rec.app_bundle_id.clone()),
+                SqlParam::Text(rec.app_display_name.clone()),
+                SqlParam::Text(rec.session_title.clone()),
+                opt_param(&rec.search_query),
+                opt_param(&rec.project),
+                opt_param(&rec.conversation_id),
+                opt_param(&rec.sidebar_element_id),
+                SqlParam::Text(rec.match_mode.clone()),
+                SqlParam::Int(rec.created_at_ms),
+                SqlParam::Int(rec.updated_at_ms),
+            ],
+        )
+        .map(|_| ())
+    }
+
+    pub fn get_session_route(&self, session_id: &str) -> Result<Option<SessionRouteRecord>, String> {
+        let rows = self.query_params(
+            "SELECT session_id, app_bundle_id, app_display_name, session_title,
+                    search_query, project, conversation_id, sidebar_element_id,
+                    match_mode, created_at_ms, updated_at_ms
+             FROM session_routes WHERE session_id = ?1 LIMIT 1",
+            &[SqlParam::Text(session_id.to_string())],
+        )?;
+        Ok(rows.first().and_then(|r| Self::row_to_session_route(r)))
+    }
+
+    pub fn list_session_routes(
+        &self,
+        app_bundle_id: Option<&str>,
+    ) -> Result<Vec<SessionRouteRecord>, String> {
+        let rows = match app_bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(bid) => self.query_params(
+                "SELECT session_id, app_bundle_id, app_display_name, session_title,
+                        search_query, project, conversation_id, sidebar_element_id,
+                        match_mode, created_at_ms, updated_at_ms
+                 FROM session_routes
+                 WHERE app_bundle_id = ?1
+                 ORDER BY updated_at_ms DESC",
+                &[SqlParam::Text(bid.to_string())],
+            )?,
+            None => self.query_params(
+                "SELECT session_id, app_bundle_id, app_display_name, session_title,
+                        search_query, project, conversation_id, sidebar_element_id,
+                        match_mode, created_at_ms, updated_at_ms
+                 FROM session_routes
+                 ORDER BY updated_at_ms DESC",
+                &[],
+            )?,
+        };
+        Ok(rows
+            .iter()
+            .filter_map(|r| Self::row_to_session_route(r))
+            .collect())
+    }
+
+    pub fn delete_session_route(&self, session_id: &str) -> Result<bool, String> {
+        let existing = self.get_session_route(session_id)?.is_some();
+        if !existing {
+            return Ok(false);
+        }
+        self.execute_params(
+            "DELETE FROM session_routes WHERE session_id = ?1",
+            &[SqlParam::Text(session_id.to_string())],
+        )?;
+        Ok(true)
     }
 }
 
@@ -729,6 +887,60 @@ mod tests {
         assert!(!meta_json.contains("PRIVATE_TEXT_MUST_NOT_APPEAR_IN_DB"));
         assert!(!meta_json.contains("secret"));
         drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{}", tmp.display(), suffix));
+        }
+    }
+
+    #[test]
+    fn session_routes_crud_persists_across_reopen() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nn_daemon_routes_test_{}.sqlite3",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let route = SessionRouteRecord {
+            session_id: "sess_gemini_1".into(),
+            app_bundle_id: "com.google.GeminiMacOS".into(),
+            app_display_name: "Gemini".into(),
+            session_title: "RouteCodex V3 架构治理".into(),
+            search_query: Some("RouteCodex V3".into()),
+            project: None,
+            conversation_id: None,
+            sidebar_element_id: Some("sidebar.conversation.c_abc123".into()),
+            match_mode: "contains".into(),
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+        };
+        {
+            let store = DaemonStore::open(&tmp).expect("open store");
+            store.upsert_session_route(&route).expect("upsert route");
+            assert_eq!(store.counts()["sessionRoutes"], 1);
+            let fetched = store.get_session_route("sess_gemini_1").unwrap().unwrap();
+            assert_eq!(fetched, route);
+        }
+        {
+            let store = DaemonStore::open(&tmp).expect("reopen store");
+            let list = store
+                .list_session_routes(Some("com.google.GeminiMacOS"))
+                .expect("list routes");
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].sidebar_element_id.as_deref(), Some("sidebar.conversation.c_abc123"));
+            assert!(store.list_session_routes(Some("com.work.pc.doubao")).unwrap().is_empty());
+
+            let mut updated = route.clone();
+            updated.session_title = "Updated Title".into();
+            updated.updated_at_ms = 2000;
+            store.upsert_session_route(&updated).expect("update route");
+            let got = store.get_session_route("sess_gemini_1").unwrap().unwrap();
+            assert_eq!(got.session_title, "Updated Title");
+            assert_eq!(got.created_at_ms, 1000);
+            assert_eq!(got.updated_at_ms, 2000);
+
+            assert!(store.delete_session_route("sess_gemini_1").unwrap());
+            assert!(!store.delete_session_route("sess_gemini_1").unwrap());
+            assert!(store.get_session_route("sess_gemini_1").unwrap().is_none());
+        }
         for suffix in ["", "-wal", "-shm"] {
             let _ = fs::remove_file(format!("{}{}", tmp.display(), suffix));
         }

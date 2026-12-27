@@ -19,21 +19,32 @@ nn call '{"domain":"<d>","op":"<op>","params":{...}}' [--socket <path>]
 | `code` | `nn-code` CLI facade | `symbols`, `discover_verify`, `calls`, `value_flow`, `search`, `trace`, `table`, `flywheel` | [references/code.md](references/code.md) |
 | `browser` | `nn-browser` CLI facade | `run`, `reach_text`, `extract_items`, `doctor`, `trace`, `table`, `verify_features`, `flywheel` | [references/browser.md](references/browser.md) |
 | `cua` / `computer` | `nn-daemon` Unix socket | `run_goal`, `observe_ir`, `teach_and_act`, `read_chat_messages`, `detect_mentions`, `state`, `watch`, `train` | [references/cua-ai.md](references/cua-ai.md) |
-| `ai` | `nn-daemon` Unix socket (`ai.*`) | `new_topic`, `ask_turn`, `answer_choice`, `attach_folder` | [references/cua-ai.md](references/cua-ai.md) |
+| `ai` | `nn-daemon` Unix socket (`ai.*`) | `new_topic`, `ask_turn`, `answer_choice`, `attach_folder`, `register_session`, `list_sessions`, `session_status`, `deliver`, `unregister_session` | [references/cua-ai.md](references/cua-ai.md) |
 
 Global cross-domain verbs:
 
 | Command | Meaning |
 | --- | --- |
+| `nn reply <sessionId> "<msg>" [--wait-for-reply]` | Single-CLI callback into a registered Doubao/Gemini/Antigravity session (`delivered: true`) |
 | `nn status [--socket <path>]` | Daemon health, permissions, monotonic `epoch`, watches, active model |
 | `nn state [cua\|code\|browser] [--socket <path>]` | O(1) cached world-state snapshot from `nn-daemon` |
 | `nn watch <add\|remove\|list> ['<json>'] [--socket <path>]` | Attach/detach event-driven watches on `nn-daemon` |
 | `nn events [--since <seq>] [--domain <d>] [--socket <path>]` | Stream SSE events (`text/event-stream`) from `nn-daemon` |
 | `nn train <cua\|code\|browser> ['<json>'] [--socket <path>]` | Run `cua` `/v2/train`, `code` `flywheel train`, or `browser` `flywheel tick` |
 | `nn trace <code\|browser> '<json>'` | Replay run receipts and verified matches/items |
-| `nn mcp [--socket <path>]` | Stdio JSON-RPC server exposing `nn_call`, `nn_status`, `nn_state`, `nn_watch` |
+| `nn mcp [--socket <path>]` | Stdio JSON-RPC server exposing `nn_call`, `nn_reply`, `nn_status`, `nn_state`, `nn_watch` |
 
-## 2. Quick Copy-Paste Examples
+## 2. Cross-Agent Callback Protocol ("回头"机制)
+
+CLI agents (such as HumanAgent) already expose CLI request and state-sensing interfaces. Doubao, Gemini Desktop, and Antigravity do not expose external callback CLIs, so `nn-daemon` bridges them with CUA session routing:
+
+1. Register the originating session once (pass its `sessionTitle`, Antigravity `conversationId`, or `captureActive: true`):
+   `nn ai register_session '{"app":"com.google.GeminiMacOS","captureActive":true}'`
+   This persists routing metadata in `~/.nn-node/state.sqlite3` (`session_routes`) and returns a single-line `callbackCommand` (`nn reply <sessionId> '<MESSAGE>'`).
+2. Pass that single `callbackCommand` to the remote agent alongside your task prompt.
+3. When the remote agent finishes, it runs ONLY that one CLI command. `nn-daemon` searches/focuses the registered session, checks turn state (waits if generating, fails closed if awaiting user or draft present), delivers the text, verifies delivery, and returns `delivered: true` with `focusMethod` and `verifiedBy`.
+
+## 3. Quick Copy-Paste Examples
 
 ```sh
 # Code: list top-level symbols or trace callers (omit dbPath in normal use)
@@ -52,9 +63,10 @@ nn ai ask_turn '{"app":"com.google.GeminiMacOS","prompt":"Reply with NN_OK only.
 
 # Single-envelope dispatch (same schema as MCP tool `nn_call`)
 nn call '{"domain":"code","op":"search","params":{"repo":".","scope":"lib","pattern":"readBit","compact":true}}'
+nn reply sess_abc123 "Task done: PR merged"
 ```
 
-## 3. Uniform Response Envelope
+## 4. Uniform Response Envelope
 
 ```json
 {
@@ -74,7 +86,7 @@ nn call '{"domain":"code","op":"search","params":{"repo":".","scope":"lib","patt
 
 `transport` is `"cli_facade"` for `code`/`browser`, `"daemon_uds"` for `cua`/`computer`/`ai`/global daemon verbs, and `"router"` for local fail-closed validation errors.
 
-## 4. Unified Exit Codes
+## 5. Unified Exit Codes
 
 | Code | Meaning & Next Step |
 | --- | --- |
@@ -84,7 +96,7 @@ nn call '{"domain":"code","op":"search","params":{"repo":".","scope":"lib","patt
 | `3` | `409 STALE_EPOCH` (re-read `nn state <domain>` and retry) or `PausedHuman` (hand off to human) |
 | `4` | Invalid args, `UNKNOWN_DOMAIN`, `UNKNOWN_OP`, `UNKNOWN_PARAM`, `MISSING_PROFILE_ID`, `CONFLICTING_PARAMS`, or `400`/`403` policy rejection |
 
-## 5. Universal Hard Red Lines
+## 6. Universal Hard Red Lines
 
 - Fail-closed validation: unknown JSON keys and conflicting flags return exit `4` instead of being ignored.
 - Omit `dbPath` during normal `code` and `browser` calls so records accumulate in `~/.nn-node/`.
@@ -93,7 +105,7 @@ nn call '{"domain":"code","op":"search","params":{"repo":".","scope":"lib","patt
 - WeChat writes require `guard_text` restricted to File Transfer (`文件传输助手` / `File Transfer`).
 - Never ad-hoc sign (`codesign -s -`) or spawn orphan daemons when `nn-daemon` is unreachable (`exit 2`).
 
-## 6. On-Demand Domain References (`L2`)
+## 7. On-Demand Domain References (`L2`)
 
 Load only the reference matching the first argument:
 

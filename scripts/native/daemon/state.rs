@@ -72,6 +72,7 @@ pub mod event_kind {
     pub const CUA_AI_NEEDS_INPUT: &str = "cua.ai.needs_input";
     pub const CUA_AI_NEEDS_APPROVAL: &str = "cua.ai.needs_approval";
     pub const CUA_AI_ERROR: &str = "cua.ai.error";
+    pub const CUA_AI_DELIVERED: &str = "cua.ai.delivered";
     pub const CUA_WINDOW_CHANGED: &str = "cua.window.changed";
     pub const CODE_CHANGED: &str = "code.changed";
     pub const BROWSER_SETTLED: &str = "browser.settled";

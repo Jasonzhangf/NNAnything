@@ -25,6 +25,7 @@ fn print_usage() {
 Usage:
   nn <code|browser|cua|computer|ai> <op> ['<json>'] [--expected-epoch <n>] [--socket <path>]
   nn call '{{\"domain\":\"...\",\"op\":\"...\",\"params\":{{...}},\"expectedEpoch\"?:n}}' [--socket <path>]
+  nn reply <sessionId> <message> [--wait-idle-ms <n>] [--wait-for-reply] [--timeout-ms <n>] [--allow-overwrite-draft] [--expected-epoch <n>] [--socket <path>]
   nn status [--socket <path>]
   nn state [cua|code|browser] [--socket <path>]
   nn watch <add|remove|list> ['<json>'] [--socket <path>]
@@ -183,6 +184,23 @@ fn run_mcp(socket_override: Option<&Path>) -> Result<(), String> {
             }
         },
         {
+            "name": "nn_reply",
+            "description": "Deliver a callback message to a registered AI desktop session (Doubao/Gemini/Antigravity). nn-daemon handles session search, focus verification, state gating, and delivery confirmation.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["to", "message"],
+                "properties": {
+                    "to": { "type": "string" },
+                    "message": { "type": "string" },
+                    "waitIdleMs": { "type": "integer" },
+                    "waitForReply": { "type": "boolean" },
+                    "timeoutMs": { "type": "integer" },
+                    "allowOverwriteDraft": { "type": "boolean" },
+                    "expectedEpoch": { "type": "integer" }
+                }
+            }
+        },
+        {
             "name": "nn_status",
             "description": "Inspect nn-daemon health, permissions, monotonic epoch, watches, and active model.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -263,6 +281,18 @@ fn run_mcp(socket_override: Option<&Path>) -> Result<(), String> {
                         &arguments.to_string(),
                         socket_override.map(Path::to_path_buf),
                     ),
+                    "nn_reply" => {
+                        let envelope = json!({
+                            "domain": "ai",
+                            "op": "deliver",
+                            "params": arguments,
+                            "expectedEpoch": arguments.get("expectedEpoch").cloned().unwrap_or(Value::Null),
+                        });
+                        parse_call_envelope(
+                            &envelope.to_string(),
+                            socket_override.map(Path::to_path_buf),
+                        )
+                    }
                     "nn_status" => Ok(RoutePlan::DaemonUdsRequest {
                         domain: "daemon".to_string(),
                         op: "status".to_string(),

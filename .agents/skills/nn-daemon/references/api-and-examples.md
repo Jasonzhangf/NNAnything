@@ -79,7 +79,7 @@ Forwards JSON-RPC `2024-11-05` calls directly over the Unix socket (never spawns
 | `needs_approval` | `cua.ai.needs_approval` | `true` | `true` | `Proceed`/`Allow`/`Approve`/`Deny` prompt detected (no auto-click) |
 | `error` | `cua.ai.error` | `false` | `true` | Error banner in AX or OCR fallback |
 
-Other SSE event kinds: `cua.window.changed`, `cua.mention`, `code.changed`, `browser.settled`.
+Other SSE event kinds: `cua.ai.delivered` (callback metadata only, zero message text), `cua.window.changed`, `cua.mention`, `code.changed`, `browser.settled`.
 
 ## 5. Unified `ai.*` Payloads
 
@@ -143,6 +143,16 @@ Requires at least one of `optionId`, `optionLabel`, or `text`. Pass `--expected-
 ```
 
 `method` accepts `"auto"`, `"open_panel"`, or `"prompt_tool"`. On Gemini, `open_panel` mode auto-switches from `Chat` to `Task` mode (`chat-input-mode-assign`) when `Folders` is not visible, opens the `Folders` menu (`Attach -> Files` is files-only and not used), invokes an exact matching recent-folder item directly or `Add new folder…` to launch the directory-enabled `NSOpenPanel` (`open-panel`, `Select Folder` / `OKButton`), confirms Gemini's post-selection `Allow` confirmation `AXSheet` (`action-button-1`), and verifies the folder badge in AX or OCR (`verified: true`, `verifiedBy`, `folderBadge`). On timeout, cancels cleanly via `CancelButton` + `Escape`. Doubao returns `UnsupportedPlatform` (`501`) because `supports_attach_folder` is `false`.
+
+### Cross-Agent Session Registration & Delivery (`ai.register_session` / `ai.deliver`)
+
+- `session_routes` table in `~/.nn-node/state.sqlite3` stores routing metadata only (`session_id`, `app_bundle_id`, `app_display_name`, `session_title`, `search_query`, `project`, `conversation_id`, `sidebar_element_id`, `match_mode`, timestamps). Zero message body is persisted.
+- `ai.register_session`: `{ app, id?, sessionTitle?, searchQuery?, project?, conversationId?, sidebarElementId?, captureActive?, matchMode? }` -> returns `callbackCommand` (`nn reply <sessionId> '<MESSAGE>'`).
+- `ai.list_sessions`: `{ app? }` -> lists persisted routes with `callbackCommand`.
+- `ai.unregister_session`: `{ id }` -> deletes a route.
+- `ai.session_status`: `{ to, focus? }` -> checks `activeSessionMatched`, 7-state FSM `state`, `composerEmpty`, `hasStop`, and Antigravity `nativeRunState`.
+- `ai.deliver`: `{ to, message, waitIdleMs?, pollMs?, verifyTimeoutMs?, waitForReply?, timeoutMs?, allowOverwriteDraft? }` -> locates/focuses target (`already_active` | `sidebar_click` | `sidebar_search`), enforces state/draft gates, submits, verifies delivery (`message_echo` | `state_generating` | `ax_delta`), emits metadata-only `cua.ai.delivered`.
+- Fail-closed error codes: `SESSION_NOT_REGISTERED`, `SESSION_NOT_FOUND`, `SESSION_AMBIGUOUS`, `SESSION_FOCUS_UNVERIFIED`, `TARGET_BUSY_GENERATING`, `TARGET_AWAITING_USER`, `COMPOSER_NOT_EMPTY`, `DELIVERY_UNVERIFIED`.
 
 ## 6. Desktop CUA & WeChat Operations
 

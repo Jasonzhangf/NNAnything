@@ -9,6 +9,8 @@ use crate::cua::types::{
     AxNode, AxTreeResult, CuaError, CuaErrorCode, OcrResult, OpRequest, OpenPanelResult,
     WindowBounds, WindowInfo,
 };
+use crate::daemon::store::SessionRouteRecord;
+use crate::sha256::short_id_hex;
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -62,6 +64,8 @@ const DOUBAO_COMPOSER_PLACEHOLDERS: &[&str] = &[
     "请输入...",
 ];
 const DOUBAO_GENERATING_STATUS: &[&str] = &["正在思考", "思考中", "正在生成", "生成中", "thinking...", "generating..."];
+const DOUBAO_SESSION_SEARCH: &[&str] = &["搜索", "search", "查找"];
+const DOUBAO_SIDEBAR_TOGGLE: &[&str] = &["展开侧边栏", "侧边栏", "sidebar"];
 
 const GEMINI_ALIASES: &[&str] = &["gemini", "geminimacos", "google gemini"];
 const GEMINI_STOP: &[&str] = &["stop response", "stop generating", "stop", "cancel", "停止生成", "停止"];
@@ -99,6 +103,8 @@ const EMPTY_KEYWORDS: &[&str] = &[];
 const GEMINI_COMPOSER: &[&str] = &["ask gemini", "enter a prompt", "message gemini", "prompt", "type a message", "输入"];
 const GEMINI_COMPOSER_PLACEHOLDERS: &[&str] = &["ask gemini", "enter a prompt", "message gemini"];
 const GEMINI_GENERATING_STATUS: &[&str] = &["thinking...", "generating...", "working...", "正在思考", "正在生成"];
+const GEMINI_SESSION_SEARCH: &[&str] = &["sidebar_header_search", "search", "搜索"];
+const GEMINI_SIDEBAR_TOGGLE: &[&str] = &["sidebar_toggle", "toggle sidebar", "show sidebar"];
 
 const AGY_ALIASES: &[&str] = &["antigravity", "agy", "google antigravity"];
 const AGY_STOP: &[&str] = &["stop generating", "stop", "cancel", "interrupt", "停止生成", "停止"];
@@ -136,6 +142,8 @@ const AGY_COMPOSER_PLACEHOLDERS: &[&str] = &[
     "send a message",
 ];
 const AGY_GENERATING_STATUS: &[&str] = &["thinking", "generating", "running", "working...", "正在思考", "正在生成"];
+const AGY_SESSION_SEARCH: &[&str] = &["搜索项目或历史会话", "搜索历史会话", "search conversations", "search"];
+const AGY_SIDEBAR_TOGGLE: &[&str] = &["toggle sidebar", "侧边栏", "sidebar"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -179,6 +187,10 @@ pub struct AiAppSpec {
     pub composer_keywords: &'static [&'static str],
     pub composer_placeholders: &'static [&'static str],
     pub generating_status_keywords: &'static [&'static str],
+    pub session_search_keywords: &'static [&'static str],
+    pub session_item_id_prefix: &'static str,
+    pub sidebar_toggle_keywords: &'static [&'static str],
+    pub project_filter_prefix: &'static str,
 }
 
 // @table:protocols object=AiDesktopApp module=nn_daemon_ai_apps protocol=ai_app_capability dir=routing
@@ -210,6 +222,10 @@ pub const AI_APP_CAPABILITY_TABLE: &[AiAppSpec] = &[
         composer_keywords: DOUBAO_COMPOSER,
         composer_placeholders: DOUBAO_COMPOSER_PLACEHOLDERS,
         generating_status_keywords: DOUBAO_GENERATING_STATUS,
+        session_search_keywords: DOUBAO_SESSION_SEARCH,
+        session_item_id_prefix: "",
+        sidebar_toggle_keywords: DOUBAO_SIDEBAR_TOGGLE,
+        project_filter_prefix: "",
     },
     AiAppSpec {
         bundle_id: "com.google.GeminiMacOS",
@@ -238,6 +254,10 @@ pub const AI_APP_CAPABILITY_TABLE: &[AiAppSpec] = &[
         composer_keywords: GEMINI_COMPOSER,
         composer_placeholders: GEMINI_COMPOSER_PLACEHOLDERS,
         generating_status_keywords: GEMINI_GENERATING_STATUS,
+        session_search_keywords: GEMINI_SESSION_SEARCH,
+        session_item_id_prefix: "sidebar.conversation.",
+        sidebar_toggle_keywords: GEMINI_SIDEBAR_TOGGLE,
+        project_filter_prefix: "",
     },
     AiAppSpec {
         bundle_id: "com.google.antigravity",
@@ -266,6 +286,10 @@ pub const AI_APP_CAPABILITY_TABLE: &[AiAppSpec] = &[
         composer_keywords: AGY_COMPOSER,
         composer_placeholders: AGY_COMPOSER_PLACEHOLDERS,
         generating_status_keywords: AGY_GENERATING_STATUS,
+        session_search_keywords: AGY_SESSION_SEARCH,
+        session_item_id_prefix: "",
+        sidebar_toggle_keywords: AGY_SIDEBAR_TOGGLE,
+        project_filter_prefix: "筛选",
     },
 ];
 
@@ -1442,6 +1466,7 @@ pub fn classify_ai_turn_state(
 
     let mut stop_element_id: Option<String> = None;
     let mut copy_element_id: Option<String> = None;
+    let mut copy_best_y: f64 = f64::NEG_INFINITY;
     let mut send_element_id: Option<String> = None;
     let mut has_regenerate = false;
     let mut has_streaming_status = false;
@@ -1454,13 +1479,16 @@ pub fn classify_ai_turn_state(
                 if stop_element_id.is_none() && is_stop_button_match(&visible, spec) {
                     stop_element_id = Some(node.element_id.clone());
                 }
-                if copy_element_id.is_none()
-                    && spec
-                        .copy_keywords
-                        .iter()
-                        .any(|kw| contains_keyword_with_word_boundary(&visible, kw))
+                if spec
+                    .copy_keywords
+                    .iter()
+                    .any(|kw| contains_keyword_with_word_boundary(&visible, kw))
                 {
-                    copy_element_id = Some(node.element_id.clone());
+                    let node_y = node.bounds.as_ref().map(|b| b.y).unwrap_or(f64::INFINITY);
+                    if node_y >= copy_best_y {
+                        copy_best_y = node_y;
+                        copy_element_id = Some(node.element_id.clone());
+                    }
                 }
                 if !has_regenerate
                     && spec
@@ -1801,13 +1829,10 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, CuaError> {
     Ok(out)
 }
 
-fn antigravity_create_conversation(
+fn antigravity_rpc(
     env: &AntigravityEnv,
-    project: Option<&str>,
-    title: Option<&str>,
-    model: Option<&str>,
-    tags: Option<&[String]>,
-    prompt: Option<&str>,
+    method: &str,
+    body: &Value,
 ) -> Result<Value, CuaError> {
     let addr_raw = env.ls_address.as_deref().ok_or_else(|| {
         CuaError::new(CuaErrorCode::AppUnavailable, "ANTIGRAVITY_LS_ADDRESS is unset")
@@ -1816,29 +1841,7 @@ fn antigravity_create_conversation(
         CuaError::new(CuaErrorCode::AppUnavailable, "ANTIGRAVITY_CSRF_TOKEN is unset")
     })?;
     let (host_header, sock_addrs) = parse_loopback_addr(addr_raw)?;
-
-    let mut body = serde_json::Map::new();
-    if let Some(p) = project.map(str::trim).filter(|s| !s.is_empty()) {
-        body.insert("projectId".to_string(), Value::String(p.to_string()));
-    }
-    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
-        body.insert("title".to_string(), Value::String(t.to_string()));
-    }
-    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
-        body.insert("model".to_string(), Value::String(m.to_string()));
-    }
-    if let Some(tg) = tags {
-        if !tg.is_empty() {
-            body.insert(
-                "tags".to_string(),
-                Value::Array(tg.iter().map(|s| Value::String(s.clone())).collect()),
-            );
-        }
-    }
-    if let Some(pr) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
-        body.insert("prompt".to_string(), json!([{ "text": pr }]));
-    }
-    let payload = serde_json::to_vec(&Value::Object(body))
+    let payload = serde_json::to_vec(body)
         .map_err(|e| CuaError::new(CuaErrorCode::InternalError, format!("JSON encode error: {e}")))?;
 
     let mut stream = connect_loopback_stream(&sock_addrs, NATIVE_HTTP_TIMEOUT).map_err(|e| {
@@ -1855,7 +1858,7 @@ fn antigravity_create_conversation(
         .map_err(|e| CuaError::new(CuaErrorCode::InternalError, format!("set_write_timeout: {e}")))?;
 
     let req = format!(
-        "POST /product.v1.ConversationService/CreateConversation HTTP/1.1\r\n\
+        "POST /product.v1.ConversationService/{method} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
          Content-Type: application/json\r\n\
          Connect-Protocol-Version: 1\r\n\
@@ -1903,9 +1906,10 @@ fn antigravity_create_conversation(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let raw_body = &buf[split + 4..];
-    let is_chunked = head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+    let is_chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
     let decoded_body;
     let body_bytes: &[u8] = if is_chunked {
         decoded_body = decode_chunked_body(raw_body)?;
@@ -1917,15 +1921,58 @@ fn antigravity_create_conversation(
         let body_text = String::from_utf8_lossy(body_bytes);
         return Err(CuaError::new(
             CuaErrorCode::InternalError,
-            format!("CreateConversation HTTP {status_code}: {body_text}"),
+            format!("{method} HTTP {status_code}: {body_text}"),
         ));
     }
     serde_json::from_slice(body_bytes).map_err(|e| {
         CuaError::new(
             CuaErrorCode::InternalError,
-            format!("CreateConversation invalid JSON: {e}"),
+            format!("{method} invalid JSON: {e}"),
         )
     })
+}
+
+pub fn antigravity_get_conversation(
+    env: &AntigravityEnv,
+    conversation_id: &str,
+) -> Result<Value, CuaError> {
+    antigravity_rpc(
+        env,
+        "GetConversation",
+        &json!({ "conversationId": conversation_id }),
+    )
+}
+
+fn antigravity_create_conversation(
+    env: &AntigravityEnv,
+    project: Option<&str>,
+    title: Option<&str>,
+    model: Option<&str>,
+    tags: Option<&[String]>,
+    prompt: Option<&str>,
+) -> Result<Value, CuaError> {
+    let mut body = serde_json::Map::new();
+    if let Some(p) = project.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("projectId".to_string(), Value::String(p.to_string()));
+    }
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("title".to_string(), Value::String(t.to_string()));
+    }
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("model".to_string(), Value::String(m.to_string()));
+    }
+    if let Some(tg) = tags {
+        if !tg.is_empty() {
+            body.insert(
+                "tags".to_string(),
+                Value::Array(tg.iter().map(|s| Value::String(s.clone())).collect()),
+            );
+        }
+    }
+    if let Some(pr) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("prompt".to_string(), json!([{ "text": pr }]));
+    }
+    antigravity_rpc(env, "CreateConversation", &Value::Object(body))
 }
 
 fn read_clipboard_bytes() -> Option<Vec<u8>> {
@@ -3601,6 +3648,845 @@ pub fn handle_ai_op<B: PlatformBackend>(
     handle_ai_op_with_env(op, args, engine, flywheel_decide, &env)
 }
 
+// --- Cross-agent session registration, lookup, status & verified delivery ---
+
+fn sidebar_cutoff_x(tree: &AxTreeResult, spec: &AiAppSpec) -> Option<f64> {
+    find_composer(&tree.nodes, spec)
+        .and_then(|n| n.bounds.as_ref().map(|b| b.x - 8.0))
+}
+
+fn is_sidebar_session_node(node: &AxNode, cutoff_x: Option<f64>, spec: &AiAppSpec) -> bool {
+    let id = node.identifier.as_deref().unwrap_or("");
+    if !spec.session_item_id_prefix.is_empty() && id.starts_with(spec.session_item_id_prefix) {
+        return true;
+    }
+    if !matches!(
+        node.role.as_str(),
+        "AXButton" | "AXLink" | "AXRow" | "AXCell" | "AXMenuItem" | "AXStaticText"
+    ) {
+        return false;
+    }
+    match (cutoff_x, node.bounds.as_ref()) {
+        (Some(cx), Some(b)) => b.x < cx && !node_visible_label(node).trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn session_label_matches(candidate: &str, target: &str, match_mode: &str) -> bool {
+    let cand_norm = normalize_ws_lower(candidate);
+    let target_norm = normalize_ws_lower(target);
+    if cand_norm.is_empty() || target_norm.is_empty() {
+        return false;
+    }
+    if cand_norm == target_norm {
+        return true;
+    }
+    if match_mode == "contains" {
+        cand_norm.contains(&target_norm)
+    } else {
+        false
+    }
+}
+
+pub fn detect_active_session(tree: &AxTreeResult, spec: &AiAppSpec) -> Option<(String, Option<String>)> {
+    let cutoff_x = sidebar_cutoff_x(tree, spec);
+    // Priority 1: selected sidebar item matching app id prefix or left of composer.
+    for node in &tree.nodes {
+        if node.selected == Some(true) && is_sidebar_session_node(node, cutoff_x, spec) {
+            let label = node_visible_label(node);
+            if !label.trim().is_empty() {
+                return Some((label, node.identifier.clone()));
+            }
+        }
+    }
+    // Priority 2: top main-pane AXHeading / non-generic header text.
+    let mut headings: Vec<(&AxNode, f64)> = tree
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(n.role.as_str(), "AXHeading" | "AXStaticText")
+                && match (cutoff_x, n.bounds.as_ref()) {
+                    (Some(cx), Some(b)) => b.x >= cx && b.y < 140.0,
+                    _ => n.role == "AXHeading",
+                }
+        })
+        .filter_map(|n| {
+            let label = node_visible_label(n);
+            let t = label.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case(spec.display_name) || t.len() < 2 || t.len() > 120 {
+                None
+            } else {
+                Some((n, n.bounds.as_ref().map(|b| b.y).unwrap_or(999.0)))
+            }
+        })
+        .collect();
+    headings.sort_by(|a, b| a.1.total_cmp(&b.1));
+    headings
+        .first()
+        .map(|(n, _)| (node_visible_label(n), n.identifier.clone()))
+}
+
+fn find_sidebar_session_matches<'a>(
+    tree: &'a AxTreeResult,
+    route: &SessionRouteRecord,
+    spec: &AiAppSpec,
+) -> Vec<&'a AxNode> {
+    if let Some(ref target_id) = route.sidebar_element_id {
+        let exact_id: Vec<&AxNode> = tree
+            .nodes
+            .iter()
+            .filter(|n| n.identifier.as_deref() == Some(target_id.as_str()))
+            .collect();
+        if !exact_id.is_empty() {
+            return exact_id;
+        }
+    }
+    let cutoff_x = sidebar_cutoff_x(tree, spec);
+    let mut exact = Vec::new();
+    let mut partial = Vec::new();
+    let target_norm = normalize_ws_lower(&route.session_title);
+    for node in &tree.nodes {
+        if !is_sidebar_session_node(node, cutoff_x, spec) {
+            continue;
+        }
+        let label = node_visible_label(node);
+        let cand_norm = normalize_ws_lower(&label);
+        if cand_norm.is_empty() {
+            continue;
+        }
+        if cand_norm == target_norm {
+            exact.push(node);
+        } else if route.match_mode == "contains" && cand_norm.contains(&target_norm) {
+            partial.push(node);
+        }
+    }
+    if !exact.is_empty() {
+        exact
+    } else {
+        partial
+    }
+}
+
+fn verify_active_session(
+    tree: &AxTreeResult,
+    route: &SessionRouteRecord,
+    spec: &AiAppSpec,
+) -> bool {
+    let cutoff_x = sidebar_cutoff_x(tree, spec);
+    // Strict check 1: selected sidebar row matches sidebar_element_id or session_title.
+    for node in &tree.nodes {
+        if node.selected == Some(true) && is_sidebar_session_node(node, cutoff_x, spec) {
+            if let Some(ref sid) = route.sidebar_element_id {
+                if node.identifier.as_deref() == Some(sid.as_str()) {
+                    return true;
+                }
+            }
+            if session_label_matches(&node_visible_label(node), &route.session_title, &route.match_mode) {
+                return true;
+            }
+        }
+    }
+    // Strict check 2: main-pane heading/top title matches session_title.
+    for node in &tree.nodes {
+        if !matches!(node.role.as_str(), "AXHeading" | "AXStaticText") {
+            continue;
+        }
+        let in_main_header = match (cutoff_x, node.bounds.as_ref()) {
+            (Some(cx), Some(b)) => b.x >= cx && b.y < 160.0,
+            _ => node.role == "AXHeading",
+        };
+        if in_main_header
+            && session_label_matches(&node_visible_label(node), &route.session_title, &route.match_mode)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_search_trigger<'a>(nodes: &'a [AxNode], spec: &AiAppSpec) -> Option<&'a AxNode> {
+    for kw in spec.session_search_keywords {
+        if let Some(hit) = nodes.iter().find(|n| {
+            is_enabled(n)
+                && matches!(n.role.as_str(), "AXButton" | "AXLink" | "AXMenuItem")
+                && (n.identifier.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(kw))
+                    || normalize_ws_lower(&node_label(n)) == normalize_ws_lower(kw))
+        }) {
+            return Some(hit);
+        }
+    }
+    for kw in spec.session_search_keywords {
+        if let Some(hit) = nodes.iter().find(|n| {
+            is_enabled(n)
+                && matches!(n.role.as_str(), "AXButton" | "AXLink" | "AXMenuItem")
+                && matches_any_keyword(&node_label(n), &[*kw])
+        }) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn find_project_filter_field<'a>(
+    nodes: &'a [AxNode],
+    project: &str,
+    spec: &AiAppSpec,
+) -> Option<&'a AxNode> {
+    if spec.project_filter_prefix.is_empty() {
+        return None;
+    }
+    let prefix = normalize_ws_lower(spec.project_filter_prefix);
+    let proj_norm = normalize_ws_lower(project);
+    nodes.iter().find(|n| {
+        is_enabled(n)
+            && is_input_role(n)
+            && {
+                let lbl = normalize_ws_lower(&node_label(n));
+                lbl.contains(&prefix) && lbl.contains(&proj_norm)
+            }
+    })
+}
+
+fn find_search_input_field<'a>(
+    nodes: &'a [AxNode],
+    spec: &AiAppSpec,
+    prior_composer_id: Option<&str>,
+) -> Option<&'a AxNode> {
+    // Prefer explicit AXSearchField first, then focused/non-composer text field.
+    nodes
+        .iter()
+        .find(|n| is_enabled(n) && n.role == "AXSearchField")
+        .or_else(|| {
+            nodes.iter().find(|n| {
+                is_enabled(n)
+                    && is_input_role(n)
+                    && n.element_id.as_str() != prior_composer_id.unwrap_or("")
+                    && (n.focused == Some(true)
+                        || matches_any_keyword(&node_label(n), spec.session_search_keywords))
+            })
+        })
+}
+
+fn find_search_result_matches<'a>(
+    tree: &'a AxTreeResult,
+    route: &SessionRouteRecord,
+    search_field_id: &str,
+) -> Vec<&'a AxNode> {
+    let target_norm = normalize_ws_lower(&route.session_title);
+    let mut exact = Vec::new();
+    let mut partial = Vec::new();
+    for node in &tree.nodes {
+        if node.element_id == search_field_id || is_input_role(node) {
+            continue;
+        }
+        if !matches!(
+            node.role.as_str(),
+            "AXButton" | "AXLink" | "AXRow" | "AXCell" | "AXMenuItem" | "AXStaticText"
+        ) {
+            continue;
+        }
+        let label = node_visible_label(node);
+        let cand_norm = normalize_ws_lower(&label);
+        if cand_norm.is_empty() {
+            continue;
+        }
+        if cand_norm == target_norm {
+            exact.push(node);
+        } else if route.match_mode == "contains" && cand_norm.contains(&target_norm) {
+            partial.push(node);
+        }
+    }
+    if !exact.is_empty() {
+        exact
+    } else {
+        partial
+    }
+}
+
+fn click_session_candidate<B: PlatformBackend>(
+    engine: &mut CuaEngine<B>,
+    app_handle: &str,
+    element_id: &str,
+) -> Result<(), CuaError> {
+    if click_or_invoke(engine, app_handle, element_id).is_ok() {
+        Ok(())
+    } else {
+        click_system_input(engine, app_handle, element_id)
+    }
+}
+
+fn locate_and_focus_session<B: PlatformBackend>(
+    engine: &mut CuaEngine<B>,
+    app_handle: &str,
+    window_id: Option<u32>,
+    route: &SessionRouteRecord,
+    spec: &AiAppSpec,
+) -> Result<(String, AxTreeResult), CuaError> {
+    let tree = fetch_ax_tree(engine, app_handle, window_id)?;
+    // Stage 1: already active.
+    if verify_active_session(&tree, route, spec) {
+        return Ok(("already_active".to_string(), tree));
+    }
+
+    // Stage 2: direct click in visible sidebar.
+    let sidebar_matches = find_sidebar_session_matches(&tree, route, spec);
+    if sidebar_matches.len() > 1 {
+        return Err(CuaError::new(
+            CuaErrorCode::InvalidArgument,
+            format!(
+                "SESSION_AMBIGUOUS: {} sidebar sessions match `{}` in {}",
+                sidebar_matches.len(),
+                route.session_title,
+                spec.display_name
+            ),
+        ));
+    }
+    if let Some(hit) = sidebar_matches.first() {
+        let eid = hit.element_id.clone();
+        click_session_candidate(engine, app_handle, &eid)?;
+        thread::sleep(Duration::from_millis(220));
+        let after = fetch_ax_tree(engine, app_handle, window_id)?;
+        if verify_active_session(&after, route, spec) {
+            return Ok(("sidebar_click".to_string(), after));
+        }
+        return Err(CuaError::new(
+            CuaErrorCode::ElementUnavailable,
+            format!(
+                "SESSION_FOCUS_UNVERIFIED: clicked `{}` in {} but active session did not match `{}`",
+                eid, spec.display_name, route.session_title
+            ),
+        ));
+    }
+
+    // Stage 3: project filter or global sidebar search.
+    let query = route
+        .search_query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&route.session_title);
+    let prior_composer_id = find_composer(&tree.nodes, spec).map(|n| n.element_id.clone());
+
+    let (search_field_id, after_query_tree) = if let Some(proj) = route.project.as_deref() {
+        if let Some(pf) = find_project_filter_field(&tree.nodes, proj, spec) {
+            let pf_id = pf.element_id.clone();
+            click_system_input(engine, app_handle, &pf_id)?;
+            thread::sleep(Duration::from_millis(120));
+            engine.execute_op(OpRequest {
+                op: "paste".to_string(),
+                params: json!({ "appHandle": app_handle, "text": query }),
+            })?;
+            thread::sleep(Duration::from_millis(250));
+            (pf_id, fetch_ax_tree(engine, app_handle, window_id)?)
+        } else {
+            run_global_search(engine, app_handle, window_id, &tree, query, spec, prior_composer_id.as_deref())?
+        }
+    } else {
+        run_global_search(engine, app_handle, window_id, &tree, query, spec, prior_composer_id.as_deref())?
+    };
+
+    let result_matches = find_search_result_matches(&after_query_tree, route, &search_field_id);
+    if result_matches.is_empty() {
+        dismiss_open_menu(engine, app_handle);
+        return Err(CuaError::new(
+            CuaErrorCode::ElementUnavailable,
+            format!(
+                "SESSION_NOT_FOUND: no session matched `{}` (query `{query}`) in {}",
+                route.session_title, spec.display_name
+            ),
+        ));
+    }
+    if result_matches.len() > 1 {
+        dismiss_open_menu(engine, app_handle);
+        return Err(CuaError::new(
+            CuaErrorCode::InvalidArgument,
+            format!(
+                "SESSION_AMBIGUOUS: {} search results matched `{}` in {}",
+                result_matches.len(),
+                route.session_title,
+                spec.display_name
+            ),
+        ));
+    }
+
+    let hit_id = result_matches[0].element_id.clone();
+    click_session_candidate(engine, app_handle, &hit_id)?;
+    thread::sleep(Duration::from_millis(250));
+    let mut after = fetch_ax_tree(engine, app_handle, window_id)?;
+    if find_search_input_field(&after.nodes, spec, prior_composer_id.as_deref()).is_some() {
+        dismiss_open_menu(engine, app_handle);
+        thread::sleep(Duration::from_millis(120));
+        after = fetch_ax_tree(engine, app_handle, window_id)?;
+    }
+    if verify_active_session(&after, route, spec) {
+        return Ok(("sidebar_search".to_string(), after));
+    }
+    Err(CuaError::new(
+        CuaErrorCode::ElementUnavailable,
+        format!(
+            "SESSION_FOCUS_UNVERIFIED: selected search result `{hit_id}` in {} but active session did not match `{}`",
+            spec.display_name, route.session_title
+        ),
+    ))
+}
+
+fn run_global_search<B: PlatformBackend>(
+    engine: &mut CuaEngine<B>,
+    app_handle: &str,
+    window_id: Option<u32>,
+    tree: &AxTreeResult,
+    query: &str,
+    spec: &AiAppSpec,
+    prior_composer_id: Option<&str>,
+) -> Result<(String, AxTreeResult), CuaError> {
+    let trigger = find_search_trigger(&tree.nodes, spec).ok_or_else(|| {
+        CuaError::new(
+            CuaErrorCode::ElementUnavailable,
+            format!(
+                "SESSION_NOT_FOUND: neither sidebar row nor search button found in {}",
+                spec.display_name
+            ),
+        )
+    })?;
+    let tid = trigger.element_id.clone();
+    click_session_candidate(engine, app_handle, &tid)?;
+    thread::sleep(Duration::from_millis(200));
+    let search_tree = fetch_ax_tree(engine, app_handle, window_id)?;
+    let field = find_search_input_field(&search_tree.nodes, spec, prior_composer_id).ok_or_else(|| {
+        CuaError::new(
+            CuaErrorCode::ElementUnavailable,
+            format!(
+                "SESSION_NOT_FOUND: search input did not appear after clicking `{tid}` in {}",
+                spec.display_name
+            ),
+        )
+    })?;
+    let fid = field.element_id.clone();
+    click_system_input(engine, app_handle, &fid)?;
+    thread::sleep(Duration::from_millis(120));
+    engine.execute_op(OpRequest {
+        op: "paste".to_string(),
+        params: json!({ "appHandle": app_handle, "text": query }),
+    })?;
+    thread::sleep(Duration::from_millis(300));
+    Ok((fid, fetch_ax_tree(engine, app_handle, window_id)?))
+}
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn resolve_registration_payload<B: PlatformBackend>(
+    args: &Value,
+    engine: &mut CuaEngine<B>,
+    agy_env: &AntigravityEnv,
+) -> Result<SessionRouteRecord, CuaError> {
+    let app_selector = req_str(args, "app")?;
+    let spec = resolve_ai_app(&app_selector).ok_or_else(|| {
+        CuaError::invalid(format!(
+            "Unsupported AI app `{app_selector}`; registered apps: {}",
+            AI_APP_CAPABILITY_TABLE
+                .iter()
+                .map(|s| s.bundle_id)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    })?;
+    let match_mode = opt_str(args, "matchMode")
+        .unwrap_or_else(|| "contains".to_string());
+    if match_mode != "exact" && match_mode != "contains" {
+        return Err(CuaError::invalid(format!(
+            "Invalid matchMode `{match_mode}`; expected `exact` or `contains`"
+        )));
+    }
+    let project = opt_str(args, "project");
+    let explicit_title = opt_str(args, "sessionTitle")
+        .or_else(|| opt_str(args, "title"));
+    let mut conversation_id = opt_str(args, "conversationId");
+    if conversation_id.is_none() && spec.native_topic_api == NativeTopicApi::AntigravityConversationService {
+        conversation_id = std::env::var("ANTIGRAVITY_CONVERSATION_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+    }
+    let mut sidebar_element_id = opt_str(args, "sidebarElementId");
+    let mut session_title = explicit_title;
+
+    // Antigravity native lookup when conversationId is provided and title is missing.
+    if session_title.is_none()
+        && spec.native_topic_api == NativeTopicApi::AntigravityConversationService
+        && agy_env.is_native_available()
+    {
+        if let Some(ref cid) = conversation_id {
+            if let Ok(resp) = antigravity_get_conversation(agy_env, cid) {
+                let conv = resp.get("conversation").unwrap_or(&resp);
+                let title = conv
+                    .get("annotations")
+                    .and_then(|a| a.get("title"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        conv.get("state")
+                            .and_then(|st| st.get("summary"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                if let Some(t) = title {
+                    session_title = Some(t.to_string());
+                }
+            }
+        }
+    }
+
+    // Live active capture when requested or when title is still missing.
+    if opt_bool(args, "captureActive").unwrap_or(false) || session_title.is_none() {
+        let (handle, _) = bind_ai_app(engine, spec.bundle_id)?;
+        let window_id = resolve_main_window_id(engine, &handle);
+        if let Ok(tree) = fetch_ax_tree(engine, &handle, window_id) {
+            if let Some((captured_title, captured_id)) = detect_active_session(&tree, spec) {
+                if session_title.is_none() {
+                    session_title = Some(captured_title);
+                }
+                if sidebar_element_id.is_none() {
+                    sidebar_element_id = captured_id;
+                }
+            }
+        }
+    }
+
+    let final_title = session_title.ok_or_else(|| {
+        CuaError::invalid(
+            "Missing sessionTitle: provide `sessionTitle`, `conversationId` (Antigravity), or `captureActive: true` on a titled active session",
+        )
+    })?;
+    let search_query = opt_str(args, "searchQuery").or_else(|| Some(final_title.clone()));
+    let now = now_epoch_ms();
+    let session_id = opt_str(args, "id")
+        .or_else(|| opt_str(args, "sessionId"))
+        .unwrap_or_else(|| {
+            let hash = short_id_hex(
+                format!("{}|{}|{}", spec.bundle_id, final_title, now).as_bytes(),
+            );
+            format!("sess_{}", &hash[..10])
+        });
+
+    Ok(SessionRouteRecord {
+        session_id,
+        app_bundle_id: spec.bundle_id.to_string(),
+        app_display_name: spec.display_name.to_string(),
+        session_title: final_title,
+        search_query,
+        project,
+        conversation_id,
+        sidebar_element_id,
+        match_mode,
+        created_at_ms: now,
+        updated_at_ms: now,
+    })
+}
+
+pub fn handle_session_status<B: PlatformBackend>(
+    route: &SessionRouteRecord,
+    focus: bool,
+    engine: &mut CuaEngine<B>,
+    agy_env: &AntigravityEnv,
+) -> Result<Value, CuaError> {
+    let (handle, spec) = bind_ai_app(engine, &route.app_bundle_id)?;
+    let window_id = resolve_main_window_id(engine, &handle);
+    let (focus_method, tree) = if focus {
+        let _ = ensure_frontmost(engine, &handle);
+        let (fm, t) = locate_and_focus_session(engine, &handle, window_id, route, spec)?;
+        (Some(fm), t)
+    } else {
+        (None, fetch_ax_tree(engine, &handle, window_id)?)
+    };
+    let active_matched = verify_active_session(&tree, route, spec);
+    let baseline_reply = extract_reply_text_ax(
+        &tree.nodes,
+        find_composer(&tree.nodes, spec).map(|n| n.element_id.as_str()),
+        spec,
+    );
+    let obs = classify_ai_turn_state(&tree, None, baseline_reply.as_deref(), 0, spec);
+    let native_run_state = if spec.native_topic_api == NativeTopicApi::AntigravityConversationService
+        && agy_env.is_native_available()
+    {
+        route.conversation_id.as_deref().and_then(|cid| {
+            antigravity_get_conversation(agy_env, cid)
+                .ok()
+                .and_then(|v| {
+                    v.get("conversation")
+                        .unwrap_or(&v)
+                        .get("state")
+                        .and_then(|s| s.get("runState"))
+                        .and_then(|r| r.as_str())
+                        .map(str::to_string)
+                })
+        })
+    } else {
+        None
+    };
+
+    Ok(json!({
+        "ok": true,
+        "sessionId": route.session_id,
+        "app": route.app_bundle_id,
+        "appName": route.app_display_name,
+        "sessionTitle": route.session_title,
+        "activeSessionMatched": active_matched,
+        "focusMethod": focus_method,
+        "state": obs.state.as_str(),
+        "composerEmpty": obs.composer_text.is_none(),
+        "hasStop": obs.has_stop,
+        "nativeRunState": native_run_state,
+        "question": obs.question,
+        "options": obs.options,
+    }))
+}
+
+pub fn handle_deliver<B: PlatformBackend>(
+    route: &SessionRouteRecord,
+    args: &Value,
+    engine: &mut CuaEngine<B>,
+    _flywheel_decide: &dyn Fn(&Value) -> Result<Value, String>,
+    agy_env: &AntigravityEnv,
+) -> Result<Value, CuaError> {
+    let message = opt_str(args, "message")
+        .or_else(|| opt_str(args, "text"))
+        .or_else(|| opt_str(args, "prompt"))
+        .ok_or_else(|| CuaError::invalid("Missing required string param `message`"))?;
+    let wait_idle_ms = opt_u64(args, "waitIdleMs").unwrap_or(30_000).min(300_000);
+    let poll_ms = opt_u64(args, "pollMs")
+        .unwrap_or(DEFAULT_POLL_MS)
+        .clamp(MIN_POLL_MS, MAX_POLL_MS);
+    let verify_timeout_ms = opt_u64(args, "verifyTimeoutMs")
+        .unwrap_or(4_000)
+        .clamp(200, 30_000);
+    let wait_for_reply = opt_bool(args, "waitForReply").unwrap_or(false);
+    let timeout_ms = opt_u64(args, "timeoutMs")
+        .unwrap_or(DEFAULT_ASK_TIMEOUT_MS)
+        .clamp(500, MAX_ASK_TIMEOUT_MS);
+    let allow_overwrite = opt_bool(args, "allowOverwriteDraft").unwrap_or(false);
+
+    let (handle, spec) = bind_ai_app(engine, &route.app_bundle_id)?;
+    let _activated = ensure_frontmost(engine, &handle);
+    let window_id = resolve_main_window_id(engine, &handle);
+
+    // 1. Locate & strictly verify target session.
+    let (focus_method, mut tree) = locate_and_focus_session(engine, &handle, window_id, route, spec)?;
+
+    // 2. State gate: wait for idle if currently generating, reject if awaiting user or draft present.
+    let idle_deadline = Instant::now() + Duration::from_millis(wait_idle_ms);
+    let mut prev_idle_reply = extract_reply_text_ax(
+        &tree.nodes,
+        find_composer(&tree.nodes, spec).map(|n| n.element_id.as_str()),
+        spec,
+    );
+    let mut obs = loop {
+        let cur = classify_ai_turn_state(&tree, None, prev_idle_reply.as_deref(), 0, spec);
+        prev_idle_reply = cur.reply_text.clone().or(prev_idle_reply);
+        let agy_running = if spec.native_topic_api == NativeTopicApi::AntigravityConversationService
+            && agy_env.is_native_available()
+        {
+            route.conversation_id.as_deref().and_then(|cid| {
+                antigravity_get_conversation(agy_env, cid).ok().and_then(|v| {
+                    v.get("conversation")
+                        .unwrap_or(&v)
+                        .get("state")
+                        .and_then(|s| s.get("runState"))
+                        .and_then(|r| r.as_str())
+                        .map(|rs| rs == "RUN_STATE_RUNNING")
+                })
+            }).unwrap_or(false)
+        } else {
+            false
+        };
+        if (cur.state == AiTurnState::Generating || agy_running) && Instant::now() < idle_deadline {
+            thread::sleep(Duration::from_millis(poll_ms));
+            tree = fetch_ax_tree(engine, &handle, window_id)?;
+            continue;
+        }
+        if cur.state == AiTurnState::Generating || agy_running {
+            return Err(CuaError::new(
+                CuaErrorCode::WindowChanged,
+                format!(
+                    "TARGET_BUSY_GENERATING: `{}` in {} is still generating after {}ms",
+                    route.session_title, spec.display_name, wait_idle_ms
+                ),
+            ));
+        }
+        break cur;
+    };
+
+    if matches!(
+        obs.state,
+        AiTurnState::NeedsChoice | AiTurnState::NeedsInput | AiTurnState::NeedsApproval
+    ) {
+        return Err(CuaError::new(
+            CuaErrorCode::WindowChanged,
+            format!(
+                "TARGET_AWAITING_USER: `{}` in {} is in state `{}` (question: {:?}, options: {})",
+                route.session_title,
+                spec.display_name,
+                obs.state.as_str(),
+                obs.question,
+                obs.options.len()
+            ),
+        ));
+    }
+
+    if obs.composer_text.is_some() && !allow_overwrite {
+        return Err(CuaError::new(
+            CuaErrorCode::PermissionDenied,
+            format!(
+                "COMPOSER_NOT_EMPTY: unsent draft detected in `{}`; aborting delivery (set allowOverwriteDraft:true to override)",
+                route.session_title
+            ),
+        ));
+    }
+
+    // 3. Snapshot pre-send state & submit.
+    let pre_reply = extract_reply_text_ax(&tree.nodes, obs.composer_element_id.as_deref(), spec);
+    let pre_node_count = tree.nodes.len();
+    paste_and_submit(
+        engine,
+        &handle,
+        window_id,
+        obs.composer_element_id.as_deref(),
+        obs.send_element_id.as_deref(),
+        &message,
+        allow_overwrite,
+        spec,
+    )?;
+
+    // 4. Verify actual delivery (composer cleared AND echo/generating/ax_delta).
+    let msg_prefix: String = normalize_ws_lower(&message).chars().take(16).collect();
+    let verify_deadline = Instant::now() + Duration::from_millis(verify_timeout_ms);
+    let mut verified_by: Option<&'static str> = None;
+    let mut after_tree;
+    loop {
+        thread::sleep(Duration::from_millis(poll_ms.min(250)));
+        after_tree = fetch_ax_tree(engine, &handle, window_id)?;
+        obs = classify_ai_turn_state(&after_tree, None, pre_reply.as_deref(), 0, spec);
+        let composer_empty = obs.composer_text.is_none();
+        let after_main = extract_reply_text_ax(&after_tree.nodes, obs.composer_element_id.as_deref(), spec);
+        let echoed = !msg_prefix.is_empty()
+            && after_main
+                .as_deref()
+                .is_some_and(|t| normalize_ws_lower(t).contains(&msg_prefix));
+        let generating = obs.has_stop || obs.state == AiTurnState::Generating;
+        let ax_delta = after_main != pre_reply || after_tree.nodes.len() > pre_node_count;
+
+        if composer_empty && echoed {
+            verified_by = Some("message_echo");
+            break;
+        }
+        if composer_empty && generating {
+            verified_by = Some("state_generating");
+            break;
+        }
+        if composer_empty && ax_delta {
+            verified_by = Some("ax_delta");
+            break;
+        }
+        if Instant::now() >= verify_deadline {
+            break;
+        }
+    }
+
+    let Some(verified_sig) = verified_by else {
+        return Err(CuaError::new(
+            CuaErrorCode::ElementUnavailable,
+            format!(
+                "DELIVERY_UNVERIFIED: submitted to `{}` in {} but composer did not clear with positive echo/generating/delta signal within {}ms",
+                route.session_title, spec.display_name, verify_timeout_ms
+            ),
+        ));
+    };
+
+    let delivery_id = format!(
+        "dlv_{}_{}",
+        now_epoch_ms(),
+        &short_id_hex(format!("{}|{}|{}", route.session_id, now_epoch_ms(), message.len()).as_bytes())[..8]
+    );
+
+    // 5. Optional synchronous wait for reply.
+    let mut final_state = obs.state;
+    let mut reply_text: Option<String> = None;
+    let mut question = obs.question.clone();
+    let mut options = obs.options.clone();
+    if wait_for_reply {
+        let reply_deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut prev_text = extract_reply_text_ax(&after_tree.nodes, obs.composer_element_id.as_deref(), spec);
+        let mut quiet_ticks = 0u32;
+        let mut saw_generating = obs.has_stop || obs.state == AiTurnState::Generating;
+        let mut completed_ticks = 0u32;
+        while Instant::now() < reply_deadline {
+            let reply_changed_from_pre = obs.reply_text.is_some() && obs.reply_text != pre_reply;
+            if matches!(
+                obs.state,
+                AiTurnState::NeedsChoice
+                    | AiTurnState::NeedsInput
+                    | AiTurnState::NeedsApproval
+                    | AiTurnState::Error
+            ) {
+                break;
+            }
+            if obs.state == AiTurnState::Completed
+                && completed_ticks > 0
+                && (reply_changed_from_pre || (saw_generating && !obs.has_stop && quiet_ticks >= MIN_QUIET_TICKS_FOR_COMPLETION))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(poll_ms));
+            let t = fetch_ax_tree(engine, &handle, window_id)?;
+            let probe = classify_ai_turn_state(&t, None, prev_text.as_deref(), quiet_ticks, spec);
+            if probe.has_stop || probe.state == AiTurnState::Generating {
+                saw_generating = true;
+            }
+            if !probe.has_stop && probe.reply_text.is_some() && probe.reply_text == prev_text {
+                quiet_ticks = quiet_ticks.saturating_add(1);
+            } else {
+                quiet_ticks = 0;
+            }
+            obs = classify_ai_turn_state(&t, None, pre_reply.as_deref(), quiet_ticks, spec);
+            prev_text = obs.reply_text.clone();
+            final_state = obs.state;
+            question = obs.question.clone();
+            options = obs.options.clone();
+            if final_state == AiTurnState::Completed {
+                completed_ticks = completed_ticks.saturating_add(1);
+            }
+        }
+        if final_state == AiTurnState::Completed {
+            reply_text = extract_reply_delta(obs.reply_text.as_deref(), pre_reply.as_deref())
+                .or_else(|| obs.reply_text.clone());
+            if let Some(ref copy_id) = obs.copy_element_id {
+                if let Some(copied) = extract_via_copy_button(engine, &handle, copy_id) {
+                    reply_text = Some(copied);
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "delivered": true,
+        "deliveryId": delivery_id,
+        "to": route.session_id,
+        "app": route.app_bundle_id,
+        "appName": route.app_display_name,
+        "sessionTitle": route.session_title,
+        "focusMethod": focus_method,
+        "verifiedBy": verified_sig,
+        "sessionStateAfter": final_state.as_str(),
+        "replyText": reply_text,
+        "question": question,
+        "options": options,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4445,5 +5331,292 @@ mod tests {
         let long_copy_label = make_node("lc1", None, "AXButton", Some("Draft copy for my product pages now"), None, None);
         let zs_obs = classify_ai_turn_state(&make_tree(vec![suggestion, long_copy_label]), None, None, 0, gemini);
         assert!(!zs_obs.has_copy);
+    }
+
+    fn gemini_session_tree(
+        selected_id: &str,
+        composer_val: Option<&str>,
+        main_text: Option<&str>,
+        extra_nodes: Vec<AxNode>,
+    ) -> AxTreeResult {
+        let mut s1 = make_node("sb1", None, "AXButton", None, None, Some(WindowBounds { x: 10.0, y: 200.0, width: 180.0, height: 28.0 }));
+        s1.identifier = Some("sidebar.conversation.c_alpha".to_string());
+        s1.description = Some("Alpha Task".to_string());
+        s1.selected = Some(selected_id == "sidebar.conversation.c_alpha");
+
+        let mut s2 = make_node("sb2", None, "AXButton", None, None, Some(WindowBounds { x: 10.0, y: 240.0, width: 180.0, height: 28.0 }));
+        s2.identifier = Some("sidebar.conversation.c_beta".to_string());
+        s2.description = Some("Beta Task".to_string());
+        s2.selected = Some(selected_id == "sidebar.conversation.c_beta");
+
+        let mut search_btn = make_node("srch_btn", None, "AXButton", None, None, Some(WindowBounds { x: 120.0, y: 40.0, width: 24.0, height: 24.0 }));
+        search_btn.identifier = Some("sidebar_header_search".to_string());
+        search_btn.description = Some("Search".to_string());
+
+        let comp = make_node("comp", None, "AXTextArea", None, composer_val, Some(WindowBounds { x: 260.0, y: 700.0, width: 600.0, height: 32.0 }));
+
+        let mut nodes = vec![s1, s2, search_btn, comp];
+        if let Some(txt) = main_text {
+            nodes.push(make_node("m1", None, "AXStaticText", None, Some(txt), Some(WindowBounds { x: 280.0, y: 300.0, width: 500.0, height: 40.0 })));
+        }
+        nodes.extend(extra_nodes);
+        make_tree(nodes)
+    }
+
+    fn route_fixture(title: &str, sidebar_id: Option<&str>) -> SessionRouteRecord {
+        SessionRouteRecord {
+            session_id: "sess_test".into(),
+            app_bundle_id: "com.google.GeminiMacOS".into(),
+            app_display_name: "Gemini".into(),
+            session_title: title.into(),
+            search_query: Some(title.into()),
+            project: None,
+            conversation_id: None,
+            sidebar_element_id: sidebar_id.map(str::to_string),
+            match_mode: "contains".into(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn register_capture_active_and_deliver_via_active_and_sidebar_click() {
+        let noop_decide = |_: &Value| -> Result<Value, String> { Ok(json!({"decision":"abstain"})) };
+        let empty_env = AntigravityEnv::default();
+
+        // Capture active session captures both title and sidebarElementId.
+        let t_alpha = gemini_session_tree("sidebar.conversation.c_alpha", None, Some("Prev reply"), vec![]);
+        let mut eng = CuaEngine::new(
+            MockAiBackend::new("com.google.GeminiMacOS", vec![t_alpha.clone()]),
+            CuaConfig::default(),
+        ).unwrap();
+        let rec = resolve_registration_payload(
+            &json!({"app":"com.google.GeminiMacOS","captureActive":true,"id":"r1"}),
+            &mut eng,
+            &empty_env,
+        ).unwrap();
+        assert_eq!(rec.session_id, "r1");
+        assert_eq!(rec.session_title, "Alpha Task");
+        assert_eq!(rec.sidebar_element_id.as_deref(), Some("sidebar.conversation.c_alpha"));
+
+        // Deliver when already active -> focusMethod=already_active, verifiedBy=message_echo.
+        let t_pasted = gemini_session_tree("sidebar.conversation.c_alpha", Some("ping hello world"), Some("Prev reply"), vec![]);
+        let t_sent = gemini_session_tree("sidebar.conversation.c_alpha", None, Some("ping hello world"), vec![]);
+        let mut eng_active = CuaEngine::new(
+            MockAiBackend::new("com.google.GeminiMacOS", vec![t_alpha.clone(), t_pasted.clone(), t_sent.clone()]),
+            CuaConfig::default(),
+        ).unwrap();
+        let res = handle_deliver(
+            &rec,
+            &json!({"message":"ping hello world","pollMs":50,"verifyTimeoutMs":500}),
+            &mut eng_active,
+            &noop_decide,
+            &empty_env,
+        ).unwrap();
+        assert_eq!(res["delivered"], true);
+        assert_eq!(res["focusMethod"], "already_active");
+        assert_eq!(res["verifiedBy"], "message_echo");
+
+        // Deliver via sidebar_click (currently on Beta, route targets Alpha).
+        let t_beta = gemini_session_tree("sidebar.conversation.c_beta", None, Some("Beta msg"), vec![]);
+        let mut eng_click = CuaEngine::new(
+            MockAiBackend::new(
+                "com.google.GeminiMacOS",
+                vec![t_beta, t_alpha.clone(), t_pasted, t_sent],
+            ),
+            CuaConfig::default(),
+        ).unwrap();
+        let res2 = handle_deliver(
+            &rec,
+            &json!({"message":"ping hello world","pollMs":50,"verifyTimeoutMs":500}),
+            &mut eng_click,
+            &noop_decide,
+            &empty_env,
+        ).unwrap();
+        assert_eq!(res2["delivered"], true);
+        assert_eq!(res2["focusMethod"], "sidebar_click");
+    }
+
+    #[test]
+    fn deliver_via_sidebar_search_succeeds() {
+        let noop_decide = |_: &Value| -> Result<Value, String> { Ok(json!({"decision":"abstain"})) };
+        let empty_env = AntigravityEnv::default();
+        let route = route_fixture("Gamma Hidden", None);
+
+        let initial = gemini_session_tree("sidebar.conversation.c_beta", None, Some("Beta"), vec![]);
+        let sf = make_node("sf1", None, "AXSearchField", Some("Search"), None, Some(WindowBounds { x: 20.0, y: 80.0, width: 160.0, height: 24.0 }));
+        let with_search = gemini_session_tree("sidebar.conversation.c_beta", None, Some("Beta"), vec![sf.clone()]);
+        let hit = make_node("hit1", None, "AXButton", Some("Gamma Hidden"), None, Some(WindowBounds { x: 20.0, y: 120.0, width: 160.0, height: 28.0 }));
+        let with_hit = gemini_session_tree("sidebar.conversation.c_beta", None, Some("Beta"), vec![sf, hit]);
+
+        let mut g_sel = make_node("sb_gamma", None, "AXButton", None, None, Some(WindowBounds { x: 10.0, y: 200.0, width: 180.0, height: 28.0 }));
+        g_sel.identifier = Some("sidebar.conversation.c_gamma".to_string());
+        g_sel.description = Some("Gamma Hidden".to_string());
+        g_sel.selected = Some(true);
+        let on_gamma = gemini_session_tree("none", None, Some("Gamma body"), vec![g_sel.clone()]);
+        let on_gamma_pasted = gemini_session_tree("none", Some("callback msg"), Some("Gamma body"), vec![g_sel.clone()]);
+        let on_gamma_sent = gemini_session_tree("none", None, Some("callback msg"), vec![g_sel]);
+
+        let mut eng = CuaEngine::new(
+            MockAiBackend::new(
+                "com.google.GeminiMacOS",
+                vec![initial, with_search, with_hit, on_gamma, on_gamma_pasted, on_gamma_sent],
+            ),
+            CuaConfig::default(),
+        ).unwrap();
+        let res = handle_deliver(
+            &route,
+            &json!({"message":"callback msg","pollMs":50,"verifyTimeoutMs":500}),
+            &mut eng,
+            &noop_decide,
+            &empty_env,
+        ).unwrap();
+        assert_eq!(res["delivered"], true);
+        assert_eq!(res["focusMethod"], "sidebar_search");
+    }
+
+    #[test]
+    fn deliver_fail_closed_guards() {
+        let noop_decide = |_: &Value| -> Result<Value, String> { Ok(json!({"decision":"abstain"})) };
+        let empty_env = AntigravityEnv::default();
+
+        // 1. SESSION_AMBIGUOUS (two equally partial matches, no exact match)
+        let mut dup1 = make_node("sb3", None, "AXButton", None, None, Some(WindowBounds { x: 10.0, y: 280.0, width: 180.0, height: 28.0 }));
+        dup1.identifier = Some("sidebar.conversation.c_dup1".to_string());
+        dup1.description = Some("Alpha Task Part 1".to_string());
+        let mut dup2 = make_node("sb4", None, "AXButton", None, None, Some(WindowBounds { x: 10.0, y: 320.0, width: 180.0, height: 28.0 }));
+        dup2.identifier = Some("sidebar.conversation.c_dup2".to_string());
+        dup2.description = Some("Alpha Task Part 2".to_string());
+        let ambig_tree = gemini_session_tree("sidebar.conversation.c_beta", None, None, vec![dup1, dup2]);
+        let mut eng_ambig = CuaEngine::new(
+            MockAiBackend::new("com.google.GeminiMacOS", vec![ambig_tree]),
+            CuaConfig::default(),
+        ).unwrap();
+        let err = handle_deliver(
+            &route_fixture("Alpha Task Part", None),
+            &json!({"message":"hi"}),
+            &mut eng_ambig,
+            &noop_decide,
+            &empty_env,
+        ).unwrap_err();
+        assert!(err.message.contains("SESSION_AMBIGUOUS"), "got {}", err.message);
+
+        // 2. SESSION_NOT_FOUND (no matching search trigger/result)
+        let nf_tree = make_tree(vec![make_node("c1", None, "AXTextArea", None, None, Some(WindowBounds { x: 260.0, y: 700.0, width: 600.0, height: 32.0 }))]);
+        let mut eng_nf = CuaEngine::new(
+            MockAiBackend::new("com.google.GeminiMacOS", vec![nf_tree]),
+            CuaConfig::default(),
+        ).unwrap();
+        let err = handle_deliver(
+            &route_fixture("Nonexistent", None),
+            &json!({"message":"hi"}),
+            &mut eng_nf,
+            &noop_decide,
+            &empty_env,
+        ).unwrap_err();
+        assert!(err.message.contains("SESSION_NOT_FOUND"), "got {}", err.message);
+
+        // 3. SESSION_FOCUS_UNVERIFIED (click leaves wrong session selected)
+        let t_beta = gemini_session_tree("sidebar.conversation.c_beta", None, None, vec![]);
+        let mut eng_unv = CuaEngine::new(
+            MockAiBackend::new("com.google.GeminiMacOS", vec![t_beta]),
+            CuaConfig::default(),
+        ).unwrap();
+        let err = handle_deliver(
+            &route_fixture("Alpha Task", Some("sidebar.conversation.c_alpha")),
+            &json!({"message":"hi"}),
+            &mut eng_unv,
+            &noop_decide,
+            &empty_env,
+        ).unwrap_err();
+        assert!(err.message.contains("SESSION_FOCUS_UNVERIFIED"), "got {}", err.message);
+
+        // 4. TARGET_BUSY_GENERATING
+        let stop_btn = make_node("stop", None, "AXButton", Some("Stop response"), None, None);
+        let t_busy = gemini_session_tree("sidebar.conversation.c_alpha", None, Some("Working"), vec![stop_btn]);
+        let mut eng_busy = CuaEngine::new(
+            MockAiBackend::new("com.google.GeminiMacOS", vec![t_busy]),
+            CuaConfig::default(),
+        ).unwrap();
+        let err = handle_deliver(
+            &route_fixture("Alpha Task", Some("sidebar.conversation.c_alpha")),
+            &json!({"message":"hi","waitIdleMs":0}),
+            &mut eng_busy,
+            &noop_decide,
+            &empty_env,
+        ).unwrap_err();
+        assert!(err.message.contains("TARGET_BUSY_GENERATING"), "got {}", err.message);
+
+        // 5. TARGET_AWAITING_USER
+        let dlg = make_node("dlg", None, "AXDialog", Some("Permission"), None, None);
+        let approve = make_node("ap1", Some("dlg"), "AXButton", Some("Allow"), None, None);
+        let deny = make_node("dn1", Some("dlg"), "AXButton", Some("Deny"), None, None);
+        let t_wait = gemini_session_tree("sidebar.conversation.c_alpha", None, Some("Approve action?"), vec![dlg, approve, deny]);
+        let mut eng_wait = CuaEngine::new(
+            MockAiBackend::new("com.google.GeminiMacOS", vec![t_wait]),
+            CuaConfig::default(),
+        ).unwrap();
+        let err = handle_deliver(
+            &route_fixture("Alpha Task", Some("sidebar.conversation.c_alpha")),
+            &json!({"message":"hi","waitIdleMs":0}),
+            &mut eng_wait,
+            &noop_decide,
+            &empty_env,
+        ).unwrap_err();
+        assert!(err.message.contains("TARGET_AWAITING_USER"), "got {}", err.message);
+
+        // 6. COMPOSER_NOT_EMPTY
+        let t_draft = gemini_session_tree("sidebar.conversation.c_alpha", Some("my unsent draft"), None, vec![]);
+        let mut eng_draft = CuaEngine::new(
+            MockAiBackend::new("com.google.GeminiMacOS", vec![t_draft]),
+            CuaConfig::default(),
+        ).unwrap();
+        let err = handle_deliver(
+            &route_fixture("Alpha Task", Some("sidebar.conversation.c_alpha")),
+            &json!({"message":"hi","waitIdleMs":0}),
+            &mut eng_draft,
+            &noop_decide,
+            &empty_env,
+        ).unwrap_err();
+        assert!(err.message.contains("COMPOSER_NOT_EMPTY"), "got {}", err.message);
+
+        // 7. DELIVERY_UNVERIFIED (composer never clears after submit)
+        let t_stuck = gemini_session_tree("sidebar.conversation.c_alpha", None, Some("unchanged"), vec![]);
+        let t_stuck_filled = gemini_session_tree("sidebar.conversation.c_alpha", Some("stuck msg"), Some("unchanged"), vec![]);
+        let mut eng_stuck = CuaEngine::new(
+            MockAiBackend::new("com.google.GeminiMacOS", vec![t_stuck, t_stuck_filled]),
+            CuaConfig::default(),
+        ).unwrap();
+        let err = handle_deliver(
+            &route_fixture("Alpha Task", Some("sidebar.conversation.c_alpha")),
+            &json!({"message":"stuck msg","waitIdleMs":0,"pollMs":50,"verifyTimeoutMs":220}),
+            &mut eng_stuck,
+            &noop_decide,
+            &empty_env,
+        ).unwrap_err();
+        assert!(err.message.contains("DELIVERY_UNVERIFIED"), "got {}", err.message);
+    }
+
+    #[test]
+    fn classify_picks_bottom_most_copy_button_for_multi_turn() {
+        let gemini = lookup_ai_app("com.google.GeminiMacOS").expect("gemini");
+        let old_copy = make_node(
+            "copy_old",
+            None,
+            "AXButton",
+            Some("Copy response"),
+            None,
+            Some(WindowBounds { x: 300.0, y: 200.0, width: 24.0, height: 24.0 }),
+        );
+        let new_copy = make_node(
+            "copy_new",
+            None,
+            "AXButton",
+            Some("Copy response"),
+            None,
+            Some(WindowBounds { x: 300.0, y: 600.0, width: 24.0, height: 24.0 }),
+        );
+        let obs = classify_ai_turn_state(&make_tree(vec![old_copy, new_copy]), None, None, 0, gemini);
+        assert_eq!(obs.copy_element_id.as_deref(), Some("copy_new"));
     }
 }

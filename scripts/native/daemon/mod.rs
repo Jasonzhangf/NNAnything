@@ -14,11 +14,14 @@ use crate::cua::types::{CuaConfig, CuaError, CuaErrorCode, OpRequest, RawCuaWatc
 use crate::cua::CuaEngine;
 #[cfg(target_os = "macos")]
 use crate::cua::MacosCuaWatcher;
-use crate::daemon::ai_apps::{classify_ai_turn_state, handle_ai_op, lookup_ai_app, AiTurnState};
+use crate::daemon::ai_apps::{
+    classify_ai_turn_state, handle_ai_op, handle_deliver, handle_session_status, lookup_ai_app,
+    resolve_registration_payload, AiTurnState, AntigravityEnv,
+};
 use crate::daemon::domain::{DomainKind, WatchTarget, WorldFrame};
 use crate::daemon::flywheel::{now_ms, FlywheelEngine};
 use crate::daemon::state::{event_kind, DaemonEvent, EventBus, WorldState};
-use crate::daemon::store::{DaemonStore, EpisodeRecord};
+use crate::daemon::store::{DaemonStore, EpisodeRecord, SessionRouteRecord};
 use crate::sha256::short_id_hex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -689,6 +692,7 @@ impl DaemonRuntime {
         }
 
         let started_ms = now_ms();
+        let mut delivered_event_meta: Option<(String, Value)> = None;
         let result: Result<Value, CuaError> = if domain != DomainKind::Cua {
             Err(CuaError::new(
                 CuaErrorCode::UnsupportedPlatform,
@@ -699,18 +703,191 @@ impl DaemonRuntime {
                 Ok(g) => g,
                 Err(_) => return (500, json!({"error": "cua_lock_poisoned"})),
             };
-            if op.starts_with("ai.") {
-                handle_ai_op(op, args, &mut *cua, &|v| self.flywheel.decide_in_process(v))
-            } else {
-                cua.execute_op(OpRequest {
-                    op: op.to_string(),
-                    params: args.clone(),
-                })
-                .map(|out| out.data)
+            match op {
+                "ai.register_session" => {
+                    let agy_env = AntigravityEnv::from_process_env();
+                    resolve_registration_payload(args, &mut *cua, &agy_env).and_then(|rec| {
+                        let store_guard = self.store.lock().map_err(|_| {
+                            CuaError::new(CuaErrorCode::InternalError, "store_lock_poisoned")
+                        })?;
+                        store_guard
+                            .upsert_session_route(&rec)
+                            .map_err(|e| CuaError::new(CuaErrorCode::InternalError, e))?;
+                        Ok(session_route_response(&rec))
+                    })
+                }
+                "ai.list_sessions" => {
+                    let app_filter = args
+                        .get("app")
+                        .and_then(|v| v.as_str())
+                        .and_then(lookup_ai_app)
+                        .map(|s| s.bundle_id.to_string())
+                        .or_else(|| {
+                            args.get("app")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .and_then(|sel| crate::daemon::ai_apps::resolve_ai_app(sel))
+                                .map(|s| s.bundle_id.to_string())
+                        });
+                    self.store
+                        .lock()
+                        .map_err(|_| {
+                            CuaError::new(CuaErrorCode::InternalError, "store_lock_poisoned")
+                        })
+                        .and_then(|db| {
+                            db.list_session_routes(app_filter.as_deref())
+                                .map_err(|e| CuaError::new(CuaErrorCode::InternalError, e))
+                        })
+                        .map(|rows| {
+                            let sessions: Vec<Value> =
+                                rows.iter().map(session_route_response).collect();
+                            json!({ "ok": true, "sessions": sessions })
+                        })
+                }
+                "ai.unregister_session" => {
+                    let sid = args
+                        .get("id")
+                        .or_else(|| args.get("sessionId"))
+                        .or_else(|| args.get("to"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match sid {
+                        None => Err(CuaError::invalid(
+                            "Missing required string param `id` (or `sessionId`)",
+                        )),
+                        Some(id) => self
+                            .store
+                            .lock()
+                            .map_err(|_| {
+                                CuaError::new(CuaErrorCode::InternalError, "store_lock_poisoned")
+                            })
+                            .and_then(|db| {
+                                db.delete_session_route(id)
+                                    .map_err(|e| CuaError::new(CuaErrorCode::InternalError, e))
+                            })
+                            .map(|removed| {
+                                json!({ "ok": true, "removed": removed, "sessionId": id })
+                            }),
+                    }
+                }
+                "ai.session_status" => {
+                    let sid = args
+                        .get("to")
+                        .or_else(|| args.get("sessionId"))
+                        .or_else(|| args.get("id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let focus = args.get("focus").and_then(|v| v.as_bool()).unwrap_or(false);
+                    match sid {
+                        None => Err(CuaError::invalid(
+                            "SESSION_NOT_REGISTERED: missing required param `to` (or `sessionId`)",
+                        )),
+                        Some(id) => {
+                            let maybe_route = self
+                                .store
+                                .lock()
+                                .map_err(|_| {
+                                    CuaError::new(CuaErrorCode::InternalError, "store_lock_poisoned")
+                                })
+                                .and_then(|db| {
+                                    db.get_session_route(id)
+                                        .map_err(|e| CuaError::new(CuaErrorCode::InternalError, e))
+                                });
+                            match maybe_route {
+                                Ok(Some(route)) => {
+                                    let agy_env = AntigravityEnv::from_process_env();
+                                    handle_session_status(&route, focus, &mut *cua, &agy_env)
+                                }
+                                Ok(None) => Err(CuaError::invalid(format!(
+                                    "SESSION_NOT_REGISTERED: session `{id}` is not registered"
+                                ))),
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                }
+                "ai.deliver" => {
+                    let route_res: Result<SessionRouteRecord, CuaError> =
+                        if let Some(id) = args
+                            .get("to")
+                            .or_else(|| args.get("sessionId"))
+                            .or_else(|| args.get("id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.store
+                                .lock()
+                                .map_err(|_| {
+                                    CuaError::new(CuaErrorCode::InternalError, "store_lock_poisoned")
+                                })
+                                .and_then(|db| {
+                                    db.get_session_route(id)
+                                        .map_err(|e| CuaError::new(CuaErrorCode::InternalError, e))
+                                })
+                                .and_then(|opt| {
+                                    opt.ok_or_else(|| {
+                                        CuaError::invalid(format!(
+                                            "SESSION_NOT_REGISTERED: session `{id}` is not registered"
+                                        ))
+                                    })
+                                })
+                        } else if args.get("app").is_some() && args.get("sessionTitle").is_some() {
+                            let agy_env = AntigravityEnv::from_process_env();
+                            resolve_registration_payload(args, &mut *cua, &agy_env)
+                        } else {
+                            Err(CuaError::invalid(
+                                "SESSION_NOT_REGISTERED: provide registered `to` (sessionId) or inline `{app, sessionTitle}`",
+                            ))
+                        };
+                    route_res.and_then(|route| {
+                        let agy_env = AntigravityEnv::from_process_env();
+                        let res = handle_deliver(
+                            &route,
+                            args,
+                            &mut *cua,
+                            &|v| self.flywheel.decide_in_process(v),
+                            &agy_env,
+                        )?;
+                        delivered_event_meta = Some((
+                            route.session_id.clone(),
+                            json!({
+                                "sessionId": route.session_id,
+                                "deliveryId": res.get("deliveryId"),
+                                "delivered": res.get("delivered"),
+                                "bundleId": route.app_bundle_id,
+                                "focusMethod": res.get("focusMethod"),
+                                "verifiedBy": res.get("verifiedBy"),
+                            }),
+                        ));
+                        Ok(res)
+                    })
+                }
+                _ if op.starts_with("ai.") => {
+                    handle_ai_op(op, args, &mut *cua, &|v| self.flywheel.decide_in_process(v))
+                }
+                _ => cua
+                    .execute_op(OpRequest {
+                        op: op.to_string(),
+                        params: args.clone(),
+                    })
+                    .map(|out| out.data),
             }
         };
 
         let new_epoch = self.world.bump_epoch();
+        if let Some((target_id, meta)) = delivered_event_meta {
+            let _ = self.emit_event(
+                DomainKind::Cua,
+                event_kind::CUA_AI_DELIVERED,
+                Some(target_id),
+                new_epoch,
+                meta,
+            );
+        }
         let status_str = if result.is_ok() { "ok" } else { "error" };
         let stop_reason = match &result {
             Ok(_) => "ok".to_string(),
@@ -768,6 +945,28 @@ impl DaemonRuntime {
             }
         }
     }
+}
+
+fn session_route_response(rec: &SessionRouteRecord) -> Value {
+    json!({
+        "ok": true,
+        "sessionId": rec.session_id,
+        "app": rec.app_bundle_id,
+        "appName": rec.app_display_name,
+        "sessionTitle": rec.session_title,
+        "searchQuery": rec.search_query,
+        "project": rec.project,
+        "conversationId": rec.conversation_id,
+        "sidebarElementId": rec.sidebar_element_id,
+        "matchMode": rec.match_mode,
+        "createdAtMs": rec.created_at_ms,
+        "updatedAtMs": rec.updated_at_ms,
+        "callbackCommand": format!("nn reply {} '<MESSAGE>'", rec.session_id),
+        "callbackJsonCommand": format!(
+            "nn ai deliver '{{\"to\":\"{}\",\"message\":\"<MESSAGE>\"}}'",
+            rec.session_id
+        ),
+    })
 }
 
 #[cfg(target_os = "macos")]

@@ -1177,6 +1177,69 @@ pub fn parse_cli_invocation(raw_args: &[String]) -> Result<RoutePlan, RouterErro
             })?;
             parse_call_envelope(payload, socket_override)
         }
+        "reply" => {
+            let session_id = args
+                .first()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RouterError::new(
+                        4,
+                        "MISSING_SESSION_ID",
+                        "Usage: nn reply <sessionId> <message> [--wait-idle-ms <n>] [--wait-for-reply] [--timeout-ms <n>] [--allow-overwrite-draft] [--expected-epoch <n>] [--socket <path>]",
+                    )
+                })?
+                .to_string();
+            let message = args
+                .get(1)
+                .map(|s| s.to_string())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    RouterError::new(
+                        4,
+                        "MISSING_MESSAGE",
+                        "Usage: nn reply <sessionId> <message>",
+                    )
+                })?;
+            let mut params = Map::new();
+            params.insert("to".to_string(), Value::String(session_id));
+            params.insert("message".to_string(), Value::String(message));
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--wait-idle-ms" if i + 1 < args.len() => {
+                        let v = args[i + 1].parse::<u64>().map_err(|_| {
+                            RouterError::new(4, "INVALID_PARAMS", "invalid --wait-idle-ms value")
+                        })?;
+                        params.insert("waitIdleMs".to_string(), Value::from(v));
+                        i += 2;
+                    }
+                    "--timeout-ms" if i + 1 < args.len() => {
+                        let v = args[i + 1].parse::<u64>().map_err(|_| {
+                            RouterError::new(4, "INVALID_PARAMS", "invalid --timeout-ms value")
+                        })?;
+                        params.insert("timeoutMs".to_string(), Value::from(v));
+                        i += 2;
+                    }
+                    "--wait-for-reply" => {
+                        params.insert("waitForReply".to_string(), Value::Bool(true));
+                        i += 1;
+                    }
+                    "--allow-overwrite-draft" => {
+                        params.insert("allowOverwriteDraft".to_string(), Value::Bool(true));
+                        i += 1;
+                    }
+                    other => {
+                        return Err(RouterError::new(
+                            4,
+                            "UNKNOWN_PARAM",
+                            format!("unknown `nn reply` flag `{other}`"),
+                        ));
+                    }
+                }
+            }
+            route_domain_op("ai", "deliver", &params, expected_epoch, socket_override)
+        }
         "status" => Ok(RoutePlan::DaemonUdsRequest {
             domain: "daemon".to_string(),
             op: "status".to_string(),
@@ -1342,13 +1405,14 @@ fn extract_error_fields(data: &Value, stderr: &str, default_code: &str) -> (Stri
     let code = data
         .get("errorCode")
         .or_else(|| data.get("code"))
+        .or_else(|| data.get("error"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(default_code)
         .to_string();
     let msg = data
-        .get("error")
-        .or_else(|| data.get("message"))
+        .get("message")
+        .or_else(|| data.get("error"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -1673,5 +1737,53 @@ mod tests {
             }
             other => panic!("unexpected plan: {other:?}"),
         }
+    }
+
+    #[test]
+    fn routes_reply_shorthand_and_preserves_error_message() {
+        let plan = parse_cli_invocation(&s(&[
+            "reply",
+            "sess_abc",
+            "done building",
+            "--wait-idle-ms",
+            "12000",
+            "--wait-for-reply",
+            "--timeout-ms",
+            "45000",
+            "--expected-epoch",
+            "7",
+        ]))
+        .expect("nn reply plan");
+        match plan {
+            RoutePlan::DaemonUdsRequest { domain, op, path, body, .. } => {
+                assert_eq!(domain, "ai");
+                assert_eq!(op, "ai.deliver");
+                assert_eq!(path, "/v1/act");
+                let v: Value = serde_json::from_str(&body.unwrap()).unwrap();
+                assert_eq!(v["op"], "ai.deliver");
+                assert_eq!(v["expectedEpoch"], 7);
+                assert_eq!(v["args"]["to"], "sess_abc");
+                assert_eq!(v["args"]["message"], "done building");
+                assert_eq!(v["args"]["waitIdleMs"], 12000);
+                assert_eq!(v["args"]["waitForReply"], true);
+                assert_eq!(v["args"]["timeoutMs"], 45000);
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+
+        let missing_msg = parse_cli_invocation(&s(&["reply", "sess_abc"]))
+            .expect_err("missing message");
+        assert_eq!(missing_msg.exit_code, 4);
+        assert_eq!(missing_msg.error_code, "MISSING_MESSAGE");
+
+        let (code, env) = wrap_daemon_response(
+            "ai",
+            "ai.deliver",
+            409,
+            r#"{"ok":false,"error":"WINDOW_CHANGED","message":"TARGET_BUSY_GENERATING: still running"}"#,
+        );
+        assert_eq!(code, 3);
+        assert_eq!(env["errorCode"], "WINDOW_CHANGED");
+        assert_eq!(env["error"], "TARGET_BUSY_GENERATING: still running");
     }
 }

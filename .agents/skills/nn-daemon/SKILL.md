@@ -44,7 +44,7 @@ node scripts/install-nn-daemon.mjs --binary /path/to/signed/nn-daemon --http 127
 | `nn-daemon watch <add\|remove\|list> '<json>'` | `POST /v1/watch` | Dynamic `AXObserver` attach/detach (zero 24/7 polling) |
 | `nn-daemon events [--since <seq>] [--domain <d>]` | `GET /v1/events` | `text/event-stream` SSE replay + live push (15s keepalive) |
 | `nn-daemon act <op> '<json>' [--expected-epoch <n>]` | `POST /v1/act` | Single-actor `ActionLease` + fail-closed `409 STALE_EPOCH` |
-| `nn-daemon ai <op> '<json>'` | `POST /v1/act` (`ai.<op>`) | `new_topic`, `ask_turn`, `answer_choice`, `attach_folder` |
+| `nn-daemon ai <op> '<json>'` | `POST /v1/act` (`ai.<op>`) | `new_topic`, `ask_turn`, `answer_choice`, `attach_folder`, `register_session`, `list_sessions`, `session_status`, `deliver`, `unregister_session` |
 | `nn-daemon train '<json>'` | `POST /v2/train` | In-process `NNBIN v2` training + 5-gate hot-swap |
 | `nn-daemon mcp [--socket <path>]` | Unix socket shim | Stdio JSON-RPC: `nn_state`, `nn_watch`, `nn_act`, `nn_ai_turn`, `nn_train` |
 
@@ -72,6 +72,13 @@ nn-daemon ai ask_turn '{"app":"com.work.pc.doubao","prompt":"请只回复固定�
 
 # Respond explicitly to needs_choice / needs_input / needs_approval
 nn-daemon ai answer_choice '{"app":"com.google.antigravity","optionId":"opt_1"}'
+
+# Cross-agent callback registration & delivery (preferred single CLI: `nn reply <id> '<msg>'`)
+nn-daemon ai register_session '{"app":"com.google.GeminiMacOS","captureActive":true}'
+nn-daemon ai list_sessions '{}'
+nn-daemon ai session_status '{"to":"<sessionId>","focus":false}'
+nn-daemon ai deliver '{"to":"<sessionId>","message":"Task completed"}'
+nn-daemon ai unregister_session '{"id":"<sessionId>"}'
 ```
 
 ## 5. Desktop CUA, WeChat & `NNBIN v2` Quick Commands
