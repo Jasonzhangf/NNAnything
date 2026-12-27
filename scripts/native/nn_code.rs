@@ -265,6 +265,9 @@ impl OutputView {
         }
         if truncated { out["contextTruncated"] = true.into(); }
         if indexed {
+            for key in ["provenanceCommand", "stepsExecuted", "verifiedCount", "durationMs", "schema"] {
+                out.as_object_mut().unwrap().remove(key);
+            }
             out["compactFormat"] = "short_keys_indexed".into();
             for (key, values) in ["files", "kinds", "callers"].into_iter().zip(dictionaries) { out[key] = values.into(); }
         }
@@ -338,19 +341,36 @@ fn resolve_db_path(explicit: Option<&str>) -> PathBuf {
 }
 
 fn resolve_model_path(explicit: Option<&str>) -> Result<PathBuf, String> {
-    let (_,path) = policy_file(explicit);
+    let (_,path) = policy_file(explicit)?;
     path.is_file().then(|| path.clone()).ok_or_else(|| format!("POLICY_MODEL_NOT_FOUND: {}",path.display()))
 }
 
-fn policy_file(explicit: Option<&str>) -> (&'static str, PathBuf) {
-    type PolicySource = (&'static str, &'static str, fn(Option<&str>) -> Option<PathBuf>);
+const EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nn-code.nnbin"));
+
+fn policy_file(explicit: Option<&str>) -> Result<(&'static str, PathBuf), String> {
+    let path = explicit.map(PathBuf::from).or_else(|| env::var_os("NN_CODE_MODEL").map(PathBuf::from));
+    let local = default_global_model_path();
+    let exists = !local.symlink_metadata().is_err_and(|e| [std::io::ErrorKind::NotFound, std::io::ErrorKind::NotADirectory].contains(&e.kind()));
     // @table:decisions object=PolicyFile module=nn-code protocol=file-resolution
-    const SOURCES: &[PolicySource] = &[
-        ("--model", "explicit_file", |arg| arg.map(PathBuf::from)),
-        ("NN_CODE_MODEL", "explicit_file", |_| env::var_os("NN_CODE_MODEL").map(PathBuf::from)),
-        ("default", "local_flywheel", |_| Some(default_global_model_path())),
+    const SOURCES: &[(bool, Option<bool>, &str)] = &[
+        (true, None, "explicit_file"), (false, Some(true), "local_flywheel"), (false, Some(false), "embedded"),
     ];
-    SOURCES.iter().find_map(|&(_, source, get)| get(explicit).map(|p| (source, p))).unwrap()
+    let source = appsdk_table_engine::decide(SOURCES, appsdk_table_engine::Mode::Unique,
+        |r| r.0 == path.is_some() && r.1.is_none_or(|v| v == exists), |r| Ok(r.2))?[0];
+    Ok((source, path.unwrap_or(local)))
+}
+
+fn read_policy(source: &str, path: &Path) -> Result<Model, String> {
+    if source == "embedded" { return nnbin::parse_nnbin_bytes(EMBEDDED); }
+    let model = load_nnbin(path)?;
+    if source == "local_flywheel" && model.digest != env!("APPROVED_CODE_SHA") {
+        let db = Db::open_readonly(&default_global_db_path())?;
+        let stmt = db.prepare("SELECT active_model_hash FROM flywheel_cycles WHERE promoted=1 ORDER BY cycle_id DESC LIMIT 1")?;
+        if stmt.step()? != SQLITE_ROW || stmt.col_text(0) != model.digest {
+            return Err("local policy checksum mismatch".into());
+        }
+    }
+    Ok(model)
 }
 
 fn split_csv(items: &[String]) -> Vec<String> {
@@ -422,11 +442,11 @@ Self-Evolving Flywheel Options:
 }
 
 // @table:protocols object=ScanReceipt module=nn-code protocol=scan-receipt
-// (query kind, model id, non-model marker), receipt operation
+// receipt operation, model id, non-model marker, query kind
 const SCAN_MODES: &[ScanMode] = &[
-    ("symbols", LITERAL_SEARCH_RECEIPT, "literal", "RG_EXACT"),
-    ("symbols", LITERAL_SEARCH_RECEIPT, "regex", "RG_REGEX"),
-    ("symbol_list", "deterministic_scan", "deterministic_scan", "SYMBOL_LIST"),
+    ("RG_EXACT", LITERAL_SEARCH_RECEIPT, "literal", "symbols"),
+    ("RG_REGEX", LITERAL_SEARCH_RECEIPT, "regex", "symbols"),
+    ("SYMBOL_LIST", "deterministic_scan", "deterministic_scan", "symbol_list"),
 ];
 type ScanMode = (&'static str, &'static str, &'static str, &'static str);
 const LITERAL_SCAN: ScanMode = SCAN_MODES[0];
@@ -435,7 +455,7 @@ const SYMBOL_SCAN: ScanMode = SCAN_MODES[2];
 
 fn record_scan(
     context: &telemetry::Context,
-    db: &Db, (kind, model_id, marker, op): ScanMode, repo_id: &str, repo_canon: &Path,
+    db: &Db, (op, model_id, marker, kind): ScanMode, repo_id: &str, repo_canon: &Path,
     norm_scopes: &[String], lang: Lang, sym: &str, started: i64, status: &str,
     terminal_reason: Option<&str>, truncated: bool, receipt_exit: i64, args: &Value, receipt_payload: &str,
 ) -> Result<String, String> {
@@ -1403,8 +1423,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(argv[0].as_str(), "--version" | "-V" | "version") {
-        let (source,path)=policy_file(argv.windows(2).find(|w| w[0]=="--model").map(|w| w[1].as_str()));
-        let model=match load_nnbin(&path) {Ok(m)=>m,Err(e)=>return reject_json("POLICY_MODEL_INVALID",&e)};
+        let (source,path)=match policy_file(argv.windows(2).find(|w| w[0]=="--model").map(|w| w[1].as_str())) {Ok(v)=>v,Err(e)=>return reject_json("POLICY_MODEL_INVALID",&e)};
+        let model=match read_policy(source,&path) {Ok(m)=>m,Err(e)=>return reject_json("POLICY_MODEL_INVALID",&e)};
         println!("{}",object!({"name":"nn-code","version":CLI_VERSION,"architecture":"single-sqlite-table+64dim-nnbin-mlp+12-atomic-ops+2h-flywheel","binaryVersion":telemetry::version(),"modelSource":source,"modelDigest":model.digest}));
         return ExitCode::SUCCESS;
     }
@@ -1657,19 +1677,18 @@ fn main() -> ExitCode {
     let db=match context.open(){Ok(db)=>db, Err(e)=>return reject_json("DB_OPEN_FAILED",&e)};
     let fail=|context:&mut telemetry::Context,code:&str,error:&str| {
         let out=rejection(code,error);
-        let mode:ScanMode=if sub=="search" { LITERAL_SCAN } else { (query_kind.as_str(),"unavailable","unavailable","QUERY_ERROR") };
+        let mode:ScanMode=if sub=="search" { LITERAL_SCAN } else { ("QUERY_ERROR","unavailable","unavailable",query_kind.as_str()) };
         if let Err(e)=record_scan(context,&db,mode,&repo_id,&repo_canon,&norm_scopes,explicit_lang.unwrap_or(Lang::ConfigOrOther),symbols.first().map(String::as_str).unwrap_or(""),now_ms(),"rejected",Some(code),false,4,&object!({}),&out){context.failure=Some(e);}
         context.emit(&out);ExitCode::from(4)
     };
-    let (source,model_path)=policy_file(model_raw.as_deref());
-    let supplied=source=="explicit_file";
-    let model=if supplied || model_path.is_file() || (!list && sub!="search") {
-        context.source=source;
-        match load_nnbin(&model_path){
-            Ok(m)=>{context.digest=Some(m.digest.clone());Some(m)},
-            Err(e)=>return fail(&mut context,"POLICY_MODEL_INVALID",&e),
-        }
-    } else {None};
+    let (source,model_path)=match policy_file(model_raw.as_deref()) {
+        Ok(v)=>v, Err(e)=>return fail(&mut context,"POLICY_MODEL_INVALID",&e),
+    };
+    context.source=source;
+    let model=match read_policy(source,&model_path) {
+        Ok(m)=>{context.digest=Some(m.digest.clone());m},
+        Err(e)=>return fail(&mut context,"POLICY_MODEL_INVALID",&e),
+    };
     if list || match_mode == RgMatchMode::Regex {
         let started = now_ms();
         let lang = explicit_lang.unwrap_or(Lang::ConfigOrOther);
@@ -1721,7 +1740,7 @@ fn main() -> ExitCode {
             Err(error) => return reject_json("INVALID_QUERY_POLICY", &error),
         }
     };
-    if is_using_default_global_db(db_raw.as_deref()) && !supplied && model.is_some() && context.failure.is_none() {
+    if is_using_default_global_db(db_raw.as_deref()) && source == "local_flywheel" && context.failure.is_none() {
         ensure_periodic_daemon_alive(&db_path, &model_path);
     }
 
@@ -1786,6 +1805,11 @@ fn main() -> ExitCode {
         let run_id = match record_scan(&context, &db, LITERAL_SCAN, &repo_id, &repo_canon, &norm_scopes, lang, sym,
             started, status, terminal_reason, truncated, i64::from(rg_exit), &args, &receipt_payload) {
             Ok(id) => id,
+            Err(e) if e.starts_with("sqlite3_step failed (19):") => {
+                context.failure=Some(e.clone());
+                context.emit(&rejection("DB_WRITE_FAILED",&e));
+                return ExitCode::from(4);
+            }
             Err(e) => { context.failure=Some(e); String::new() },
         };
         let loose_items = if status == "not_found" {
@@ -1837,7 +1861,7 @@ fn main() -> ExitCode {
         }
     }
 
-    let model=model.expect("policy inference requires resolved model");
+
     if auto_anchor {
         let lang = langs[0];
         let started = now_ms();
