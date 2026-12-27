@@ -331,3 +331,41 @@ fn browser_scope_static38_actual_states() {
         assert_eq!(pair[&14], pair[&15]);
     }
 }
+
+#[test]
+fn browser_reveal_slot_v1_goal_flip_and_permutation() {
+    let obs = json!({
+        "anchor_id": "el-search",
+        "candidates": [
+            {
+                "id": "el-search",
+                "role_bits": 1 << 8,
+                "container_id": "header",
+                "legal_ops": ["MOUSE_CLICK_AT"],
+                "box": [0.70, 0.04, 0.05, 0.05],
+                "attrs": [1.0, 0.0, 1.0, 1.0, 1.0],
+                "missing_mask": [false, false, false, false, false]
+            },
+            {
+                "id": "el-filter",
+                "role_bits": 1 << 8,
+                "container_id": "header",
+                "legal_ops": ["MOUSE_CLICK_AT"],
+                "box": [0.76, 0.04, 0.05, 0.05],
+                "attrs": [0.0, 1.0, 1.0, 0.0, 1.0],
+                "missing_mask": [false, false, false, false, false]
+            }
+        ]
+    });
+    let search_intent = json!({"version":"browser-reveal-slot-v1","schema_role_bits":1<<8,"goal_roles":1});
+    let filter_intent = json!({"version":"browser-reveal-slot-v1","schema_role_bits":1<<8,"goal_roles":2});
+    let (xs, gs) = encode(Domain::Browser, &obs, &search_intent).unwrap();
+    let (xf, gf) = encode(Domain::Browser, &obs, &filter_intent).unwrap();
+    assert_eq!(xs, xf);
+    assert_ne!(gs, gf);
+    assert_eq!(gs[0], 1.0);
+    assert_eq!(gf[1], 1.0);
+    let mut permuted = obs.clone();
+    permuted["candidates"].as_array_mut().unwrap().reverse();
+    assert_eq!(encode(Domain::Browser, &permuted, &search_intent).unwrap(), (xs, gs));
+}
