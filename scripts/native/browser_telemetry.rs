@@ -92,7 +92,7 @@ pub fn summary(args: &[String]) -> Result<Value, String> {
             "'unknown'"
         }
     });
-    let filter = format!("created_at_ms>=?1 AND (?2 IS NULL OR {}=?2)", select[0]);
+    let filter = format!("goal_kind<>'curriculum_anchor' AND created_at_ms>=?1 AND (?2 IS NULL OR {}=?2)", select[0]);
     let params = [
         SqlParam::Int(since),
         app.map_or(SqlParam::Null, SqlParam::Text),

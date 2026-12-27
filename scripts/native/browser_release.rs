@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{json, Value};
 use std::os::unix::fs::OpenOptionsExt;
-const BASELINE: &[u8] = include!(concat!(env!("OUT_DIR"), "/browser_model.rs"));
+pub(super) const BASELINE: &[u8] = include!(concat!(env!("OUT_DIR"), "/browser_model.rs"));
 const DRIVER: &str = include_str!("../../application/browser-runner/driver.mjs");
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("BUILD_GIT_SHA"));
 
@@ -54,14 +54,36 @@ pub struct Release {
 }
 impl Release {
     pub fn resolve(paths: &ResolvedPaths) -> Self {
-        // @table:decisions First applicable row binds the bytes even when reading or decoding fails.
-        let (source,file)=[(paths.explicit_model,"explicit_file",Some(&paths.model_path)),
- (!matches!(fs::symlink_metadata(&paths.model_path),Err(e) if e.kind()==std::io::ErrorKind::NotFound),"local_flywheel",Some(&paths.model_path)),
- (true,"embedded",None)].into_iter().find_map(|(active,s,p)|active.then_some((s,p))).unwrap();
-        let bytes = file.map_or_else(
-            || Ok(BASELINE.to_vec()),
-            |p| fs::read(p).map_err(|e| format!("{}: {e}", p.display())),
-        );
+        use appsdk_table_engine::{decide, Mode};
+        let path = &paths.model_path;
+        let missing = matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        // @table:decisions Select once, before reading. Only a curriculum output may initialize.
+        #[derive(Clone, Copy)]
+        enum Input {
+            Seed,
+            Explicit,
+            Local,
+            Embedded,
+        }
+        let rows = [
+            (
+                paths.training_target && missing,
+                Input::Seed,
+                "explicit_file",
+            ),
+            (paths.explicit_model, Input::Explicit, "explicit_file"),
+            (!missing, Input::Local, "local_flywheel"),
+            (true, Input::Embedded, "embedded"),
+        ];
+        let (input, source) = decide(&rows, Mode::Ordered, |r| r.0, |r| Ok((r.1, r.2)))
+            .expect("embedded is unconditional")[0];
+        let bytes = match input {
+            Input::Seed => browser_flywheel::initialize_curriculum(path),
+            Input::Embedded => Ok(BASELINE.to_vec()),
+            Input::Explicit | Input::Local => {
+                fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+            }
+        };
         let digest = bytes.as_ref().ok().map(|b| sha256::sha256_hex(b));
         let model = bytes.and_then(|b| {
             let mut m = nnbin::parse_nnbin_bytes(&b)?;
@@ -71,6 +93,20 @@ impl Release {
                 return Err("MODEL_IDENTITY_MISMATCH".into());
             }
             m.digest = digest.clone().unwrap();
+            if matches!(input, Input::Local) && m.digest != sha256::sha256_hex(BASELINE) {
+                let package = path.with_extension("package.json");
+                let evidence: Value = serde_json::from_slice(
+                    &fs::read(&package).map_err(|e| format!("{}: {e}", package.display()))?,
+                )
+                .map_err(|e| format!("{}: {e}", package.display()))?;
+                if evidence["promotedSha256"] != m.digest
+                    || evidence["modelId"] != m.model_id
+                    || evidence["encoderVersion"] != m.encoder_version
+                    || m.adoption != "applied"
+                {
+                    return Err("MODEL_CHECKSUM_MISMATCH".into());
+                }
+            }
             Ok(m)
         });
         Self {

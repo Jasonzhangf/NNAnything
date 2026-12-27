@@ -112,7 +112,7 @@ pub fn deserialize_candidates_json(
     Ok((ops, gates, feats))
 }
 
-pub fn save_browser_package_json_atomic(path: &Path, model: &Model) -> Result<(), String> {
+fn save_browser_package_json_atomic(path: &Path, model: &Model, promoted: Option<&str>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
     }
@@ -123,10 +123,11 @@ pub fn save_browser_package_json_atomic(path: &Path, model: &Model) -> Result<()
             .join(",")
     };
     let json = format!(
-        "{{\n  \"schema\": \"nnanything.unified.model-package.v1\",\n  \"modelId\": {},\n  \"version\": {},\n  \"encoderVersion\": {},\n  \"route\": {{ \"domain\": \"browser\", \"decisionKind\": \"A\" }},\n  \"status\": \"uncalibrated\",\n  \"adoption\": {},\n  \"architecture\": {{\n    \"inputSize\": 64,\n    \"hiddenLayers\": [64, 64],\n    \"outputSize\": 1,\n    \"activation\": \"relu\",\n    \"parameterCount\": 8385\n  }},\n  \"tensors\": {{\n    \"W1\": [{}],\n    \"b1\": [{}],\n    \"W2\": [{}],\n    \"b2\": [{}],\n    \"W3\": [{}],\n    \"b3\": {:.12}\n  }}\n}}\n",
+        "{{\n  \"schema\": \"nnanything.unified.model-package.v1\",\n  \"modelId\": {},\n  \"version\": {},\n  \"encoderVersion\": {},\n  \"promotedSha256\": {},\n  \"route\": {{ \"domain\": \"browser\", \"decisionKind\": \"A\" }},\n  \"status\": \"uncalibrated\",\n  \"adoption\": {},\n  \"architecture\": {{\n    \"inputSize\": 64,\n    \"hiddenLayers\": [64, 64],\n    \"outputSize\": 1,\n    \"activation\": \"relu\",\n    \"parameterCount\": 8385\n  }},\n  \"tensors\": {{\n    \"W1\": [{}],\n    \"b1\": [{}],\n    \"W2\": [{}],\n    \"b2\": [{}],\n    \"W3\": [{}],\n    \"b3\": {:.12}\n  }}\n}}\n",
         escape_json_str(&model.model_id),
         escape_json_str(&model.version),
         escape_json_str(&model.encoder_version),
+        serde_json::json!(promoted),
         escape_json_str(&model.adoption),
         fmt_vec(&model.w1),
         fmt_vec(&model.b1),
@@ -137,7 +138,10 @@ pub fn save_browser_package_json_atomic(path: &Path, model: &Model) -> Result<()
     );
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
-    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {}", path.display(), e))?;
+    fs::rename(&tmp, path).or_else(|e| {
+        fs::remove_file(&tmp).map_err(|cleanup| format!("rename {}: {e}; cleanup: {cleanup}", path.display()))?;
+        Err(format!("rename {}: {e}", path.display()))
+    })?;
     Ok(())
 }
 
@@ -1163,6 +1167,11 @@ fn record_cycle(db: &BrowserDb, started_ms: i64, rep: &FlywheelCycleReport) -> R
     Ok(())
 }
 
+pub(crate) fn initialize_curriculum(path: &Path) -> Result<Vec<u8>, String> {
+    save_nnbin_atomic(path, &curriculum_seed()?)?;
+    fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn curriculum_seed() -> Result<Model, String> {
     create_browser_seed_model(0x2026_1211, "1.0.0-seed")
 }
@@ -1253,7 +1262,7 @@ pub fn bootstrap_browser_model(
 
     let saved = save_nnbin_atomic(model_path, &outcome.model)?;
     if let Some(pkg) = package_json_path {
-        save_browser_package_json_atomic(pkg, &saved)?;
+        save_browser_package_json_atomic(pkg, &saved, None)?;
     }
     Ok(saved)
 }
@@ -1266,9 +1275,9 @@ pub fn ensure_model_loaded(db: &BrowserDb, model_path: &Path) -> Result<Model, S
 }
 
 /// Runs a single bounded flywheel tick (no sleep loop) enforcing all 5 promotion conditions.
-pub fn run_flywheel_tick(
+pub(crate) fn run_flywheel_tick(
     db: &BrowserDb,
-    model_path: &Path,
+    paths: &crate::ResolvedPaths,
     promote_local: bool,
     seed_anchors_if_empty: bool,
 ) -> Result<FlywheelCycleReport, String> {
@@ -1279,12 +1288,12 @@ pub fn run_flywheel_tick(
         short_id_hex(format!("{}:{}", started_ms, std::process::id()).as_bytes())
     );
 
-    let prior_model = if model_path.exists() {
-        load_nnbin(model_path)?
-    } else {
-        let seed = curriculum_seed()?;
-        save_nnbin_atomic(model_path, &seed)?
-    };
+    let model_path = &paths.model_path;
+    let release = crate::Release::resolve(paths);
+    let embedded = release.source == "embedded";
+    let mut prior_model = release.model?;
+    // Cycle records and candidate reload parity use the legacy 24-char id.
+    prior_model.digest.truncate(24);
     let prior_digest = prior_model.digest.clone();
 
     if seed_anchors_if_empty {
@@ -1528,12 +1537,11 @@ pub fn run_flywheel_tick(
         }
     }
 
-    let current_disk_digest = if model_path.exists() {
-        load_nnbin(model_path).map(|m| m.digest).unwrap_or_default()
-    } else {
-        prior_digest.clone()
+    let cas_ok = match fs::symlink_metadata(model_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => embedded,
+        Ok(_) if !embedded => load_nnbin(model_path).is_ok_and(|m| m.digest == prior_digest),
+        _ => false,
     };
-    let cas_ok = current_disk_digest == prior_digest;
 
     if !parity_ok || !cas_ok {
         let _ = fs::remove_file(&tmp_path);
@@ -1562,10 +1570,14 @@ pub fn run_flywheel_tick(
     }
 
     if promote_local {
+        let pkg_path = model_path.with_extension("package.json");
+        let digest = crate::sha256::sha256_hex(&cand_bytes);
+        if let Err(error) = save_browser_package_json_atomic(&pkg_path, &reloaded, Some(&digest)) {
+            fs::remove_file(&tmp_path).map_err(|e| format!("{error}; cleanup: {e}"))?;
+            return Err(error);
+        }
         fs::rename(&tmp_path, model_path)
             .map_err(|e| format!("atomic promote rename failed: {}", e))?;
-        let pkg_path = model_path.with_extension("package.json");
-        let _ = save_browser_package_json_atomic(&pkg_path, &reloaded);
     } else {
         let _ = fs::remove_file(&tmp_path);
     }

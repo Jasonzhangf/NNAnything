@@ -9,7 +9,11 @@ import { pathToFileURL } from "node:url";
 test("browser observation wiring follows its table and rejects overlap before writing", t => {
   const dir = mkdtempSync(join(tmpdir(), "nn-chip-policy-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const src = join(dir, "native");
+  const src = join(dir, "scripts", "native");
+  for (const file of ["driver.mjs", "search-routes.mjs"]) {
+    const asset = join("application/browser-runner",file);
+    cpSync(resolve(asset), join(dir,asset));
+  }
   cpSync(resolve("scripts/native"), src, { recursive: true, filter: p => !p.endsWith("/target") });
   const table = join(src, "browser_tables.rs");
   const source = readFileSync(table, "utf8");

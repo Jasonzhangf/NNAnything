@@ -55,6 +55,7 @@ struct ResolvedPaths {
     model_path: PathBuf,
     driver_path: Option<PathBuf>,
     explicit_model: bool,
+    training_target: bool,
 }
 fn default_nn_home()->PathBuf {
     env::var_os("NN_NODE_HOME").filter(|v|!v.is_empty()).map(PathBuf::from)
@@ -81,7 +82,7 @@ fn resolve_paths(
     let model_path=model.unwrap_or_else(||home_dir.join("models/nn-browser-policy.nnbin"));
     let driver_path=driver_flag.map(PathBuf::from).or_else(||["NN_BROWSER_DRIVER","NN_BROWSER_DRIVER_PATH"].into_iter().find_map(env::var_os).map(PathBuf::from));
     ResolvedPaths {
-        explicit_model, home_dir,
+        explicit_model, training_target: false, home_dir,
         db_path,
         model_path,
         driver_path,
@@ -2388,6 +2389,7 @@ fn cmd_flywheel(args: &[String]) -> i32 {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
     let mut db_flag: Option<String> = None;
     let mut model_flag: Option<String> = None;
+    let mut training_target = false;
     let mut pkg_flag: Option<String> = None;
     let mut promote_local = false;
     let mut no_seed = false;
@@ -2400,6 +2402,7 @@ fn cmd_flywheel(args: &[String]) -> i32 {
                 i += 2;
             }
             "--model-path" | "--model" if i + 1 < args.len() => {
+                training_target = args[i] == "--model-path";
                 model_flag = Some(args[i + 1].clone());
                 i += 2;
             }
@@ -2419,7 +2422,8 @@ fn cmd_flywheel(args: &[String]) -> i32 {
         }
     }
 
-    let paths = resolve_paths(db_flag.as_deref(), model_flag.as_deref(), None);
+    let mut paths = resolve_paths(db_flag.as_deref(), model_flag.as_deref(), None);
+    paths.training_target = training_target && matches!(sub, "tick" | "train") && !no_seed;
     let db = match BrowserDb::open(&paths.db_path) {
         Ok(d) => d,
         Err(e) => {
@@ -2467,7 +2471,7 @@ fn cmd_flywheel(args: &[String]) -> i32 {
         },
         "tick" | "train" => {
             let effective_promote = promote_local || sub == "train";
-            match run_flywheel_tick(&db, &paths.model_path, effective_promote, !no_seed) {
+            match run_flywheel_tick(&db, &paths, effective_promote, !no_seed) {
                 Ok(rep) => {
                     let count=match db.query_i64("SELECT COUNT(*) FROM cycle_members WHERE cycle_id=?1 AND is_anchor=0 AND split_bucket='verification' AND legal_count>1",&[SqlParam::Text(rep.cycle_id.clone())]){
                         Ok(n)=>n,Err(e)=>{eprintln!("{}",e);return EXIT_USAGE_OR_ERROR}
@@ -2631,6 +2635,12 @@ fn main() {
     let code = match argv[1].as_str() {
         "doctor" => cmd_doctor(&argv[2..]),
         "run" => cmd_run(&argv[2..],false),
+        "export-baseline" if argv.len() == 2 => {
+            match std::io::stdout().lock().write_all(browser_release::BASELINE) {
+                Ok(()) => EXIT_OK,
+                Err(error) => { eprintln!("{error}"); EXIT_USAGE_OR_ERROR }
+            }
+        }
         "--version" => cmd_run(&argv[2..],true),
         "telemetry" if argv.get(2).map(String::as_str)==Some("summary") => match browser_telemetry::summary(&argv[3..]) {
             Ok(report)=>{println!("{report}");EXIT_OK},
