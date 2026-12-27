@@ -24,9 +24,23 @@ path = "nn_browser.rs"
 name = "nn-gui"
 path = "nn_gui.rs"
 
+[[bin]]
+name = "nn-daemon"
+path = "nn_daemon.rs"
+
+[[bin]]
+name = "nn"
+path = "nn_cli.rs"
+
 [dependencies]
 pipeline_runtime = { git = "https://github.com/Jasonzhangf/appsdk.git", rev = "c553ed2b2489c0f9f5ae3fde929b6b48402f2f5c" }
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 appsdk-table-engine = { git = "https://github.com/Jasonzhangf/routecodex.git", rev = "ae45194cbfd7a55b6878e9078e9730a4e0630902" }
+base64 = "0.22"
+libc = "0.2"
+thiserror = "2.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "0.8"
