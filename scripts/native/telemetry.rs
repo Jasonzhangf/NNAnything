@@ -54,18 +54,39 @@ impl Context {
         Ok(())
     }
     pub fn emit(&self, text: &str) {
-        let mut output: Value = serde_json::from_str(text).expect("internal query JSON");
-        let mut receipt = object!({"status":"persisted","dbPath":self.path,"callerApp":self.caller,"modelSource":self.source});
-        if let Some(e) = &self.failure {
-            receipt["status"] = "write_failed".into();
-            receipt["error"] = object!(e);
-        }
-        output["telemetry"] = receipt;
-        output["binaryVersion"] = object!(version());
-        output["modelSource"] = object!(self.source);
-        output["modelDigest"] = object!(self.digest);
-        println!("{output}");
+        emit(
+            text,
+            &self.path,
+            &self.caller,
+            self.source,
+            &version(),
+            self.digest.as_deref(),
+            self.failure.as_deref(),
+        );
     }
+}
+
+pub fn emit(
+    text: &str,
+    path: &Path,
+    caller: &str,
+    source: &str,
+    binary: &str,
+    digest: Option<&str>,
+    failure: Option<&str>,
+) {
+    let mut output: Value = serde_json::from_str(text).expect("internal query JSON");
+    let mut receipt =
+        object!({"status":"persisted","dbPath":path,"callerApp":caller,"modelSource":source});
+    if let Some(e) = failure {
+        receipt["status"] = "write_failed".into();
+        receipt["error"] = object!(e);
+    }
+    output["telemetry"] = receipt;
+    output["binaryVersion"] = object!(binary);
+    output["modelSource"] = object!(source);
+    output["modelDigest"] = object!(digest);
+    println!("{output}");
 }
 
 pub fn summary(args: &[String]) -> Result<Value, String> {

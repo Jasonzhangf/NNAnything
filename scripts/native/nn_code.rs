@@ -1483,11 +1483,19 @@ fn main() -> ExitCode {
             Ok(d) => d,
             Err(e) => return reject_json("DB_OPEN_FAILED", &e),
         };
-        return match render_episode_response(&db, &db_path, &rid, true, false) {
-            Ok(j) => {
-                println!("{j}");
-                ExitCode::SUCCESS
+        let replay = || -> Result<(), String> {
+            let json = render_episode_response(&db, &db_path, &rid, true, false)?;
+            let meta = db.prepare("SELECT caller_app,model_source,binary_version,model_blake3 FROM episodes WHERE run_id=?1 AND binary_version IS NOT NULL")?;
+            meta.bind_text(1, &rid)?;
+            if meta.step()? == SQLITE_ROW {
+                telemetry::emit(&json, &db_path, &meta.col_text(0), &meta.col_text(1), &meta.col_text(2), meta.col_opt_text(3).as_deref(), None);
+            } else {
+                println!("{json}");
             }
+            Ok(())
+        };
+        return match replay() {
+            Ok(()) => ExitCode::SUCCESS,
             Err(e) => reject_json("TRACE_NOT_FOUND", &e),
         };
     }
