@@ -1,3 +1,32 @@
+// @table:transitions object=RepositoryTable module=repository-table initial=offline terminal=stopped
+export const REPOSITORY_TRANSITIONS = [
+  { from: "offline", op: "first", to: "building" },
+  { from: "offline", op: "resume", to: "updating" },
+  { from: "building", op: "check", to: "building" },
+  { from: "updating", op: "check", to: "updating" },
+  { from: "ready", op: "check", to: "ready" },
+  { from: "first_failed", op: "check", to: "building" },
+  { from: "update_failed", op: "check", to: "updating" },
+  { from: "building", op: "changing", to: "building" },
+  { from: "updating", op: "changing", to: "updating" },
+  { from: "ready", op: "changing", to: "updating" },
+  { from: "first_failed", op: "changing", to: "first_failed" },
+  { from: "update_failed", op: "changing", to: "update_failed" },
+  { from: "building", op: "settled", to: "ready" },
+  { from: "updating", op: "settled", to: "ready" },
+  { from: "ready", op: "settled", to: "ready" },
+  { from: "building", op: "fault", to: "first_failed" },
+  { from: "updating", op: "fault", to: "update_failed" },
+  { from: "ready", op: "fault", to: "update_failed" },
+  { from: "first_failed", op: "fault", to: "first_failed" },
+  { from: "update_failed", op: "fault", to: "update_failed" },
+  { from: "building", op: "stop", to: "stopped" },
+  { from: "updating", op: "stop", to: "stopped" },
+  { from: "ready", op: "stop", to: "stopped" },
+  { from: "first_failed", op: "stop", to: "stopped" },
+  { from: "update_failed", op: "stop", to: "stopped" },
+] as const;
+
 // @table:transitions object=RecursiveGoalRun module=recursive-goal initial=executing terminal=reported,faulted
 export const RUN_TRANSITIONS = [
   { from: "executing", op: "stop", to: "stopped" },

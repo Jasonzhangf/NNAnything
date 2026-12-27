@@ -1,6 +1,7 @@
 import type * as Tables from "./static-tables.js";
 
-type Plans<K extends "RUN_TRANSITIONS" | "SCHEDULE_TRANSITIONS"> = ReadonlyMap<string, (typeof Tables)[K][number]>;
+type Plans<K extends "REPOSITORY_TRANSITIONS" | "RUN_TRANSITIONS" | "SCHEDULE_TRANSITIONS"> = ReadonlyMap<string, (typeof Tables)[K][number]>;
+export const REPOSITORY_TRANSITIONS: Plans<"REPOSITORY_TRANSITIONS">;
 export const RUN_TRANSITIONS: Plans<"RUN_TRANSITIONS">;
 export const SCHEDULE_TRANSITIONS: Plans<"SCHEDULE_TRANSITIONS">;
 type Decision<T extends {domain: Record<string, readonly unknown[]>; rows: readonly unknown[]}> =

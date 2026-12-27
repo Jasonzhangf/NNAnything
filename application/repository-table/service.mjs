@@ -3,40 +3,12 @@ import { watch } from "node:fs";
 import { lstat, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
-import { evaluateTableTransition } from "../../lib/core/table-engine.ts";
+import { evaluateTableTransition } from "../../dist/core/table-engine.js";
+import { REPOSITORY_TRANSITIONS } from "../../dist/core/table-plans.js";
 import { databasePath, loadSnapshot, publishSnapshot } from "./storage.mjs";
 import { endpoints, replyTimeoutMs, tableExitCode } from "./protocol.mjs";
 import { beginRequest, finishRequest, tableRunId } from "./request-log.mjs";
 import { indexView, queryRequest } from "./query.mjs";
-
-// @table:transitions object=RepositoryTable module=repository-table initial=offline terminal=stopped
-const TRANSITIONS = Object.freeze([
-  { from: "offline", op: "first", to: "building" },
-  { from: "offline", op: "resume", to: "updating" },
-  { from: "building", op: "check", to: "building" },
-  { from: "updating", op: "check", to: "updating" },
-  { from: "ready", op: "check", to: "ready" },
-  { from: "first_failed", op: "check", to: "building" },
-  { from: "update_failed", op: "check", to: "updating" },
-  { from: "building", op: "changing", to: "building" },
-  { from: "updating", op: "changing", to: "updating" },
-  { from: "ready", op: "changing", to: "updating" },
-  { from: "first_failed", op: "changing", to: "first_failed" },
-  { from: "update_failed", op: "changing", to: "update_failed" },
-  { from: "building", op: "settled", to: "ready" },
-  { from: "updating", op: "settled", to: "ready" },
-  { from: "ready", op: "settled", to: "ready" },
-  { from: "building", op: "fault", to: "first_failed" },
-  { from: "updating", op: "fault", to: "update_failed" },
-  { from: "ready", op: "fault", to: "update_failed" },
-  { from: "first_failed", op: "fault", to: "first_failed" },
-  { from: "update_failed", op: "fault", to: "update_failed" },
-  { from: "building", op: "stop", to: "stopped" },
-  { from: "updating", op: "stop", to: "stopped" },
-  { from: "ready", op: "stop", to: "stopped" },
-  { from: "first_failed", op: "stop", to: "stopped" },
-  { from: "update_failed", op: "stop", to: "stopped" },
-]);
 
 const publicState = { first_failed: "failed", update_failed: "failed" };
 const reconcileMs = 5000;
@@ -71,7 +43,7 @@ export async function serve({ repo, identity, workspace, socket, store }) {
   let closingListener;
 
   function transition(op) {
-    const result = evaluateTableTransition(TRANSITIONS, state, op);
+    const result = evaluateTableTransition(REPOSITORY_TRANSITIONS, state, op);
     if (!result.ok) throw new Error(result.reason);
     state = result.next;
   }
