@@ -36,3 +36,6 @@ training/weights/**
 .appsdk-control/
 
 !**/.gitkeep
+
+# Local Rust build artifacts for native scripts
+scripts/native/target/

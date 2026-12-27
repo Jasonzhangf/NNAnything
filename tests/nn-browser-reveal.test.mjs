@@ -4,16 +4,24 @@ import {createServer} from 'node:http';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {mkdtemp,rm} from 'node:fs/promises';
+import {existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {resolve} from 'node:path';
+import {dirname,resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
 
-const bin=process.env.NN_BROWSER_BIN || resolve('scripts/native/target/debug/nn-browser');
+const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..');
+// Same convention as nn-browser-single-table: the built binary lives in dist/bin.
+const bin=process.env.NN_BROWSER_BIN || resolve(ROOT,'dist/bin/nn-browser');
+const playwright=process.env.NN_TEST_PLAYWRIGHT || process.env.NN_BROWSER_PLAYWRIGHT;
+// A clean checkout without a built binary or Playwright must skip, never fail the baseline.
+const skip=!existsSync(bin) ? 'build nn-browser first (npm run build)' :
+  !playwright ? 'requires NN_TEST_PLAYWRIGHT' : false;
 const env={...process.env,NN_BROWSER_BACKEND:'http-viewport',
-  NN_BROWSER_PLAYWRIGHT:process.env.NN_BROWSER_PLAYWRIGHT || '/opt/homebrew/lib/node_modules/playwright',
-  NN_BROWSER_DRIVER_PATH:resolve('application/browser-runner/driver.mjs')};
+  NN_BROWSER_PLAYWRIGHT:playwright,
+  NN_BROWSER_DRIVER_PATH:resolve(ROOT,'application/browser-runner/driver.mjs')};
 const modelArgs=env.NN_BROWSER_MODEL ? ['--model-path',env.NN_BROWSER_MODEL] : [];
 
-for (const scenario of ['matching input','unrelated mutation','anchor and submit']) test(`collapsed search: ${scenario}`,async t=>{
+for (const scenario of ['matching input','unrelated mutation','anchor and submit']) test(`collapsed search: ${scenario}`,{skip},async t=>{
   const opens=scenario!=='unrelated mutation';
   const submit=scenario==='anchor and submit';
   const results=[];
