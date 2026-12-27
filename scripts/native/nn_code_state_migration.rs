@@ -8,7 +8,7 @@
 
 use crate::sqlite::{Db, SQLITE_ROW};
 
-const MIGRATION_VERSION: i64 = 1;
+const MIGRATION_VERSION: i64 = 2;
 
 /// One additive column that the unified schema requires.
 pub struct ColumnSpec {
@@ -21,6 +21,11 @@ pub struct ColumnSpec {
 
 // @table:decisions object=UnifiedSchemaColumn module=nn-code-state-migration
 pub const UNIFIED_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec { table: "episodes", column: "caller_app", ddl: "TEXT NOT NULL DEFAULT 'unknown'" },
+    ColumnSpec { table: "episodes", column: "caller_task_id", ddl: "TEXT" },
+    ColumnSpec { table: "episodes", column: "binary_version", ddl: "TEXT NOT NULL DEFAULT 'unknown'" },
+    ColumnSpec { table: "episodes", column: "model_source", ddl: "TEXT NOT NULL DEFAULT 'unknown'" },
+    ColumnSpec { table: "episodes", column: "error_code", ddl: "TEXT" },
     ColumnSpec {
         table: "decision_steps",
         column: "candidates_json",

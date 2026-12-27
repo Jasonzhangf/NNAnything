@@ -115,7 +115,7 @@ pub fn run(
     pattern: &str,
     max_results: usize,
 ) -> Search {
-    let mut cmd = Command::new("rg");
+    let mut cmd = Command::new(crate::rg_exec::resolve_rg_bin().map_err(|e| (crate::rg_exec::MISSING,e))?);
     cmd.current_dir(root)
         .args(["--no-config", "--json", "--line-buffered"]);
     let paths = scopes
@@ -135,7 +135,7 @@ fn execute(root: &Path, mut cmd: Command, scopes: &[String], max: usize, timeout
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(failed)?;
+        .map_err(|e| (crate::rg_exec::MISSING, crate::rg_exec::unavailable(e)))?;
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     let mut hits = Vec::new();

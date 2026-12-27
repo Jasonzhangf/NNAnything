@@ -14,6 +14,7 @@ mod regex_search;
 mod symbol_list;
 mod sqlite;
 mod table_policy;
+mod telemetry;
 
 use encoder64::{Lang, QueryKind};
 use flywheel::{
@@ -301,7 +302,7 @@ fn resolve_home_dir() -> PathBuf {
 }
 
 fn resolve_nn_node_home() -> PathBuf {
-    if let Some(p) = env::var_os("NN_CODE_HOME") {
+    if let Some(p) = env::var_os("NN_NODE_HOME").or_else(|| env::var_os("NN_CODE_HOME")) {
         return PathBuf::from(p);
     }
     resolve_home_dir().join(".nn-node")
@@ -337,42 +338,19 @@ fn resolve_db_path(explicit: Option<&str>) -> PathBuf {
 }
 
 fn resolve_model_path(explicit: Option<&str>) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        let pb = PathBuf::from(p);
-        if pb.is_file() && p.ends_with(".nnbin") {
-            return Ok(pb);
-        }
-    }
-    if let Some(env_m) = env::var_os("NN_CODE_MODEL") {
-        let pb = PathBuf::from(env_m);
-        if pb.is_file() {
-            return Ok(pb);
-        }
-    }
-    let home_model = default_global_model_path();
-    if home_model.is_file() {
-        return Ok(home_model);
-    }
-    if let Ok(exe) = env::current_exe().and_then(fs::canonicalize) {
-        if let Some(bin_dir) = exe.parent() {
-            for rel in [
-                "nn-code-policy.nnbin",
-                "../models/nn-code-policy.nnbin",
-                "../../dist/models/nn-code-policy.nnbin",
-                "../../training/weights/nn-code-models/nn-code-policy.nnbin",
-            ] {
-                let cand = bin_dir.join(rel);
-                if cand.is_file() {
-                    return Ok(fs::canonicalize(&cand).unwrap_or(cand));
-                }
-            }
-        }
-    }
-    let local_cand = PathBuf::from("dist/models/nn-code-policy.nnbin");
-    if local_cand.is_file() {
-        return Ok(local_cand);
-    }
-    Err("POLICY_MODEL_NOT_FOUND: nn-code-policy.nnbin not found; run `nn-code flywheel bootstrap` or `install-global.mjs`".to_string())
+    let (_,path) = policy_file(explicit);
+    path.is_file().then(|| path.clone()).ok_or_else(|| format!("POLICY_MODEL_NOT_FOUND: {}",path.display()))
+}
+
+fn policy_file(explicit: Option<&str>) -> (&'static str, PathBuf) {
+    type PolicySource = (&'static str, &'static str, fn(Option<&str>) -> Option<PathBuf>);
+    // @table:decisions object=PolicyFile module=nn-code protocol=file-resolution
+    const SOURCES: &[PolicySource] = &[
+        ("--model", "explicit_file", |arg| arg.map(PathBuf::from)),
+        ("NN_CODE_MODEL", "explicit_file", |_| env::var_os("NN_CODE_MODEL").map(PathBuf::from)),
+        ("default", "local_flywheel", |_| Some(default_global_model_path())),
+    ];
+    SOURCES.iter().find_map(|&(_, source, get)| get(explicit).map(|p| (source, p))).unwrap()
 }
 
 fn split_csv(items: &[String]) -> Vec<String> {
@@ -402,6 +380,7 @@ Usage:
   nn-code trace           --run-id <run_id> [--db-path <sqlite>]
   nn-code table           <status|query|episodes|forget> [--repo <dir>] [--file <rel_path>] [--symbol <name>] [--limit <n>]
   nn-code flywheel        <status|history|tick|daemon|label|train|bootstrap> [options]
+  nn-code telemetry summary [--since-hours 24] [--caller APP]
   nn-code --version
 
 Core Query Options:
@@ -455,6 +434,7 @@ const REGEX_SCAN: ScanMode = SCAN_MODES[1];
 const SYMBOL_SCAN: ScanMode = SCAN_MODES[2];
 
 fn record_scan(
+    context: &telemetry::Context,
     db: &Db, (kind, model_id, marker, op): ScanMode, repo_id: &str, repo_canon: &Path,
     norm_scopes: &[String], lang: Lang, sym: &str, started: i64, status: &str,
     terminal_reason: Option<&str>, truncated: bool, receipt_exit: i64, args: &Value, receipt_payload: &str,
@@ -501,6 +481,7 @@ fn record_scan(
             .bind_i64(7, now_ms())?
             .bind_text(8, op)?
             .exec_done()?;
+        context.stamp(db, &run_id)?;
         Ok(run_id)
     })
 }
@@ -548,6 +529,7 @@ fn save_policy_state(db: &Db, run: &str, boundary: usize, g: &encoder64::TableGl
 }
 
 fn run_single_symbol_episode<'a>(
+    context: &telemetry::Context,
     inference: &code_chips::Inference<'a>,
     db: &'a Db,
     db_path: &Path,
@@ -645,7 +627,7 @@ fn run_single_symbol_episode<'a>(
                 query.ep.steps_executed += usize::from(executed);
                 break ("rejected", Some("POLICY_STATE_FAILED"), Some(error));
             }
-            Err(error) => break ("rejected", Some("EPISODE_EXECUTION_FAILED"), Some(error)),
+            Err(error) => break ("rejected", Some(rg_code(&error,"EPISODE_EXECUTION_FAILED")), Some(error)),
         }
     };
     let ep = query.ep;
@@ -675,10 +657,11 @@ fn run_single_symbol_episode<'a>(
             .exec_done()?;
     }
 
+    context.stamp(db, &ep.run_id)?;
     if let Some(error) = state_error {
         return Ok((format!(
-            r#"{{"schema":"nnanything.nn-code.single-table.v1","runId":{},"status":"rejected","reasonCode":"EPISODE_EXECUTION_FAILED","message":{}}}"#,
-            escape_json_str(&ep.run_id), escape_json_str(&error),
+            r#"{{"schema":"nnanything.nn-code.single-table.v1","runId":{},"status":"rejected","reasonCode":{},"message":{}}}"#,
+            escape_json_str(&ep.run_id), escape_json_str(terminal_reason.unwrap()), escape_json_str(&error),
         ), exit_u8));
     }
     let mut json_out = render_episode_response(db, db_path, &ep.run_id, view.spec.trace, view.body)?;
@@ -1409,6 +1392,10 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
     }
 }
 
+fn rg_code(message:&str, default:&'static str)->&'static str {
+    [default,rg_exec::MISSING][usize::from(message.starts_with(rg_exec::MISSING))]
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = env::args().skip(1).collect();
     if argv.is_empty() || matches!(argv[0].as_str(), "--help" | "-h" | "help") {
@@ -1416,8 +1403,16 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(argv[0].as_str(), "--version" | "-V" | "version") {
-        println!("{{\"name\":\"nn-code\",\"version\":{},\"architecture\":\"single-sqlite-table+64dim-nnbin-mlp+12-atomic-ops+2h-flywheel\"}}", escape_json_str(CLI_VERSION));
+        let (source,path)=policy_file(argv.windows(2).find(|w| w[0]=="--model").map(|w| w[1].as_str()));
+        let model=match load_nnbin(&path) {Ok(m)=>m,Err(e)=>return reject_json("POLICY_MODEL_INVALID",&e)};
+        println!("{}",object!({"name":"nn-code","version":CLI_VERSION,"architecture":"single-sqlite-table+64dim-nnbin-mlp+12-atomic-ops+2h-flywheel","binaryVersion":telemetry::version(),"modelSource":source,"modelDigest":model.digest}));
         return ExitCode::SUCCESS;
+    }
+    if argv[0]=="telemetry" {
+        return match telemetry::summary(&argv[1..]) {
+            Ok(value)=>{println!("{value}");ExitCode::SUCCESS},
+            Err(e)=>reject_json("SUMMARY_FAILED",&e),
+        };
     }
 
     let sub = argv[0].as_str();
@@ -1503,6 +1498,7 @@ fn main() -> ExitCode {
     let mut resolved_anchor: Option<(usize, usize)> = None;
     let mut max_depth: usize = 2;
     let mut max_steps: usize = 48;
+    let mut caller=None;
     let mut model_raw: Option<String> = None;
     let mut db_raw: Option<String> = None;
     let mut declarations_only = false;
@@ -1553,6 +1549,7 @@ fn main() -> ExitCode {
                 max_steps = argv[i + 1].parse().unwrap_or(48).max(1);
                 i += 2;
             }
+            "--caller" if i+1<argv.len()=>{ caller=Some(argv[i+1].clone()); i+=2; }
             "--model" | "--candidate-model" if i + 1 < argv.len() => {
                 model_raw = Some(argv[i + 1].clone());
                 i += 2;
@@ -1639,6 +1636,40 @@ fn main() -> ExitCode {
     let Some(match_mode) = RgMatchMode::search(regex, word) else {
         return reject_json("ARGUMENTS_INVALID", "--word conflicts with --regex");
     };
+    let effective_kind_str = kind_raw.as_deref().unwrap_or(match sub {
+        "calls" | "call-depth" => "calls",
+        "value-flow" => "value-flow",
+        _ => "symbols",
+    });
+    let query_kind = match effective_kind_str {
+        "symbols" => QueryKind::Symbols,
+        "calls" | "call-depth" => QueryKind::Calls,
+        "value-flow" => {
+            if direction.eq_ignore_ascii_case("sink") {
+                QueryKind::ValueFlowSink
+            } else {
+                QueryKind::ValueFlowOrigin
+            }
+        }
+        other => return reject_json("INVALID_QUERY_KIND", &format!("unsupported --kind: {other}")),
+    };
+    let mut context=telemetry::Context::new(db_path.clone(),caller);
+    let db=match context.open(){Ok(db)=>db, Err(e)=>return reject_json("DB_OPEN_FAILED",&e)};
+    let fail=|context:&mut telemetry::Context,code:&str,error:&str| {
+        let out=rejection(code,error);
+        let mode:ScanMode=if sub=="search" { LITERAL_SCAN } else { (query_kind.as_str(),"unavailable","unavailable","QUERY_ERROR") };
+        if let Err(e)=record_scan(context,&db,mode,&repo_id,&repo_canon,&norm_scopes,explicit_lang.unwrap_or(Lang::ConfigOrOther),symbols.first().map(String::as_str).unwrap_or(""),now_ms(),"rejected",Some(code),false,4,&object!({}),&out){context.failure=Some(e);}
+        context.emit(&out);ExitCode::from(4)
+    };
+    let (source,model_path)=policy_file(model_raw.as_deref());
+    let supplied=source=="explicit_file";
+    let model=if supplied || model_path.is_file() || (!list && sub!="search") {
+        context.source=source;
+        match load_nnbin(&model_path){
+            Ok(m)=>{context.digest=Some(m.digest.clone());Some(m)},
+            Err(e)=>return fail(&mut context,"POLICY_MODEL_INVALID",&e),
+        }
+    } else {None};
     if list || match_mode == RgMatchMode::Regex {
         let started = now_ms();
         let lang = explicit_lang.unwrap_or(Lang::ConfigOrOther);
@@ -1673,24 +1704,15 @@ fn main() -> ExitCode {
         let (out, status, reason, exit, truncated) = result.unwrap_or_else(|(code, message)| {
             (rejection(code, &message), "rejected", Some(code), 4, false)
         });
-        let db = match Db::open_unified(&db_path) {
-            Ok(d) => d,
-            Err(e) => return reject_json("DB_OPEN_FAILED", &e),
-        };
         let mode = [REGEX_SCAN, SYMBOL_SCAN][usize::from(list)];
         let args = object!({"symbol":target, "scopes":norm_scopes, "maxResults":limit, "regex":regex});
-        if let Err(e) = record_scan(&db, mode, &repo_id, &repo_canon, &norm_scopes, lang, target,
+        if let Err(e) = record_scan(&context, &db, mode, &repo_id, &repo_canon, &norm_scopes, lang, target,
             started, status, reason, truncated, i64::from(exit), &args, &out) {
-            return reject_json("DB_WRITE_FAILED", &e);
+            context.failure=Some(e);
         }
-        println!("{out}");
+        context.emit(&out);
         return ExitCode::from(exit);
     }
-    let model_path = match resolve_model_path(model_raw.as_deref()) {
-        Ok(p) => p,
-        Err(e) => return reject_json("MODEL_LOAD_FAILED", &e),
-    };
-
     let inference = if sub == "search" {
         None
     } else {
@@ -1699,14 +1721,9 @@ fn main() -> ExitCode {
             Err(error) => return reject_json("INVALID_QUERY_POLICY", &error),
         }
     };
-    if is_using_default_global_db(db_raw.as_deref()) && model_raw.is_none() {
+    if is_using_default_global_db(db_raw.as_deref()) && !supplied && model.is_some() && context.failure.is_none() {
         ensure_periodic_daemon_alive(&db_path, &model_path);
     }
-
-    let db = match Db::open_unified(&db_path) {
-        Ok(d) => d,
-        Err(e) => return reject_json("DB_OPEN_FAILED", &e),
-    };
 
     let Some(inference) = inference else {
         let sym = &symbols[0];
@@ -1721,7 +1738,7 @@ fn main() -> ExitCode {
         for sc in &norm_scopes {
             let (hits, scope_truncated, scope_exit, cmd) = match run_rg_json(&repo_canon, sc, lang, match_mode, sym) {
                 Ok(observation) => observation,
-                Err(e) => return reject_json("SEARCH_RG_FAILED", &e),
+                Err(e) => return fail(&mut context,rg_code(&e,"SEARCH_RG_FAILED"),&e),
             };
             all_hits.extend(hits);
             truncated |= scope_truncated;
@@ -1766,10 +1783,10 @@ fn main() -> ExitCode {
         );
         let dur = (now_ms() - started).max(0);
         let args = object!({"symbol":sym, "scopes":norm_scopes});
-        let run_id = match record_scan(&db, LITERAL_SCAN, &repo_id, &repo_canon, &norm_scopes, lang, sym,
+        let run_id = match record_scan(&context, &db, LITERAL_SCAN, &repo_id, &repo_canon, &norm_scopes, lang, sym,
             started, status, terminal_reason, truncated, i64::from(rg_exit), &args, &receipt_payload) {
             Ok(id) => id,
-            Err(e) => return reject_json("DB_WRITE_FAILED", &e),
+            Err(e) => { context.failure=Some(e); String::new() },
         };
         let loose_items = if status == "not_found" {
             collect_loose_matches_json(&repo_canon, &norm_scopes, lang, sym, view.spec.loose_sample)
@@ -1790,7 +1807,7 @@ fn main() -> ExitCode {
             all_hits.len(),
         );
         match view.project(&repo_canon, raw) {
-            Ok(json) => println!("{json}"),
+            Ok(json) => context.emit(&json),
             Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
         }
         return ExitCode::from(exit);
@@ -1808,27 +1825,10 @@ fn main() -> ExitCode {
         match rg_exec::discover_languages(&repo_canon, &norm_scopes) {
             Ok((found, _)) if found.is_empty() => return reject_json("NO_SUPPORTED_LANGUAGE_FILES", "no supported language files in scope"),
             Ok((found, skipped)) => (found, skipped, true),
-            Err(e) => return reject_json("SCOPE_SCAN_FAILED", &e),
+            Err(e) => return fail(&mut context,rg_code(&e,"SCOPE_SCAN_FAILED"),&e),
         }
     };
 
-    let effective_kind_str = kind_raw.as_deref().unwrap_or(match sub {
-        "calls" | "call-depth" => "calls",
-        "value-flow" => "value-flow",
-        _ => "symbols",
-    });
-    let query_kind = match effective_kind_str {
-        "symbols" => QueryKind::Symbols,
-        "calls" | "call-depth" => QueryKind::Calls,
-        "value-flow" => {
-            if direction.eq_ignore_ascii_case("sink") {
-                QueryKind::ValueFlowSink
-            } else {
-                QueryKind::ValueFlowOrigin
-            }
-        }
-        other => return reject_json("INVALID_QUERY_KIND", &format!("unsupported --kind: {other}")),
-    };
     if query_kind == QueryKind::Calls {
         let explicit_files = norm_scopes.iter().map(String::as_str).filter(|path| repo_canon.join(path).is_file())
             .chain(norm_anchor_file.as_deref());
@@ -1837,11 +1837,7 @@ fn main() -> ExitCode {
         }
     }
 
-    let model = match load_nnbin(&model_path) {
-        Ok(m) => m,
-        Err(e) => return reject_json("MODEL_LOAD_FAILED", &e),
-    };
-
+    let model=model.expect("policy inference requires resolved model");
     if auto_anchor {
         let lang = langs[0];
         let started = now_ms();
@@ -1875,11 +1871,11 @@ fn main() -> ExitCode {
             };
             let mode: ScanMode = (query_kind.as_str(), "deterministic_scan", "deterministic_scan", "AUTO_ANCHOR");
             let args = object!({"symbol":symbols[0], "scopes":norm_scopes, "autoAnchor":true});
-            if let Err(e) = record_scan(&db, mode, &repo_id, &repo_canon, &norm_scopes, lang, &symbols[0],
+            if let Err(e) = record_scan(&context, &db, mode, &repo_id, &repo_canon, &norm_scopes, lang, &symbols[0],
                 started, "incomplete", Some("BLOCKING_SITE_GAP_PRESENT"), false, 2, &args, &projected) {
-                return reject_json("DB_WRITE_FAILED", &e);
+                context.failure=Some(e);
             }
-            println!("{projected}");
+            context.emit(&projected);
             return ExitCode::from(2);
         }
     }
@@ -1893,7 +1889,7 @@ fn main() -> ExitCode {
                 || Lang::detect_from_path(scope) == lang).cloned().collect();
             for sym in &symbols {
                 let (text, code) = match run_single_symbol_episode(
-                    &inference, &db, &db_path, &model, &repo_canon, &repo_id, query_kind, sym, lang,
+                    &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, query_kind, sym, lang,
                     &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
                     max_depth, max_steps, declarations_only, resolved_anchor, multi.then_some(&mut sites), &mut view,
                 ) {
@@ -1905,16 +1901,17 @@ fn main() -> ExitCode {
             }
         }
         let code = EXIT_PRIORITY.iter().rev().find(|c| codes.contains(*c)).unwrap();
-        if multi {
+        let output=if multi {
             let skipped: Vec<_> = skipped_extensions.iter().map(|e| format!(".{e}")).collect();
-            println!(r#"{{"schema":"nnanything.nn-code.multi-lang-batch.v1","resultsByLanguage":[{}],"skippedExtensions":{},"totalVerified":{}}}"#,
-                entries.join(","), object!(skipped), sites.len());
+            format!(r#"{{"schema":"nnanything.nn-code.multi-lang-batch.v1","resultsByLanguage":[{}],"skippedExtensions":{},"totalVerified":{}}}"#,
+                entries.join(","), object!(skipped), sites.len())
         } else if entries.len() == 1 {
-            println!("{}", entries[0]);
+            entries.remove(0)
         } else {
-            println!(r#"{{"schema":"nnanything.nn-code.single-table-batch.v1","count":{},"results":[{}]}}"#,
-                entries.len(), entries.join(","));
-        }
+            format!(r#"{{"schema":"nnanything.nn-code.single-table-batch.v1","count":{},"results":[{}]}}"#,
+                entries.len(), entries.join(","))
+        };
+        context.emit(&output);
         ExitCode::from(*code)
     };
     rg_exec::with_auto_language(auto_language, execute)

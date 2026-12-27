@@ -43,13 +43,29 @@ pub struct EpisodeMeta {
     pub steps_executed: usize,
 }
 
-pub fn resolve_rg_bin() -> &'static str {
-    for cand in ["/opt/homebrew/bin/rg", "/usr/local/bin/rg"] {
-        if Path::new(cand).is_file() {
-            return cand;
-        }
-    }
-    "rg"
+pub const MISSING: &str = "RG_BINARY_NOT_FOUND";
+pub fn unavailable(error: impl std::fmt::Display) -> String {
+    format!("{MISSING}: {error}; install ripgrep (brew install ripgrep or distro package manager)")
+}
+
+pub fn resolve_rg_bin() -> Result<PathBuf, String> {
+    type Source = (&'static str, bool, fn() -> Option<PathBuf>);
+    // @table:decisions object=RgBinarySource module=nn-code protocol=rg-binary-source
+    const SOURCES: &[Source] = &[
+        ("NN_RG_BIN", true, || std::env::var_os("NN_RG_BIN").map(PathBuf::from)),
+        ("sibling", false, || std::env::current_exe().ok().map(|p| p.with_file_name("rg"))),
+        ("homebrew", false, || Some("/opt/homebrew/bin/rg".into())),
+        ("local", false, || Some("/usr/local/bin/rg".into())),
+        ("system", false, || Some("/usr/bin/rg".into())),
+        ("PATH", false, || Some("rg".into())),
+    ];
+    SOURCES.iter().find_map(|&(name, required, get)| {
+        let path = get()?;
+        if name == "PATH" { return Some(Ok(path)); }
+        let executable = path.metadata().is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0);
+        if executable { return Some(std::path::absolute(path).map_err(unavailable)); }
+        required.then(|| Err(unavailable(format!("invalid {name}: {}", path.display()))))
+    }).unwrap()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,11 +356,11 @@ pub fn discover_languages(
 
 fn scope_files(repo_root: &Path, scope: &str, lang: Lang) -> Result<Vec<String>, String> {
     let target = verify_confined_rel_path(repo_root, scope)?;
-    let mut cmd = Command::new(resolve_rg_bin());
+    let mut cmd = Command::new(resolve_rg_bin()?);
     cmd.current_dir(repo_root).args(["--files", "-0"]);
     apply_rg_scope(&mut cmd, lang, target.is_file());
     let output = cmd.arg("--").arg(if scope.is_empty() { "." } else { scope }).output()
-        .map_err(|e| format!("RG_SCOPE_READ_FAILED: {scope}: {e}"))?;
+        .map_err(unavailable)?;
     if !matches!(output.status.code(), Some(0 | 1)) {
         return Err(format!("RG_SCOPE_READ_FAILED: {scope}: {}", String::from_utf8_lossy(&output.stderr)));
     }
@@ -437,7 +453,7 @@ fn run_rg_json_complete(
     let target = verify_confined_rel_path(repo_root, scope)?;
     let target_is_file = fs::symlink_metadata(&target).map(|m| m.is_file()).unwrap_or(false);
 
-    let mut cmd = Command::new(resolve_rg_bin());
+    let mut cmd = Command::new(resolve_rg_bin()?);
     cmd.current_dir(repo_root)
         .arg("--json")
         .arg("--line-number")
@@ -449,7 +465,7 @@ fn run_rg_json_complete(
     cmd.args(mode.spec().1).arg("--").arg(pattern);
     cmd.arg(if scope.is_empty() { "." } else { scope });
 
-    let output = cmd.output().map_err(|e| format!("failed to spawn rg: {e}"))?;
+    let output = cmd.output().map_err(unavailable)?;
     let exit_code = output.status.code().ok_or_else(|| format!("rg: {}", output.status))?;
     Ok((parse_rg_hits(repo_root, &output.stdout, None)?, exit_code, cmd))
 }
@@ -539,13 +555,13 @@ pub fn run_rg_loose(
     let Some(anchor) = tokens.iter().max_by_key(|t| t.len()) else {
         return Ok(Vec::new());
     };
-    let mut cmd = Command::new(resolve_rg_bin());
+    let mut cmd = Command::new(resolve_rg_bin()?);
     cmd.current_dir(repo_root)
         .args(["--json", "--line-number", "--column", "--no-messages", "-i", "-F", "-m", "10"]);
     apply_rg_scope(&mut cmd, lang, target_is_file);
     cmd.arg("--").arg(anchor).arg(if scope.is_empty() { "." } else { scope });
 
-    let output = cmd.output().map_err(|e| format!("failed to spawn loose rg: {e}"))?;
+    let output = cmd.output().map_err(unavailable)?;
     if !matches!(output.status.code(), Some(0 | 1)) {
         return Ok(Vec::new());
     }
@@ -655,11 +671,11 @@ fn verify_rg_snapshot(
     pattern: &str,
     expected: &[&RgHit],
 ) -> Result<(), String> {
-    let mut cmd = Command::new(resolve_rg_bin());
+    let mut cmd = Command::new(resolve_rg_bin()?);
     cmd.current_dir(repo_root).args(["--no-config", "--json", "--line-number", "--column", "--no-messages"]);
     cmd.args(mode.spec().1).arg("--").arg(pattern);
     let mut child = cmd.arg("-").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().map_err(|e| format!("RG_SNAPSHOT_SEARCH_FAILED: {file}: {e}"))?;
+        .spawn().map_err(unavailable)?;
     let mut stdin = child.stdin.take().ok_or("RG_SNAPSHOT_STDIN_MISSING")?;
     let (output, write_result) = std::thread::scope(|scope| {
         let writer = scope.spawn(move || stdin.write_all(bytes));
@@ -681,7 +697,7 @@ fn verify_rg_snapshot(
 
 fn run_rg_config(repo_root: &Path, scope: &str) -> Result<(Vec<String>, i32), String> {
     let _ = verify_confined_rel_path(repo_root, scope)?;
-    let mut cmd = Command::new(resolve_rg_bin());
+    let mut cmd = Command::new(resolve_rg_bin()?);
     cmd.current_dir(repo_root).arg("--files").arg("--no-messages");
     for g in [
         "!node_modules/**",
@@ -720,7 +736,7 @@ fn run_rg_config(repo_root: &Path, scope: &str) -> Result<(Vec<String>, i32), St
         }
     };
     cmd.arg(scope_dir);
-    let output = cmd.output().map_err(|e| format!("failed to spawn rg --files: {e}"))?;
+    let output = cmd.output().map_err(unavailable)?;
     let code = output.status.code().unwrap_or(2);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut files = BTreeSet::new();

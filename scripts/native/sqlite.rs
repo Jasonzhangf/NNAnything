@@ -25,7 +25,7 @@ const SQLITE_NULL: c_int = 5;
 
 #[link(name = "sqlite3")]
 extern "C" {
-    fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut sqlite3) -> c_int;
+    fn sqlite3_open_v2(filename: *const c_char, pp_db: *mut *mut sqlite3, flags:c_int, vfs:*const c_char) -> c_int;
     fn sqlite3_close(db: *mut sqlite3) -> c_int;
     fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char;
     fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int;
@@ -232,22 +232,7 @@ impl Db {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create db dir {}: {e}", parent.display()))?;
         }
-        let c_path = CString::new(path.to_string_lossy().as_bytes())
-            .map_err(|_| "invalid nul byte in db path".to_string())?;
-        let mut raw: *mut sqlite3 = ptr::null_mut();
-        let rc = unsafe { sqlite3_open(c_path.as_ptr(), &mut raw) };
-        if rc != SQLITE_OK || raw.is_null() {
-            let msg = if raw.is_null() {
-                format!("sqlite3_open failed with code {rc}")
-            } else {
-                let s = unsafe { CStr::from_ptr(sqlite3_errmsg(raw)) }.to_string_lossy().into_owned();
-                unsafe { sqlite3_close(raw) };
-                s
-            };
-            return Err(msg);
-        }
-        unsafe { sqlite3_busy_timeout(raw, 5000) };
-        let db = Db { raw };
+        let db = Self::connect(path, 2 | 4)?; // READWRITE | CREATE
         db.exec(SINGLE_TABLE_DDL)?;
         if db.episode_upgrades()? != (false, false) {
             // DROP must not cascade to receipts. This pragma is connection-local
@@ -268,6 +253,28 @@ impl Db {
             db.exec("PRAGMA foreign_keys = ON")?;
         }
         Ok(db)
+    }
+
+    pub fn open_readonly(path:&Path) -> Result<Self,String> {
+        Self::connect(path, 1) // SQLITE_OPEN_READONLY
+    }
+    fn connect(path:&Path, flags:c_int) -> Result<Self,String> {
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| "invalid nul byte in db path".to_string())?;
+        let mut raw: *mut sqlite3 = ptr::null_mut();
+        let rc = unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut raw, flags, ptr::null()) };
+        if rc != SQLITE_OK || raw.is_null() {
+            let msg = if raw.is_null() {
+                format!("sqlite3_open failed with code {rc}")
+            } else {
+                let s = unsafe { CStr::from_ptr(sqlite3_errmsg(raw)) }.to_string_lossy().into_owned();
+                unsafe { sqlite3_close(raw) };
+                s
+            };
+            return Err(msg);
+        }
+        unsafe { sqlite3_busy_timeout(raw, 5000) };
+        Ok(Db {raw})
     }
 
     fn episode_upgrades(&self) -> Result<(bool, bool), String> {

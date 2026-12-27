@@ -138,7 +138,7 @@ for (const [kind, script] of [['IO', 'echo "fixture: Permission denied" >&2; exi
   test(`rg argv and ${kind}`, t => {
     const { dir, env, regex } = fixture(t, sample);
     writeFileSync(join(dir, 'rg'), `#!/bin/sh\nprintf '%s\\n' "$@" > "$HOME/args"\n${script}\n`, { mode: 0o755 });
-    env.PATH = `${dir}:${env.PATH}`;
+    env.NN_RG_BIN = join(dir, 'rg');
     const pattern = 'read.{1,4}Bit|two words';
     const j = regex(kind === 'IO' ? 4 : 2, pattern);
     if (kind === 'IO') {
