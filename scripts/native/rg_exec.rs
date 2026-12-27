@@ -914,15 +914,6 @@ pub fn execute_atomic_operator(
             let col = parsed_arg.field_i64("col").unwrap_or(1).max(1) as usize;
             let hop = parsed_arg.field_i64("hop").unwrap_or(0).max(0) as usize;
 
-            let (digest, text) = record_file_blob(db, &ep.repo_id, &ep.repo_root, rel_path)?;
-            let file_lang = {
-                let dl = Lang::detect_from_path(rel_path);
-                if dl == Lang::ConfigOrOther { ep.lang } else { dl }
-            };
-            if ep.query_kind == QueryKind::Calls && ep.lang.cpp_call_conflicts(file_lang) {
-                return Err(format!("CALL_FILE_LANGUAGE_CONFLICT: {rel_path}"));
-            }
-
             let active_sym = {
                 let st = db.prepare(
                     "SELECT COALESCE(linked_symbol, ?1) FROM site_facts WHERE run_id = ?2 AND rel_path = ?3 AND line = ?4 AND col = ?5 LIMIT 1",
@@ -939,6 +930,33 @@ pub fn execute_atomic_operator(
                     ep.target_symbol.clone()
                 }
             };
+
+            let mut targets = vec![(rel_path.to_owned(), line, col)];
+            if parsed_arg.field_bool("sameHop") == Some(true) {
+                let peers = db.prepare("SELECT rel_path, line, col FROM site_facts
+                    WHERE run_id=?1 AND rel_path!=?2 AND linked_symbol=?3 AND hop_depth=?4
+                    AND fact_state IN ('rg_unverified','slice_observed') ORDER BY rel_path,line,col")?;
+                peers.bind_text(1, &ep.run_id)?.bind_text(2, rel_path)?
+                    .bind_text(3, &active_sym)?.bind_i64(4, hop as i64)?;
+                while peers.step()? == SQLITE_ROW {
+                    let path = peers.col_text(0);
+                    if targets.last().unwrap().0 != path {
+                        targets.push((path, peers.col_i64(1) as usize, peers.col_i64(2) as usize));
+                    }
+                }
+            }
+            let mut groups = Vec::new();
+            let mut site_payloads = Vec::new();
+            for (path, line, col) in targets {
+            let rel_path = path.as_str();
+            let (digest, text) = record_file_blob(db, &ep.repo_id, &ep.repo_root, rel_path)?;
+            let file_lang = {
+                let dl = Lang::detect_from_path(rel_path);
+                if dl == Lang::ConfigOrOther { ep.lang } else { dl }
+            };
+            if ep.query_kind == QueryKind::Calls && ep.lang.cpp_call_conflicts(file_lang) {
+                return Err(format!("CALL_FILE_LANGUAGE_CONFLICT: {rel_path}"));
+            }
 
             // site_facts remains the only candidate source. The group key is
             // (run, file, actual source version, symbol, hop, query semantics).
@@ -1009,6 +1027,21 @@ pub fn execute_atomic_operator(
                 }).collect();
                 (results, imported.map(|(version, _)| version), None)
             };
+            site_payloads.extend(analyses.iter().map(|(l, c, a)| format!(
+                "{{\"fileBlake3\":{},\"file\":{},\"line\":{l},\"col\":{c},\"endLine\":{},\"endCol\":{},\"symbol\":{},\"factState\":{},\"entityKind\":{},\"caller\":{},\"linkedSymbol\":{},\"depFiles\":[{}],\"gapCode\":{},\"unrelatedMacroLines\":[{}],\"sourceReceiptId\":{}}}",
+                escape_json_str(&digest), escape_json_str(rel_path), a.end_line, a.end_col, escape_json_str(&active_sym),
+                escape_json_str(a.fact_state), escape_json_str(&a.entity_kind),
+                a.caller_symbol.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
+                a.linked_symbol.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
+                a.resolved_dep_files.iter().map(|d| escape_json_str(d)).collect::<Vec<_>>().join(","),
+                a.gap_code.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
+                a.unrelated_macro_lines.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
+                escape_json_str(&source_receipts[&(*l, *c)]),
+            )));
+            groups.push((path, digest, analyses, anchor_version, cpp_evidence));
+            }
+            let (_, digest, analyses, anchor_version, cpp_evidence) = &groups[0];
+            let cpp_call = cpp_evidence.is_some();
             let analysis = &analyses.iter().find(|(l, c, _)| *l == line && *c == col).unwrap().2;
 
             let payload = format!(
@@ -1022,20 +1055,9 @@ pub fn execute_atomic_operator(
                 analysis.gap_code.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
                 analysis.unrelated_macro_lines.len(),
             );
-            let site_payloads: Vec<_> = analyses.iter().map(|(l, c, a)| format!(
-                "{{\"file\":{},\"line\":{l},\"col\":{c},\"endLine\":{},\"endCol\":{},\"symbol\":{},\"factState\":{},\"entityKind\":{},\"caller\":{},\"linkedSymbol\":{},\"depFiles\":[{}],\"gapCode\":{},\"unrelatedMacroLines\":[{}],\"sourceReceiptId\":{}}}",
-                escape_json_str(rel_path), a.end_line, a.end_col, escape_json_str(&active_sym),
-                escape_json_str(a.fact_state), escape_json_str(&a.entity_kind),
-                a.caller_symbol.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
-                a.linked_symbol.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
-                a.resolved_dep_files.iter().map(|d| escape_json_str(d)).collect::<Vec<_>>().join(","),
-                a.gap_code.as_ref().map(|s| escape_json_str(s)).unwrap_or_else(|| "null".to_string()),
-                a.unrelated_macro_lines.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
-                escape_json_str(&source_receipts[&(*l, *c)]),
-            )).collect();
-            let anchor_version = anchor_version.map(|version| format!(",\"anchorVersion\":{}", escape_json_str(&version))).unwrap_or_default();
-            let cpp_evidence = cpp_evidence.map(|value| format!(",\"cppCallEvidence\":{value}")).unwrap_or_default();
-            let payload = format!("{}{anchor_version}{cpp_evidence},\"parseCount\":1,\"sites\":[{}]}}", payload.trim_end_matches('}'), site_payloads.join(","));
+            let anchor_version = anchor_version.as_ref().map(|version| format!(",\"anchorVersion\":{}", escape_json_str(&version))).unwrap_or_default();
+            let cpp_evidence = cpp_evidence.as_ref().map(|value| format!(",\"cppCallEvidence\":{value}")).unwrap_or_default();
+            let payload = format!("{}{anchor_version}{cpp_evidence},\"parseCount\":{},\"sites\":[{}]}}", payload.trim_end_matches('}'), groups.len(), site_payloads.join(","));
 
             db.with_tx(|| {
                 let ins_r = db.prepare(
@@ -1053,7 +1075,9 @@ pub fn execute_atomic_operator(
                     .bind_i64(8, now_ms)?
                     .exec_done()?;
 
-                for (line, col, analysis) in &analyses {
+                for (path, _, analyses, _, _) in &groups {
+                let rel_path = path.as_str();
+                for (line, col, analysis) in analyses {
                 let site_key = format!("{}:{}:{}:hit", rel_path, line, col);
                 let up = db.prepare(
                     "INSERT INTO site_facts (run_id, site_key, rel_path, line, col, end_line, end_col, fact_state, entity_kind, linked_symbol, caller_symbol, gap_code, hop_depth, receipt_id)
@@ -1163,6 +1187,7 @@ pub fn execute_atomic_operator(
                                 .exec_done()?;
                         }
                     }
+                }
                 }
                 }
                 Ok(())

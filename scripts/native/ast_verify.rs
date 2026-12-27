@@ -529,17 +529,7 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
                         };
                         if let Some((op_c, cl_c)) = pair {
                             let close = find_matching_delim(&tokens, i + 2, op_c, cl_c);
-                            let s_line = tokens[i].line;
-                            let e_line = tokens[close].line;
-                            let is_std_expr_macro = matches!(
-                                mac_name.as_str(),
-                                "format" | "println" | "eprintln" | "print" | "eprint"
-                                    | "write" | "writeln" | "vec" | "assert" | "assert_eq"
-                                    | "assert_ne" | "debug_assert" | "matches" | "panic" | "format_args"
-                            );
-                            if !is_std_expr_macro {
-                                macro_ranges.push((s_line, e_line, mac_name.clone()));
-                            }
+                            macro_ranges.push((i + 2, close, mac_name.clone()));
                         }
                     }
                 }
@@ -699,10 +689,11 @@ pub fn verify_prepared_site_ast(
     let mut unrelated_macros = Vec::new();
     let mut target_inside_macro = None;
     for (start, end, name) in &prepared.macro_ranges {
-        if line >= *start && line <= *end && name != target_symbol {
+        if (tokens[*start].line, tokens[*start].col) < (line, col)
+            && (line, col) < (tokens[*end].line, tokens[*end].col) {
             target_inside_macro = Some(name.clone());
         } else {
-            unrelated_macros.push(*start);
+            unrelated_macros.push(tokens[*start].line);
         }
     }
 
@@ -740,7 +731,10 @@ pub fn verify_prepared_site_ast(
     if let Some(mac) = target_inside_macro {
         return SiteAnalysis {
             fact_state: "blocking_gap",
-            entity_kind: "macro_interior_site".to_string(),
+            entity_kind: match tokens.get(t_idx + 1).map(|t| &t.kind) {
+                Some(TokKind::Punct('(')) => "macro_call_context",
+                _ => "macro_interior_site",
+            }.to_string(),
             end_line: line,
             end_col: tokens[t_idx].col + target_symbol.chars().count(),
             caller_symbol: None,
@@ -1090,4 +1084,14 @@ pub fn verify_prepared_site_ast(
             unrelated_macro_lines: unrelated_macros,
         },
     }
+}
+
+#[test]
+fn macro_context_respects_token_boundaries() {
+    let src = "seed(); opaque!(seed());";
+    let site = |col| verify_site_ast(std::path::Path::new("."), "a.rs", src, Lang::Rust,
+        QueryKind::Calls, AtomicOp::VerifyCallAt, "seed", 1, col, None, None, None, None);
+    assert_eq!(site(1).fact_state, "verified_match");
+    assert_eq!(site(17).fact_state, "blocking_gap");
+    assert_eq!(site(17).entity_kind, "macro_call_context");
 }

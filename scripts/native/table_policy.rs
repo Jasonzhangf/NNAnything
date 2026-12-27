@@ -395,8 +395,11 @@ pub fn enumerate_table_candidates(
                 }
             }
 
+            let batch = appsdk_table_engine::find_rule(CALL_GROUPS, |&(kind, lang, anchored)| {
+                (ep.query_kind, ep.lang, ep.anchor_file.is_some()) == (kind, lang, anchored)
+            })?.map_or("", |_| r#","sameHop":true"#);
             let site_targ = format!(
-                "{{\"file\":{},\"line\":{line},\"col\":{col},\"hop\":{hop}}}",
+                "{{\"file\":{},\"line\":{line},\"col\":{col},\"hop\":{hop}{batch}}}",
                 escape_json_str(&rel_path)
             );
             let verify_op = match ep.query_kind {
@@ -558,4 +561,24 @@ mod operation_spec_tests {
             g.pending_dep_hops = 1;
         }
     }
+}
+
+// @table:decisions object=CallGroup module=nn-code-policy
+const CALL_GROUPS: &[(QueryKind, Lang, bool)] = &[(QueryKind::Calls, Lang::Ts, false)];
+
+// Context consumers may stop with useful output, never with a proof of coverage.
+// @table:decisions object=MacroDelivery module=nn-code-policy
+const CONTEXT_GUARDS: &[appsdk_table_engine::DenyGuard<TableGlobalStats>] = &[
+    (|g| !g.has_full_exact_rg || g.latest_rg_truncated, "DISCOVERY_OPEN"),
+    (|g| g.unverified_hits + g.slice_observed_hits + g.pending_dep_hops != 0, "WORK_OPEN"),
+    (|g| g.blocking_gaps == 0, "NO_CONTEXT"),
+];
+
+pub fn context_only(db: &Db, ep: &EpisodeMeta) -> Result<bool, String> {
+    let facts = query_table_global_stats(db, ep, ep.steps_executed)?;
+    let st = db.prepare("SELECT COUNT(*) FROM site_facts WHERE run_id = ?1 AND fact_state = 'blocking_gap'
+        AND entity_kind = 'macro_call_context' AND gap_code = 'RUST_SITE_INSIDE_UNEXPANDED_MACRO'")?;
+    st.bind_text(1, &ep.run_id)?;
+    Ok(appsdk_table_engine::eval_deny_guards(&facts, CONTEXT_GUARDS).is_ok()
+        && st.step()? == SQLITE_ROW && st.col_i64(0) as usize == facts.blocking_gaps)
 }
