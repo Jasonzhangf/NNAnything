@@ -14,6 +14,88 @@ jobs:
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
+      - name: Restore approved native policy models
+        env:
+          NN_CODE_MODEL_B64_P1: ${{ secrets.NN_CODE_MODEL_B64_P1 }}
+          NN_CODE_MODEL_B64_P2: ${{ secrets.NN_CODE_MODEL_B64_P2 }}
+          NN_CODE_MODEL_B64_P3: ${{ secrets.NN_CODE_MODEL_B64_P3 }}
+          NN_BROWSER_MODEL_B64_P1: ${{ secrets.NN_BROWSER_MODEL_B64_P1 }}
+          NN_BROWSER_MODEL_B64_P2: ${{ secrets.NN_BROWSER_MODEL_B64_P2 }}
+          NN_BROWSER_MODEL_B64_P3: ${{ secrets.NN_BROWSER_MODEL_B64_P3 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/models"
+          node - "$RUNNER_TEMP/models" <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const dir = process.argv[2];
+          const targets = [
+            {
+              label: 'nn-code',
+              file: 'nn-code-policy.nnbin',
+              envVar: 'NN_CODE_EMBED_MODEL',
+              parts: ['NN_CODE_MODEL_B64_P1', 'NN_CODE_MODEL_B64_P2', 'NN_CODE_MODEL_B64_P3'],
+            },
+            {
+              label: 'nn-browser',
+              file: 'nn-browser-policy.nnbin',
+              envVar: 'NN_BROWSER_EMBED_MODEL',
+              parts: ['NN_BROWSER_MODEL_B64_P1', 'NN_BROWSER_MODEL_B64_P2', 'NN_BROWSER_MODEL_B64_P3'],
+            },
+          ];
+          const failures = [];
+          const envLines = [];
+          for (const target of targets) {
+            const missing = target.parts.filter((name) => !(process.env[name] || '').trim());
+            if (missing.length > 0) {
+              failures.push(
+                `${target.label}: missing Actions secret(s) ${missing.join(', ')}; ` +
+                  'define NN_CODE_MODEL_B64_P1..P3 and NN_BROWSER_MODEL_B64_P1..P3 on this repository ' +
+                  '(fork pull requests receive no secrets).',
+              );
+              continue;
+            }
+            const base64 = target.parts.map((name) => process.env[name].trim()).join('');
+            const bytes = Buffer.from(base64, 'base64');
+            if (bytes.length === 0 || bytes.toString('latin1', 0, 8) !== 'NNBIN001') {
+              failures.push(`${target.label}: restored model is empty or lacks the NNBIN001 header`);
+              continue;
+            }
+            const destination = path.join(dir, target.file);
+            fs.writeFileSync(destination, bytes);
+            envLines.push(`${target.envVar}=${destination}`);
+            console.log(`::notice::restored ${target.label} model bytes=${bytes.length} path=${destination}`);
+          }
+          if (failures.length > 0) {
+            for (const failure of failures) console.error(`::error::${failure}`);
+            process.exit(1);
+          }
+          fs.appendFileSync(process.env.GITHUB_ENV, `${envLines.join('\n')}\n`);
+          NODE
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Provision pinned table engine
+        run: cargo install --git https://github.com/Jasonzhangf/routecodex.git --rev ae45194cbfd7a55b6878e9078e9730a4e0630902 appsdk-table-engine --locked
+      - name: Provision pinned Kotlin JVM compiler artifacts
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/kotlin-jars"
+          mkdir -p "$dir"
+          jars=()
+          fetch_jar() {
+            local file="$dir/$2-$3.jar"
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://repo1.maven.org/maven2/org/jetbrains/$1/$2/$3/$2-$3.jar" -o "$file"
+            echo "$4  $file" | shasum -a 1 -c -
+            jars+=("$file")
+          }
+          fetch_jar kotlin kotlin-compiler-embeddable 2.4.20 23b042894dcabe39edd0f8bd30b7be0f25fe9933
+          fetch_jar kotlin kotlin-stdlib 2.4.20 94c1451890d164aed65d43b3db0b7ecef7c183e7
+          fetch_jar kotlinx kotlinx-coroutines-core-jvm 1.11.0 3d57dc678bd8d72a60e7adf0eca5c54e3f4f4b79
+          fetch_jar intellij/deps trove4j 1.0.20200330 3afb14d5f9ceb459d724e907a21145e8ff394f02
+          (IFS=:; echo "NN_CODE_KOTLIN_JARS=${jars[*]}") >> "$GITHUB_ENV"
       - name: Install dependencies
         run: npm ci
       - name: Run Rust native unit tests
