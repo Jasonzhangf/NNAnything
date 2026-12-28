@@ -108,8 +108,31 @@ jobs:
         run: cargo test --manifest-path scripts/native/Cargo.toml --target-dir dist/browser-target
       - name: Build native binaries and TypeScript packages
         run: npm run build
+      - name: Expose stable Cargo at the blackbox suite's fixed path
+        run: |
+          set -euo pipefail
+          cargo_path="$HOME/.cargo/bin/cargo"
+          if [[ ! -e "$cargo_path" ]]; then
+            mkdir -p "$HOME/.cargo/bin"
+            ln -s "$(rustup which cargo)" "$cargo_path"
+          fi
+          "$cargo_path" --version
+      - name: Install restored nn-code policy at the runner's default runtime path
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.nn-node/models"
+          install -m 600 "$NN_CODE_EMBED_MODEL" "$HOME/.nn-node/models/nn-code-policy.nnbin"
       - name: Run public blackbox suite
         run: |
+          set -euo pipefail
+          original_developer_dir=$(xcode-select -p)
+          clt=/Library/Developer/CommandLineTools
+          test -x /usr/bin/sandbox-exec
+          test -x "$clt/usr/bin/clang++"
+          trap 'sudo xcode-select --switch "$original_developer_dir"' EXIT
+          sudo xcode-select --switch "$clt"
+          clang_path=$(env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/xcrun --find clang++)
+          test "$clang_path" = "$clt/usr/bin/clang++"
           node --test \
             tests/compiled-tables.test.mjs \
             tests/recursive-goal-run-table.test.mjs \
