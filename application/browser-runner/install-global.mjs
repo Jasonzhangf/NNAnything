@@ -2,7 +2,7 @@
 // Global canonical installer for nn-browser:
 // 1. Installs nn-browser into ~/.nn-node/bin/ and links it from ~/.local/bin/
 // 2. Installs thin driver into ~/.nn-node/share/nn-browser/driver.mjs
-// 3. Installs bootstrap model into ~/.nn-node/models/nn-browser-policy.nnbin (if absent)
+// 3. Exports approved embedded model into ~/.nn-node/models/nn-browser-policy.nnbin (if absent)
 // 4. Stages 2-hour (7200s) single-shot launchd plist (zero in-process polling loop)
 // 5. Syncs docs/skills/nn-browser/SKILL.md to ~/.agents/skills/nn-browser/SKILL.md
 
@@ -13,6 +13,7 @@ import {
   copyFile,
   lstat,
   mkdir,
+  rename,
   symlink,
   unlink,
   writeFile,
@@ -45,7 +46,7 @@ const USER_HOME = resolveRealUserHome();
 function parseArgs(argv) {
   const opts = {
     localBinDir: process.env.NN_BROWSER_INSTALL_DIR || join(USER_HOME, ".local", "bin"),
-    nnNodeHome: process.env.NN_BROWSER_HOME || join(USER_HOME, ".nn-node"),
+    nnNodeHome: process.env.NN_NODE_HOME || process.env.NN_BROWSER_HOME || join(USER_HOME, ".nn-node"),
     intervalSec:
       Number(process.env.NN_BROWSER_FLYWHEEL_INTERVAL_SEC || DEFAULT_INTERVAL_SEC) ||
       DEFAULT_INTERVAL_SEC,
@@ -82,7 +83,7 @@ async function replaceSymlink(target, linkPath) {
   await symlink(target, linkPath);
 }
 
-function renderBrowserFlywheelPlist(nnBrowserBin, dbPath, modelPath, driverPath, intervalSec) {
+function renderBrowserFlywheelPlist(nnBrowserBin, nnNodeHome, intervalSec) {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -94,20 +95,14 @@ function renderBrowserFlywheelPlist(nnBrowserBin, dbPath, modelPath, driverPath,
     <string>${nnBrowserBin}</string>
     <string>flywheel</string>
     <string>tick</string>
-    <string>--db-path</string>
-    <string>${dbPath}</string>
-    <string>--model-path</string>
-    <string>${modelPath}</string>
     <string>--promote-local</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${dirname(nnBrowserBin)}</string>
-    <key>NN_BROWSER_HOME</key>
-    <string>${dirname(dbPath)}</string>
-    <key>NN_BROWSER_DRIVER_PATH</key>
-    <string>${driverPath}</string>
+    <key>NN_NODE_HOME</key>
+    <string>${nnNodeHome}</string>
   </dict>
   <key>StartInterval</key>
   <integer>${intervalSec}</integer>
@@ -123,8 +118,10 @@ async function main() {
   const env = {
     ...process.env,
     PATH: `/opt/homebrew/bin:/usr/local/bin:${join(USER_HOME, ".cargo", "bin")}:${process.env.PATH || "/usr/bin:/bin"}`,
-    NN_BROWSER_HOME: opts.nnNodeHome,
+    NN_NODE_HOME: opts.nnNodeHome,
   };
+  delete env.NN_BROWSER_MODEL_PATH;
+  delete env.NN_BROWSER_DB_PATH;
   if (!env.RUSTUP_HOME && existsSync(join(USER_HOME, ".rustup"))) {
     env.RUSTUP_HOME = join(USER_HOME, ".rustup");
   }
@@ -159,42 +156,20 @@ async function main() {
   await copyFile(driverSrc, driverDest);
   await chmod(driverDest, 0o755);
 
-  const srcModelBin = join(REPO_ROOT, "dist", "models", "nn-browser-policy.nnbin");
-  const srcModelPkg = join(REPO_ROOT, "dist", "models", "nn-browser-policy.package.json");
   const destModelBin = join(modelsDir, "nn-browser-policy.nnbin");
-  const destModelPkg = join(modelsDir, "nn-browser-policy.package.json");
-  if (!existsSync(srcModelBin)) {
-    const tmpDb = join(modelsDir, `.bootstrap-${process.pid}.sqlite3`);
-    execFileSync(
-      canonicalNnBrowser,
-      [
-        "flywheel",
-        "bootstrap",
-        "--db-path",
-        tmpDb,
-        "--model-path",
-        srcModelBin,
-        "--package-json",
-        srcModelPkg,
-      ],
-      { cwd: REPO_ROOT, stdio: "inherit", env },
-    );
-  }
   if (opts.resetModel || !existsSync(destModelBin)) {
-    await copyFile(srcModelBin, destModelBin);
-    if (existsSync(srcModelPkg)) {
-      await copyFile(srcModelPkg, destModelPkg);
-    }
+    const baseline = execFileSync(canonicalNnBrowser, ["export-baseline"], { env });
+    const staged = `${destModelBin}.${process.pid}.tmp`;
+    await writeFile(staged, baseline, { flag: "wx", mode: 0o600 });
+    await rename(staged, destModelBin);
   }
 
+  // Verify through the same default model selection as the scheduled tick.
+  const tickOut = execFileSync(canonicalNnBrowser, ["verify-features"], {
+    cwd: REPO_ROOT, encoding: "utf8", env,
+  }).trim();
   const dbPath = join(opts.nnNodeHome, "nn_browser_state.sqlite3");
-  const plistXml = renderBrowserFlywheelPlist(
-    canonicalNnBrowser,
-    dbPath,
-    destModelBin,
-    driverDest,
-    opts.intervalSec,
-  );
+  const plistXml = renderBrowserFlywheelPlist(canonicalNnBrowser, opts.nnNodeHome, opts.intervalSec);
   const stagedPlist = join(opts.nnNodeHome, "com.nnanything.nn-browser-flywheel.plist");
   await writeFile(stagedPlist, plistXml, "utf8");
 
@@ -222,13 +197,6 @@ async function main() {
       skillInstalledPath = destSkill;
     }
   }
-
-  // Run one initial non-polling verification tick so DB schema & curriculum anchors are ready
-  const tickOut = execFileSync(
-    canonicalNnBrowser,
-    ["verify-features", "--db-path", dbPath, "--model-path", destModelBin],
-    { cwd: REPO_ROOT, encoding: "utf8", env },
-  ).trim();
 
   console.log(
     JSON.stringify(

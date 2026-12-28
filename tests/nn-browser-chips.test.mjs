@@ -12,7 +12,10 @@ test("browser observation wiring follows its table and rejects overlap before wr
   const src = join(dir, "scripts", "native");
   cpSync(resolve("scripts/native"), src, { recursive: true, filter: p => !p.endsWith("/target") });
   cpSync(resolve("lib/adapters/computer-use"), join(dir, "lib", "adapters", "computer-use"), { recursive: true });
-  cpSync(resolve("application/browser-runner/search-routes.mjs"), join(dir, "application", "browser-runner", "search-routes.mjs"));
+  for (const file of ["driver.mjs", "search-routes.mjs"]) {
+    const asset = join("application/browser-runner", file);
+    cpSync(resolve(asset), join(dir, asset));
+  }
   const table = join(src, "browser_tables.rs");
   const source = readFileSync(table, "utf8");
   const row = '(false,None,"use")';

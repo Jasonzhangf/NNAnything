@@ -157,11 +157,27 @@ impl BrowserDb {
                 ALTER TABLE viewport_elements ADD COLUMN reveal_hint INTEGER NOT NULL DEFAULT 0;
                 ALTER TABLE decision_progress ADD COLUMN sub_progress_reason TEXT;")?;
         }
-        if db.query_i64("SELECT count(*) FROM pragma_table_info('episodes') WHERE name='parent_run_id'", &[])? == 0 {
-            db.exec_batch("ALTER TABLE episodes ADD COLUMN parent_run_id TEXT NOT NULL DEFAULT '';")?;
+        let columns=db.query("PRAGMA table_info(episodes)",&[])?;
+        for (name,ty) in [
+            ("caller_app","TEXT NOT NULL DEFAULT 'unknown'"),
+            ("caller_task_id","TEXT"),
+            ("binary_version","TEXT NOT NULL DEFAULT 'unknown'"),
+            ("model_source","TEXT NOT NULL DEFAULT 'unknown'"),
+            ("error_code","TEXT"),
+            ("driver_source","TEXT NOT NULL DEFAULT 'unknown'"),
+            ("parent_run_id","TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !columns.iter().any(|r|r[1].as_str()==name) {
+                db.exec_batch(&format!("ALTER TABLE episodes ADD COLUMN {name} {ty}"))?;
+            }
         }
         db.exec_batch("COMMIT")?;
         Ok(db)
+    }
+
+    pub fn read_only(path:&Path)->Result<Self,String>{
+        const SQLITE_OPEN_READONLY:c_int=1;
+        Self::connect(path,SQLITE_OPEN_READONLY)
     }
 
     pub fn query_only(path: &Path) -> Result<Self,String> {

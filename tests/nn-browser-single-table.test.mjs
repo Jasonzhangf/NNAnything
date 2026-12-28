@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test, { after, before } from "node:test";
@@ -327,11 +327,20 @@ test("browser installer preserves an already installed nn-code table audit", () 
     assert.equal(before.status, 0, before.stderr || before.stdout);
     assert.equal(JSON.parse(before.stdout).results[0].classification, "facade_only");
 
-    const install = spawnSync(process.execPath, [
+    const installBrowser = () => spawnSync(process.execPath, [
       join(REPO_ROOT, "application", "browser-runner", "install-global.mjs"),
       "--skip-build", "--no-skill", "--bin-dir", binDir, "--nn-node-home", stateDir,
-    ], { encoding: "utf8", env: { ...process.env, NN_BROWSER_USER_HOME: sb.dir } });
+    ], { encoding: "utf8", env: { ...process.env, HOME: sb.dir, NN_BROWSER_USER_HOME: sb.dir } });
+    const install = installBrowser();
     assert.equal(install.status, 0, install.stderr || install.stdout);
+    const plist = readFileSync(JSON.parse(install.stdout).launchAgentPlist, "utf8");
+    assert.ok(plist.includes(`<key>NN_NODE_HOME</key>\n    <string>${stateDir}</string>`));
+    assert.doesNotMatch(plist, /--db-path|--model-path|NN_BROWSER_DRIVER_PATH/);
+    const installedModel = join(stateDir, "models", "nn-browser-policy.nnbin");
+    const inode = statSync(installedModel).ino;
+    const reinstall = installBrowser();
+    assert.equal(reinstall.status, 0, reinstall.stderr || reinstall.stdout);
+    assert.equal(statSync(installedModel).ino, inode);
     const driver = spawnSync(process.execPath, [join(stateDir, "share", "nn-browser", "driver.mjs")],
       { input: '{"cmd":"CLOSE"}\n', encoding: "utf8" });
     assert.equal(driver.status, 0, driver.stderr);
@@ -355,14 +364,16 @@ test("browser installer preserves an already installed nn-code table audit", () 
     const goal={url,profileId:"iso-search",maxSteps:2,conditions:[
       {id:"ready",kind:"reach_text",expectedValue:"Installed browser ready"}
     ]};
-    const env={...process.env,NN_BROWSER_BACKEND:"http-viewport",NN_BROWSER_HOME:stateDir};
-    for(const key of ["NN_BROWSER_DRIVER_PATH","NN_BROWSER_MODEL_PATH","NN_BROWSER_DB_PATH"]) delete env[key];
+    const env={...process.env,NN_BROWSER_BACKEND:"http-viewport",NN_NODE_HOME:stateDir};
+    for(const key of ["NN_BROWSER_DRIVER","NN_BROWSER_DRIVER_PATH","NN_BROWSER_MODEL_PATH","NN_BROWSER_DB_PATH"]) delete env[key];
     const execute=()=>spawnSync(join(binDir,`nn-browser${suffix}`),["run","--goal",JSON.stringify(goal)],
       {cwd:project,encoding:"utf8",env,timeout:15000});
     const foreign=execute();
     assert.equal(foreign.status,0,foreign.stderr+foreign.stdout);
     assert.equal(JSON.parse(foreign.stdout).status,"Achieved");
     rmSync(join(stateDir,"share","nn-browser","driver.mjs"));
+    assert.equal(JSON.parse(execute().stdout).driverSource,"embedded_cached");
+    env.NN_BROWSER_DRIVER_PATH=join(stateDir,"share","nn-browser","driver.mjs");
     const missing=execute();
     assert.equal(JSON.parse(missing.stdout).errorCode,"DRIVER_SPAWN_ERROR");
     assert.ok(JSON.parse(missing.stdout).message.includes(join("share","nn-browser","driver.mjs")));
@@ -1459,6 +1470,14 @@ test("8. feature collision verifier & 5-condition flywheel gate: holds on empty 
         conditions:[{id:"view",kind:"click_target",expectedValue:"Details"}]})]);
     assert.equal(scrollProbe.status,0,scrollProbe.stdout);
     assert.ok(JSON.parse(scrollProbe.stdout).steps.some(s=>s.legalCount>1 && s.goalProgress));
+    const pkg = join(sbPromote.dir,"policy.package.json");
+    const prior = readFileSync(sbPromote.modelPath);
+    mkdirSync(pkg);
+    const blocked = runNnBrowser(["flywheel","tick",...seedFlags,"--promote-local"]);
+    assert.equal(blocked.status,1,blocked.stdout);
+    assert.match(blocked.stderr,/package.json/);
+    assert.deepEqual(readFileSync(sbPromote.modelPath),prior);
+    rmSync(pkg,{recursive:true});
     const adoptTick = runNnBrowser([
       "flywheel", "tick", "--db-path", sbPromote.dbPath, "--model-path", sbPromote.modelPath, "--promote-local",
     ]);
@@ -1469,6 +1488,18 @@ test("8. feature collision verifier & 5-condition flywheel gate: holds on empty 
     assert.equal(adoptReport.casOk, true);
     assert.ok(adoptReport.candVerifAcc > adoptReport.priorVerifAcc);
     assert.notEqual(adoptReport.priorDigest, adoptReport.candidateDigest);
+    const local = join(sbPromote.dir,"models/nn-browser-policy");
+    mkdirSync(dirname(local));
+    copyFileSync(sbPromote.modelPath,local+".nnbin");
+    copyFileSync(pkg,local+".package.json");
+    const status = () => runNnBrowser(["flywheel","status"],{NN_NODE_HOME:sbPromote.dir,NN_BROWSER_HOME:sbPromote.dir});
+    const loaded = JSON.parse(status().stdout);
+    assert.equal(loaded.modelSource,"local_flywheel");
+    assert.equal(loaded.modelDigest.slice(0,24),adoptReport.candidateDigest);
+    const changed = readFileSync(local+".nnbin");
+    changed[changed.length-8] ^= 1;
+    writeFileSync(local+".nnbin",changed);
+    assert.equal(status().status,1);
 
     spawnSync("sqlite3", [
       sbPromote.dbPath,

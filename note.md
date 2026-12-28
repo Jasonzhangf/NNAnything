@@ -30,9 +30,13 @@
 
 证据根目录：`/Volumes/extension/playground/proj-cb4a27fd/s1-run-20261224/`。候选保持 `uncalibrated/not_applied`。以下复用离线原件，不代表线上晋升或真实站点收益。
 
-- Browser：`b1883fd` 固化旧基线，`64d195e` 分列搜索范围竞争。`s1a-browser/legacy.json` 中静态 Top-1 为 21/21，目标翻转为 15/15，无同集模型结果，不计增益。`s1a-browser/scope-v1.json` 使用真实 Chrome 读取本地 HTML 夹具。V1 验证集同一批样本上，静态与新进程回载 FiLM 的 Top-1 分别为 4/8、8/8，修正 4 项、回退 0 项，净增 4 项。目标翻转双命中分别为 0/4、4/4。每行置换 100 次，两者均保持 800/800。原件索引见 `s1a-browser/originals.json`。无配对真实站点样本，也未据此认定训练方案获审。
+- Browser：`b1883fd` 固化旧基线，`64d195e` 分列搜索范围竞争。`s1a-browser/legacy.json` 中静态 Top-1 分别为 21/21，目标翻转为 15/15，无同集模型结果，不计增益。`s1a-browser/scope-v1.json` 使用真实 Chrome 读取本地 HTML 夹具。V1 验证集同一批样本上，静态与新进程回载 FiLM 的 Top-1 分别为 4/8、8/8，修正 4 项、回退 0 项，净增 4 项。目标翻转双命中分别为 0/4、4/4。每行置换 100 次，两者均保持 800/800。原件索引见 `s1a-browser/originals.json`。无配对真实站点样本，也未据此认定训练方案获审。
 - Computer Use：`8b70810` 接入 AX 观测 IR 和夹具，`e2c4253` 将语义合同绑定到 AX 操作与 IR。`s1a-cu/evidence.json` 分列离线快照与真实桌面探针。夹具缺独立标签，现场因窗口失焦未派发动作，无成功后验。探针的单次置换稳定不能替代每行百次置换。缺清单、父权重、谱系、配对、原件及合同，未签 pin。合格配对集为空，静态基线、回载 FiLM Top-1、目标翻转、百次置换与净增益均为未评估，不记零分。
 - 工程回执：`s1a-commits/04.cargo.log` 记录库回归无失败、仍有忽略项。`s1a-commits/04.browser.log` 与 `s1a-commits/04.cu.log` 记录入口测试无失败，不补足上述实测缺口。旧构建目录和一次性材料的归档映射见 `s1a-archive/mapping.json`。
+
+2026-12-27 nn-browser 发布复审增量（2b12a3e 工作树，未部署）。红测复现：有限权重位变仍被加载、环境缺失 tick 创建种子、晋升包写失败仍报 Adopted。现由共享 Ordered 表选择来源，仅允许显式课程目的地 `--model-path` 初始化。默认本地文件须匹配内嵌批准基线，或匹配晋升包 `promotedSha256`；先写证据再替换模型。摘要防止文件损坏，不是对模型与凭据同时篡改的签名保护；两个文件非跨文件事务。`npm run build` 已重建 dist/bin/nn-browser，`npm run typecheck` 通过。
+
+2026-12-27 nn-browser 自包含发布候选 `0.1.0+2b12a3e`（含工作树增量，未部署）。`npm run build` 后执行 `node --test tests/nn-browser-release.test.mjs`：空 HOME、独立 NN_NODE_HOME 下 Chrome 访问 loopback，内嵌模型与驱动可用；缓存命中保留 inode、损坏后重建。证据不足的 tick 未安装种子，summary 不计课程锚点。移除新列再打开旧库后原 run 与 digest 保留。合法本地模型覆盖内嵌模型；显式缺失与本地损坏均拒绝。summary 返回 Achieved 2、Rejected 2，caller 过滤保留 3。不可写 DB 时主查询成功并报告 write_failed。`cargo test --manifest-path scripts/native/Cargo.toml`、`npm run typecheck` 以及 Node 飞轮 RetainedConflict / Adopted、reloadParityOk / casOk 验收通过。`appsdk verify .` 在 lib/adapters 报 FORBIDDEN_LAYER_DIR；H3–H6 未独立覆盖。浏览器不调用 rg。
 
 2026-12-20 Computer Use 完成 Track 7 跨 App 复制-加前缀-发送闭环验证，详见[跨 App 搬运文档](docs/computer-use-cross-app-relay.md)。新增单头 `mac-copy-icon-v1.nnbin`（[copy_icon_pipeline.py](playground/computer-use/lib/copy_icon_pipeline.py)、[train_copy_icon_v1.py](playground/computer-use/training/track7_relay/train_copy_icon_v1.py)，耗时 `148.3 ms`，Rust 误差 `3.55e-15`），`val_copy`（`chatgpt_dark`）与未见盲测 `blind_copy`（`clipboard_dark`）均达 `copy_idle 3/3`、`copy_success 1/1`、`0` 同栏硬负例误报。通过 [nn_relay_table.json](playground/computer-use/tables/nn_relay_table.json) 接入 `relay.click_copy`、`relay.verify_copy_success`、`relay.compose_and_send` 与 `composerRouting`（复用现有 `mac-base-wechat-v2.nnbin`）；`eval_cross_app_relay.py --live` 全部 `R1..R5` 通过（点击复制 -> 视觉确认 `✓` -> `pbpaste` 校验 -> 拼接 `参考来源:` 前缀 -> App B 粘贴发送并提取核验，`actuationsByService=0`、`portClosedCleanly=true`）。全部 26 个 `.nnbin` 保持 `64/64/1`、`calibrated: false`、`candidateAdoption: not_applied`。
 
@@ -5536,3 +5540,15 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
   - `tests/nn-browser-h6.test.mjs`：5/5 通过（非法 `--read-top`/未授权夹具参数拒收、去重 + `--read-top 2` + 404 隔离 + `parent_run_id` 入库、验证码 + `169.254.169.254` SSRF 隔离不阻塞后续有效页、`ssrfGuard` 重定向拦截）。
   - `tests/nn-browser-h4.test.mjs`：12/12 通过；`tests/nn-browser-reveal.test.mjs`（`NN_TEST_PLAYWRIGHT`）：4/4 通过。
   - §8.2 矩阵：`nn-code` 4 项（865B / 3415B / `symbolCount=79` + 正则 / 多语言 `discover-verify`）与折叠控件 4/4 全部实测通过；公网 Bing live 观察在无 `ego-browser` 守护的无头环境返回 `EGO_RUNTIME_FAILED`（非阻断观察，已用本地 Bing 夹具密封验证）。
+
+### 2026-12-27 nn-browser 发布复审修复（未通过安装验收）
+
+先用公开入口复现有限权重位变仍加载、环境指定缺失模型时 tick 建种子、晋升包落盘失败仍报 Adopted。修复后按批准基线或晋升包摘要核对本地覆盖，统一来源选择，区分环境输入和显式训练初始化。重建 dist/bin/nn-browser；npm run build、npm run typecheck、node --test 的 nn-browser-release 与 nn-browser-chips 通过。nn-browser-single-table 仅安装器用例失败。
+
+安装器复制 dist/models 下的 bootstrap，而非批准基线。NN_NODE_HOME=$PWD/dist dist/bin/nn-browser --version 返回非零 POLICY_MODEL_INVALID / MODEL_CHECKSUM_MISMATCH（摘要 1a02c3ac954d33e103e7e455d0dd0bb9d2562e02461ce8896e49e85c532a5545）。未放宽校验，未改授权范围外的 application/browser-runner/install-global.mjs；安装交付仍受阻，未部署。
+
+### 2026-12-27 浏览器安装链复验
+
+上条安装阻断已解除。首次安装或显式重置时，安装器从 nn-browser export-baseline 导出编译内嵌的批准权重并原子落盘，不再复制 dist/models。普通重装保留已有模型；损坏模型实测非零退出且未被覆盖，显式重置可恢复。安装验收走默认 verify-features，生产 plist 使用 NN_NODE_HOME，不传 --db-path。
+
+npm run build、npm run typecheck 通过。隔离 HOME 与 NN_BROWSER_USER_HOME 安装后，release、single-table、chips 联跑及项目声明黑盒均退出 0，各跳过 10 项。H3–H6 在本树缺席，未覆盖。appsdk verify . 仍报既有 FORBIDDEN_LAYER_DIR（lib/adapters），不在本次修改范围。未部署。
