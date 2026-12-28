@@ -80,7 +80,8 @@ pub fn summary(args: &[String]) -> Result<Value, String> {
         return Err("invalid summary arguments".into());
     }
     let since = now_ms() - hours.checked_mul(3600000).ok_or("invalid hours")?;
-    let db = BrowserDb::read_only(&resolve_paths(path, None, None).db_path)?;
+    let db_path = resolve_paths(path, None, None).db_path;
+    let db = BrowserDb::query_only(&db_path).or_else(|_| BrowserDb::read_only(&db_path))?;
     db.exec_batch("BEGIN")?;
     let cols = db.query("PRAGMA table_info(episodes)", &[])?;
     let select = ["caller_app", "binary_version", "model_source", "error_code"].map(|key| {
