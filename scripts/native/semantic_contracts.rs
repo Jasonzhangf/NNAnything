@@ -233,7 +233,8 @@ mod tests {
         let cli = contract_for("cli").expect("cli row");
         assert_eq!(
             computed_digest(cli).as_deref(),
-            Some("3044f9eb2d0ae0403cdd7429a27cd477b6e11dfb27c483427ee5c4e7b2773b89")
+            // SHA-256 of the raw scripts/native/table_policy.rs blob at 6fe139a.
+            Some("74eee6dd0b353232836c929c05ac97ed67f8585aa55da1a13b83a9f4b08081e4")
         );
     }
 
