@@ -14,6 +14,8 @@ jobs:
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
       - name: Restore approved native policy models
         env:
           NN_CODE_MODEL_B64_P1: ${{ secrets.NN_CODE_MODEL_B64_P1 }}
