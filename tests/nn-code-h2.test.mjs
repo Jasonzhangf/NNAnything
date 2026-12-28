@@ -314,3 +314,57 @@ test('search episodes distinguish rg-literal-receipt from rg-regex-receipt witho
   ]);
   for (const row of rows) assert.equal(row.query_kind, 'symbols');
 });
+
+for (const [flag, upstream, pattern, args] of [
+  ['--files-only', '-l', 'foo', ['-F']],
+  ['--count', '-c', 'foo', ['-F']],
+  ['--multiline', '-U', 'foo\\nbar', []],
+]) test(`search ${flag} mirrors rg ${upstream} and preserves receipts`, t => {
+  const { dir, repo, run } = fixture(t, { 'a:x.txt': 'foo foo\nbar\nfoo\n', 'b.txt': 'foo\n' });
+  const regex = !args.length;
+  const expected = spawnSync('rg', ['--no-config', upstream, ...args, '-e', pattern, '.'], { cwd: repo, encoding: 'utf8' });
+  assert.equal(expected.status, 0);
+  const j = run(0, 'search', '.', ['--pattern', pattern, flag, ...(regex ? ['--regex'] : [])]);
+  const actual = j.matches.flatMap(m => regex ? m.snippet.split('\n').map(line => `./${m.file}:${line}`) : ['./' + m.file + (flag === '--count' ? ':' + m.count : '')]);
+  const lines = expected.stdout.trimEnd().split('\n');
+  assert.deepEqual(regex ? actual : actual.sort(), regex ? lines : lines.sort());
+  assert.equal(j.executionTrace[{ '-l': 'filesOnly', '-c': 'count', '-U': 'multiline' }[upstream]], true);
+  const db = spawnSync('sqlite3', [join(dir, 'state.db'), 'select op,model_id,flywheel_queued from episodes join receipts using(run_id)'], { encoding: 'utf8' });
+  assert.equal(db.stdout.trim(), regex ? 'RG_REGEX|rg-regex-receipt|0' : 'RG_EXACT|rg-literal-receipt|0');
+  assert.equal(run(1, 'search', '.', ['--pattern', 'absent', flag]).matchCount, 0);
+});
+
+for (const [flag, native, extra] of [
+  ['--files-only', '-l', []], ['--count', '-c', []], ['--multiline', '-U', ['--regex']],
+]) test(`directory defaults ${flag} match native traversal`, t => {
+  const text = 'foo\nbar\nfoo\n';
+  const { repo, env, run } = fixture(t, {
+    'visible.ts': text, '.hidden.txt': text, 'ignored.txt': text, 'keep.log': text,
+    '.gitignore': 'ignored.txt\n',
+  });
+  mkdirSync(join(repo, '.git'));
+  for (const pattern of [extra.length ? 'foo\\nbar' : 'foo', 'absent']) {
+    const ref = spawnSync('rg', ['--no-config', native, '-e', pattern, '.'], { cwd: repo, env, encoding: 'utf8' });
+    assert.equal(ref.status, Number(pattern === 'absent'), ref.stderr);
+    const args = ['--pattern', pattern, flag, ...extra];
+    const result = run(ref.status, 'search', '.', args);
+    const rows = result.matches.flatMap(m => extra.length
+      ? m.snippet.split('\n').map(line => `./${m.file}:${line}`)
+      : [`./${m.file}` + (native === '-c' ? `:${m.count}` : '')]);
+    assert.deepEqual(rows.sort(), ref.stdout.split('\n').filter(Boolean).sort());
+    assert.deepEqual(run(ref.status, 'search', '.', [...args, '--language', 'ts']).matches.map(m => m.file),
+      ref.status ? [] : ['visible.ts']);
+  }
+});
+
+test('search summary conflicts, regex errors, and streaming limits', t => {
+  const { run } = fixture(t, { a: 'foo\n', b: 'foo\n', big: 'foo' + 'x'.repeat(4194304) });
+  const query = (rc, ...args) => run(rc, 'search', '.', ['--pattern', 'foo', ...args]);
+  for (const args of [['--count', '--files-only'], ['--files-only', '--context-lines', '1'], ['--count', '--context-lines', '1'], ['--pre', 'echo']]) {
+    assert.equal(query(4, ...args).reasonCode, 'ARGUMENTS_INVALID');
+  }
+  assert.equal(run(4, 'search', '.', ['--regex', '--multiline', '--count', '--pattern', '[']).reasonCode, 'INVALID_REGEX');
+  assert.equal(query(2, '--files-only', '--max-results', '1').matchCount, 1);
+  assert.equal(run(2, 'search', 'big', ['--multiline', '--pattern', 'foo']).matchTruncated, true);
+  assert.deepEqual(run(0, 'search', 'a', ['--count', '--pattern', 'foo', '--context-lines', '0']).matches, [{ file: 'a', count: 1 }]);
+});

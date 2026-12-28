@@ -5,6 +5,10 @@ description: "代码搜索、Debug、重构和影响面核验。准备使用 gre
 
 # nn-code 源码查询
 
+## 配置精确取值
+
+`nn-code struct --repo . --file package.json --path scripts.build` 返回原类型的 `value`。数组用 `nodes.0.id` 或 RFC 6901 指针 `/nodes/0/id`。按扩展名推断格式，或用 `--format auto|json|toml|yaml`。限仓内 2 MiB 以内的 UTF-8 文件。不支持 jq 表达式。命中退出 0，路径不存在退出 1，非法输入或解析失败退出 4，失败看 `errorCode`。
+
 ## 1. 从目标开始
 
 在仓库根目录执行。先选一个问题，将示例中的范围和符号换成实际目标。已有当前版本的查询证据时直接复用。
@@ -76,7 +80,9 @@ nn-code calls --repo "$PWD" --scope src/engine.cc --language cpp --symbol perfor
 | `--pattern <text>` | `search` | 必填 | 默认字面量子串（`rg -F`，兼容 `--symbol`）；保留尾空格，不拆分逗号 |
 | `--word` | `search` | 可选 | 字面量全词（`rg -F -w`），与 `--regex` 互斥；不改变 `symbols`、`calls`、`value-flow` 的全词检索 |
 | `--regex` | `search` | 可选 | 使用 `rg` 正则；`.{1,4}` 至少匹配一个字符，允许零个用 `.{0,4}` |
-| `--max-results <n>` | `symbols --list`, `search --regex` | 可选 | 清单默认 200（1–1000），正则默认 100（1–500） |
+| `--files-only` / `--count` | `search` | 可选 | 分别对应 `rg -l` / `rg -c`，`matches` 每文件一行 `{file}` / `{file,count}`，`matchCount` 计返回文件数。两者互斥，均不能带正数 `--context-lines` |
+| `--multiline` | `search` | 可选 | 对应 `rg -U`，可与文件汇总组合；如 `--regex --multiline --pattern 'foo\nbar'`，默认仍为字面量 |
+| `--max-results <n>` | `symbols --list`, `search --regex` 或以上任一扩展开关 | 可选 | 清单默认 200（1–1000），流式搜索默认 100（1–500） |
 | `--auto-anchor` | `value-flow` | 可选 | 仅在声明绑定唯一时自动选择锚点 |
 | `--declarations-only` | `discover-verify`, `symbols` | 可选 | 仅保留 `kind` 为 `declaration` 或 `reexport_binding` 的结果 |
 | `--direction <origin\|sink>` | `value-flow` | 可选 | 默认 `origin`（写入源头）；传 `sink` 查读取/传参汇点 |
