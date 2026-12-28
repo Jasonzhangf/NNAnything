@@ -116,7 +116,7 @@ nn-code calls --repo "$PWD" --scope src/engine.cc --language cpp --symbol perfor
 - 目录模型查询未传 `--language` 和 `--anchor-file` 时自动分派。无支持文件返回 RC=4 `NO_SUPPORTED_LANGUAGE_FILES`；一种语言或显式指定语言或锚点文件时沿用单语言回执。多种语言读 `nnanything.nn-code.multi-lang-batch.v1` 的 `resultsByLanguage[]`、`skippedExtensions[]` 与按 `(file, line, col)` 去重的 `totalVerified`。`.ts/.tsx` 归 TS，`.js/.jsx/.mjs/.cjs` 归 JS，不双扫。某语言未完成时，不能因其他语言未找到就判零命中。
 - `value-flow --auto-anchor` 唯一绑定时核对 `resolvedAnchor` 的 `file, line, col, autoResolved: true`。多个同名绑定返回 RC=2，按 `candidateAnchors[]` 的 `file, line, col, snippet` 核对声明，再传显式锚点复查。
 - 模型查询读 `verifiedMatches[]` 的位置、角色和 `receiptId`，保留 `runId`。批量查询逐项读 `results[]` 内的状态和回执。
-- `search` 的 `achieved`、`not_found`、`incomplete` 内联 `executionTrace`。核对 `backend`、`mode`（`literal_substring` / `literal_word` / `regex`）、`args`、`resolvedScopes`、`languageGlobs`、`respectsGitignore`、`hiddenIncluded` 和 `rgExitCode`。多次执行时逐项查看 `invocations`。进程没有退出码时为 `null`。
+- `search` 的 `achieved`、`not_found`、`incomplete` 内联 `executionTrace`。核对 `backend`、`mode`（`literal_substring` / `literal_word` / `regex`）、`args`、`resolvedScopes`、`languageGlobs`、`filesOnly`（仅文件名）、`count`（按文件计数）、`multiline`（多行匹配）、`respectsGitignore`、`hiddenIncluded` 和 `rgExitCode`。多次执行时逐项查看 `invocations`。进程没有退出码时为 `null`。
 - 神经查询 `not_found` 检查 `executionTrace.steps` 中的 `op`、`scope`、`rgExitCode` 及 `declarationsOnly`、`astVerifiedSites`；非 rg 步骤不推断退出码。
 - 文本 `search` 读 `matches[]` 的 `file`、`line`、`col`、`snippet`，保留 `runId`。文本命中不能证明调用关系，不要求逐条 `receiptId`。
 - 值流读写位点不能证明跨变量传播。核验 TS/JS 同名成员时用声明锚点，并核对未绑定的接收者。

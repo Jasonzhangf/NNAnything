@@ -208,9 +208,11 @@ pub fn run(
 ) -> Search {
     let mut cmd =
         Command::new(crate::rg_exec::resolve_rg_bin().map_err(|e| (crate::rg_exec::MISSING, e))?);
+    // Keep the historical argv prefix so existing executionTrace contracts stay identical.
     cmd.current_dir(root)
-        .arg("--line-buffered")
+        .arg("--no-config")
         .args(options.flags)
+        .arg("--line-buffered")
         .args(options.mode.spec().1)
         .args(options.multiline.then_some("--multiline"));
     let paths = scopes

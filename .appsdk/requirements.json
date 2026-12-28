@@ -377,9 +377,36 @@
         "version": 3
       },
       "version": 14
+    },
+    {
+      "request": {
+        "authorization": {
+          "original_text": "另请同步补全 search 三模式（--files-only/--count/--multiline）与 macOS WAL 只读验证后提交 Phase 1+S6，合并推进并告知实际阻塞",
+          "role": "user",
+          "source": "用户第21轮（上级确认 seq 833）；docs/implementation/nncode-shell-replacement-roadmap.md §3.2，FEAT-proj-cb4a27fd-0002"
+        },
+        "base_version": 3,
+        "operation": "replace",
+        "project_id": "nnanything",
+        "request_id": "nnanything-search-modes-20261228-bind-rg-execution-trace",
+        "requirement_id": "req-nn-code-search-modes",
+        "text": "FEAT-proj-cb4a27fd-0002：nn-code search search 支持 --files-only、--count、--multiline，对齐 rg -l/-c/-U，互斥参数拒收。关联 scripts/native/nn_code.rs → regex_search.rs + rg_exec.rs。\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0002\",\"files\":[\"docs/skills/nn-code/SKILL.md\",\"scripts/native/nn_code.rs\",\"scripts/native/regex_search.rs\",\"scripts/native/rg_exec.rs\",\"tests/nn-code-episode-kinds.py\",\"tests/nn-code-h2.test.mjs\",\"tests/nn-code-rg-execution-trace.test.mjs\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && export NN_CODE_TEST_BIN=\\\"$NN_CODE_BIN\\\" && node --test tests/nn-code-h2.test.mjs tests/nn-code-rg-execution-trace.test.mjs && python3 tests/nn-code-episode-kinds.py\"}"
+      },
+      "result": {
+        "authorization": {
+          "original_text": "另请同步补全 search 三模式（--files-only/--count/--multiline）与 macOS WAL 只读验证后提交 Phase 1+S6，合并推进并告知实际阻塞",
+          "role": "user",
+          "source": "用户第21轮（上级确认 seq 833）；docs/implementation/nncode-shell-replacement-roadmap.md §3.2，FEAT-proj-cb4a27fd-0002"
+        },
+        "requirement_id": "req-nn-code-search-modes",
+        "status": "active",
+        "text": "FEAT-proj-cb4a27fd-0002：nn-code search search 支持 --files-only、--count、--multiline，对齐 rg -l/-c/-U，互斥参数拒收。关联 scripts/native/nn_code.rs → regex_search.rs + rg_exec.rs。\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0002\",\"files\":[\"docs/skills/nn-code/SKILL.md\",\"scripts/native/nn_code.rs\",\"scripts/native/regex_search.rs\",\"scripts/native/rg_exec.rs\",\"tests/nn-code-episode-kinds.py\",\"tests/nn-code-h2.test.mjs\",\"tests/nn-code-rg-execution-trace.test.mjs\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && export NN_CODE_TEST_BIN=\\\"$NN_CODE_BIN\\\" && node --test tests/nn-code-h2.test.mjs tests/nn-code-rg-execution-trace.test.mjs && python3 tests/nn-code-episode-kinds.py\"}",
+        "version": 4
+      },
+      "version": 15
     }
   ],
   "project_id": "nnanything",
   "schema_version": 1,
-  "version": 14
+  "version": 15
 }

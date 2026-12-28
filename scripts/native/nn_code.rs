@@ -2241,6 +2241,9 @@ fn main() -> ExitCode {
                 trace["rgExitCode"] = Value::from(rg_exit);
                 trace["invocations"] = Value::Array(invocations);
             }
+            trace["filesOnly"] = Value::from(files_only);
+            trace["count"] = Value::from(count);
+            trace["multiline"] = Value::from(multiline);
             Ok(trace)
         })();
         let trace = match trace { Ok(value) => value, Err(error) => return reject_json("SEARCH_TRACE_FAILED", &error) };

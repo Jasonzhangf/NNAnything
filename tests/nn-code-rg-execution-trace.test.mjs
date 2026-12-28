@@ -64,6 +64,7 @@ for (const [pattern, source, mode, status, count] of cases) {
       : ['--json', '--line-number', '--column', '--no-messages', '--no-config', ...flags, '--', pattern, file];
     assert.deepEqual(result.executionTrace, {
       backend: 'rg', mode, args, resolvedScopes: [file], languageGlobs: [],
+      filesOnly: false, count: false, multiline: false,
       respectsGitignore: false, hiddenIncluded: true, rgExitCode: count ? 0 : 1,
     });
   });
