@@ -125,6 +125,8 @@ jobs:
           install -d -m 700 "$HOME/.nn-node/models"
           install -m 600 "$NN_CODE_EMBED_MODEL" "$HOME/.nn-node/models/nn-code-policy.nnbin"
       - name: Run public blackbox suite
+        env:
+          RUSTUP_TOOLCHAIN: stable
         run: |
           set -euo pipefail
           original_developer_dir=$(xcode-select -p)
