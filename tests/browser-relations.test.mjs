@@ -30,7 +30,7 @@ test('the caller selects a relation, never an internal operation or competing sc
     ...[null,{}, {...relation,kind:'missing'}, {...relation,anchor:' '},
       {...relation,operation:'BIND_UNIQUE_OWNER'}].map(r=>[{...base,relation:r}])
   ]){
-    const goal={url:'file:///unused',profileId:'iso-test',statusCondition,containerFilter,
+    const goal={url:'http://127.0.0.1/unused',profileId:'iso-test',statusCondition,containerFilter,
       conditions:[{kind:'click_target',expectedValue:'Continue'},{kind:'reach_text',expectedValue:'Done'}]};
     const p=spawnSync('dist/bin/nn-browser',['run','--db-path',db,'--goal',JSON.stringify(goal)],{encoding:'utf8'});
     assert.equal(JSON.parse(p.stdout||p.stderr).errorCode,'INVALID_GOAL_SPEC');
@@ -61,7 +61,7 @@ test('the engine rejects an echoed Beta request bound to the Alpha card before A
       console.log(JSON.stringify({ok:true,frame}));
       if(m.cmd==='CLOSE') break;
     }`);
-  const goal={profileId:'iso-test',url:'file:///unused',maxSteps:2,
+  const goal={profileId:'iso-test',url:'http://127.0.0.1/unused',maxSteps:2,
     conditions:[{kind:'click_target',expectedValue:'Continue'},{kind:'reach_text',expectedValue:'Done'}],
     statusCondition:{mode:'IF',relation:{kind:'sameOwner',anchor:'Beta'},
       expr:{element:'Option',property:'checked',equals:true}}};

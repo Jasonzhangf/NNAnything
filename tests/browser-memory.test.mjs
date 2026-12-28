@@ -4,12 +4,13 @@ import {spawnSync} from 'node:child_process';
 import {mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync,existsSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {pathToFileURL} from 'node:url';
+import {Worker} from 'node:worker_threads';
+import {once} from 'node:events';
 
-test('runtime memory records accepted episodes and compares independent splits without replay',t=>{
+test('runtime memory records accepted episodes and compares independent splits without replay',async t=>{
   const dir=realpathSync(mkdtempSync(join(tmpdir(),'browser-memory-')));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  const db=join(dir,'state.sqlite3'),root=db+'.memory',page=join(dir,'PRIVATE.html');
+  const db=join(dir,'state.sqlite3'),root=db+'.memory';
   const cli=(...args)=>spawnSync('dist/bin/nn-browser',args,{encoding:'utf8',
     env:{...process.env,NN_BROWSER_BACKEND:'http-viewport'}});
   const recall=split=>cli('memory','--db-path',db,'--split',split);
@@ -17,12 +18,23 @@ test('runtime memory records accepted episodes and compares independent splits w
   assert.equal(existsSync(db),false);
   const run=(n,split='train',family='PRIVATE-family',driver='application/browser-runner/driver.mjs')=>
     cli('run','--run-id','../PRIVATE-'+n,'--db-path',db,'--model-path','dist/models/nn-browser-policy.nnbin',
-      '--driver-path',driver,'--goal',JSON.stringify({url:pathToFileURL(page).href,profileId:'iso-PRIVATE',
+      '--driver-path',driver,'--goal',JSON.stringify({url,profileId:'iso-PRIVATE',
         splitBucket:split,sourceFamily:family,conditions:[{kind:'click_target',expectedValue:'PRIVATE-action'},
           {kind:'reach_text',expectedValue:'PRIVATE-result'}]}));
   const spec={vw:800,vh:600,nodes:[{id:'PRIVATE-key',tag:'button',role:'button',surfaceKind:'control',
     label:'PRIVATE-action',x:50,y:50,w:160,h:44,onClickEffect:{addTexts:['PRIVATE-result']}}]};
-  writeFileSync(page,'<script id="nn-viewport-spec" type="application/json">'+JSON.stringify(spec)+'</script>');
+  // spawnSync blocks this thread, so serve the fixture off-thread.
+  const fixture=new Worker(`
+    const {parentPort,workerData}=require('node:worker_threads');
+    const server=require('node:http').createServer((req,res)=>{
+      res.writeHead(200,{'Content-Type':'text/html;charset=utf-8'});
+      res.end(workerData);
+    });
+    server.listen(0,'127.0.0.1',()=>parentPort.postMessage(server.address().port));
+  `,{eval:true,workerData:'<script id="nn-viewport-spec" type="application/json">'+JSON.stringify(spec)+'</script>'});
+  t.after(()=>fixture.terminate());
+  const [port]=await once(fixture,'message');
+  const url=`http://127.0.0.1:${port}/PRIVATE.html`;
   const first=run(1);
   assert.equal(first.status,0,first.stderr+first.stdout);
   const folder=join(root,'train');
