@@ -226,7 +226,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
     throw new Error("ego-browser taskSpace did not expose a page handle");
   }
   let ssrfBlocked = false;
-  if (goal?.goalKind === "page_read" && goal?.ssrfGuard === true) {
+  if (goal?.goalKind === "page_read" && goal?.ssrfGuard === true && typeof page.route === "function") {
     await page.route("**/*", async route => {
       try {
         const reqUrl = new URL(route.request().url());
@@ -250,12 +250,16 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       throw new Error("REDIRECT_SSRF_BLOCKED");
     }
     if (goal?.goalKind === "page_read") {
-      if (response && response.status() >= 400) {
-        throw new Error(`HTTP_STATUS_${response.status()}`);
+      const httpStatus = typeof response?.status === "function"
+        ? response.status()
+        : (typeof response?.status === "number" ? response.status : null);
+      if (httpStatus !== null && httpStatus >= 400) {
+        throw new Error(`HTTP_STATUS_${httpStatus}`);
       }
       let finalUrl;
       try {
-        finalUrl = new URL(page.url());
+        const rawFinalUrl = typeof page.url === "function" ? await page.url() : page.url;
+        finalUrl = new URL(rawFinalUrl);
       } catch {
         throw new Error("REDIRECT_SSRF_BLOCKED");
       }
