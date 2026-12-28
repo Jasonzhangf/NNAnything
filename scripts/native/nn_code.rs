@@ -499,6 +499,8 @@ Core Query Options:
   --anchor-column <column>       1-based declaration column for same-line TS/JS block bindings
   --max-depth <n>                Call / import hop depth (default: 2)
   --max-steps <n>                Maximum model-driven atomic tool steps (default: 48)
+  calls/symbols: unanchored Rust call syntax inside unexpanded macros can return exit 0
+    with macroContexts, status=incomplete and coverageComplete=false. Use discover-verify for proof.
   --declarations-only            Filter verifiedMatches to declarations & re-export bindings
   --compact                      Short keys f/l/c/k/fn; calls index files/kinds/callers from zero
   --context-lines <0..40>        Inline surrounding source (400 lines total)
@@ -783,7 +785,11 @@ fn run_single_symbol_episode_raw<'a>(
             ));
         }
     }
-    Ok((json_out, exit_u8))
+    let context = !declarations_only && ep.anchor_file.is_none()
+        && matches!(ep.query_kind, QueryKind::Calls | QueryKind::Symbols)
+        && terminal_reason == Some("BLOCKING_SITE_GAP_PRESENT")
+        && table_policy::context_only(db, &ep)?;
+    Ok((json_out, if context { 0 } else { exit_u8 }))
 }
 
 fn run_single_symbol_episode<'a>(
@@ -1155,6 +1161,7 @@ fn render_episode_response(
     let mut verified_items = Vec::new();
     let mut ast_verified_sites = 0;
     let mut blocking_gaps = Vec::new();
+    let mut contexts = Vec::new();
     let mut unrelated_gaps = Vec::new();
     let mut unverified_cands = Vec::new();
 
@@ -1162,7 +1169,10 @@ fn render_episode_response(
         let st = db.prepare(
             "SELECT sf.rel_path, sf.line, sf.col, sf.end_line, COALESCE(sf.end_col, sf.col),
                     sf.fact_state, COALESCE(sf.entity_kind, ''), sf.caller_symbol, sf.gap_code,
-                    sf.receipt_id, r.file_blake3, COALESCE(sf.snippet, '')
+                    sf.receipt_id, CASE WHEN r.op='VERIFY_CALL_AT' AND json_extract(r.target_arg,'$.sameHop')=1
+                    THEN (SELECT json_extract(value,'$.fileBlake3') FROM json_each(r.raw_payload,'$.sites')
+                          WHERE json_extract(value,'$.file')=sf.rel_path LIMIT 1)
+                    ELSE r.file_blake3 END, COALESCE(sf.snippet, '')
              FROM site_facts sf
              JOIN receipts r ON r.receipt_id = sf.receipt_id
              WHERE sf.run_id = ?1
@@ -1199,6 +1209,10 @@ fn render_episode_response(
                     ));
                 }
                 "blocking_gap" => {
+                    if matches!(ekind.as_str(), "macro_call_context" | "macro_interior_site") {
+                        contexts.push(format!(r#"{{"file":{},"line":{line},"col":{col},"kind":{},"snippet":{},"receiptId":{}}}"#,
+                            escape_json_str(&file), escape_json_str(&ekind), escape_json_str(&snip), escape_json_str(&rec_id)));
+                    }
                     blocking_gaps.push(format!(
                         "{{\"file\":{},\"line\":{line},\"col\":{col},\"code\":{},\"receiptId\":{}}}",
                         escape_json_str(&file),
@@ -1318,6 +1332,9 @@ fn render_episode_response(
         }
     }
 
+    let context_field = if contexts.is_empty() { String::new() } else {
+        format!(r#","coverageComplete":false,"macroContexts":[{}]"#, contexts.join(","))
+    };
     let trace_cmd = format!("nn-code trace --run-id {run_id}");
     let receipts_field = if include_full_trace {
         format!(
@@ -1333,7 +1350,7 @@ fn render_episode_response(
     };
 
     Ok(format!(
-        "{{\"schema\":\"nnanything.nn-code.single-table.v1\",\"runId\":{},\"status\":{},\"queryKind\":{},\"symbol\":{},\"language\":{},\"authorizedScopes\":{scopes_json},\"resultMode\":{},\"repoRoot\":{},\"dbPath\":{},\"model\":{{\"modelId\":{},\"blake3\":{},\"encoderVersion\":\"nnanything.nn-code.single-table.encoder.v1\"}},\"stepsExecuted\":{steps_exec},\"durationMs\":{dur},\"terminalReason\":{},\"flywheelQueued\":{fw_queued},\"gateRefusals\":[{}],\"verifiedCount\":{},\"verifiedMatches\":[{}],\"gaps\":[{}],\"unrelatedGaps\":[{}],\"unverifiedCandidates\":[{}],\"decisionPath\":[{}]{receipts_field}{execution_trace},\"provenanceCommand\":{}}}",
+        "{{\"schema\":\"nnanything.nn-code.single-table.v1\",\"runId\":{},\"status\":{},\"queryKind\":{},\"symbol\":{},\"language\":{},\"authorizedScopes\":{scopes_json},\"resultMode\":{},\"repoRoot\":{},\"dbPath\":{},\"model\":{{\"modelId\":{},\"blake3\":{},\"encoderVersion\":\"nnanything.nn-code.single-table.encoder.v1\"}},\"stepsExecuted\":{steps_exec},\"durationMs\":{dur},\"terminalReason\":{},\"flywheelQueued\":{fw_queued},\"gateRefusals\":[{}],\"verifiedCount\":{},\"verifiedMatches\":[{}],\"gaps\":[{}],\"unrelatedGaps\":[{}],\"unverifiedCandidates\":[{}],\"decisionPath\":[{}]{context_field}{receipts_field}{execution_trace},\"provenanceCommand\":{}}}",
         escape_json_str(run_id),
         escape_json_str(&status),
         escape_json_str(recorded_query_kind(&qk, &model_id)),
@@ -1479,7 +1496,10 @@ fn handle_table_subcommand(args: &[String]) -> ExitCode {
                     gaps.push(format!("{{\"file\":{},\"code\":\"FILE_NOT_RECORDED\"}}", escape_json_str(norm_f.as_deref().unwrap())));
                 }
                 let st = db.prepare(
-                    "SELECT sf.rel_path, sf.line, sf.col, COALESCE(sf.entity_kind,''), COALESCE(sf.linked_symbol,''), sf.caller_symbol, sf.receipt_id, r.file_blake3, sf.run_id
+                    "SELECT sf.rel_path, sf.line, sf.col, COALESCE(sf.entity_kind,''), COALESCE(sf.linked_symbol,''), sf.caller_symbol, sf.receipt_id, CASE WHEN r.op='VERIFY_CALL_AT' AND json_extract(r.target_arg,'$.sameHop')=1
+                    THEN (SELECT json_extract(value,'$.fileBlake3') FROM json_each(r.raw_payload,'$.sites')
+                          WHERE json_extract(value,'$.file')=sf.rel_path LIMIT 1)
+                    ELSE r.file_blake3 END, sf.run_id
                      FROM site_facts sf JOIN episodes e ON e.run_id = sf.run_id
                      JOIN receipts r ON r.receipt_id = sf.receipt_id AND r.run_id = sf.run_id
                      WHERE e.repo_id = ?1 AND sf.fact_state = 'verified_match'
