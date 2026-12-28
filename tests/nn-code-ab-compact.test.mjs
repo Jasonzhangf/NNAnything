@@ -178,8 +178,11 @@ test('symbols --compact encodes indexed dicts and shrinks handle_kernel_tool wel
       '--symbol', 'handle_kernel_tool',
       '--compact',
     ], db);
-    assert.equal(crateFull.status, 2);
-    assert.equal(crateCompact.status, 2);
+    // BUG-proj-cb4a27fd-0018: opaque Rust macro-context gaps return status=0 with incomplete/coverageComplete=false
+    assert.equal(crateFull.status, 0);
+    assert.equal(crateCompact.status, 0);
+    assert.equal(crateFull.json.status, 'incomplete');
+    assert.equal(crateFull.json.coverageComplete, false);
     assert.equal(crateCompact.json.verifiedCount, crateFull.json.verifiedCount);
     console.log('handle_kernel_tool ha-runtime symbols bytes:', crateFull.stdout.length, '->', crateCompact.stdout.length);
     assert.ok(crateCompact.stdout.length < 20_000 && crateCompact.stdout.length < crateFull.stdout.length);
@@ -203,8 +206,9 @@ test('Q6 ontology_gates.rs recovers all 67 handle_kernel_tool sites including li
     assert.equal(j.verifiedCount, 67, `expected 67 handle_kernel_tool matches in ontology_gates.rs, got ${j.verifiedCount}`);
     const after6258 = lines.filter((l) => l > 6258);
     assert.equal(after6258.length, 13, `expected 13 matches after line 6258, got ${after6258.length}: ${JSON.stringify(after6258)}`);
-    assert.ok(lines.includes(6348), `expected line 6348 in ${JSON.stringify(after6258)}`);
-    assert.ok(lines.includes(6933), `expected line 6933 in ${JSON.stringify(after6258)}`);
+    // HumanAgent PR #354 (ab88a00ce) shifted ontology_gates.rs lines by +9 (6348->6357, 6933->6942).
+    assert.ok(lines.includes(6357), `expected line 6357 in ${JSON.stringify(after6258)}`);
+    assert.ok(lines.includes(6942), `expected line 6942 in ${JSON.stringify(after6258)}`);
   });
 });
 

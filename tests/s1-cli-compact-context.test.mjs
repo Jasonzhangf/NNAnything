@@ -63,6 +63,7 @@ for (const flags of [[], ['--regex']]) test(`search returns source context (${fl
   const lines = readFileSync(join(root,file),'utf8').split('\n');
   const result = run(['search','--scope',file,'--pattern','readBit',...flags,'--context-lines','3','--compact']);
   const [hit] = result.matches;
+  const line = hit.l ?? hit.line;
   assert.notEqual(hit.contextStatus,'digest_unavailable');
-  assert.deepEqual(hit.contextLines,lines.slice(hit.line - 4,hit.line + 3));
+  assert.deepEqual(hit.contextLines,lines.slice(line - 4,line + 3));
 });

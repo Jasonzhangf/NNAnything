@@ -328,11 +328,6 @@ impl OutputView {
         }
         if truncated { out["contextTruncated"] = true.into(); }
         if compact_indexed {
-            if indexed {
-                for key in ["provenanceCommand", "stepsExecuted", "verifiedCount", "durationMs", "schema"] {
-                    out.as_object_mut().unwrap().remove(key);
-                }
-            }
             out["compactFormat"] = "short_keys_indexed".into();
             out["files"] = std::mem::take(&mut dictionaries[0]).into();
             if indexed {
@@ -652,6 +647,7 @@ fn run_single_symbol_episode_raw<'a>(
     declarations_only: bool,
     resolved_anchor: Option<(usize, usize)>,
     view: &OutputView,
+    context_consumer: bool,
 ) -> Result<(String, u8), String> {
     let started = now_ms();
     let seed_bytes = format!("{started}:{}:{symbol}:{}:{}", std::process::id(), query_kind.as_str(), lang.as_str());
@@ -785,7 +781,7 @@ fn run_single_symbol_episode_raw<'a>(
             ));
         }
     }
-    let context = !declarations_only && ep.anchor_file.is_none()
+    let context = context_consumer && !declarations_only && ep.anchor_file.is_none()
         && matches!(ep.query_kind, QueryKind::Calls | QueryKind::Symbols)
         && terminal_reason == Some("BLOCKING_SITE_GAP_PRESENT")
         && table_policy::context_only(db, &ep)?;
@@ -814,11 +810,12 @@ fn run_single_symbol_episode<'a>(
     resolved_anchor: Option<(usize, usize)>,
     batch_sites: Option<&mut BTreeSet<(String, u64, u64)>>,
     view: &mut OutputView,
+    context_consumer: bool,
 ) -> Result<(String, u8), String> {
     let (mut json_out, exit_u8) = run_single_symbol_episode_raw(
         context, inference, db, db_path, model, repo_root, repo_id, query_kind, symbol, lang,
         scopes, result_mode_all, anchor_file, anchor_line, anchor_col, max_depth, max_steps,
-        declarations_only, resolved_anchor, view,
+        declarations_only, resolved_anchor, view, context_consumer,
     )?;
     if let Some(sites) = batch_sites {
         let mut entry: Value = serde_json::from_str(&json_out).map_err(|e| e.to_string())?;
@@ -2378,7 +2375,7 @@ fn main() -> ExitCode {
                         let callers_res = run_single_symbol_episode_raw(
                             &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, QueryKind::Calls, sym, lang,
                             &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
-                            max_depth, max_steps, declarations_only, resolved_anchor, &view,
+                            max_depth, max_steps, declarations_only, resolved_anchor, &view, matches!(sub, "calls" | "symbols"),
                         );
                         let callees_res = collect_callees_raw(
                             &context, &db, &repo_id, &repo_canon, &scopes, lang, sym,
@@ -2407,12 +2404,12 @@ fn main() -> ExitCode {
                         let origin_res = run_single_symbol_episode_raw(
                             &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, QueryKind::ValueFlowOrigin, sym, lang,
                             &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
-                            max_depth, max_steps, declarations_only, resolved_anchor, &view,
+                            max_depth, max_steps, declarations_only, resolved_anchor, &view, false,
                         );
                         let sink_res = run_single_symbol_episode_raw(
                             &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, QueryKind::ValueFlowSink, sym, lang,
                             &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
-                            max_depth, max_steps, declarations_only, resolved_anchor, &view,
+                            max_depth, max_steps, declarations_only, resolved_anchor, &view, false,
                         );
                         match origin_res.and_then(|(pr, pe)| {
                             sink_res.and_then(|(sr, se)| {
@@ -2438,6 +2435,7 @@ fn main() -> ExitCode {
                             &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, query_kind, sym, lang,
                             &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
                             max_depth, max_steps, declarations_only, resolved_anchor, multi.then_some(&mut sites), &mut view,
+                            matches!(sub, "calls" | "symbols"),
                         ) {
                             Ok(result) => result,
                             Err(e) => return reject_json("EPISODE_EXECUTION_FAILED", &e),
