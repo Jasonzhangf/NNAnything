@@ -1375,3 +1375,44 @@ test("nn-code provides loose fallback matches on not_found without polluting ver
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('deleted worktree replay archives without losing receipts or retryable repositories', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nn-replay-'));
+  const db = join(dir, 'state.sqlite3');
+  const repo = join(dir, 'linked');
+  const git = (...args) => {
+    const p = spawnSync('git', ['-C', dir, ...args], {encoding:'utf8'});
+    assert.equal(p.status, 0, p.stderr);
+  };
+  try {
+    git('init', '-q');
+    writeFileSync(join(dir,'source.ts'), 'export function dispatchJob() { return 1; }\n');
+    git('add','source.ts');
+    git('-c','user.name=CI','-c','user.email=ci@example.invalid','commit','-qm','fixture');
+    git('worktree','add','--detach',repo,'HEAD');
+    const query = () => run(['discover-verify','--repo',repo,'--scope','source.ts','--language','ts','--symbol','dispatchJob','--model',MODEL,'--max-steps','1','--db-path',db]);
+    const q = query();
+    assert.equal(q.status,2,q.stdout);
+    const label = id => run(['flywheel','label','--run-id',id,'--db-path',db]);
+    const status = () => run(['flywheel','status','--db-path',db,'--base-model',MODEL]).json;
+    git('worktree','remove',repo);
+    const archived = label(q.json.runId);
+    console.log(archived.stdout, status());
+    assert.equal(archived.status,0);
+    assert.equal(status().queuedEpisodes,0);
+    assert.equal(status().archivedWorktreeEpisodes,1);
+    assert.equal(status().labeledCandidateRows,0);
+    assert.equal(run(['trace','--run-id',q.json.runId,'--db-path',db]).json.receipts.length,1);
+    mkdirSync(repo);
+    const restore = () => writeFileSync(join(repo,'source.ts'),readFileSync(join(dir,'source.ts')));
+    restore();
+    const ordinary = query();
+    rmSync(repo,{recursive:true});
+    assert.equal(label(ordinary.json.runId).status,4);
+    assert.equal(status().replayFailures[0].status,'pending_evidence');
+    mkdirSync(repo); restore();
+    assert.equal(label(ordinary.json.runId).status,0);
+    assert.equal(label(q.json.runId).json.labeledEpisodes,0);
+    assert.equal(status().queuedEpisodes,0);
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});

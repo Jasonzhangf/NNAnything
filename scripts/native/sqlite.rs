@@ -211,6 +211,12 @@ CREATE TABLE IF NOT EXISTS flywheel_cycles (
   detail_json       TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS flywheel_worktrees (
+  run_id TEXT PRIMARY KEY REFERENCES episodes(run_id) ON DELETE CASCADE,
+  git_dir TEXT,
+  archived_at_ms INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS flywheel_replay_failures (
   run_id             TEXT PRIMARY KEY REFERENCES episodes(run_id) ON DELETE CASCADE,
   checked_at_ms      INTEGER NOT NULL,
