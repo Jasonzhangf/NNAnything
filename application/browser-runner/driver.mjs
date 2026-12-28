@@ -15,6 +15,19 @@ import { appendFile, readFile, mkdtemp, rm } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
+const revealWord = /\b(search|filter|menu|toggle)\b/i;
+const riskText = /(log ?in|sign ?in|sign ?up|register|登录|注册|checkout|purchase|buy|pay|下单|支付|购买|delete|remove|删除)/i;
+const riskPath = /login|signin|checkout|payment/i;
+
+// Recheck the observations that Rust saw, without re-deciding eligibility.
+function sameRevealTarget(previous, elements, key) {
+  const before = previous?.find(e => e.elemKey === key);
+  const now = elements.find(e => e.elemKey === key);
+  return before && now && now.enabled && now.exposureState === "exposed" &&
+    ["tag", "role", "surfaceKind", "editable", "ariaExpanded", "ariaControls", "visibleLabel",
+     "revealWord", "riskText", "sameOrigin", "riskPath", "allowRevealNav"].every(k => before[k] === now[k]);
+}
+
 // Standalone foreground prompts only. Never inspect the challenge image.
 const riskPrompt = /^(?:请(?:先)?(?:拖动滑块完成拼图|完成安全验证|进行身份验证)|访问异常|账号异常|网络环境存在风险|(?:请求|操作|访问)(?:过于频繁|频繁|频次过高|次数过多)|正在(?:进行安全验证|检查您的浏览器|验证您是否是真人)|checking your browser|verifying you are human|安全验证|验证码|captcha|verify (?:you are )?human|too many requests)(?:[，,。！!：:.…\s]|$)/i;
 
@@ -183,21 +196,80 @@ async function isolatedChrome() {
   }
 }
 
+function isLoopbackHost(hostname) {
+  const h = (hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "127.0.0.1" || h === "::1" || h === "localhost" || h.endsWith(".localhost") || /^127\./.test(h);
+}
+
+function isPrivateOrUnsafeHost(hostname) {
+  const h = (hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h || isLoopbackHost(h) || h === "0.0.0.0" || h === "::") return true;
+  if (/^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) return true;
+  const m172 = /^172\.(\d+)\./.exec(h);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  if (/^(fe80:|fc|fd|::ffff:127\.|::ffff:10\.|::ffff:192\.168\.|::ffff:169\.254\.)/.test(h)) return true;
+  return false;
+}
+
 async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
   const space = await spaceFn({
     profile: profileId,
     url, goal,
     headless: process.env.NN_BROWSER_HEADLESS === "1",
   });
+  if (!space.media && goal?.allowLoopbackFixture === true && isWebSearch(goal) && goal?.fixtureEngine && isLoopbackHost(new URL(url).hostname)) {
+    space.media = searchRoutes.find(([, r]) => r.engine === goal.fixtureEngine)?.[1];
+  }
   const page = space.page || (typeof space.newPage === "function" ? await space.newPage() : null);
   if (!page) {
     await (space.finish?.({ keep: [] }) || space.close?.());
     throw new Error("ego-browser taskSpace did not expose a page handle");
   }
+  let ssrfBlocked = false;
+  if (goal?.goalKind === "page_read" && goal?.ssrfGuard === true) {
+    await page.route("**/*", async route => {
+      try {
+        const reqUrl = new URL(route.request().url());
+        const unsafeScheme = !["http:", "https:"].includes(reqUrl.protocol) || reqUrl.username || reqUrl.password;
+        const unsafeHost = isPrivateOrUnsafeHost(reqUrl.hostname)
+          && !(goal?.allowLoopbackFixture === true && isLoopbackHost(reqUrl.hostname));
+        if (unsafeScheme || unsafeHost) {
+          ssrfBlocked = true;
+          return route.abort("blockedbyclient");
+        }
+      } catch {
+        ssrfBlocked = true;
+        return route.abort("blockedbyclient");
+      }
+      return route.continue();
+    });
+  }
   try {
-    await page.goto(url, { waitUntil: "domcontentloaded", ...(space.media?.engine ? {timeout:30000} : {}) });
+    const response = await page.goto(url, { waitUntil: "domcontentloaded", ...(space.media?.engine ? {timeout:30000} : {}) });
+    if (ssrfBlocked) {
+      throw new Error("REDIRECT_SSRF_BLOCKED");
+    }
+    if (goal?.goalKind === "page_read") {
+      if (response && response.status() >= 400) {
+        throw new Error(`HTTP_STATUS_${response.status()}`);
+      }
+      let finalUrl;
+      try {
+        finalUrl = new URL(page.url());
+      } catch {
+        throw new Error("REDIRECT_SSRF_BLOCKED");
+      }
+      if (!["http:", "https:"].includes(finalUrl.protocol) || finalUrl.username || finalUrl.password) {
+        throw new Error("REDIRECT_SSRF_BLOCKED");
+      }
+      if (goal?.ssrfGuard === true && isPrivateOrUnsafeHost(finalUrl.hostname)
+          && !(goal?.allowLoopbackFixture === true && isLoopbackHost(finalUrl.hostname))) {
+        throw new Error("REDIRECT_SSRF_BLOCKED");
+      }
+    }
   } catch (error) {
     await (space.finish?.({ keep: [] }) || space.close?.());
+    if (ssrfBlocked) throw new Error("REDIRECT_SSRF_BLOCKED");
     throw error;
   }
   let cursorPos = { x: 64, y: 64 };
@@ -207,6 +279,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
   let pageNumber=1, expectedUrl=url, nextWitness;
   const more=goal?.loadMore===true && space.media?.more;
   const extracted=new Set();
+  let remainingChars=goal.maxChars ?? 12000;
   let loadedThrough=0, batch=1;
   let submitted = false;
   const priorLinks = new Set();
@@ -214,6 +287,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
   const query = search && goal.conditions.find(c=>c.kind==="fill_slot" && c.slotName===search.slotName).expectedValue;
   const submit = search && goal.conditions.find(c=>c.id===search.submitId);
 
+  let lastElements;
   const captureFrame = async (watchMs = 0) => {
     if (watchMs) {
       // Wake on a page change or the next bounded stability check. No input events.
@@ -225,7 +299,10 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
       }),{ms:watchMs,revision});
     }
-    const snapshot = await page.evaluate(async ({goalSpec, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber,batch}) => {
+    const snapshot = await page.evaluate(async ({goalSpec, wordSource, textSource, pathSource, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber,batch}) => {
+      const revealWord = new RegExp(wordSource, "i");
+      const riskText = new RegExp(textSource, "i");
+      const riskPath = new RegExp(pathSource, "i");
       let challenge=false;
       const checkLocation=()=>{
         if (!media) return;
@@ -357,9 +434,34 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       let activeEditable = false;
 
       const observeProperties = statusTo?.relation || statusTo?.names?.some(n=>typeof n==="object");
+      const reading = goalSpec.goalKind === "page_read";
+      const BLOCK_ROLE_SPECS = {h1:"heading",h2:"heading",h3:"heading",h4:"heading",h5:"heading",h6:"heading",
+        p:"paragraph",blockquote:"paragraph",pre:"code",table:"table",li:"list_item"};
+      const blockSelector = Object.keys(BLOCK_ROLE_SPECS).join(",");
+      const exclude = 'nav,header,footer,aside,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[hidden],[aria-hidden="true"],[data-ad],[role="dialog"],[aria-modal="true"],.ad,.advertisement,[aria-label="advertisement" i]';
+      const bodyRoot = reading && (["article","main",'[role="main"]'].map(sel=>document.querySelector(sel)).find(Boolean) || document.body);
+      const occurrences = new Map();
+      const blockFor = el => {
+        const blockKind = BLOCK_ROLE_SPECS[el.localName];
+        if (!blockKind || !bodyRoot.contains(el) || el.closest(exclude) || el.parentElement?.closest("pre,table,blockquote") ||
+            (el.localName==="li" && el.querySelector(blockSelector))) return;
+        const raw = el.innerText;
+        const norm = raw.trim().replace(/\s+/g," ");
+        if (norm.length<2) return;
+        const identity = blockKind+"|"+norm;
+        const index = occurrences.get(identity) ?? 0;
+        occurrences.set(identity,index+1);
+        let hash=2166136261;
+        for(const ch of identity+"|"+index) hash=Math.imul(hash ^ ch.codePointAt(0),16777619);
+        const text = ["code","table"].includes(blockKind) ? raw : norm;
+        return {key:"block:"+(hash>>>0).toString(16),blockKind,text,
+          ...(blockKind==="heading" ? {level:Number(el.localName[1])} : {}),
+          ...(bodyRoot===document.body ? {contentFallback:"body"} : {})};
+      };
       const allNodes = Array.from(
         document.querySelectorAll(
           "button, a[href], input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='menuitem'], [data-surface-kind], [data-item-key], article, h1, h2, h3, [role='status']" +
+          (reading ? ", "+blockSelector : "") +
           (observeProperties ? ", [aria-label]" : ""),
         ),
       );
@@ -480,6 +582,11 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         return parts.filter((_, i) => visible[i]).map(t => t.data.trim());
       }));
       hasCaptchaBarrier = challenge || foreground.some(text => text.some(s => prompt.test(s)) || prompt.test(text.join("")));
+      if (reading) {
+        const notices=foreground.map(parts=>parts.join(" "));
+        hasAuthBarrier=notices.some(s=>/^(?:sign in|log in|login) to (?:continue|read)|登录后继续/i.test(s));
+        hasPaymentBarrier=notices.some(s=>/^(?:subscribe|pay) to (?:continue|read)|付费阅读/i.test(s));
+      }
       const recovery = goalSpec?.riskRecovery;
       let recoveryWitness;
       if (recovery) {
@@ -607,6 +714,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         };
       };
       for (const el of allNodes) {
+        const block = reading && blockFor(el);
         const op = effOpacity(el);
         if (op <= 0.05) continue;
         const r = el.getBoundingClientRect();
@@ -662,6 +770,10 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           .replace(/\s+/g, " ")
           .trim()
           .slice(0, 160);
+
+        const expanded = el.getAttribute("aria-expanded");
+        const ariaExpanded = expanded === "true" ? true : expanded === "false" ? false : null;
+        const ariaControls = el.getAttribute("aria-controls") || "";
 
         const elemKey = keyFor(el);
         const focused = activeEl === el;
@@ -725,7 +837,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
             else if (onResults && !link.search && itemLabel && !oldLinks.has(key)) itemKey = key;
           }
         }
-        let surfaceKind = nextHref ? "next_page" : explicitKind;
+        if (reading) itemKey = block?.key ?? "";
+        let surfaceKind = reading ? (itemKey ? "item" : "control") : nextHref ? "next_page" : explicitKind;
         // CSS capitalization changes innerText but leaves the witnessed text nodes unchanged.
         if(witnessPt && moreText.has(el) &&
             moreText.get(el).trim().replace(/\s+/g," ").toLowerCase()===media.more.label.toLowerCase() &&
@@ -777,7 +890,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
 
         const targetSlotName = el.getAttribute("data-slot") || el.getAttribute("name") || "";
         const currentValue = editable ? String(el.value ?? el.textContent ?? "") : "";
-        const itemFieldsJson = itemKey
+        const itemFieldsJson = block ? JSON.stringify(block) : itemKey
           ? JSON.stringify({ key: itemKey, label:itemLabel, ...(media ? {query:currentUrl.searchParams.get(media.param)} : search ? {query} : {}),
               ...snippetFields(el),
               ...(media?.engine ? {engine:media.engine,linkKind} : {}),
@@ -836,6 +949,12 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           hitY: Number((witnessPt ? witnessPt.y : top + ch * 0.5).toFixed(2)),
           effectiveOpacity: Number(op.toFixed(3)),
           visibleLabel: label,
+          ariaExpanded, ariaControls,
+          domObservation: true, revealWord: revealWord.test(label),
+          riskText: riskText.test(`${label} ${el.getAttribute("aria-label") || ""} ${el.innerText || ""}`),
+          allowRevealNav: goalSpec.allowRevealNav !== false,
+          sameOrigin: tag === "a" && el.origin === location.origin,
+          riskPath: tag === "a" && riskPath.test(el.pathname),
           ariaLabel:statusTo?.relation && exposureState==="exposed" ? el.getAttribute("aria-label") : undefined,
           currentValue,
           targetSlotName,
@@ -1034,8 +1153,28 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         seenBeforeSubmit,
         elements,
       };
-    }, {goalSpec: goal, riskSource: riskPrompt.source, statusTo, startUrl:expectedUrl, submitted, query,pageNumber,
+    }, {goalSpec: goal, wordSource: revealWord.source, textSource: riskText.source,
+      pathSource: riskPath.source, riskSource: riskPrompt.source, statusTo, startUrl:expectedUrl, submitted, query,pageNumber,
         prior:[...priorLinks],media:space.media,batch});
+    if(goal.goalKind==="page_read") {
+      let available=remainingChars;
+      let slots=(goal.conditions[0].targetCount ?? 60)-extracted.size;
+      for(const row of snapshot.elements) {
+        if(!row.itemKey || row.exposureState!=="exposed") continue;
+        if(extracted.has(row.itemKey) || !available || !slots) {
+          row.itemKey=""; row.surfaceKind="control"; row.itemFieldsJson="{}";
+          continue;
+        }
+        const fields=JSON.parse(row.itemFieldsJson);
+        const chars=Array.from(fields.text);
+        const limit=Math.min(available,["code","table"].includes(fields.blockKind)?4000:available);
+        fields.truncated=chars.length>limit;
+        fields.text=chars.slice(0,limit).join("");
+        available-=Math.min(limit,chars.length);
+        slots--;
+        row.itemFieldsJson=JSON.stringify(fields);
+      }
+    }
     if(trigger){
       started??=performance.now();
       proofOwner??=snapshot.proofOwner;
@@ -1071,6 +1210,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
     for (const link of links) delete link.nextHref;
     for (const key of snapshot.seenBeforeSubmit) priorLinks.add(key);
     delete snapshot.seenBeforeSubmit;
+    lastElements = snapshot.elements;
     lastEdge = snapshot.edge;
     return snapshot;
   };
@@ -1104,11 +1244,13 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       const timing=TIMING[op];
       const next=op==="BROWSER_NAV_OP" && cmd.navKind==="next";
       const loadingMore=more && op==="MOUSE_CLICK_AT";
+      if (goal.goalKind==="page_read" && !SEARCH_READ_OPS.has(op)) throw new Error("PAGE_READ_ONLY");
       if (space.media && !SEARCH_READ_OPS.has(op) && !next && !loadingMore) throw new Error("MEDIA_READ_ONLY");
       const previous=nextWitness;
+      const priorElements = lastElements;
       const boundEdge = lastEdge;
       const frameNow = await observeInPage();
-      if (frameNow.hasCaptchaBarrier) {
+      if (frameNow.hasCaptchaBarrier || (goal.goalKind==="page_read" && (frameNow.hasAuthBarrier || frameNow.hasPaymentBarrier))) {
         return {ok:true, actuationStatus:"refused_risk", refusalCode:"RISK_CONTROL_DETECTED",
           frame:frameNow, extractedItems:[], latencyMs:Date.now() - t0};
       }
@@ -1149,6 +1291,10 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
         const extractedItems = frame.elements
           .filter((e) => e.exposureState === "exposed" && e.surfaceKind === "item" && e.itemKey)
           .map((e) => ({ itemKey: e.itemKey, fieldsJson: e.itemFieldsJson }));
+        if(goal.goalKind==="page_read") for(const item of extractedItems) {
+          remainingChars-=Array.from(JSON.parse(item.fieldsJson).text).length;
+          extracted.add(item.itemKey);
+        }
         if(more) for(const item of extractedItems) extracted.add(item.itemKey);
         return {
           ok: true,
@@ -1199,7 +1345,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           return { fresh: true, hitX: cx, hitY: cy, domCount: document.getElementsByTagName("*").length };
         }, cmd);
 
-        if (!liveCheck.fresh) {
+        if (!liveCheck.fresh || (cmd.revealTrigger && !sameRevealTarget(priorElements, frameNow.elements, cmd.targetElemKey))) {
           const frame = await observeInPage();
           return {
             ok: true,
@@ -1218,6 +1364,15 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           await sleepMs(timing.move);
         }
         cursorPos = targetPt;
+        if (op === "MOUSE_CLICK_AT" && cmd.revealTrigger) {
+          const hit = await page.evaluate(({x,y,key}) => {
+            const node = window.__nnViewportState?.keyToWeak.get(key)?.deref();
+            return node?.contains(document.elementFromPoint(x,y)) === true;
+          }, {...targetPt,key:cmd.targetElemKey});
+          if (!hit)
+            return {ok:true,actuationStatus:"refused_stale",refusalCode:"TARGET_STALE_AT_ACTUATION",
+              frame:await observeInPage(),extractedItems:[],latencyMs:Date.now()-t0};
+        }
         if (op === "MOUSE_CLICK_AT") {
           if (statusTo || loadingMore) {
             const fresh = await observeInPage();
@@ -1264,6 +1419,14 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           if (submitting) submitted=true;
         }
         if(!loadingMore && !trigger) await sleepMs(timing.after);
+        if (cmd.revealTrigger) {
+          const navigation = await page.evaluate(() => ({newDocument: !window.__nnViewportState, origin: location.origin}));
+          if (navigation.newDocument) {
+            if (cmd.expectedTag !== "a" || goal.allowRevealNav === false || navigation.origin !== new URL(url).origin)
+              throw new Error("REVEAL_NAVIGATION_NOT_ALLOWED");
+            pageNumber++;
+          }
+        }
         const afterDomCount = await page.evaluate(() => document.getElementsByTagName("*").length);
         let frame = await observeInPage();
         if(trigger){
@@ -1470,6 +1633,8 @@ function parseViewportSpecFromHtml(html) {
       inputType: attr("type") || (tag === "input" ? "text" : ""),
       surfaceKind: attr("data-surface-kind") || "",
       label: attr("aria-label") || attr("placeholder") || inner,
+      ariaExpanded: attr("aria-expanded"), ariaControls: attr("aria-controls"),
+      inner, href: attr("href"),
       value: attr("value") || "",
       slotName: attr("data-slot") || attr("name") || "",
       itemKey: attr("data-item-key") || "",
@@ -1534,6 +1699,8 @@ async function openHttpViewportEngine(profileId, url, goal) {
       inputType: String(raw.inputType || ""),
       surfaceKind: String(raw.surfaceKind || ""),
       visibleLabel: String(raw.label ?? raw.visibleLabel ?? ""),
+      ariaExpanded: ({true:true,false:false})[raw.ariaExpanded] ?? null,
+      ariaControls: raw.ariaControls || "", inner: raw.inner || "", href: raw.href,
       currentValue: String(raw.value ?? raw.currentValue ?? ""),
       targetSlotName: String(raw.slotName ?? raw.targetSlotName ?? ""),
       itemKey: String(raw.itemKey || ""),
@@ -1597,6 +1764,7 @@ async function openHttpViewportEngine(profileId, url, goal) {
     return winner;
   };
 
+  let lastElements;
   const observeViewport = () => {
     frameRev += 1;
     const maxScrollY = maxScrollYOf();
@@ -1716,6 +1884,12 @@ async function openHttpViewportEngine(profileId, url, goal) {
         hitY: Number((witness ? witness.y : clipped.y + clipped.h * 0.5).toFixed(2)),
         effectiveOpacity: Number(n.opacity.toFixed(3)),
         visibleLabel: n.visibleLabel,
+        ariaExpanded: n.ariaExpanded, ariaControls: n.ariaControls,
+        domObservation: false, revealWord: revealWord.test(n.visibleLabel),
+        riskText: riskText.test(`${n.visibleLabel} ${n.inner}`),
+        allowRevealNav: goal.allowRevealNav !== false,
+        sameOrigin: n.tag === "a" && Boolean(n.href) && new URL(n.href,url).origin === new URL(url).origin,
+        riskPath: n.tag === "a" && riskPath.test(n.href),
         currentValue: n.currentValue,
         targetSlotName: n.targetSlotName,
         goalMatchScore,
@@ -1734,6 +1908,7 @@ async function openHttpViewportEngine(profileId, url, goal) {
           activeNodeObj.tag === "textarea"),
     );
 
+    lastElements = elements;
     return {
       docEpoch,
       frameRev,
@@ -1857,6 +2032,7 @@ async function openHttpViewportEngine(profileId, url, goal) {
         if (
           !target ||
           !target.connected ||
+          (cmd.revealTrigger && !sameRevealTarget(lastElements, observeViewport().elements, cmd.targetElemKey)) ||
           (cmd.expectedTag && target.tag !== cmd.expectedTag) ||
           (cmd.expectedLabel && target.visibleLabel !== cmd.expectedLabel)
         ) {
@@ -2283,13 +2459,22 @@ async function runDriverLoop(input,output,pageHost) {
           break;
         }
         try {
+          if (msg.cmd==="OPEN" && msg.goal?.goalKind==="page_read") {
+            const url=new URL(msg.url);
+            if(!/^https?:\/\/[^/@?#\\\s]+(?:[/?#]|$)/i.test(msg.url) || url.username || url.password)
+              throw new Error("INVALID_READ_URL");
+            if(typeof pageHost!=="function") throw new Error("PAGE_BACKEND_REQUIRED");
+          }
           if (msg.cmd==="DOCTOR") {
             if (!egoRuntime) throw new Error("EGO_RUNTIME_REQUIRED");
             await egoProfile({profile:gate.profileId},bindings);
             writeJsonLine({ok:true});
             continue;
           }
-          if ((gate.profileId==="media-default" || isWebSearch(msg.goal)) && !egoRuntime)
+          const loopbackSearchFixture = msg.goal?.allowLoopbackFixture === true
+            && isWebSearch(msg.goal)
+            && (() => { try { return isLoopbackHost(new URL(msg.url).hostname); } catch { return false; } })();
+          if ((gate.profileId==="media-default" || (isWebSearch(msg.goal) && !loopbackSearchFixture)) && !egoRuntime)
             throw new Error("EGO_RUNTIME_REQUIRED");
           if (Object.hasOwn(msg.goal ?? {}, "searchResults")) {
             const spec=msg.goal.searchResults;

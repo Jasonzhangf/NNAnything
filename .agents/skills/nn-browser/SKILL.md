@@ -46,7 +46,17 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 适配新页面的搜索框、提交、结果列表或续取锚点时，先用 [nn-page-search](../nn-page-search/SKILL.md)。只填写页面目标并回放验收。缺少通用算子时单独交回开发，不在适配过程中修改驱动或规则表。
 
-先定义独立 `profileId` 与结构化 `BrowserGoalSpec`。引擎仅观测当前视口 `[0, vw] x [0, vh]` 内的前景暴露元素，通过 64 维单一策略模型（`NNBIN001`）与物理门禁选择 12 个原子算子执行拟人动作，全程落盘唯一 SQLite WAL 状态表。
+## `page_read` — structured page content
+
+Use `page_read` for a read-only extraction of visible content blocks from an HTTP(S) page. It returns ordered `heading`, `paragraph`, `code`, `table`, and `list_item` blocks collected from the main readable content. Navigation, header, footer, aside, and other page chrome are excluded. Repeated paragraphs are preserved in page order. The character budget is controlled by `maxChars` (default 12000; accepted range 1–60000).
+
+Example goal:
+
+```json
+{"goalKind":"page_read","profileId":"iso-search","url":"https://example.org/article","maxChars":12000,"conditions":[{"id":"blocks","kind":"extract_items","targetCount":60,"required":true}]}
+```
+
+The result reports its stop reason and unassessed regions. An iframe or canvas is not read by this top-document extractor; those regions remain explicitly unassessed. A login, CAPTCHA, or payment wall pauses for human handling. A successful local HTTP fixture proves the tested extractor behavior only; it does not establish broad public-site compatibility. Respect site access limits and do not treat HTTP errors (including rate limits) as successful extraction.
 
 | 任务场景 | 固定命令 | 说明 |
 | --- | --- | --- |

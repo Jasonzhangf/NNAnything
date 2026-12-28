@@ -191,11 +191,46 @@ pub struct ElementSnapshot {
     pub hit_y: f64,
     pub effective_opacity: f64,
     pub visible_label: String,
+    pub aria_expanded: Option<bool>,
+    pub aria_controls: String,
+    pub reveal_hint: bool,
     pub current_value: String,
     pub target_slot_name: String,
     pub goal_match_score: f64,
     pub item_key: String,
     pub item_fields_json: String,
+}
+
+pub struct RevealClues {
+    pub dom_observation: Option<bool>,
+    pub word: bool,
+    pub risk_text: Option<bool>,
+    pub allow_nav: bool,
+    pub same_origin: bool,
+    pub risk_path: Option<bool>,
+}
+
+// @table:decisions object=BrowserDecision module=nn-browser
+// Each element belongs to exactly one row. Only anchors require navigation evidence.
+const REVEAL_TRIGGER_RULES: &[(bool, fn(&ElementSnapshot, &RevealClues) -> bool)] = &[
+    (true, |_, c| c.allow_nav && c.same_origin && c.risk_path == Some(false)),
+    (false, |e, c| ["button", "summary"].contains(&e.tag.as_str()) || e.role == "button"
+        || (c.dom_observation == Some(true) && ["link", "menuitem"].contains(&e.role.as_str()))),
+];
+
+impl ElementSnapshot {
+    pub fn with_reveal_clues(mut self, clues: RevealClues) -> Result<Self, String> {
+        let rows = appsdk_table_engine::decide(
+            REVEAL_TRIGGER_RULES, appsdk_table_engine::Mode::Unique,
+            |row| row.0 == (self.tag == "a"),
+            |row| Ok(row.1(&self, &clues)),
+        )?;
+        self.reveal_hint = rows[0] && clues.dom_observation.is_some() && !self.editable
+            && !["auth", "payment", "dismiss"].contains(&self.surface_kind.as_str())
+            && clues.risk_text == Some(false) && self.aria_expanded != Some(true)
+            && (self.aria_expanded == Some(false) || !self.aria_controls.is_empty() || clues.word);
+        Ok(self)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -313,10 +348,17 @@ pub fn enumerate_candidates(ctx: &DecisionContext) -> Vec<ActionCandidate> {
     candidates_with_timer(ctx,false)
 }
 
+pub fn missing_required_slots<'a>(ledger: &'a [LedgerCondition], elements: &[ElementSnapshot]) -> HashSet<&'a str> {
+    ledger.iter().filter(|c| c.required && c.cond_kind == "fill_slot" && c.status != "satisfied")
+        .map(|c| c.slot_name.as_str()).filter(|slot| !elements.iter().any(|e|
+            e.editable && e.exposure_state == "exposed" && e.target_slot_name == *slot)).collect()
+}
+
 pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCandidate> {
     let vw = ctx.frame.vw.max(1.0);
     let vh = ctx.frame.vh.max(1.0);
 
+    let needs_reveal = !missing_required_slots(&ctx.ledger, &ctx.elements).is_empty();
     let mut pending_fill_by_slot: HashMap<String, String> = HashMap::new();
     let mut echoed_fill_slots: HashSet<String> = HashSet::new();
     let mut total_required = 0usize;
@@ -329,7 +371,7 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
     for cond in &ctx.ledger {
         if cond.required {
             total_required += 1;
-            if cond.status == "satisfied" {
+            if matches!(cond.status.as_str(), "satisfied" | "satisfied_at_bottom") {
                 satisfied_required += 1;
             }
         }
@@ -357,7 +399,7 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
     }
 
     let all_required_satisfied = total_required > 0 && satisfied_required == total_required;
-    let pending_extract_needed = extract_target_total > extract_current_total;
+    let pending_extract_needed = !all_required_satisfied && extract_target_total > extract_current_total;
 
     let named_target=|el:&ElementSnapshot,exact| el.in_modal && el.exposure_state=="exposed"
         && ctx.ledger.iter().any(|c|c.required && c.cond_kind=="click_target"
@@ -721,6 +763,8 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             (true, "open_modal_dismiss", 0.96)
         } else if el.editable && matches_pending_fill && !el.focused {
             (true, "open_focus_pending_input", 0.91)
+        } else if needs_reveal && !prior_clicked && el.reveal_hint {
+            (true, "reveal_trigger", el.goal_match_score)
         } else if pending_fill_count == 0 && matches_pending_click && container_confirmed && !prior_clicked {
             (true, "open_confirmed_container_click", (0.82 + 0.15 * el.goal_match_score).clamp(0.0, 0.97))
         } else if pending_fill_count == 0 && matches_pending_click && container_unbound && !prior_clicked {

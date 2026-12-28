@@ -1,5 +1,31 @@
 # 当前任务
 
+### 2026-12-27 H5 独审：工程整改通过，整体 rejected
+
+独审 `rev-124d2f4609`（deliveryVersion=14）对应 `832a35dde0af7b163e485fe8bfa4bcc873c936ce`，依赖 H4 `3e17e6c`。见 `/Users/fanzhang/.humanagent/reviews/task-bee170f2-task-bee170f2.md` 和 `../h5-review-832a35d/ReviewReceipt.md`。这是技术审查，不是 Alice 采用审计。
+
+- 工程整改：白盒与黑盒在 `ebb2d5d` 均退出 1，在 `9a5865a` 均退出 0。默认测试改用 `dist/bin/nn-browser`，缺依赖时跳过不算通过；显式环境通过。`git check-ignore` 命中 `scripts/native/target/`。这些结果仅证明本地工程路径。
+- Wikipedia 未提交。`../h5-wiki-driver-20261227/` 的 `evidence.md`、`legal.txt` 和 `witness.csv` 记录运行视口 `vw=1015, vh=724, docEpoch=1`，帧 138–144 的 `legalCount` 依次为 `2,2,2,1,1,1,1`。138 点击 `el-2` 展开，仅算子进展；139 在空的 `el-63` 输入，`echoMatched=true`。140 回显 `Neuro-symbolic AI`，首次偏离：`el-64` Search 已合法，却选择滚动。141–143 仅可滚动；144 预算耗尽，`STOP_UNACHIEVABLE`，`submit` 仍为 `pending`。`navigation.csv` 仅有表头，无结果页证据。
+- FiLM：缺获审的 GoalCond 槽位映射和增量后训练配方。启用 FiLM 且存在合法展开候选时返回 `REVEAL_GOAL_CONDITION_MAPPING_REQUIRED`。未执行 Goal 翻转配对、100 次置换、校准或静态基线对照。候选仍为 `uncalibrated/not_applied`。
+
+#### 前期工程回放与实站记录
+
+工程复审 Defect-2：`9a5865a65993734b2ffe398dff4e64acf35e2fc4`。从归档目录执行 `node --test ../nn-browser-h5-20261226/tests/nn-browser-reveal.test.mjs`，无环境变量时跳过 3、失败 0；设置 NN_TEST_PLAYWRIGHT 与 NN_BROWSER_MODEL 后默认 dist/bin/nn-browser 通过 3、失败 0。`cargo test --manifest-path scripts/native/Cargo.toml` 主套件 213 passed / 0 failed / 1 ignored，另 1 + 15 passed。回执和日志在 `../h5-submit-20261227/`，red/bound/verified/gate.json 记录红绿 SHA。
+
+从归档目录运行 `../nn-browser-h5-20261226/tests/replay/h5-reveal/replay.sh`（需 npm run build、Playwright 和本机模型）。单路执行同目录 `run.sh red white`、`run.sh red black`，`ebb2d5dc1b2e86de56eb8d2c8f06464fcfbcfaed` 分别报 `true !== false`、`[]` 而非 `['/results?search=loopback']`，各 fail 1。换 `green white`、`green black` 各 pass 1、fail 0。未提交项仅外部证据和本机构建缓存，无待提交源码。未复测 Wikipedia，未调整排名或采用状态。
+
+证据 `/Volumes/extension/playground/proj-cb4a27fd/h5-retest-20261227/`。Chrome `red.log` 复现同名展开链接被计入提交。修复后前置展开和输入框聚焦均不记为 click_target。`default.log` 中同源 `<a href="/search">` 可展开，跨源和登录链接未开放，首步 legalCount=1，无需修改 HTMLAnchorElement 的 origin/pathname 判断。输入回显后点击独立按钮，服务端收到 `/results?search=loopback`。Rust 测试和本树 debug 构建通过。
+
+`wiki.sh` 使用独立 iso-search、本树 run/trace、默认库；`viewport.log` 实测 innerWidth=1015。`run-1798370247117-76b71155daee8fdace5737a7` 的 `trace.json`、`witness.csv`：首帧 el-2 展开，subProgress=true、goalProgress=false、reveal_trigger_opened_slot；el-63 输入，el-65 回显 Neuro-symbolic AI，按钮从 el-64 重绘到 el-88。`witness.csv` 与 `../h5-submit-20261227/candidate-audit.csv` 对照：决策 133–135 连续三帧，Search 按钮 el-88 均可见且合法，但均未选中。随后等待两次、滚动两次，含终止步 legalCount=2/2/3/3/3/1/1，原预算耗尽，RC=3，submit pending，无提交点击与结果页。未改排序、未训练，429 未测，FiLM 未验，候选未采用（uncalibrated/not_applied）。会话关闭见 run.err。
+
+### 2026-12-27 H5 Wikipedia：窄屏未测，宽屏提交误判
+
+`ebb2d5d` 本树 debug nn-browser，证据 `/Volumes/extension/playground/proj-cb4a27fd/h5-run-20261227/`。`engineering/loopback.log` 为本地展开和无效点击对照；`engineering/commands.txt` 所列 NNBIN001 v1 仅供工程诊断。缺 H5 v2 目标角色与候选映射、获审 recipe，不计模型成绩，未训练或采用。
+
+`wiki/doctor.json`：http-viewport doctor 返回 `EGO_RUNTIME_REQUIRED`；`wiki/ego.json`：独立 iso-search 检查通过。真实首页 `wiki/goal.json` → `run.json` / `trace.json` / `witness.csv`：实测 1360×884，首帧已有暴露的 search 输入框，非要求的 vw=1015 折叠态。点击输入框 el-2 → 输入 Neuro-symbolic AI 并回显 → STOP_ACHIEVED，legalCount 依次 2/2/1。首击 subProgress=false，无 reveal_trigger_opened_slot；提交条件却以 clicked_live_target:el-2 满足，未点击 Search 按钮 el-3，无结果页证据。RC=0 不能认定完成提交。需在实测宽度 1015 下另验；本次会话关闭见 `wiki/run.err`。
+
+`wiki1015/`：同一 `ebb2d5d` 二进制在独立 iso-search（Profile 3）内用 CDP `Browser.setWindowBounds` 设 1015×800，实测 innerWidth=1015、innerHeight=724、dpr=1（`wiki1015/viewport-control.mjs`、`viewport-probe-wiki.mjs`）。`runId run-1798369646460-ce7bc934ed66d47f064d30fd`，status Achieved，RC=0，3 帧均 vw=1015 vh=724，无 captcha/auth/payment/modal，unassessedCount=0。step0 MOUSE_CLICK_AT el-2（a link Search，reveal_hint=1）legalCount=2、labelReason=reveal_trigger_opened_slot、subProgress=true、domAddedCount=3，帧 1 无 input，帧 2 出现 input el-63（search）与 button el-64（Search）；step1 KEY_TYPE_TEXT el-63 echoMatched=true，帧 3 current_value=Neuro-symbolic AI；step2 STOP_ACHIEVED labelReason=NO_CAUSAL_PROGRESS_WITNESS。提交仍未发生：全程未点击 el-64，`navigation_witnesses` 为空，submit 证据仍为 clicked_live_target:el-2。折叠→输入在 1015 下真实成立，提前 STOP_ACHIEVED 缺陷保留。无 429 与登录风控；未强选、未站点硬编码。非模型成绩，候选保持 `uncalibrated/not_applied`。回执与命令见 `wiki1015/evidence.md`。
+
 ### 2026-12-25 S1-A：同集对照仅在 Browser 本地夹具上成立
 
 证据根目录：`/Volumes/extension/playground/proj-cb4a27fd/s1-run-20261224/`。候选保持 `uncalibrated/not_applied`。以下复用离线原件，不代表线上晋升或真实站点收益。
@@ -5495,3 +5521,18 @@ fix-r1 提交 `be57ddd`（31 文件）修复原整体 Review 两项 P1：P1-A �
 - 资产与隔离桌面依赖（`reassets/result.md`、`refull/preflight.log`）：`NN_HANDWIRED_ROOT`、`NN_CWD_RELATION_PROFILE` 可定位并校验；`NN_CLI_COMMAND_PROFILE` 仅历史 10×30 候选，需 `migrateCliCommandProfileToCurrent` 才过当前校验，`command/*/candidate.json` 未见原生 13×38；`NN_CODE_TEST_RUST_INNER_DOC_PACKAGE` 未定位。`tests/nn-computer.test.mjs` 未运行，未证实桌面隔离（有效 UID 与控制台用户一致，测试会枚举应用）。`npm run test:full` 未运行。
 
 构建、类型检查与 Cargo release 的日志另存 `hands-run-20261226/postbuild/`。
+
+### 2026-12-27 H6：nn-browser L2 受控两跳组合（search -> read-top K）与双“手”实战验收（BUG-proj-cb4a27fd-0015）
+
+基于 H5 提交 `87d89ff` 在分支 `feat/nn-browser-h6-20261227` 完成 H6：
+
+- **SESE 编排图**：新增 `workflows/browser-search-read.graph.json`（4 节点 4 边 4 波次），经 `dagpipe graph validate` 与 `dagpipe graph inspect` 校验通过。
+- **核心实现**：
+  - `scripts/native/browser_schema.rs`：为 `episodes` 表增加 `parent_run_id` 列及幂等迁移，确保同一 `search` 与其派生 `page_read` 会话共用唯一库并保留父子关联。
+  - `scripts/native/nn_browser.rs`：打通 `nn-browser search --read-top K`（`K` 限制 `1..=5`、URL 去重、loopback/私网 SSRF 拦截、逐 URL 隔离会话读取、单条失败/风控/4xx 记为 `unassessed`/`paused_human` 且不阻塞后续条目、`MergeReport` 单一 JSON 汇总），并支持测试专用 `--allow-loopback-fixture` / `--fixture-search-url`。
+  - `application/browser-runner/driver.mjs`：在 `page_read` 模式增加 HTTP `>= 400` 状态拒收与 `ssrfGuard` 重定向拦截（`page.route` + 终态 URL 校验）。
+- **验证回执**：
+  - `cargo test --bin nn-browser`：1 passed, 0 failed。
+  - `tests/nn-browser-h6.test.mjs`：5/5 通过（非法 `--read-top`/未授权夹具参数拒收、去重 + `--read-top 2` + 404 隔离 + `parent_run_id` 入库、验证码 + `169.254.169.254` SSRF 隔离不阻塞后续有效页、`ssrfGuard` 重定向拦截）。
+  - `tests/nn-browser-h4.test.mjs`：12/12 通过；`tests/nn-browser-reveal.test.mjs`（`NN_TEST_PLAYWRIGHT`）：4/4 通过。
+  - §8.2 矩阵：`nn-code` 4 项（865B / 3415B / `symbolCount=79` + 正则 / 多语言 `discover-verify`）与折叠控件 4/4 全部实测通过；公网 Bing live 观察在无 `ego-browser` 守护的无头环境返回 `EGO_RUNTIME_FAILED`（非阻断观察，已用本地 Bing 夹具密封验证）。

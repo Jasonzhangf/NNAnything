@@ -968,6 +968,9 @@ pub fn validate_policies() -> Result<(), String> {
     for [empty, exhausted] in boolean_inputs() {
         observation_plan(empty, exhausted)?;
     }
+    for [opened, navigated] in boolean_inputs() {
+        reveal_progress(opened, navigated)?;
+    }
     for [blocking, named, witnessed] in boolean_inputs() {
         decide_modal(blocking, named, witnessed)?;
     }
@@ -981,7 +984,31 @@ fn boolean_inputs<const N: usize>() -> impl Iterator<Item = [bool; N]> {
     (0..1usize << N).map(|bits| std::array::from_fn(move |i| bits & (1 << i) != 0))
 }
 
+#[derive(Clone, Copy)]
+pub struct RevealProgress {
+    pub no_effect: bool,
+    pub label_reason: Option<&'static str>,
+}
+
+// @table:decisions object=BrowserDecision module=nn-browser
+const REVEAL_PROGRESS_RULES: &[(bool, Option<bool>, RevealProgress)] = &[
+    (false, None, RevealProgress { no_effect: true, label_reason: None }),
+    (true, Some(false), RevealProgress { no_effect: false, label_reason: Some("reveal_trigger_opened_slot") }),
+    (true, Some(true), RevealProgress { no_effect: false, label_reason: Some("reveal_slot_via_navigation") }),
+];
+
+pub fn reveal_progress(slot_revealed: bool, navigated: bool) -> Result<RevealProgress, String> {
+    let rows = appsdk_table_engine::decide(
+        REVEAL_PROGRESS_RULES, appsdk_table_engine::Mode::Unique,
+        |row| row.0 == slot_revealed && row.1.is_none_or(|value| value == navigated),
+        |row| Ok(row.2),
+    )?;
+    Ok(rows[0])
+}
+
 // Only the matching required condition can supervise a successful actuation.
+pub const FILL_PREREQUISITE_CLICKS: &[&str] = &["reveal_trigger", "open_focus_pending_input"];
+
 pub const PROGRESS_LINKS:&[(BrowserOp,&str)]=&[
     (BrowserOp::MouseClickAt,"click_target"),
     (BrowserOp::MouseClickAt,"dismiss_modal"),

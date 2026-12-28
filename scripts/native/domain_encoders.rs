@@ -172,7 +172,10 @@ fn goal_condition(intent: &Value) -> [f64; nnbin::COND_DIM] {
 }
 
 // Only these versioned intents have a separate schema. Legacy goal bits remain role bits.
-const SPLIT_SCHEMAS: [(Domain, &str, u64); 1] = [(Domain::Browser, "browser-search-scope-v1", 4)];
+const SPLIT_SCHEMAS: [(Domain, &str, u64); 2] = [
+    (Domain::Browser, "browser-search-scope-v1", 4),
+    (Domain::Browser, "browser-reveal-slot-v1", 1 << 8),
+];
 
 pub fn encode(domain: Domain, observation: &Value, intent: &Value) -> Result<([f64; nnbin::INPUT_DIM], [f64; nnbin::COND_DIM]), String> {
     let schema_role_bits = SPLIT_SCHEMAS.iter()

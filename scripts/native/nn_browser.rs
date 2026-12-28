@@ -239,6 +239,7 @@ impl Drop for BrowserDriverGuard {
 
 #[derive(Clone, Debug)]
 struct ParsedGoalSpec {
+    max_chars: i64,
     recovery_ms: Option<u64>,
     status_condition: Option<StatusCondition>,
     profile_id: String,
@@ -502,6 +503,12 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         .or_else(|| val.field_str("goal_kind"))
         .unwrap_or("browser_goal")
         .to_string();
+    let read = goal_kind == "page_read";
+    let max_chars = val.field_i64("maxChars").unwrap_or(12000);
+    if read && (!safe_http_url(&url) || !(1..=60000).contains(&max_chars)
+        || val.field("riskRecovery").is_some() || val.field("searchResults").is_some()) {
+        return Err("invalid page_read URL, options or maxChars".into());
+    }
     let follow_next_page = val.field_bool("followNextPage") == Some(true);
     let load_more = val.field_bool("loadMore") == Some(true);
     if load_more && (goal_kind != "web_search" || follow_next_page) {
@@ -515,7 +522,7 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         .or_else(|| val.field_i64("max_steps"))
         .unwrap_or(DEFAULT_MAX_STEPS)
         .clamp(1, if follow_next_page { browser_tables::MAX_PAGED_SEARCH_STEPS } else { 200 });
-    let stop_before_pay = val.field_bool("stopBeforePay").unwrap_or(true);
+    let stop_before_pay = read || val.field_bool("stopBeforePay").unwrap_or(true);
     let allow_nav_back = val.field_bool("allowNavBack").unwrap_or(false);
     let submit_on_enter = val.field_bool("submitOnEnter").unwrap_or(false);
 
@@ -537,7 +544,7 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
                 .to_string();
             let slot_name = c.field_str("slotName").unwrap_or("").to_string();
             let expected_value = c.field_str("expectedValue").unwrap_or("").to_string();
-            let target_count = c.field_i64("targetCount").unwrap_or(1).max(1);
+            let target_count = if read { c.field_i64("targetCount").unwrap_or(60) } else { c.field_i64("targetCount").unwrap_or(1).max(1) };
             let required = c.field_bool("required").unwrap_or(true);
             conditions.push(LedgerCondition {
                 cond_id,
@@ -552,6 +559,10 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
             });
         }
     }
+    if read && (conditions.len()!=1 || conditions[0].cond_kind!="extract_items"
+        || !conditions[0].required || !(1..=200).contains(&conditions[0].target_count)) {
+        return Err("page_read requires one extract_items condition (1..200)".into());
+    }
     if conditions.is_empty() {
         return Err("BrowserGoalSpec requires at least one entry in 'conditions'".to_string());
     }
@@ -565,7 +576,18 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
             *n >= 1000.0 && *n <= RECOVERY_MAX_MS as f64)
             .ok_or("invalid riskRecovery timeoutMs")? as u64)
     } else { None };
+    if goal_kind == "page_read" && val.field_bool("ssrfGuard") == Some(true) {
+        if check_safe_read_url(&url, val.field_bool("allowLoopbackFixture") == Some(true)).is_err() {
+            return Err("unsafe page_read URL blocked by SSRF guard".into());
+        }
+    }
+    if goal_kind == "page_read" && val.field_bool("ssrfGuard") == Some(true) {
+        if check_safe_read_url(&url, val.field_bool("allowLoopbackFixture") == Some(true)).is_err() {
+            return Err("unsafe page_read URL blocked by SSRF guard".into());
+        }
+    }
     Ok(ParsedGoalSpec {
+        max_chars,
         recovery_ms,
         status_condition: StatusCondition::parse(&val, &conditions)?,
         profile_id,
@@ -851,11 +873,21 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
                 effective_opacity,
                 visible_label,
                 current_value: ev.field_str("currentValue").unwrap_or("").to_string(),
+                aria_expanded: ev.field_bool("ariaExpanded"),
+                aria_controls: ev.field_str("ariaControls").unwrap_or("").to_string(),
+                reveal_hint: false,
                 target_slot_name: ev.field_str("targetSlotName").unwrap_or("").to_string(),
                 goal_match_score: ev.field_f64("goalMatchScore").unwrap_or(0.0),
                 item_key: ev.field_str("itemKey").unwrap_or("").trim().to_string(),
                 item_fields_json: ev.field_str("itemFieldsJson").unwrap_or("").to_string(),
-            });
+            }.with_reveal_clues(browser_features::RevealClues {
+                dom_observation: ev.field_bool("domObservation"),
+                word: ev.field_bool("revealWord") == Some(true),
+                risk_text: ev.field_bool("riskText"),
+                allow_nav: ev.field_bool("allowRevealNav") == Some(true),
+                same_origin: ev.field_bool("sameOrigin") == Some(true),
+                risk_path: ev.field_bool("riskPath"),
+            })?);
         }
     }
 
@@ -959,14 +991,14 @@ fn persist_frame_and_elements(
                 enabled, editable, focused, in_modal,
                 clipped_x, clipped_y, clipped_w, clipped_h, hit_x, hit_y,
                 effective_opacity, visible_label, current_value, target_slot_name,
-                goal_match_score, item_key, item_fields_json
+                goal_match_score, item_key, item_fields_json, aria_expanded, aria_controls, reveal_hint
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14,
                 ?15, ?16, ?17, ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27
+                ?25, ?26, ?27, ?28, ?29, ?30
             )",
             &[
                 SqlParam::Int(frame_id),
@@ -996,6 +1028,8 @@ fn persist_frame_and_elements(
                 SqlParam::Float(el.goal_match_score),
                 SqlParam::Text(el.item_key.clone()),
                 SqlParam::Text(el.item_fields_json.clone()),
+                el.aria_expanded.map_or(SqlParam::Null, |v| SqlParam::Int(v as i64)),
+                SqlParam::Text(el.aria_controls.clone()), SqlParam::Int(el.reveal_hint as i64),
             ],
         )?;
     }
@@ -1017,6 +1051,7 @@ fn refresh_goal_ledger_from_observation(
     db: &BrowserDb,
     run_id: &str,
     parsed: &ParsedDriverFrame,
+    goal: &ParsedGoalSpec,
     clicked_label_ok: Option<(&str, &str, bool)>,
 ) -> Result<Vec<LedgerCondition>, String> {
     let extracted_total = db.query_i64(
@@ -1057,6 +1092,22 @@ fn refresh_goal_ledger_from_observation(
                 if current_count >= target_count {
                     status = "satisfied".to_string();
                     evidence = format!("extracted_{}_of_{}", current_count, target_count);
+                } else if goal.goal_kind == "page_read" && current_count > 0 {
+                    let chars = db.query_i64("SELECT SUM(length(json_extract(fields_json,'$.text'))) FROM extracted_items WHERE run_id=?1", &[SqlParam::Text(run_id.into())])?;
+                    let f = &parsed.frame;
+                    let keys = load_collected_keys(db, run_id)?;
+                    let exhausted = f.scroll_y >= f.max_scroll_y - 2.0 && !f.visual_loading && f.inflight_mutations == 0
+                        && !parsed.elements.iter().any(|el| el.surface_kind == "item" && el.exposure_state == "exposed" && !keys.contains(&el.item_key));
+                    if chars >= goal.max_chars {
+                        status = "satisfied".into();
+                        evidence = "max_chars".into();
+                    } else if exhausted {
+                        status = "satisfied_at_bottom".into();
+                        evidence = "no_new_blocks".into();
+                    } else {
+                        status = "pending".into();
+                        evidence.clear();
+                    }
                 }
             }
             "dismiss_modal" => {
@@ -1131,12 +1182,14 @@ fn refresh_goal_ledger_from_observation(
 
 fn load_attempt_history(
     db: &BrowserDb,
+    doc_epoch: i64,
     run_id: &str,
 ) -> Result<(HashMap<String, TargetAttemptHistory>, HashSet<String>), String> {
     let rows = db.query(
         "SELECT chosen_op, target_elem_key, actuation_status, no_effect
-         FROM receipts WHERE run_id = ?1 ORDER BY receipt_id ASC",
-        &[SqlParam::Text(run_id.to_string())],
+         FROM receipts r JOIN viewport_frames f ON f.frame_id = r.before_frame_id
+         WHERE r.run_id = ?1 AND (r.target_elem_key = '' OR f.doc_epoch = ?2) ORDER BY receipt_id ASC",
+        &[SqlParam::Text(run_id.to_string()), SqlParam::Int(doc_epoch)],
     )?;
     let mut by_elem: HashMap<String, TargetAttemptHistory> = HashMap::new();
     let mut global_no_effect: HashSet<String> = HashSet::new();
@@ -1319,7 +1372,7 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
                 COALESCE(r.dom_added_count, 0),
                 COALESCE(r.extracted_delta, 0),
                 COALESCE(r.no_effect, 0), pre.frame_id, r.receipt_id, post.frame_id,
-                d.label_reason, p.progressed, d.decision_id, d.chosen_idx, d.candidates_json
+                COALESCE(p.sub_progress_reason,d.label_reason), p.progressed, d.decision_id, d.chosen_idx, d.candidates_json, p.sub_progress_reason IS NOT NULL
          FROM decision_steps d
          LEFT JOIN decision_progress p ON p.decision_id=d.decision_id
          LEFT JOIN viewport_frames pre ON pre.frame_id = d.frame_id
@@ -1354,8 +1407,8 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
             let count=browser_flywheel::deserialize_candidates_json(r[20].as_str())
                 .map(|(_,g,_)|g.iter().filter(|x|**x).count().to_string()).unwrap_or_else(|_|"null".into());
             format!(
-                "{{\"decisionId\":{},\"chosenIndex\":{},\"legalCount\":{},\"labelReason\":{},\"goalProgress\":{},\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{},\"beforeFrameId\":{},\"receiptId\":{},\"afterFrameId\":{}}}",
-                r[18].as_i64(),r[19].as_i64(),count,escape_json_str(r[16].as_str()),progress,
+                "{{\"decisionId\":{},\"chosenIndex\":{},\"legalCount\":{},\"labelReason\":{},\"goalProgress\":{},\"subProgress\":{},\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{},\"beforeFrameId\":{},\"receiptId\":{},\"afterFrameId\":{}}}",
+                r[18].as_i64(),r[19].as_i64(),count,escape_json_str(r[16].as_str()),progress,r[21].as_i64()!=0,
                 r[0].as_i64(),
                 escape_json_str(r[1].as_str()),
                 escape_json_str(r[2].as_str()),
@@ -1439,6 +1492,10 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
             item_suffix.push_str(&format!(r#","navigation":[{}]"#, navigation.join(",")));
         }
     }
+    if ep[3].as_str()=="page_read" {
+        let regions=db.query("SELECT DISTINCT j.value FROM viewport_frames f, json_each(f.unassessed_json) j WHERE f.run_id=?1", &[SqlParam::Text(run_id.into())])?;
+        item_suffix.push_str(&format!(r#","unassessedRegions":[{}]"#,regions.iter().map(|r|r[0].as_str()).collect::<Vec<_>>().join(",")));
+    }
     if matches!(output, ItemOutput::Inline { compact:true, .. }) {
         return Ok(format!(r#"{{"ok":true,"runId":{},"status":{},"stopReason":{},"extractedItemsCount":{},"observationFailure":{}{} }}"#,
             escape_json_str(run_id), escape_json_str(ep[4].as_str()), escape_json_str(ep[5].as_str()), extracted_count, failure, item_suffix));
@@ -1488,8 +1545,8 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
 
 // @table:protocols
 const SUBCOMMAND_SPECS: &[(&str, &str, &[&str])] = &[
-    ("search", "web_search", &["--engine", "--query", "--top", "--follow-next-page", "--load-more", "--read-top"]),
-    ("read", "page_read", &["--url", "--max-chars", "--max-steps"]),
+    ("search", "web_search", &["--engine", "--query", "--top", "--follow-next-page", "--load-more", "--read-top", "--allow-loopback-fixture", "--fixture-search-url"]),
+    ("read", "page_read", &["--url", "--max-chars", "--max-steps", "--allow-loopback-fixture"]),
 ];
 
 fn argument_error(code: &str) -> i32 {
@@ -1505,32 +1562,109 @@ fn safe_http_url(raw: &str) -> bool {
         && !authority.contains(char::is_whitespace) && !raw.contains(char::is_control)
 }
 
+fn extract_url_host(raw: &str) -> Option<String> {
+    let (_, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        Some(authority[1..end].to_ascii_lowercase())
+    } else {
+        Some(authority.split(':').next()?.to_ascii_lowercase())
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    h == "127.0.0.1"
+        || h == "::1"
+        || h == "localhost"
+        || h.ends_with(".localhost")
+        || h.starts_with("127.")
+}
+
+fn is_non_loopback_private_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if h.is_empty() || h == "0.0.0.0" || h == "::" {
+        return true;
+    }
+    if h.starts_with("10.")
+        || h.starts_with("192.168.")
+        || h.starts_with("169.254.")
+        || h.starts_with("0.")
+        || h.starts_with("fe80:")
+        || h.starts_with("fc")
+        || h.starts_with("fd")
+        || h.starts_with("::ffff:127.")
+        || h.starts_with("::ffff:10.")
+        || h.starts_with("::ffff:192.168.")
+        || h.starts_with("::ffff:169.254.")
+    {
+        return true;
+    }
+    if let Some(rest) = h.strip_prefix("172.") {
+        if let Some(octet_str) = rest.split('.').next() {
+            if let Ok(octet) = octet_str.parse::<u8>() {
+                if (16..=31).contains(&octet) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn check_safe_read_url(raw: &str, allow_loopback: bool) -> Result<(), &'static str> {
+    if !safe_http_url(raw) {
+        return Err("UNSAFE_URL_SCHEME");
+    }
+    let Some(host) = extract_url_host(raw) else {
+        return Err("UNSAFE_URL_SCHEME");
+    };
+    if is_non_loopback_private_host(&host) {
+        return Err("UNSAFE_URL_SSRF");
+    }
+    if is_loopback_host(&host) && !allow_loopback {
+        return Err("UNSAFE_URL_SSRF");
+    }
+    Ok(())
+}
+
 fn shortcut(kind: &str, allowed: &[&str], args: &[String]) -> Result<i32, &'static str> {
     const INVALID: &str = "ARGUMENTS_INVALID";
-    const FUTURE: &str = "NOT_IMPLEMENTED_YET";
     let mut flags = HashMap::new();
     let mut iter = args.iter().map(String::as_str);
     while let Some(key) = iter.next() {
         if !allowed.contains(&key) && !matches!(key, "--compact" | "--db-path") { return Err(INVALID); }
         let value = match key {
-            "--compact" | "--follow-next-page" | "--load-more" => "true",
+            "--compact" | "--follow-next-page" | "--load-more" | "--allow-loopback-fixture" => "true",
             _ => iter.next().filter(|v| !v.trim().is_empty() && !v.starts_with("--")).ok_or(INVALID)?,
         };
         if flags.insert(key, value).is_some() { return Err(INVALID); }
     }
+    let allow_loopback = flags.contains_key("--allow-loopback-fixture");
     let mut run = vec!["--goal".to_owned()];
     if kind == "page_read" {
         let url = flags.get("--url").ok_or(INVALID)?;
         if !safe_http_url(url) { return Err(INVALID); }
         let mut goal = serde_json::json!({"goalKind":kind,"profileId":"iso-search","url":url});
+        if allow_loopback {
+            goal["allowLoopbackFixture"] = true.into();
+        }
         for (flag, field) in [("--max-chars","maxChars"),("--max-steps","maxSteps")] {
             if let Some(value) = flags.get(flag) {
                 goal[field] = value.parse::<u32>().ok().filter(|n| *n>0).ok_or(INVALID)?.into();
             }
         }
-        return Err(FUTURE);
+        goal["conditions"] = serde_json::json!([{"id":"blocks","kind":"extract_items","targetCount":60}]);
+        run.push(goal.to_string());
+        if let Some(path) = flags.get("--db-path") { run.extend(["--db-path".into(), (*path).into()]); }
+        return Ok(cmd_run(&run, Some((60, flags.contains_key("--compact")))));
     }
-    if flags.contains_key("--read-top") { return Err(FUTURE); }
+    let read_top = if let Some(v) = flags.get("--read-top") {
+        Some(v.parse::<usize>().ok().filter(|n| (1..=5).contains(n)).ok_or(INVALID)?)
+    } else {
+        None
+    };
     let top = flags.get("--top").unwrap_or(&"10").parse::<usize>().ok()
         .filter(|n| (1..=50).contains(n)).ok_or(INVALID)?;
     let engine = flags.get("--engine").ok_or(INVALID)?;
@@ -1556,16 +1690,53 @@ fn shortcut(kind: &str, allowed: &[&str], args: &[String]) -> Result<i32, &'stat
         .arg(engine).arg(query).arg(follow.to_string()).arg(more.to_string()).output().map_err(|_| ROUTE_ERROR)?;
     if !response.status.success() { return Err(if response.stderr.is_empty() { INVALID } else { ROUTE_ERROR }); }
     let mut goal: serde_json::Value = serde_json::from_slice(&response.stdout).map_err(|_| ROUTE_ERROR)?;
+    if let Some(fixture_url) = flags.get("--fixture-search-url") {
+        if !allow_loopback || !safe_http_url(fixture_url) {
+            return Err(INVALID);
+        }
+        let Some(host) = extract_url_host(fixture_url) else {
+            return Err(INVALID);
+        };
+        if !is_loopback_host(&host) {
+            return Err(INVALID);
+        }
+        goal["url"] = (*fixture_url).into();
+        goal["fixtureEngine"] = (*engine).into();
+    }
+    if allow_loopback {
+        goal["allowLoopbackFixture"] = true.into();
+    }
     goal["goalKind"] = kind.into();
     goal["followNextPage"] = follow.into();
     goal["loadMore"] = more.into();
     goal["conditions"] = serde_json::json!([{"id":"items","kind":"extract_items","targetCount":top}]);
+    if let Some(k) = read_top {
+        return Ok(run_search_read(
+            engine,
+            query,
+            &goal.to_string(),
+            top,
+            k,
+            allow_loopback,
+            flags.get("--db-path").copied(),
+        ));
+    }
     run.push(goal.to_string());
     if let Some(path) = flags.get("--db-path") { run.extend(["--db-path".into(), (*path).into()]); }
     Ok(cmd_run(&run, Some((top, flags.contains_key("--compact")))))
 }
 
 fn cmd_run(args: &[String], search: Option<(usize,bool)>) -> i32 {
+    let (code, _, _) = run_episode_internal(args, search, None, false);
+    code
+}
+
+fn run_episode_internal(
+    args: &[String],
+    search: Option<(usize,bool)>,
+    parent_run_id: Option<&str>,
+    capture: bool,
+) -> (i32, Option<String>, Option<String>) {
     let mut inline = search.is_some();
     let mut goal_arg: Option<String> = None;
     let mut run_id_arg: Option<String> = None;
@@ -1601,18 +1772,20 @@ fn cmd_run(args: &[String], search: Option<(usize,bool)>) -> i32 {
                 i += 1;
             }
             other => {
-                eprintln!(
+                let msg = format!(
                     "{{\"ok\":false,\"errorCode\":\"INVALID_FLAG\",\"message\":{}}}",
                     escape_json_str(&format!("unknown flag: {}", other))
                 );
-                return EXIT_USAGE_OR_ERROR;
+                if !capture { eprintln!("{}", msg); }
+                return (EXIT_USAGE_OR_ERROR, None, Some(msg));
             }
         }
     }
 
     let Some(goal_input) = goal_arg else {
-        eprintln!("{{\"ok\":false,\"errorCode\":\"MISSING_GOAL\",\"message\":\"--goal <json-or-file> is required\"}}");
-        return EXIT_USAGE_OR_ERROR;
+        let msg = "{\"ok\":false,\"errorCode\":\"MISSING_GOAL\",\"message\":\"--goal <json-or-file> is required\"}".to_string();
+        if !capture { eprintln!("{}", msg); }
+        return (EXIT_USAGE_OR_ERROR, None, Some(msg));
     };
 
     let raw_goal = if goal_input.trim_start().starts_with('{') {
@@ -1621,11 +1794,12 @@ fn cmd_run(args: &[String], search: Option<(usize,bool)>) -> i32 {
         match fs::read_to_string(&goal_input) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!(
+                let msg = format!(
                     "{{\"ok\":false,\"errorCode\":\"GOAL_READ_ERROR\",\"message\":{}}}",
                     escape_json_str(&format!("failed to read {}: {}", goal_input, e))
                 );
-                return EXIT_USAGE_OR_ERROR;
+                if !capture { eprintln!("{}", msg); }
+                return (EXIT_USAGE_OR_ERROR, None, Some(msg));
             }
         }
     };
@@ -1633,26 +1807,31 @@ fn cmd_run(args: &[String], search: Option<(usize,bool)>) -> i32 {
     let goal = match parse_goal_spec(&raw_goal) {
         Ok(g) => g,
         Err(msg) => {
-            println!(
+            let out = format!(
                 "{{\"ok\":false,\"errorCode\":\"INVALID_GOAL_SPEC\",\"message\":{}}}",
                 escape_json_str(&msg)
             );
-            return EXIT_USAGE_OR_ERROR;
+            if !capture { println!("{}", out); }
+            return (EXIT_USAGE_OR_ERROR, None, Some(out));
         }
     };
 
-    if !safe_http_url(&goal.url) { return argument_error("ARGUMENTS_INVALID"); }
-    if goal.goal_kind == "page_read" { return argument_error("NOT_IMPLEMENTED_YET"); }
+    if !safe_http_url(&goal.url) {
+        if !capture { return (argument_error("ARGUMENTS_INVALID"), None, None); }
+        return (EXIT_USAGE_OR_ERROR, None, Some(r#"{"ok":false,"errorCode":"ARGUMENTS_INVALID"}"#.to_string()));
+    }
+    inline |= goal.goal_kind == "page_read";
     // Hard profile gate BEFORE touching driver or browser!
     let verified_profile = match validate_isolated_profile_id(&goal.profile_id) {
         Ok(p) => p,
         Err(gate_err) => {
-            println!(
+            let out = format!(
                 "{{\"ok\":false,\"status\":\"Rejected\",\"errorCode\":{},\"message\":{}}}",
                 escape_json_str(gate_err.code()),
                 escape_json_str(&gate_err.message())
             );
-            return EXIT_PROFILE_GATE_REFUSED;
+            if !capture { println!("{}", out); }
+            return (EXIT_PROFILE_GATE_REFUSED, None, Some(out));
         }
     };
 
@@ -1664,22 +1843,24 @@ fn cmd_run(args: &[String], search: Option<(usize,bool)>) -> i32 {
     let db = match BrowserDb::open(&paths.db_path) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!(
+            let msg = format!(
                 "{{\"ok\":false,\"errorCode\":\"DB_OPEN_ERROR\",\"message\":{}}}",
                 escape_json_str(&e)
             );
-            return EXIT_USAGE_OR_ERROR;
+            if !capture { eprintln!("{}", msg); }
+            return (EXIT_USAGE_OR_ERROR, None, Some(msg));
         }
     };
 
     let bound_model = match ensure_model_loaded(&db, &paths.model_path) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!(
+            let msg = format!(
                 "{{\"ok\":false,\"errorCode\":\"MODEL_LOAD_ERROR\",\"message\":{}}}",
                 escape_json_str(&e)
             );
-            return EXIT_USAGE_OR_ERROR;
+            if !capture { eprintln!("{}", msg); }
+            return (EXIT_USAGE_OR_ERROR, None, Some(msg));
         }
     };
 
@@ -1698,9 +1879,9 @@ fn cmd_run(args: &[String], search: Option<(usize,bool)>) -> i32 {
         db.execute_one(
             "INSERT INTO episodes (
                 run_id, profile_id, source_family, split_bucket, goal_kind, goal_json,
-                status, stop_reason, bound_model_digest, max_steps, step_count,
+                parent_run_id, status, stop_reason, bound_model_digest, max_steps, step_count,
                 refusal_count, consecutive_waits, observation_complete, created_at_ms, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Created', '', ?7, ?8, 0, 0, 0, 1, ?9, ?9)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'Created', '', ?8, ?9, 0, 0, 0, 1, ?10, ?10)",
             &[
                 SqlParam::Text(run_id.clone()),
                 SqlParam::Text(verified_profile.clone()),
@@ -1708,6 +1889,7 @@ fn cmd_run(args: &[String], search: Option<(usize,bool)>) -> i32 {
                 SqlParam::Text(goal.split_bucket.clone()),
                 SqlParam::Text(goal.goal_kind.clone()),
                 SqlParam::Text(goal.raw_json.clone()),
+                SqlParam::Text(parent_run_id.unwrap_or("").to_string()),
                 SqlParam::Text(bound_model.digest.clone()),
                 SqlParam::Int(goal.max_steps),
                 SqlParam::Int(ts),
@@ -1734,11 +1916,12 @@ fn cmd_run(args: &[String], search: Option<(usize,bool)>) -> i32 {
     };
     if let Err(e) = create_episode() {
         // Returning drops this connection and rolls back any open transaction.
-        eprintln!(
+        let msg = format!(
             "{{\"ok\":false,\"errorCode\":\"EPISODE_INSERT_ERROR\",\"message\":{}}}",
             escape_json_str(&e)
         );
-        return EXIT_USAGE_OR_ERROR;
+        if !capture { eprintln!("{}", msg); }
+        return (EXIT_USAGE_OR_ERROR, None, Some(msg));
     }
 
     let output = match search {
@@ -1746,26 +1929,28 @@ fn cmd_run(args: &[String], search: Option<(usize,bool)>) -> i32 {
         None if inline => ItemOutput::Inline { limit:200, compact:false, db_path:None },
         None => ItemOutput::None,
     };
-    let code=execute_episode(&db,&paths,&goal,&bound_model,&run_id,&verified_profile,output);
+    let (code, json_out) = execute_episode(&db,&paths,&goal,&bound_model,&run_id,&verified_profile,output,capture);
     // The operation may already have effects. Never request a retry for an index failure.
     if browser_memory::episode(&db,&paths.db_path,&run_id,true).is_err() {
         eprintln!(r#"{{"errorCode":"MEMORY_INDEX_WRITE_ERROR","recovery":"memory --split {} --rebuild"}}"#,goal.split_bucket);
     }
-    code
+    (code, Some(run_id), json_out)
 }
 
 fn execute_episode(db:&BrowserDb, paths:&ResolvedPaths, goal:&ParsedGoalSpec,
-    bound_model:&nnbin::Model, run_id:&str, verified_profile:&str, output:ItemOutput<'_>) -> i32 {
+    bound_model:&nnbin::Model, run_id:&str, verified_profile:&str, output:ItemOutput<'_>, capture: bool) -> (i32, Option<String>) {
     let startup_failure = |phase: &str, code: &str, message: &str| {
         if let Err(e) = record_observation_failure(&db, &run_id, phase, code,
             "OBSERVATION_INCOMPLETE", 0, 0, 0) {
-            eprintln!(r#"{{"ok":false,"runId":{},"errorCode":"EVIDENCE_WRITE_ERROR","message":{}}}"#,
+            let msg = format!(r#"{{"ok":false,"runId":{},"errorCode":"EVIDENCE_WRITE_ERROR","message":{}}}"#,
                 escape_json_str(&run_id), escape_json_str(&e));
-            return EXIT_USAGE_OR_ERROR;
+            if !capture { eprintln!("{}", msg); }
+            return (EXIT_USAGE_OR_ERROR, Some(msg));
         }
-        println!(r#"{{"ok":false,"runId":{},"status":"Unachievable","errorCode":{},"message":{},"observationFailure":{}}}"#,
+        let out = format!(r#"{{"ok":false,"runId":{},"status":"Unachievable","errorCode":{},"message":{},"observationFailure":{}}}"#,
             escape_json_str(&run_id), escape_json_str(code), escape_json_str(message), failure_json(phase,code));
-        EXIT_UNACHIEVABLE_OR_PAUSED
+        if !capture { println!("{}", out); }
+        (EXIT_UNACHIEVABLE_OR_PAUSED, Some(out))
     };
     let mut driver = match paths.driver_path.as_deref().map_err(Clone::clone).and_then(BrowserDriverGuard::spawn) {
         Ok(d) => d,
@@ -1787,13 +1972,14 @@ fn execute_episode(db:&BrowserDb, paths:&ResolvedPaths, goal:&ParsedGoalSpec,
             let msg = resp.field_str("message").unwrap_or("driver failed to open session");
             if err_code == "MISSING_ISOLATED_PROFILE" || err_code == "FORBIDDEN_DEFAULT_PROFILE" {
                 let _ = set_episode_status(&db, &run_id, "Rejected", err_code, 0, 0, 0, false);
-                println!(
+                let out = format!(
                     "{{\"ok\":false,\"runId\":{},\"status\":\"Rejected\",\"errorCode\":{},\"message\":{}}}",
                     escape_json_str(&run_id),
                     escape_json_str(err_code),
                     escape_json_str(msg)
                 );
-                return EXIT_PROFILE_GATE_REFUSED;
+                if !capture { println!("{}", out); }
+                return (EXIT_PROFILE_GATE_REFUSED, Some(out));
             }
             return startup_failure("OPEN", open_error(&resp), msg);
         }
@@ -1813,28 +1999,244 @@ fn execute_episode(db:&BrowserDb, paths:&ResolvedPaths, goal:&ParsedGoalSpec,
                 Ok(_) => error,
                 Err(reason) => format!("{}; recording failure: {}", error, reason),
             };
-            eprintln!(
+            let msg = format!(
                 "{{\"ok\":false,\"runId\":{},\"errorCode\":\"EVIDENCE_WRITE_ERROR\",\"message\":{}}}",
                 escape_json_str(&run_id), escape_json_str(&message)
             );
-            return EXIT_USAGE_OR_ERROR;
+            if !capture { eprintln!("{}", msg); }
+            return (EXIT_USAGE_OR_ERROR, Some(msg));
         }
     };
     if let Err(err)=label_unlabeled_decisions(&db) {
-        eprintln!(r#"{{"errorCode":"LABEL_WRITE_ERROR","runId":{},"message":{}}}"#,escape_json_str(run_id),escape_json_str(&err));
-        return EXIT_USAGE_OR_ERROR;
+        let msg = format!(r#"{{"errorCode":"LABEL_WRITE_ERROR","runId":{},"message":{}}}"#,escape_json_str(run_id),escape_json_str(&err));
+        if !capture { eprintln!("{}", msg); }
+        return (EXIT_USAGE_OR_ERROR, Some(msg));
     }
     match project_trace(&db, &run_id, output) {
-        Ok(json_out) => println!("{}", json_out),
+        Ok(json_out) => {
+            if !capture { println!("{}", json_out); }
+            (if achieved { EXIT_OK } else { EXIT_UNACHIEVABLE_OR_PAUSED }, Some(json_out))
+        }
         Err(e) => {
-            eprintln!(
+            let msg = format!(
                 "{{\"ok\":false,\"runId\":{},\"message\":{}}}",
                 escape_json_str(&run_id), escape_json_str(&e)
             );
-            return EXIT_USAGE_OR_ERROR;
+            if !capture { eprintln!("{}", msg); }
+            (EXIT_USAGE_OR_ERROR, Some(msg))
         }
     }
-    if achieved { EXIT_OK } else { EXIT_UNACHIEVABLE_OR_PAUSED }
+}
+
+fn run_search_read(
+    engine: &str,
+    query: &str,
+    search_goal_json: &str,
+    top: usize,
+    read_top: usize,
+    allow_loopback: bool,
+    db_flag: Option<&str>,
+) -> i32 {
+    let start_ms = now_ms();
+    let mut search_args = vec!["--goal".to_string(), search_goal_json.to_string()];
+    if let Some(p) = db_flag {
+        search_args.extend(["--db-path".to_string(), p.to_string()]);
+    }
+    let (search_code, search_run_id_opt, search_json_opt) =
+        run_episode_internal(&search_args, Some((top, false)), None, true);
+    let Some(search_run_id) = search_run_id_opt else {
+        if let Some(out) = search_json_opt {
+            println!("{}", out);
+        }
+        return search_code;
+    };
+
+    let paths = resolve_paths(db_flag, None, None);
+    let db = match BrowserDb::open(&paths.db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{{\"ok\":false,\"errorCode\":\"DB_OPEN_ERROR\",\"message\":{}}}", escape_json_str(&e));
+            return EXIT_USAGE_OR_ERROR;
+        }
+    };
+
+    let search_status = db.query(
+        "SELECT status FROM episodes WHERE run_id = ?1",
+        &[SqlParam::Text(search_run_id.clone())],
+    ).ok().and_then(|r| r.first().map(|row| row[0].as_str().to_string()))
+    .unwrap_or_else(|| "Unachievable".to_string());
+
+    let search_val: serde_json::Value = search_json_opt
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let search_results = search_val
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    // Node 2: SelectTopK (dedup + up to K<=5)
+    let mut seen_urls = HashSet::new();
+    let mut selected_urls = Vec::new();
+    for item in &search_results {
+        if selected_urls.len() >= read_top {
+            break;
+        }
+        let candidate_url = item
+            .get("fieldsJson")
+            .and_then(|v| v.as_str())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|f| f.get("key").and_then(|k| k.as_str()).map(|s| s.to_string()))
+            .or_else(|| item.get("itemKey").and_then(|k| k.as_str()).map(|s| s.to_string()));
+        if let Some(url) = candidate_url {
+            if seen_urls.insert(url.clone()) {
+                selected_urls.push(url);
+            }
+        }
+    }
+
+    // Node 3: ReadEachIsolated (per-URL isolated session, shared DB with parent_run_id)
+    let mut pages = Vec::new();
+    for url in selected_urls {
+        if let Err(reason) = check_safe_read_url(&url, allow_loopback) {
+            pages.push(serde_json::json!({
+                "url": url,
+                "runId": serde_json::Value::Null,
+                "status": "unassessed",
+                "reason": reason,
+                "blockCount": 0,
+                "excerpt": serde_json::Value::Null,
+                "unassessedRegions": [],
+                "refusalCount": 0
+            }));
+            continue;
+        }
+        let read_goal = serde_json::json!({
+            "goalKind": "page_read",
+            "profileId": "iso-search",
+            "url": url,
+            "maxChars": 12000,
+            "ssrfGuard": !allow_loopback,
+            "allowLoopbackFixture": allow_loopback,
+            "conditions": [{ "id": "blocks", "kind": "extract_items", "targetCount": 60 }]
+        });
+        let mut read_args = vec!["--goal".to_string(), read_goal.to_string()];
+        if let Some(p) = db_flag {
+            read_args.extend(["--db-path".to_string(), p.to_string()]);
+        }
+        let (_read_code, read_run_id_opt, read_json_opt) =
+            run_episode_internal(&read_args, None, Some(&search_run_id), true);
+        let Some(read_run_id) = read_run_id_opt else {
+            pages.push(serde_json::json!({
+                "url": url,
+                "runId": serde_json::Value::Null,
+                "status": "unassessed",
+                "reason": "EPISODE_START_FAILED",
+                "blockCount": 0,
+                "excerpt": serde_json::Value::Null,
+                "unassessedRegions": [],
+                "refusalCount": 0
+            }));
+            continue;
+        };
+
+        let ep_row = db.query(
+            "SELECT status, stop_reason, refusal_count FROM episodes WHERE run_id = ?1",
+            &[SqlParam::Text(read_run_id.clone())],
+        ).ok().and_then(|r| r.into_iter().next());
+        let (ep_status, stop_reason, refusal_count) = ep_row
+            .map(|r| (r[0].as_str().to_string(), r[1].as_str().to_string(), r[2].as_i64()))
+            .unwrap_or_else(|| ("Unachievable".to_string(), "EPISODE_MISSING".to_string(), 0));
+        let obs_err = db.query(
+            "SELECT error_code FROM observation_failures WHERE run_id = ?1",
+            &[SqlParam::Text(read_run_id.clone())],
+        ).ok().and_then(|r| r.into_iter().next().map(|row| row[0].as_str().to_string()));
+
+        let read_val: serde_json::Value = read_json_opt
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let unassessed_regions = read_val
+            .get("unassessedRegions")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+
+        let item_rows = db.query(
+            "SELECT fields_json FROM extracted_items WHERE run_id = ?1 ORDER BY item_row_id ASC",
+            &[SqlParam::Text(read_run_id.clone())],
+        ).unwrap_or_default();
+        let block_count = item_rows.len();
+        let mut excerpt_parts = Vec::new();
+        let mut total_excerpt_len = 0usize;
+        for row in &item_rows {
+            if let Ok(f) = serde_json::from_str::<serde_json::Value>(row[0].as_str()) {
+                if let Some(txt) = f.get("text").and_then(|t| t.as_str()) {
+                    let trimmed = txt.trim();
+                    if !trimmed.is_empty() {
+                        excerpt_parts.push(trimmed.to_string());
+                        total_excerpt_len += trimmed.len() + 1;
+                        if total_excerpt_len >= 500 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let excerpt = if excerpt_parts.is_empty() {
+            serde_json::Value::Null
+        } else {
+            let joined = excerpt_parts.join("\n");
+            let truncated: String = joined.chars().take(500).collect();
+            serde_json::Value::String(truncated)
+        };
+
+        let page_status = match ep_status.as_str() {
+            "Achieved" => "achieved",
+            "PausedHuman" => "paused_human",
+            _ => "unassessed",
+        };
+        let reason = if page_status == "achieved" {
+            serde_json::Value::Null
+        } else {
+            let msg_reason = read_val.get("message").and_then(|m| m.as_str()).map(|s| s.to_string());
+            let r = msg_reason
+                .filter(|s| !s.is_empty())
+                .or(obs_err)
+                .unwrap_or_else(|| if stop_reason.is_empty() { "UNASSESSED".to_string() } else { stop_reason });
+            serde_json::Value::String(r)
+        };
+        pages.push(serde_json::json!({
+            "url": url,
+            "runId": read_run_id,
+            "status": page_status,
+            "reason": reason,
+            "blockCount": block_count,
+            "excerpt": excerpt,
+            "unassessedRegions": unassessed_regions,
+            "refusalCount": refusal_count
+        }));
+    }
+
+    // Node 4: MergeReport
+    let duration_ms = (now_ms() - start_ms).max(0);
+    let report = serde_json::json!({
+        "ok": true,
+        "query": query,
+        "engine": engine,
+        "searchRunId": search_run_id,
+        "searchStatus": search_status,
+        "searchResults": search_results,
+        "pages": pages,
+        "dbPath": paths.db_path.to_string_lossy(),
+        "durationMs": duration_ms
+    });
+    println!("{}", report);
+    if search_results.is_empty() && search_code != EXIT_OK {
+        search_code
+    } else {
+        EXIT_OK
+    }
 }
 
 // The pause remains terminal. Only OBSERVE is legal here, even after clearance.
@@ -1940,8 +2342,8 @@ fn run_steps(
 
         let obs_complete = !before_parsed.frame.unassessed_blocking_gap
             && !before_parsed.frame.has_captcha_barrier;
-        let ledger = refresh_goal_ledger_from_observation(db, run_id, &before_parsed, None)?;
-        let (history_by_elem, global_no_effect_ops) = load_attempt_history(db, run_id)?;
+        let ledger = refresh_goal_ledger_from_observation(db, run_id, &before_parsed, goal, None)?;
+        let (history_by_elem, global_no_effect_ops) = load_attempt_history(db, before_parsed.frame.doc_epoch, run_id)?;
         let collected_item_keys = load_collected_keys(db, run_id)?;
 
         set_episode_status(
@@ -2041,7 +2443,14 @@ fn run_steps(
 
         // 3. Check terminal operators
         if chosen.op.is_terminal() {
+            let bottom_stop = goal.goal_kind == "page_read"
+                && ctx.ledger.iter().any(|c| c.status == "satisfied_at_bottom");
+            let empty_read = goal.goal_kind == "page_read"
+                && ctx.ledger.iter().all(|c| c.current_count == 0)
+                && ctx.frame.scroll_y >= ctx.frame.max_scroll_y - 2.0
+                && !ctx.frame.visual_loading;
             let (term_state, stop_reason) = match chosen.op {
+                BrowserOp::StopAchieved if bottom_stop => ("Achieved", "PAGE_BOTTOM_REACHED"),
                 BrowserOp::StopAchieved => ("Achieved", "GOAL_ACHIEVED"),
                 BrowserOp::PauseNeedsHuman if before_parsed.frame.has_captcha_barrier => {
                     let risk = match goal.recovery_ms {
@@ -2050,6 +2459,15 @@ fn run_steps(
                     };
                     ("PausedHuman",risk.reason())
                 }
+                BrowserOp::PauseNeedsHuman
+                    if goal.goal_kind == "page_read"
+                        && (before_parsed.frame.has_auth_barrier
+                            || before_parsed.frame.has_payment_barrier) =>
+                {
+                    ("PausedHuman", "HUMAN_HANDOFF_REQUIRED")
+                }
+                BrowserOp::PauseNeedsHuman if empty_read => ("Unachievable", "EMPTY_CONTENT"),
+                BrowserOp::StopUnachievable if empty_read => ("Unachievable", "EMPTY_CONTENT"),
                 BrowserOp::PauseNeedsHuman => ("PausedHuman", "HUMAN_HANDOFF_REQUIRED"),
                 _ => ("Unachievable", chosen.gate_reason.as_str()),
             };
@@ -2079,7 +2497,7 @@ fn run_steps(
 
         // 4. Dispatch physical humanized operation with live frame_rev & target witness check
         let act_req = format!(
-            "{{\"cmd\":\"ACTUATE\",\"op\":{},\"docEpoch\":{},\"frameRev\":{},\"targetElemKey\":{},\"hitX\":{:.2},\"hitY\":{:.2},\"expectedTag\":{},\"expectedRole\":{},\"expectedLabel\":{},\"textPayload\":{},\"comboPayload\":{},\"scrollDy\":{:.2},\"navKind\":{}}}",
+            "{{\"cmd\":\"ACTUATE\",\"op\":{},\"docEpoch\":{},\"frameRev\":{},\"targetElemKey\":{},\"hitX\":{:.2},\"hitY\":{:.2},\"expectedTag\":{},\"expectedRole\":{},\"expectedLabel\":{},\"textPayload\":{},\"comboPayload\":{},\"scrollDy\":{:.2},\"navKind\":{},\"revealTrigger\":{}}}",
             escape_json_str(chosen.op.as_str()),
             before_parsed.frame.doc_epoch,
             before_parsed.frame.frame_rev,
@@ -2093,6 +2511,7 @@ fn run_steps(
             escape_json_str(&chosen.combo_payload),
             chosen.scroll_dy,
             escape_json_str(&chosen.nav_kind),
+            chosen.gate_reason == "reveal_trigger",
         );
 
         let act_resp = match driver.request(&act_req) {
@@ -2185,7 +2604,13 @@ fn run_steps(
                     || after_parsed.frame.inflight_mutations == 0))
             || (chosen.op == BrowserOp::MouseClickAt && frame_rev_changed);
 
-        let no_effect = act_status != "executed" || !physical_effect;
+        let reveal = (chosen.gate_reason == "reveal_trigger").then(|| {
+            let missing = browser_features::missing_required_slots(&ctx.ledger, &before_parsed.elements);
+            let still_missing = browser_features::missing_required_slots(&ctx.ledger, &after_parsed.elements);
+            let opened = missing.difference(&still_missing).next().is_some();
+            browser_tables::reveal_progress(act_status == "executed" && opened, doc_epoch_changed)
+        }).transpose()?;
+        let no_effect = reveal.map_or(act_status != "executed" || !physical_effect, |r| r.no_effect);
 
         let receipt_id=db.execute_one(
             "INSERT INTO receipts (
@@ -2225,7 +2650,10 @@ fn run_steps(
             consecutive_waits = 0;
         }
 
-        let clicked_ok = if chosen.op == BrowserOp::MouseClickAt && !no_effect {
+        // A reveal or focus click is a prerequisite, not evidence of submission.
+        let clicked_ok = if chosen.op == BrowserOp::MouseClickAt && !no_effect
+            && !browser_tables::FILL_PREREQUISITE_CLICKS.contains(&chosen.gate_reason.as_str())
+        {
             Some((
                 chosen.target_elem_key.as_str(),
                 chosen.expected_label.as_str(),
@@ -2234,12 +2662,13 @@ fn run_steps(
         } else {
             None
         };
-        let post=refresh_goal_ledger_from_observation(db, run_id, &after_parsed, clicked_ok)?;
+        let post=refresh_goal_ledger_from_observation(db, run_id, &after_parsed, goal, clicked_ok)?;
         let progress=post.iter().any(|c|c.required && ctx.ledger.iter().any(|old|
             old.cond_id==c.cond_id && old.status!="satisfied" && c.current_count>old.current_count)
             && browser_tables::PROGRESS_LINKS.contains(&(chosen.op,c.cond_kind.as_str())));
-        db.execute_one("INSERT INTO decision_progress(decision_id,receipt_id,progressed) VALUES(?1,?2,?3)",
-            &[SqlParam::Int(decision_id),SqlParam::Int(receipt_id),SqlParam::Int(progress as i64)])?;
+        db.execute_one("INSERT INTO decision_progress(decision_id,receipt_id,progressed,sub_progress_reason) VALUES(?1,?2,?3,?4)",
+            &[SqlParam::Int(decision_id),SqlParam::Int(receipt_id),SqlParam::Int(progress as i64),
+              reveal.and_then(|r| r.label_reason).map_or(SqlParam::Null, |label| SqlParam::Text(label.into()))])?;
 
         step_idx += 1;
         set_episode_status(
@@ -2733,7 +3162,7 @@ fn print_help() {
         "nn-browser (single-table pure-viewport browser engine)
 Usage:
   nn-browser search --engine <engine> --query <text> [--top <1..50>] [--follow-next-page|--load-more] [--compact] [--db-path <p>]
-  nn-browser read --url <http(s)://...> (not implemented yet)
+  nn-browser read --url <http(s)://...> [--max-chars <n>] [--max-steps <n>] [--db-path <p>]
   nn-browser run --goal <json-or-file> [--inline-items] [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
   nn-browser trace --run-id <id> [--db-path <p>] [--items]
   nn-browser memory --split <train|dev|verification> [--db-path <p>] [--rebuild]

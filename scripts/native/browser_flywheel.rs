@@ -201,6 +201,7 @@ fn base_elem(elem_key: &str, surface_kind: &str, role: &str, x: f64, y: f64) -> 
         hit_y: y + 20.0,
         effective_opacity: 1.0,
         visible_label: elem_key.to_string(),
+        aria_expanded: None, aria_controls: String::new(), reveal_hint: false,
         current_value: String::new(),
         target_slot_name: String::new(),
         goal_match_score: 0.0,

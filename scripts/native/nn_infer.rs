@@ -279,8 +279,189 @@ fn run_train_entry(args: &[String]) -> Result<String, (i32, String)> {
     serde_json::to_string(&receipt).map_err(|e| (2, e.to_string()))
 }
 
+fn run_generate_request(args: &[String]) -> Result<String, (i32, String)> {
+    if args.len() != 2 {
+        return Err((2, "USAGE: nn-infer generate-request <manifest.json> <options.json>".into()));
+    }
+    let manifest_bytes = fs::read(&args[0]).map_err(|e| (2, format!("MANIFEST_READ_FAILED: {e}")))?;
+    let options_bytes = fs::read(&args[1]).map_err(|e| (2, format!("OPTIONS_READ_FAILED: {e}")))?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).map_err(|e| (2, format!("INVALID_MANIFEST_JSON: {e}")))?;
+    let options: serde_json::Value = serde_json::from_slice(&options_bytes).map_err(|e| (2, format!("INVALID_OPTIONS_JSON: {e}")))?;
+    let req = nn_native::domain_encoders::generate_request(&manifest, &options).map_err(|e| (2, e))?;
+    serde_json::to_string(&req).map_err(|e| (2, e.to_string()))
+}
+
+fn parse_film_groups(request: &serde_json::Value, partition: Option<&str>, replay_filter: Option<bool>) -> Result<Vec<nn_native::film::FilmGroup>, (i32, String)> {
+    let groups = request["groups"].as_array().ok_or((2, "MISSING_groups".to_string()))?;
+    let mut out = Vec::new();
+    for g in groups {
+        if let Some(p) = partition {
+            if g["partition"].as_str() != Some(p) {
+                continue;
+            }
+        }
+        if let Some(r) = replay_filter {
+            if g["is_replay"].as_bool().unwrap_or(false) != r {
+                continue;
+            }
+        }
+        let goal: Vec<f64> = g["g"].as_array().ok_or((2, "MISSING_g".to_string()))?
+            .iter().map(|v| v.as_f64().ok_or((2, "INVALID_g".to_string()))).collect::<Result<_, _>>()?;
+        let mut cands = Vec::new();
+        for c in g["candidates"].as_array().ok_or((2, "MISSING_candidates".to_string()))? {
+            let x_vec: Vec<f64> = c["x"].as_array().ok_or((2, "MISSING_x".to_string()))?
+                .iter().map(|v| v.as_f64().ok_or((2, "INVALID_x".to_string()))).collect::<Result<_, _>>()?;
+            let features: [f64; 64] = x_vec.try_into().map_err(|_| (2, "INVALID_x_LEN".to_string()))?;
+            cands.push(nn_native::nnbin::TrainCandidate {
+                candidate_ref: c["candidate_ref"].as_str().unwrap_or("").to_string(),
+                features,
+                allowed: c["allowed"].as_bool().unwrap_or(false),
+            });
+        }
+        out.push(nn_native::film::FilmGroup {
+            group_ref: g["id"].as_str().unwrap_or("").to_string(),
+            goal,
+            candidates: cands,
+            weight: 1.0,
+        });
+    }
+    Ok(out)
+}
+
+fn run_film_fit(args: &[String]) -> Result<String, (i32, String)> {
+    if args.len() != 1 {
+        return Err((2, "USAGE: nn-infer film-fit <request.json>".into()));
+    }
+    let bytes = fs::read(&args[0]).map_err(|e| (2, format!("REQUEST_READ_FAILED: {e}")))?;
+    let req: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| (2, format!("INVALID_REQUEST_JSON: {e}")))?;
+    let base_path = req["base_model_path"].as_str().ok_or((2, "MISSING_base_model_path".to_string()))?;
+    let out_path = req["candidate_out"].as_str().ok_or((2, "MISSING_candidate_out".to_string()))?;
+    let parent = nn_native::nnbin::parse_nnbin_bytes(&fs::read(base_path).map_err(|e| (2, e.to_string()))?)
+        .map_err(|e| (2, e))?;
+    let migrated = nn_native::nnbin::migrate_v1_to_v2(&parent);
+    let mut new_g = parse_film_groups(&req, Some("train"), Some(false))?;
+    let mut old_g = parse_film_groups(&req, Some("train"), Some(true))?;
+    let n_new = new_g.len().max(1) as f64;
+    let n_old = old_g.len().max(1) as f64;
+    for g in &mut new_g { g.weight = 1.0 / n_new; }
+    for g in &mut old_g { g.weight = 1.0 / n_old; }
+    let old_ratio = req["recipe"]["old_ratio"].as_f64().unwrap_or(0.25);
+    let mixed = nn_native::film::replay_mix(&new_g, &old_g, old_ratio).map_err(|e| (2, e))?;
+    let anchor_lambda = req["recipe"]["anchor_lambda"].as_f64().unwrap_or(0.05);
+    let cfg = nn_native::film::FilmTrainConfig {
+        epochs: req["recipe"]["epochs"].as_u64().unwrap_or(600) as usize,
+        lr: req["recipe"]["lr"].as_f64().unwrap_or(0.01),
+        anchor: Some(nn_native::film::map_anchor(&migrated, anchor_lambda)),
+        stop_loss: req["recipe"]["stop_loss"].as_f64().unwrap_or(0.01),
+    };
+    let outcome = nn_native::film::train_film(&migrated, &mixed, &cfg).map_err(|e| (2, e))?;
+    let saved = nn_native::nnbin::save_nnbin_atomic(Path::new(out_path), &outcome.model).map_err(|e| (2, e))?;
+    Ok(serde_json::json!({
+        "epochs_run": outcome.epochs_run,
+        "initial_loss": outcome.initial_loss,
+        "final_loss": outcome.final_loss,
+        "candidate_digest": saved.digest,
+        "candidate_out": out_path,
+        "calibration": "uncalibrated",
+        "adoption": "not_applied"
+    }).to_string())
+}
+
+fn run_film_eval(args: &[String]) -> Result<String, (i32, String)> {
+    if args.len() != 2 {
+        return Err((2, "USAGE: nn-infer film-eval <request.json> <candidate.nnbin>".into()));
+    }
+    let bytes = fs::read(&args[0]).map_err(|e| (2, format!("REQUEST_READ_FAILED: {e}")))?;
+    let req: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| (2, format!("INVALID_REQUEST_JSON: {e}")))?;
+    let model = nn_native::nnbin::parse_nnbin_bytes(&fs::read(&args[1]).map_err(|e| (2, e.to_string()))?)
+        .map_err(|e| (2, e))?;
+    let dev = parse_film_groups(&req, Some("dev"), None)?;
+    let mut cal_items = Vec::new();
+    for g in &dev {
+        if g.candidates.len() == 2 {
+            let s0 = nn_native::film::forward_raw(&model, &g.candidates[0].features, &g.goal).map_err(|e| (2, e))?;
+            let s1 = nn_native::film::forward_raw(&model, &g.candidates[1].features, &g.goal).map_err(|e| (2, e))?;
+            let label = g.candidates.iter().position(|c| c.allowed).ok_or((2, "NO_GOLD".to_string()))?;
+            cal_items.push(nn_native::film::CalibrationItem { logits: [s0, s1], label });
+        }
+    }
+    let cal = nn_native::film::fit_temperature(&cal_items).map_err(|e| (2, e))?;
+    let verif = parse_film_groups(&req, Some("verification"), None)?;
+    let mut rows = Vec::new();
+    let mut hits = 0usize;
+    for g in &verif {
+        let mut scores = Vec::new();
+        for c in &g.candidates {
+            scores.push((c.candidate_ref.clone(), nn_native::film::forward_raw(&model, &c.features, &g.goal).map_err(|e| (2, e))?, c.allowed));
+        }
+        let best = scores.iter().enumerate().max_by(|a, b| a.1 .1.total_cmp(&b.1 .1)).map(|(i, _)| i).unwrap_or(0);
+        let hit = scores[best].2;
+        if hit { hits += 1; }
+        let max_s = scores.iter().map(|s| s.1).fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = scores.iter().map(|s| ((s.1 - max_s) / cal.temperature).exp()).collect();
+        let sum_e: f64 = exps.iter().sum();
+        let conf = exps[best] / sum_e;
+        rows.push(serde_json::json!({
+            "id": g.group_ref,
+            "pred": scores[best].0,
+            "hit": hit,
+            "conf": conf,
+            "scores": scores.iter().map(|(r, s, a)| serde_json::json!({"ref": r, "score": s, "allowed": a})).collect::<Vec<_>>()
+        }));
+    }
+    Ok(serde_json::json!({
+        "candidate_digest": model.digest,
+        "calibrator": {
+            "temperature": cal.temperature,
+            "ece_before": cal.ece_before,
+            "ece_after": cal.ece_after,
+            "nll_before": cal.nll_before,
+            "nll_after": cal.nll_after,
+            "argmax_preserved": cal.argmax_preserved,
+            "total": cal.total
+        },
+        "verification": {
+            "hits": hits,
+            "total": verif.len(),
+            "rows": rows
+        },
+        "calibration": "uncalibrated",
+        "adoption": "not_applied"
+    }).to_string())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "film-fit") {
+        match run_film_fit(&args[2..]) {
+            Ok(out) => println!("{out}"),
+            Err((code, error)) => {
+                eprintln!("{}", serde_json::json!({"error":error,"code":code,"adoption":"not_applied"}));
+                process::exit(2);
+            }
+        }
+        return;
+    }
+    if args.get(1).is_some_and(|arg| arg == "film-eval") {
+        match run_film_eval(&args[2..]) {
+            Ok(out) => println!("{out}"),
+            Err((code, error)) => {
+                eprintln!("{}", serde_json::json!({"error":error,"code":code,"adoption":"not_applied"}));
+                process::exit(2);
+            }
+        }
+        return;
+    }
+    if args.get(1).is_some_and(|arg| arg == "generate-request") {
+        match run_generate_request(&args[2..]) {
+            Ok(out) => println!("{out}"),
+            Err((code, error)) => {
+                eprintln!("{}", serde_json::json!({"error":error,"code":code,"adoption":"not_applied"}));
+                process::exit(2);
+            }
+        }
+        return;
+    }
     if args.get(1).is_some_and(|arg| arg == "train-entry") {
         let command = run_train_entry(&args[2..]);
         match command {
