@@ -23,7 +23,8 @@ pub const SQLITE_ROW: c_int = 100;
 pub const SQLITE_DONE: c_int = 101;
 const SQLITE_NULL: c_int = 5;
 
-pub const NN_CODE_SCHEMA_VERSION: i64 = 4;
+// v4 could take the fast path without ever creating flywheel_worktrees.
+pub const NN_CODE_SCHEMA_VERSION: i64 = 5;
 
 #[link(name = "sqlite3")]
 extern "C" {
