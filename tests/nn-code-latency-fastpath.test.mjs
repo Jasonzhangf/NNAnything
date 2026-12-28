@@ -34,7 +34,34 @@ function sql(dbPath, query) {
   return execFileSync('sqlite3', [dbPath, query], { encoding: 'utf8' }).trim();
 }
 
-test('user_version=0 legacy DB upgrades cleanly to user_version=4 with zero row loss', (t) => {
+test('v4-missing flywheel_worktrees upgrades once without changing history or query kinds', (t) => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'nn-code-v4-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const repo = join(home, 'repo');
+  mkdirSync(repo);
+  writeFileSync(join(repo, 'seed.ts'), 'export function seedSym() {}\n');
+  const db = join(home, 'state.sqlite3');
+  const query = () => runCli(makeEnv(home), home, 0, [
+    'symbols', '--repo', repo, '--scope', '.', '--symbol', 'seedSym', '--db-path', db,
+  ]);
+  assert.equal(query().status, 'achieved');
+  const id = sql(db, 'SELECT quote(run_id) FROM episodes;');
+  const history = () => sql(db, `SELECT * FROM episodes JOIN receipts USING(run_id) WHERE run_id=${id} ORDER BY receipt_id;`);
+  const before = history();
+  assert.ok(before);
+  sql(db, 'DROP TABLE flywheel_worktrees; PRAGMA user_version=4;');
+  for (const version of [5, 5]) {
+    assert.equal(query().status, 'achieved');
+    sql(db, 'SELECT git_dir, archived_at_ms FROM flywheel_worktrees;');
+    assert.equal(sql(db, 'PRAGMA user_version;'), String(version));
+    assert.equal(history(), before);
+    for (const kind of ['files', 'slice', 'struct']) {
+      assert.throws(() => sql(db, `UPDATE episodes SET query_kind='${kind}' WHERE run_id=${id};`), /CHECK constraint failed/);
+    }
+  }
+});
+
+test('user_version=0 legacy DB upgrades cleanly to user_version=5 with zero row loss', (t) => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'nn-code-fastpath-mig-')));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const repo = join(home, 'repo');
@@ -101,7 +128,7 @@ INSERT INTO receipts (
     'symbols', '--repo', repo, '--scope', '.', '--symbol', 'seedSym', '--db-path', dbPath,
   ]);
   assert.equal(first.status, 'achieved');
-  assert.equal(sql(dbPath, 'PRAGMA user_version;'), '4');
+  assert.equal(sql(dbPath, 'PRAGMA user_version;'), '5');
   assert.equal(
     sql(dbPath, "SELECT run_id, target_symbol, declarations_only IS NULL FROM episodes WHERE run_id='hist-run-1';"),
     'hist-run-1|legacySym|1',
@@ -115,12 +142,12 @@ INSERT INTO receipts (
     '1',
   );
 
-  // Subsequent open hits the user_version=4 fast-path and preserves all rows.
+  // Subsequent open hits the user_version=5 fast-path and preserves all rows.
   const second = runCli(env, home, 0, [
     'symbols', '--repo', repo, '--scope', '.', '--symbol', 'seedSym', '--db-path', dbPath,
   ]);
   assert.equal(second.status, 'achieved');
-  assert.equal(sql(dbPath, 'PRAGMA user_version;'), '4');
+  assert.equal(sql(dbPath, 'PRAGMA user_version;'), '5');
   assert.equal(sql(dbPath, 'SELECT COUNT(*) FROM episodes;'), '3');
   assert.equal(
     sql(dbPath, "SELECT COUNT(*) FROM receipts WHERE receipt_id='hist-rcpt-1';"),
@@ -185,7 +212,7 @@ INSERT INTO episodes (
     'symbols', '--repo', repo, '--scope', '.', '--symbol', 'keepMe', '--db-path', dbPath,
   ]);
   assert.equal(res.status, 'achieved');
-  assert.equal(sql(dbPath, 'PRAGMA user_version;'), '4');
+  assert.equal(sql(dbPath, 'PRAGMA user_version;'), '5');
   assert.equal(
     sql(dbPath, "SELECT caller_app, caller_task_id, binary_version, model_source FROM episodes WHERE run_id='tlm-hist-1';"),
     'preserved-app|task-99|0.1.0|explicit',
