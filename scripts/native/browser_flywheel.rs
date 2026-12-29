@@ -1293,7 +1293,8 @@ pub(crate) fn run_flywheel_tick(
     let release = crate::Release::resolve(paths);
     let embedded = release.source == "embedded";
     let mut prior_model = release.model?;
-    // Cycle records and candidate reload parity use the legacy 24-char id.
+    let prior_file_digest = prior_model.digest.clone();
+    // Cycle records, seed and candidate reload parity use the legacy 24-char id.
     prior_model.digest.truncate(24);
     let prior_digest = prior_model.digest.clone();
 
@@ -1540,7 +1541,7 @@ pub(crate) fn run_flywheel_tick(
 
     let cas_ok = match fs::symlink_metadata(model_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => embedded,
-        Ok(_) if !embedded => load_nnbin(model_path).is_ok_and(|m| m.digest == prior_digest),
+        Ok(_) if !embedded => load_nnbin(model_path).is_ok_and(|m| m.digest == prior_file_digest),
         _ => false,
     };
 
