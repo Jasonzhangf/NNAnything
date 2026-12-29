@@ -23,8 +23,8 @@ pub const SQLITE_ROW: c_int = 100;
 pub const SQLITE_DONE: c_int = 101;
 const SQLITE_NULL: c_int = 5;
 
-// v4 could take the fast path without ever creating flywheel_worktrees.
-pub const NN_CODE_SCHEMA_VERSION: i64 = 5;
+// v5 created flywheel_worktrees but could retain the old episodes.query_kind CHECK.
+pub const NN_CODE_SCHEMA_VERSION: i64 = 6;
 
 #[link(name = "sqlite3")]
 extern "C" {
@@ -83,7 +83,7 @@ macro_rules! episode_columns {
   run_id             TEXT PRIMARY KEY,
   repo_id            TEXT NOT NULL,
   repo_root          TEXT NOT NULL,
-  query_kind         TEXT NOT NULL CHECK (query_kind IN ('symbols','symbol_list','calls','value_flow_origin','value_flow_sink')),
+  query_kind         TEXT NOT NULL CHECK (query_kind IN ('symbols','symbol_list','calls','value_flow_origin','value_flow_sink','files','slice','struct')),
   target_symbol      TEXT NOT NULL,
   language_filter    TEXT NOT NULL,
   authorized_scopes  TEXT NOT NULL,
@@ -311,7 +311,8 @@ impl Db {
     fn episode_upgrades(&self) -> Result<(bool, bool), String> {
         let st = self.prepare(
             "SELECT NOT EXISTS (SELECT 1 FROM pragma_table_info('episodes') WHERE name='declarations_only'),
-                    instr(sql, '''symbol_list''' ) = 0
+                    instr(sql, '''symbol_list''') = 0 OR instr(sql, '''files''') = 0
+                    OR instr(sql, '''slice''') = 0 OR instr(sql, '''struct''') = 0
              FROM sqlite_master WHERE type='table' AND name='episodes'",
         )?;
         if st.step()? != SQLITE_ROW {

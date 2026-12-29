@@ -30,3 +30,6 @@ png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 appsdk-table-engine = { git = "https://github.com/Jasonzhangf/routecodex.git", rev = "ae45194cbfd7a55b6878e9078e9730a4e0630902" }
+glob = "0.3"
+serde_yaml = "0.9"
+toml = "0.8"

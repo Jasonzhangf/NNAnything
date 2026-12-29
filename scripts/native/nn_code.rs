@@ -11,6 +11,9 @@ use nn_native::{json, nnbin, sha256};
 mod lexer;
 mod rg_exec;
 mod regex_search;
+mod struct_query;
+mod code_slice;
+mod files;
 mod symbol_list;
 mod sqlite;
 mod table_policy;
@@ -43,7 +46,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // @table:protocols object=ScanLimit module=nn-code protocol=result-limits
-// (list, regex), default, maximum; ordinary queries do not take --max-results.
+// (list, streaming search), default, maximum; ordinary queries do not take --max-results.
 const RESULT_LIMITS: &[((bool, bool), usize, usize)] = &[
     ((false, false), 0, 0), ((true, false), 200, 1000), ((false, true), 100, 500),
 ];
@@ -349,7 +352,9 @@ fn is_scan_receipt(model_id: &str) -> bool {
 }
 
 fn recorded_query_kind<'a>(kind: &'a str, model_id: &str) -> &'a str {
-    if is_scan_receipt(model_id) { "search" } else { kind }
+    [(files::MODE.1, files::MODE.3), ("struct", "struct"),
+     (LITERAL_SEARCH_RECEIPT, "search"), (REGEX_SEARCH_RECEIPT, "search")]
+        .into_iter().find(|r| r.0 == model_id).map_or(kind, |r| r.1)
 }
 
 fn now_ms() -> i64 {
@@ -464,6 +469,9 @@ fn print_help() {
         "nn-code {CLI_VERSION} — Single-Table Driven Neural Code Reasoning & 2-Hour Self-Evolving Flywheel
 
 Usage:
+  nn-code struct          --repo <dir> --file <rel_path> --path <pointer|dotted> [--format auto|json|toml|yaml]
+  nn-code slice           --repo <dir> --range <rel_path:start-end> [--range ...] [--max-total-lines <1..1000>] [--compact]
+  nn-code files           --repo <dir> --scope <rel_path[,...]> [--glob <pattern>] [--ext <csv>] [--depth 1..20] [--tree] [--stat] [--hidden] [--max-results 1..5000] [--compact]
   nn-code discover-verify --repo <dir> --scope <rel_path> [--language <lang>] --symbol <name[,name2]> [options]
   nn-code symbols         --repo <dir> --scope <rel_path> [--language <lang>] --symbol <name[,name2]> [--declarations-only]
   nn-code calls           --repo <dir> --scope <rel_path> [--language <lang>] --symbol <callee> [--direction <callers|callees|both>] [--max-depth <n>]
@@ -484,7 +492,9 @@ Core Query Options:
   --list                         List top-level symbols without a model
   --word                         Match whole words instead of literal substrings
   --regex                        Search by ripgrep regex
-  --max-results <n>              --list: 1..1000 (default 200); --regex: 1..500 (default 100)
+  --files-only | --count         Matching files or per-file counts; no positive context
+  --multiline                    Allow matches across lines (rg -U)
+  --max-results <n>              --list: 1..1000 (default 200); regex or extended search: 1..500 (default 100)
   --auto-anchor                  Resolve a unique local declaration for value-flow
   --kind <symbols|calls|value-flow>
   --direction <dir>              calls: callers|callees|both (default callers); value-flow: origin|sink|both (default origin)
@@ -1838,6 +1848,14 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    type ReadCommand = fn(&[String]) -> ExitCode;
+    const READ_COMMANDS: &[(&str, ReadCommand)] = &[
+        ("files", files::run), ("slice", code_slice::run), ("struct", struct_query::run),
+    ];
+    if let Some((_, run)) = READ_COMMANDS.iter().find(|(name, _)| *name == sub) {
+        return run(&argv[1..]);
+    }
+
     if sub == "table" {
         if argv.get(1).is_some_and(|a| a == "index" || a == "audit") {
             let script = match env::current_exe().and_then(fs::canonicalize) {
@@ -1910,6 +1928,7 @@ fn main() -> ExitCode {
     let mut pattern_raw: Option<String> = None;
     let mut list = false;
     let mut regex = false;
+    let (mut files_only, mut count, mut multiline) = (false, false, false);
     let mut word = false;
     let mut auto_anchor = false;
     let mut max_results = None;
@@ -1941,6 +1960,9 @@ fn main() -> ExitCode {
                 i += 2;
             }
             "--list" if sub == "symbols" => { list = true; i += 1; }
+            "--files-only" if sub == "search" => { files_only = true; i += 1; }
+            "--count" if sub == "search" => { count = true; i += 1; }
+            "--multiline" if sub == "search" => { multiline = true; i += 1; }
             "--regex" if sub == "search" => { regex = true; i += 1; }
             "--word" if sub == "search" => { word = true; i += 1; }
             "--auto-anchor" if sub == "value-flow" => { auto_anchor = true; i += 1; }
@@ -2038,12 +2060,13 @@ fn main() -> ExitCode {
         None => None,
     };
 
-    let Some(&(_, limit, ceiling)) = RESULT_LIMITS.iter().find(|row| row.0 == (list, regex)) else {
+    let streaming = regex || files_only || count || multiline;
+    let Some(&(_, limit, ceiling)) = RESULT_LIMITS.iter().find(|row| row.0 == (list, streaming)) else {
         return reject_json("ARGUMENTS_INVALID", "invalid scan mode");
     };
     let limit = max_results.unwrap_or(limit);
     if limit > ceiling {
-        return reject_json("ARGUMENTS_INVALID", "--max-results requires --list (1..=1000) or --regex (1..=500)");
+        return reject_json("ARGUMENTS_INVALID", "--max-results requires --list (1..=1000) or regex/extended search (1..=500)");
     }
     if (pattern_raw.is_some() && !symbol_args.is_empty()) || (auto_anchor && (norm_anchor_file.is_some() || anchor_line.is_some() || anchor_col.is_some())) {
         return reject_json("ARGUMENTS_INVALID", "use one target and one anchor mode");
@@ -2060,6 +2083,9 @@ fn main() -> ExitCode {
     let db_path = resolve_db_path(db_raw.as_deref());
     let Some(match_mode) = RgMatchMode::search(regex, word) else {
         return reject_json("ARGUMENTS_INVALID", "--word conflicts with --regex");
+    };
+    let Some(options) = regex_search::Options::resolve(match_mode, files_only, count, multiline, radius) else {
+        return reject_json("ARGUMENTS_INVALID", "--files-only, --count and positive --context-lines are mutually exclusive");
     };
     let effective_kind_str = kind_raw.as_deref().unwrap_or(match sub {
         "calls" | "call-depth" => "calls",
@@ -2135,7 +2161,7 @@ fn main() -> ExitCode {
         Ok(m)=>{context.digest=Some(m.digest.clone());m},
         Err(e)=>return fail(&mut context,"POLICY_MODEL_INVALID",&e),
     };
-    if list || match_mode == RgMatchMode::Regex {
+    if list || streaming {
         let started = now_ms();
         let lang = explicit_lang.unwrap_or(Lang::ConfigOrOther);
         let target = symbols.first().map(String::as_str).unwrap_or("");
@@ -2147,17 +2173,15 @@ fn main() -> ExitCode {
                 })
                 .map_err(|e| ("SYMBOL_SCAN_FAILED", e))
         } else if symbols.len() != 1 {
-            Err(("ARGUMENTS_INVALID", "--regex requires one pattern".to_string()))
+            Err(("ARGUMENTS_INVALID", "streaming search requires one pattern".to_string()))
         } else {
-            regex_search::run(&repo_canon, &norm_scopes, lang, target, limit).and_then(|(hits, gap, trace)| {
-                let &(_, status, exit) = SEARCH_OUTCOMES.iter().find(|r| r.0 == (gap.is_some(), hits.is_empty())).unwrap();
-                let rows: Vec<_> = hits.iter().map(|h| object!({
-                    "file": h.rel_path, "line": h.line, "col": h.col, "snippet": h.snippet,
-                })).collect();
+            regex_search::run(&repo_canon, &norm_scopes, lang, target, limit, options).and_then(|(rows, gap, trace)| {
+                let &(_, status, exit) = SEARCH_OUTCOMES.iter().find(|r| r.0 == (gap.is_some(), rows.is_empty())).unwrap();
                 let gaps: Vec<_> = gap.into_iter().map(|code| object!({"code":code})).collect();
-                let trace: Value = serde_json::from_str(&trace).map_err(|e| ("SEARCH_RG_FAILED", e.to_string()))?;
+                let mut trace: Value = serde_json::from_str(&trace).map_err(|e| ("SEARCH_RG_FAILED", e.to_string()))?;
+                trace.as_object_mut().unwrap().append(options.trace().as_object_mut().unwrap());
                 let raw = object!({
-                    "schema":"nnanything.nn-code.search.v1", "status":status, "pattern":target, "regex":true, "executionTrace":trace,
+                    "schema":"nnanything.nn-code.search.v1", "status":status, "pattern":target, "regex":regex, "executionTrace":trace,
                     "matches":rows, "matchCount":rows.len(), "matchTruncated":gap.is_some(),
                     "gaps":gaps, "durationMs":(now_ms() - started).max(0),
                 });
@@ -2169,8 +2193,8 @@ fn main() -> ExitCode {
         let (out, status, reason, exit, truncated) = result.unwrap_or_else(|(code, message)| {
             (rejection(code, &message), "rejected", Some(code), 4, false)
         });
-        let mode = [REGEX_SCAN, SYMBOL_SCAN][usize::from(list)];
-        let args = object!({"symbol":target, "scopes":norm_scopes, "maxResults":limit, "regex":regex});
+        let mode = [SEARCH_SCAN_BY_REGEX[usize::from(regex)].1, SYMBOL_SCAN][usize::from(list)];
+        let args = object!({"symbol":target, "scopes":norm_scopes, "maxResults":limit, "regex":regex, "filesOnly":files_only, "count":count, "multiline":multiline});
         if let Err(e) = record_scan(&context, &db, mode, &repo_id, &repo_canon, &norm_scopes, lang, target,
             started, status, reason, truncated, i64::from(exit), &args, &out) {
             context.failure=Some(e);
@@ -2217,6 +2241,9 @@ fn main() -> ExitCode {
                 trace["rgExitCode"] = Value::from(rg_exit);
                 trace["invocations"] = Value::Array(invocations);
             }
+            trace["filesOnly"] = Value::from(files_only);
+            trace["count"] = Value::from(count);
+            trace["multiline"] = Value::from(multiline);
             Ok(trace)
         })();
         let trace = match trace { Ok(value) => value, Err(error) => return reject_json("SEARCH_TRACE_FAILED", &error) };

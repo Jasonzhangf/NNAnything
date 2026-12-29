@@ -177,7 +177,7 @@ impl RgMatchMode {
         RG_MATCH_MODES.iter().find(|row| row.0 == (regex, word)).map(|row| row.1)
     }
 
-    fn spec(self) -> (&'static str, &'static [&'static str]) {
+    pub(crate) fn spec(self) -> (&'static str, &'static [&'static str]) {
         let (_, _, name, flags) = RG_MATCH_MODES.iter().find(|row| row.1 == self).unwrap();
         (name, flags)
     }
@@ -335,9 +335,9 @@ pub fn rg_scope_key(repo_root: &Path, scope: &str, lang: Lang) -> Result<String,
     Ok(format!("{}:{rel}", lang.as_str()))
 }
 
-pub(crate) fn apply_rg_scope(cmd: &mut Command, lang: Lang, target_is_file: bool) {
+pub(crate) fn apply_rg_scope(cmd: &mut Command, lang: Lang, skip_globs: bool) {
     cmd.arg("--no-config");
-    if !target_is_file {
+    if !skip_globs {
         let auto = AUTO_LANGUAGE.get() && lang != Lang::ConfigOrOther;
         if lang == Lang::ConfigOrOther {
             cmd.args(["-g", "*"]);

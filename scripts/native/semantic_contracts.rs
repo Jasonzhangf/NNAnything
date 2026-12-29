@@ -279,6 +279,12 @@ mod tests {
             assert!(digest.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
             assert_eq!(digest, expected, "{domain}");
         }
+        let cli = contract_for("cli").expect("cli row");
+        assert_eq!(
+            computed_digest(cli).as_deref(),
+            // SHA-256 of the raw scripts/native/table_policy.rs blob at 6fe139a.
+            Some("74eee6dd0b353232836c929c05ac97ed67f8585aa55da1a13b83a9f4b08081e4")
+        );
     }
 
     #[test]

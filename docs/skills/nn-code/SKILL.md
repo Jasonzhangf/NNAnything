@@ -5,6 +5,10 @@ description: "代码搜索、Debug、重构和影响面核验。准备使用 gre
 
 # nn-code 源码查询
 
+## 配置精确取值
+
+`nn-code struct --repo . --file package.json --path scripts.build` 返回原类型的 `value`。数组用 `nodes.0.id` 或 RFC 6901 指针 `/nodes/0/id`。按扩展名推断格式，或用 `--format auto|json|toml|yaml`。限仓内 2 MiB 以内的 UTF-8 文件。不支持 jq 表达式。命中退出 0，路径不存在退出 1，非法输入或解析失败退出 4，失败看 `errorCode`。
+
 ## 1. 从目标开始
 
 在仓库根目录执行。先选一个问题，将示例中的范围和符号换成实际目标。已有当前版本的查询证据时直接复用。
@@ -76,7 +80,9 @@ nn-code calls --repo "$PWD" --scope src/engine.cc --language cpp --symbol perfor
 | `--pattern <text>` | `search` | 必填 | 默认字面量子串（`rg -F`，兼容 `--symbol`）；保留尾空格，不拆分逗号 |
 | `--word` | `search` | 可选 | 字面量全词（`rg -F -w`），与 `--regex` 互斥；不改变 `symbols`、`calls`、`value-flow` 的全词检索 |
 | `--regex` | `search` | 可选 | 使用 `rg` 正则；`.{1,4}` 至少匹配一个字符，允许零个用 `.{0,4}` |
-| `--max-results <n>` | `symbols --list`, `search --regex` | 可选 | 清单默认 200（1–1000），正则默认 100（1–500） |
+| `--files-only` / `--count` | `search` | 可选 | 分别对应 `rg -l` / `rg -c`，`matches` 每文件一行 `{file}` / `{file,count}`，`matchCount` 计返回文件数。两者互斥，均不能带正数 `--context-lines` |
+| `--multiline` | `search` | 可选 | 对应 `rg -U`，可与文件汇总组合；如 `--regex --multiline --pattern 'foo\nbar'`，默认仍为字面量 |
+| `--max-results <n>` | `symbols --list`, `search --regex` 或以上任一扩展开关 | 可选 | 清单默认 200（1–1000），流式搜索默认 100（1–500） |
 | `--auto-anchor` | `value-flow` | 可选 | 仅在声明绑定唯一时自动选择锚点 |
 | `--declarations-only` | `discover-verify`, `symbols` | 可选 | 仅保留 `kind` 为 `declaration` 或 `reexport_binding` 的结果 |
 | `--direction <origin\|sink>` | `value-flow` | 可选 | 默认 `origin`（写入源头）；传 `sink` 查读取/传参汇点 |
@@ -110,7 +116,7 @@ nn-code calls --repo "$PWD" --scope src/engine.cc --language cpp --symbol perfor
 - 目录模型查询未传 `--language` 和 `--anchor-file` 时自动分派。无支持文件返回 RC=4 `NO_SUPPORTED_LANGUAGE_FILES`；一种语言或显式指定语言或锚点文件时沿用单语言回执。多种语言读 `nnanything.nn-code.multi-lang-batch.v1` 的 `resultsByLanguage[]`、`skippedExtensions[]` 与按 `(file, line, col)` 去重的 `totalVerified`。`.ts/.tsx` 归 TS，`.js/.jsx/.mjs/.cjs` 归 JS，不双扫。某语言未完成时，不能因其他语言未找到就判零命中。
 - `value-flow --auto-anchor` 唯一绑定时核对 `resolvedAnchor` 的 `file, line, col, autoResolved: true`。多个同名绑定返回 RC=2，按 `candidateAnchors[]` 的 `file, line, col, snippet` 核对声明，再传显式锚点复查。
 - 模型查询读 `verifiedMatches[]` 的位置、角色和 `receiptId`，保留 `runId`。批量查询逐项读 `results[]` 内的状态和回执。
-- `search` 的 `achieved`、`not_found`、`incomplete` 内联 `executionTrace`。核对 `backend`、`mode`（`literal_substring` / `literal_word` / `regex`）、`args`、`resolvedScopes`、`languageGlobs`、`respectsGitignore`、`hiddenIncluded` 和 `rgExitCode`。多次执行时逐项查看 `invocations`。进程没有退出码时为 `null`。
+- `search` 的 `achieved`、`not_found`、`incomplete` 内联 `executionTrace`。核对 `backend`、`mode`（`literal_substring` / `literal_word` / `regex`）、`args`、`resolvedScopes`、`languageGlobs`、`filesOnly`（仅文件名）、`count`（按文件计数）、`multiline`（多行匹配）、`respectsGitignore`、`hiddenIncluded` 和 `rgExitCode`。多次执行时逐项查看 `invocations`。进程没有退出码时为 `null`。
 - 神经查询 `not_found` 检查 `executionTrace.steps` 中的 `op`、`scope`、`rgExitCode` 及 `declarationsOnly`、`astVerifiedSites`；非 rg 步骤不推断退出码。
 - 文本 `search` 读 `matches[]` 的 `file`、`line`、`col`、`snippet`，保留 `runId`。文本命中不能证明调用关系，不要求逐条 `receiptId`。
 - 值流读写位点不能证明跨变量传播。核验 TS/JS 同名成员时用声明锚点，并核对未绑定的接收者。

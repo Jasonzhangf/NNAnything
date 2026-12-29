@@ -1,7 +1,8 @@
-//! Explicit regex searches only. One rg invocation and one budget across all scopes.
+//! Regex and extended literal searches. One rg invocation and one budget across all scopes.
 use crate::encoder64::Lang;
-use crate::rg_exec::{apply_rg_scope, normalize_rel_path, verify_confined_rel_path, RgHit};
+use crate::rg_exec::{apply_rg_scope, normalize_rel_path, verify_confined_rel_path, RgMatchMode};
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -11,7 +12,63 @@ const BYTE_LIMIT: u64 = 4 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const FAILED: &str = "SEARCH_RG_FAILED";
 type Failure = (&'static str, String);
-type Search = Result<(Vec<RgHit>, Option<&'static str>, String), Failure>;
+type Search = Result<(Vec<Value>, Option<&'static str>, String), Failure>;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Output {
+    Matches,
+    Files,
+    Count,
+}
+
+// @table:protocols object=SearchOutput module=nn-code protocol=rg-output
+// files-only, count, permits context, wire format, native flags
+const OUTPUTS: &[(bool, bool, bool, Output, &[&str])] = &[
+    (false, false, true, Output::Matches, &["--json"]),
+    (
+        true,
+        false,
+        false,
+        Output::Files,
+        &["--files-with-matches", "--null"],
+    ),
+    (
+        false,
+        true,
+        false,
+        Output::Count,
+        &["--count", "--with-filename", "--null"],
+    ),
+];
+#[derive(Clone, Copy)]
+pub struct Options {
+    pub mode: RgMatchMode,
+    pub multiline: bool,
+    output: Output,
+    flags: &'static [&'static str],
+}
+impl Options {
+    pub fn resolve(
+        mode: RgMatchMode,
+        files: bool,
+        count: bool,
+        multiline: bool,
+        radius: usize,
+    ) -> Option<Self> {
+        OUTPUTS
+            .iter()
+            .find(|r| (r.0, r.1) == (files, count) && (radius == 0 || r.2))
+            .map(|r| Self {
+                mode,
+                multiline,
+                output: r.3,
+                flags: r.4,
+            })
+    }
+    pub fn trace(self) -> Value {
+        json!({"filesOnly":self.output==Output::Files,"count":self.output==Output::Count,"multiline":self.multiline})
+    }
+}
 
 fn failed(e: impl ToString) -> Failure {
     (FAILED, e.to_string())
@@ -46,18 +103,49 @@ fn collect(
     root: &Path,
     out: impl Read,
     max: usize,
-    hits: &mut Vec<RgHit>,
+    hits: &mut Vec<Value>,
+    output: Output,
 ) -> Result<bool, Failure> {
     let mut reader = BufReader::new(out).take(BYTE_LIMIT);
     let mut record = Vec::new();
     let mut remaining = BYTE_LIMIT as usize;
+    // -0 frames paths independently of colons, newlines and optional counts.
+    let delimiter = [b'\n', 0][usize::from(output != Output::Matches)];
     loop {
         record.clear();
-        if reader.read_until(b'\n', &mut record).map_err(failed)? == 0 {
+        if reader.read_until(delimiter, &mut record).map_err(failed)? == 0 {
             return Ok(false);
         }
         if reader.limit() == 0 {
             return Ok(true);
+        }
+        if output != Output::Matches {
+            if hits.len() == max {
+                return Ok(true);
+            }
+            if record.pop() != Some(0) {
+                return Err(failed("unterminated rg path"));
+            }
+            let path = std::str::from_utf8(&record).map_err(failed)?;
+            let file =
+                normalize_rel_path(root, path).ok_or_else(|| failed("RG_SCOPE_PATH_INVALID"))?;
+            verify_confined_rel_path(root, &file).map_err(failed)?;
+            let mut row = json!({"file":file});
+            if output == Output::Count {
+                record.clear();
+                reader.read_until(b'\n', &mut record).map_err(failed)?;
+                if reader.limit() == 0 {
+                    return Ok(true);
+                }
+                let count = std::str::from_utf8(&record)
+                    .map_err(failed)?
+                    .trim_end()
+                    .parse::<u64>()
+                    .map_err(failed)?;
+                row["count"] = count.into();
+            }
+            hits.push(row);
+            continue;
         }
         let Event::Match {
             data:
@@ -79,24 +167,26 @@ fn collect(
         let cost = rel_path.len() + snippet.len();
         let mut offset = 0;
         let mut col = 1;
+        let mut line = line_number;
         for Start { start } in submatches {
             if hits.len() == max || cost > remaining {
                 return Ok(true);
             }
             remaining -= cost;
-            col += lines
+            let segment = lines
                 .text
                 .get(offset..start)
-                .ok_or_else(|| failed("invalid rg byte offset"))?
-                .chars()
-                .count();
+                .ok_or_else(|| failed("invalid rg byte offset"))?;
+            for ch in segment.chars() {
+                if ch == '\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
+                }
+            }
             offset = start;
-            hits.push(RgHit {
-                rel_path: rel_path.clone(),
-                line: line_number,
-                col,
-                snippet: snippet.to_owned(),
-            });
+            hits.push(json!({"file":rel_path,"line":line,"col":col,"snippet":snippet}));
         }
     }
 }
@@ -114,21 +204,38 @@ pub fn run(
     lang: Lang,
     pattern: &str,
     max_results: usize,
+    options: Options,
 ) -> Search {
-    let mut cmd = Command::new(crate::rg_exec::resolve_rg_bin().map_err(|e| (crate::rg_exec::MISSING,e))?);
+    let mut cmd =
+        Command::new(crate::rg_exec::resolve_rg_bin().map_err(|e| (crate::rg_exec::MISSING, e))?);
+    // Keep the historical argv prefix so existing executionTrace contracts stay identical.
     cmd.current_dir(root)
-        .args(["--no-config", "--json", "--line-buffered"]);
+        .arg("--no-config")
+        .args(options.flags)
+        .arg("--line-buffered")
+        .args(options.mode.spec().1)
+        .args(options.multiline.then_some("--multiline"));
     let paths = scopes
         .iter()
         .map(|s| verify_confined_rel_path(root, s))
         .collect::<Result<Vec<_>, _>>()
         .map_err(failed)?;
-    apply_rg_scope(&mut cmd, lang, paths.iter().all(|p| p.is_file()));
+    // Default extended searches inherit rg traversal; legacy regex and typed scopes keep globs.
+    let native_scope = lang == Lang::ConfigOrOther
+        && (options.output != Output::Matches || options.multiline);
+    apply_rg_scope(&mut cmd, lang, native_scope || paths.iter().all(|p| p.is_file()));
     cmd.arg("-e").arg(pattern).arg("--").args(paths);
-    execute(root, cmd, scopes, max_results, TIMEOUT)
+    execute(root, cmd, scopes, max_results, TIMEOUT, options)
 }
 
-fn execute(root: &Path, mut cmd: Command, scopes: &[String], max: usize, timeout: Duration) -> Search {
+fn execute(
+    root: &Path,
+    mut cmd: Command,
+    scopes: &[String],
+    max: usize,
+    timeout: Duration,
+    options: Options,
+) -> Search {
     let deadline = Instant::now() + timeout;
     let mut child = cmd
         .stdin(Stdio::null())
@@ -141,7 +248,7 @@ fn execute(root: &Path, mut cmd: Command, scopes: &[String], max: usize, timeout
     let mut hits = Vec::new();
     std::thread::scope(|threads| {
         let stderr = threads.spawn(|| diagnostic(err));
-        let reader = threads.spawn(|| collect(root, out, max, &mut hits));
+        let reader = threads.spawn(|| collect(root, out, max, &mut hits, options.output));
         // stdout EOF does not imply process exit. Keep the deadline active until both finish.
         let mut status = None;
         let mut truncated = None;
@@ -193,5 +300,11 @@ fn execute(root: &Path, mut cmd: Command, scopes: &[String], max: usize, timeout
             }
         }
     })
-    .map(|(gap, code)| (hits, gap, crate::rg_exec::rg_trace(&cmd, crate::rg_exec::RgMatchMode::Regex, scopes, code)))
+    .map(|(gap, code)| {
+        (
+            hits,
+            gap,
+            crate::rg_exec::rg_trace(&cmd, options.mode, scopes, code),
+        )
+    })
 }

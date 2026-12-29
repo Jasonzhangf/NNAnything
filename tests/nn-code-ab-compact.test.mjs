@@ -206,9 +206,9 @@ test('Q6 ontology_gates.rs recovers all 67 handle_kernel_tool sites including li
     assert.equal(j.verifiedCount, 67, `expected 67 handle_kernel_tool matches in ontology_gates.rs, got ${j.verifiedCount}`);
     const after6258 = lines.filter((l) => l > 6258);
     assert.equal(after6258.length, 13, `expected 13 matches after line 6258, got ${after6258.length}: ${JSON.stringify(after6258)}`);
-    // HumanAgent PR #354 (ab88a00ce) shifted ontology_gates.rs lines by +9 (6348->6357, 6933->6942).
-    assert.ok(lines.includes(6357), `expected line 6357 in ${JSON.stringify(after6258)}`);
-    assert.ok(lines.includes(6942), `expected line 6942 in ${JSON.stringify(after6258)}`);
+    // humanagent HEAD=d166bc83b: ontology_gates.rs c-dispatch-imp (6357->6361), c-child-close (6942->6951).
+    assert.ok(lines.includes(6361), `expected line 6361 in ${JSON.stringify(after6258)}`);
+    assert.ok(lines.includes(6951), `expected line 6951 in ${JSON.stringify(after6258)}`);
   });
 });
 
