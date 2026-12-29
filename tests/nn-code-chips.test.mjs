@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -11,6 +11,9 @@ test("public symbols follows the stop table and rejects duplicate terminal bindi
   const src = join(dir, "scripts", "native");
   cpSync(resolve("scripts/native"), src, { recursive: true, filter: p => !p.endsWith("/target") });
   cpSync(resolve("lib/adapters/computer-use"), join(dir, "lib", "adapters", "computer-use"), { recursive: true });
+  mkdirSync(join(dir, "workflows"));
+  cpSync(resolve("workflows/code-diff-impact.graph.json"), join(dir, "workflows", "code-diff-impact.graph.json"));
+  cpSync(resolve("workflows/code-locate-read.graph.json"), join(dir, "workflows", "code-locate-read.graph.json"));
   const path = join(src, "table_policy.rs");
   const source = readFileSync(path, "utf8");
   writeFileSync(join(dir, "sample.ts"), "export const seed = 1;\n");
@@ -26,7 +29,7 @@ test("public symbols follows the stop table and rejects duplicate terminal bindi
     assert.ok(source.includes(before));
     writeFileSync(path, source.replace(before, after));
     const build = spawnSync("cargo", ["build","--locked","--bin","nn-code","--target-dir",join(dir,"target")],
-      { cwd:src, encoding:"utf8", timeout:120000 });
+      { cwd:src, encoding:"utf8", timeout:600000 });
     assert.ifError(build.error);
     assert.equal(build.status,0,build.stderr);
     return join(dir,"target","debug","nn-code");

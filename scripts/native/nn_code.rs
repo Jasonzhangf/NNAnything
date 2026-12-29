@@ -1222,18 +1222,6 @@ fn render_episode_response(
     let dur = ep_st.col_i64(12);
     let declarations_only = ep_st.col_opt_i64(13).map(|v| v != 0);
 
-    if is_scan_receipt(&model_id) {
-        let st = db.prepare("SELECT raw_payload FROM receipts WHERE run_id=?1 ORDER BY step_idx DESC LIMIT 1")?;
-        st.bind_text(1, run_id)?;
-        if st.step()? != SQLITE_ROW { return Err("missing scan receipt".into()); }
-        let mut out: Value = serde_json::from_str(&st.col_text(0)).map_err(|e| format!("TRACE_RESULT_INVALID:{e}"))?;
-        out["runId"] = run_id.into();
-        out["status"] = status.into();
-        out["pattern"] = sym.into();
-        out["matchCount"] = out["matches"].as_array().map(Vec::len).unwrap_or(0).into();
-        out["provenanceCommand"] = format!("nn-code trace --run-id {run_id}").into();
-        return Ok(out.to_string());
-    }
     let mut verified_items = Vec::new();
     let mut ast_verified_sites = 0;
     let mut blocking_gaps = Vec::new();
@@ -1457,6 +1445,19 @@ fn render_episode_response(
         escape_json_str(&trace_cmd),
     );
     let mut out: Value = serde_json::from_str(&rendered).map_err(|e| format!("TRACE_RESULT_INVALID:{e}"))?;
+    // Scan results retain their stored semantics and use the common episode/receipt projection.
+    if is_scan_receipt(&model_id) {
+        let st = db.prepare("SELECT raw_payload FROM receipts WHERE run_id=?1 ORDER BY step_idx DESC LIMIT 1")?;
+        st.bind_text(1, run_id)?;
+        if st.step()? != SQLITE_ROW { return Err("missing scan receipt".into()); }
+        let payload: Value = serde_json::from_str(&st.col_text(0)).map_err(|e| format!("TRACE_RESULT_INVALID:{e}"))?;
+        out.as_object_mut().unwrap().extend(payload.as_object().unwrap().clone());
+        out["runId"] = run_id.into();
+        out["status"] = status.as_str().into();
+        out["pattern"] = sym.into();
+        out["matchCount"] = out["matches"].as_array().map(Vec::len).unwrap_or(0).into();
+        out["provenanceCommand"] = format!("nn-code trace --run-id {run_id}").into();
+    }
     if status == "not_found" {
         let st = db.prepare("SELECT json_extract(raw_payload,'$.looseMatches') FROM receipts WHERE run_id=?1 AND json_type(raw_payload,'$.looseMatches')='array' ORDER BY step_idx LIMIT 1")?;
         st.bind_text(1, run_id)?;
