@@ -1,0 +1,18 @@
+{
+  "id": "code-diff-impact",
+  "version": "0.1.0",
+  "inputs": [{"id":"request","schema":"Object"}],
+  "nodes": [
+    {"id":"GitDiffRanges","operator":"code.diff-impact.ranges","operator_version":"0.1.0","inputs":["request"],"output":{"id":"ranges","schema":"Object"},"input_selector":{"include":[],"exclude":[]},"output_selector":{"include":[],"exclude":[]},"iterator":"Whole"},
+    {"id":"LocateChangedDeclarations","operator":"code.diff-impact.locate","operator_version":"0.1.0","inputs":["ranges"],"output":{"id":"declarations","schema":"Object"},"input_selector":{"include":[],"exclude":[]},"output_selector":{"include":[],"exclude":[]},"iterator":"Whole"},
+    {"id":"BatchCallersAndFlow","operator":"code.diff-impact.batch","operator_version":"0.1.0","inputs":["declarations"],"output":{"id":"children","schema":"Object"},"input_selector":{"include":[],"exclude":[]},"output_selector":{"include":[],"exclude":[]},"iterator":"Whole"},
+    {"id":"MergeImpactReport","operator":"code.diff-impact.merge","operator_version":"0.1.0","inputs":["ranges","children"],"output":{"id":"report","schema":"Object"},"input_selector":{"include":[],"exclude":[]},"output_selector":{"include":[],"exclude":[]},"iterator":"Whole"}
+  ],
+  "edges": [
+    {"from":"GitDiffRanges","to":"LocateChangedDeclarations","arc_id":"ranges"},
+    {"from":"LocateChangedDeclarations","to":"BatchCallersAndFlow","arc_id":"declarations"},
+    {"from":"BatchCallersAndFlow","to":"MergeImpactReport","arc_id":"children"},
+    {"from":"GitDiffRanges","to":"MergeImpactReport","arc_id":"ranges"}
+  ],
+  "outputs": ["report"]
+}

@@ -161,12 +161,12 @@ pub(crate) fn output_line(text: &str) {
     });
 }
 pub(crate) fn capture(run: impl FnOnce() -> ExitCode) -> (ExitCode, String) {
-    struct CaptureGuard;
+    struct CaptureGuard(Option<String>);
     impl Drop for CaptureGuard {
-        fn drop(&mut self) { CAPTURE.with(|slot| { slot.borrow_mut().take(); }); }
+        fn drop(&mut self) { CAPTURE.with(|slot| { *slot.borrow_mut() = self.0.take(); }); }
     }
-    CAPTURE.with(|slot| *slot.borrow_mut() = Some(String::new()));
-    let _guard = CaptureGuard;
+    let outer = CAPTURE.with(|slot| slot.borrow_mut().replace(String::new()));
+    let _guard = CaptureGuard(outer);
     let rc = run();
     let text = CAPTURE.with(|slot| slot.borrow_mut().take().expect("active capture"));
     (rc, text)

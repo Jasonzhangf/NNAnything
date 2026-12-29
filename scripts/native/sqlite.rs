@@ -23,8 +23,35 @@ pub const SQLITE_ROW: c_int = 100;
 pub const SQLITE_DONE: c_int = 101;
 const SQLITE_NULL: c_int = 5;
 
-// v5 created flywheel_worktrees but could retain the old episodes.query_kind CHECK.
-pub const NN_CODE_SCHEMA_VERSION: i64 = 6;
+// v7 rebuilds episodes so its query_kind CHECK also accepts the read modes added
+// after v6 (git, diff-impact); v5 created flywheel_worktrees but could keep the v4 CHECK.
+pub const NN_CODE_SCHEMA_VERSION: i64 = 7;
+
+// Episode query kinds shared by schema generation and migration checks.
+// Every value an episodes row may record. Append-only: kinds written by an older
+// binary stay legal, and a new read mode is one row here plus EPISODE_QUERY_CHECKS.
+pub const EPISODE_QUERY_KINDS: &[&str] = &[
+    "symbols",
+    "symbol_list",
+    "calls",
+    "value_flow_origin",
+    "value_flow_sink",
+    "files",
+    "slice",
+    "struct",
+    "git",
+    "diff-impact",
+];
+
+// The CHECK list and the upgrade detector are both derived from EPISODE_QUERY_KINDS
+// so a schema and the test that proves it cannot disagree.
+fn episode_query_checks() -> String {
+    EPISODE_QUERY_KINDS
+        .iter()
+        .map(|kind| format!("'{kind}'"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 #[link(name = "sqlite3")]
 extern "C" {
@@ -78,12 +105,12 @@ fn sqlite_transient() -> SqliteDestructor {
     unsafe { std::mem::transmute::<isize, SqliteDestructor>(-1isize) }
 }
 
-macro_rules! episode_columns {
-    () => { "(
+fn episode_columns() -> String {
+    const COLUMNS: &str = r#"(
   run_id             TEXT PRIMARY KEY,
   repo_id            TEXT NOT NULL,
   repo_root          TEXT NOT NULL,
-  query_kind         TEXT NOT NULL CHECK (query_kind IN ('symbols','symbol_list','calls','value_flow_origin','value_flow_sink','files','slice','struct')),
+  query_kind         TEXT NOT NULL CHECK (query_kind IN (__QUERY_KINDS__)),
   target_symbol      TEXT NOT NULL,
   language_filter    TEXT NOT NULL,
   authorized_scopes  TEXT NOT NULL,
@@ -102,10 +129,12 @@ macro_rules! episode_columns {
   started_at_ms      INTEGER NOT NULL,
   duration_ms        INTEGER NOT NULL DEFAULT 0,
   declarations_only  INTEGER CHECK(declarations_only IN (0,1))
-);" };
+);"#;
+    COLUMNS.replace("__QUERY_KINDS__", &episode_query_checks())
 }
 
-pub const SINGLE_TABLE_DDL: &str = concat!("
+// Static half of the schema, before the episodes table.
+const DDL_PREFIX: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
@@ -120,7 +149,9 @@ CREATE TABLE IF NOT EXISTS file_blobs (
   PRIMARY KEY (repo_id, rel_path)
 );
 
-CREATE TABLE IF NOT EXISTS episodes ", episode_columns!(), "
+CREATE TABLE IF NOT EXISTS episodes ";
+// Static half of the schema, after the episodes table.
+const DDL_SUFFIX: &str = "
 
 CREATE TABLE IF NOT EXISTS receipts (
   receipt_id     TEXT PRIMARY KEY,
@@ -230,7 +261,17 @@ CREATE INDEX IF NOT EXISTS idx_receipts_run ON receipts(run_id, step_idx);
 CREATE INDEX IF NOT EXISTS idx_site_facts_run_state ON site_facts(run_id, fact_state);
 CREATE INDEX IF NOT EXISTS idx_decision_steps_flywheel ON decision_steps(partition_bucket, oracle_allowed);
 CREATE INDEX IF NOT EXISTS idx_flywheel_cycles_time ON flywheel_cycles(checked_at_ms DESC);
-");
+";
+
+// The episodes table is generated so its query_kind CHECK list has exactly one
+// owner: EPISODE_QUERY_KINDS. A new read mode is one row there, not a second migration.
+pub fn single_table_ddl() -> String {
+    let mut ddl = String::from(DDL_PREFIX);
+    ddl.push_str(&episode_columns());
+    ddl.push_str(DDL_SUFFIX);
+    ddl
+}
+
 
 pub struct Db {
     raw: *mut sqlite3,
@@ -242,11 +283,11 @@ impl Db {
             fs::create_dir_all(parent).map_err(|e| format!("create db dir {}: {e}", parent.display()))?;
         }
         let db = Self::connect(path, 2 | 4)?; // READWRITE | CREATE
-        if db.user_version()? >= NN_CODE_SCHEMA_VERSION {
+        if db.user_version()? >= NN_CODE_SCHEMA_VERSION && db.episode_upgrades()? == (false, false) {
             db.exec("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
             return Ok(db);
         }
-        db.exec(SINGLE_TABLE_DDL)?;
+        db.exec(&single_table_ddl())?;
         if db.episode_upgrades()? != (false, false) {
             // DROP must not cascade to receipts. This pragma is connection-local
             // and must change outside BEGIN. On failure the unopened Db is dropped.
@@ -309,12 +350,18 @@ impl Db {
     }
 
     fn episode_upgrades(&self) -> Result<(bool, bool), String> {
-        let st = self.prepare(
+        // Generator and detector both read EPISODE_QUERY_KINDS, so a kind accepted by
+        // record_scan cannot be missing from the detector that rebuilds a stale CHECK.
+        let stale_kind = EPISODE_QUERY_KINDS
+            .iter()
+            .map(|kind| format!("instr(sql, '''{kind}''') = 0"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let st = self.prepare(&format!(
             "SELECT NOT EXISTS (SELECT 1 FROM pragma_table_info('episodes') WHERE name='declarations_only'),
-                    instr(sql, '''symbol_list''') = 0 OR instr(sql, '''files''') = 0
-                    OR instr(sql, '''slice''') = 0 OR instr(sql, '''struct''') = 0
+                    {stale_kind}
              FROM sqlite_master WHERE type='table' AND name='episodes'",
-        )?;
+        ))?;
         if st.step()? != SQLITE_ROW {
             return Err("missing episodes schema".into());
         }
@@ -353,7 +400,7 @@ impl Db {
                 }
             }
         }
-        self.exec(concat!("CREATE TABLE episodes_new ", episode_columns!()))?;
+        self.exec(&format!("CREATE TABLE episodes_new {}", episode_columns()))?;
         const COLUMNS: &str = "rowid, run_id, repo_id, repo_root, query_kind, target_symbol,
             language_filter, authorized_scopes, result_mode, anchor_file, anchor_line, anchor_col,
             max_depth, max_steps, steps_executed, model_id, model_blake3, status, terminal_reason,

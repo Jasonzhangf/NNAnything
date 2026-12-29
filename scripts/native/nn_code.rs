@@ -14,6 +14,8 @@ mod regex_search;
 mod struct_query;
 mod code_slice;
 mod files;
+mod git_readonly;
+mod diff_impact;
 mod symbol_list;
 mod sqlite;
 mod table_policy;
@@ -480,6 +482,8 @@ fn print_help() {
         "nn-code {CLI_VERSION} — Single-Table Driven Neural Code Reasoning & 2-Hour Self-Evolving Flywheel
 
 Usage:
+  nn-code git             <status|diff|log|show|blame> --repo <dir> [--rev <spec>] [--path <rel_path[,...]>] [--max-entries <1..200>] [--compact]
+  nn-code diff-impact     --repo <dir> [--rev <base[..head]>] [--scope <rel_path[,...]>] [--max-depth <1..3>] [--compact]
   nn-code struct          --repo <dir> --file <rel_path> --path <pointer|dotted> [--format auto|json|toml|yaml]
   nn-code slice           --repo <dir> --range <rel_path:start-end> [--range ...] [--max-total-lines <1..1000>] [--compact]
   nn-code files           --repo <dir> --scope <rel_path[,...]> [--glob <pattern>] [--ext <csv>] [--depth 1..20] [--tree] [--stat] [--hidden] [--max-results 1..5000] [--compact]
@@ -1389,6 +1393,269 @@ fn render_episode_response(
     ))
 }
 
+// @table:protocols object=GitView module=nn-code protocol=git-v1
+// (subcommand, projection): entries are typed where the raw line is structured.
+const GIT_VIEWS: &[(&str, &str)] = &[
+    ("status", "entries"), ("log", "entries"), ("diff", "hunks"), ("show", "hunks"), ("blame", "lines"),
+];
+// Diff-impact receipt scan metadata; a single ScanMode constant.
+const DIFF_IMPACT_SCAN: ScanMode = ("DIFF_IMPACT", "diff-impact-receipt", "deterministic_scan", "diff-impact");
+
+/// Typed projection of raw Git stdout. Unknown subcommands keep raw lines only.
+fn git_entries(subcmd: &str, stdout: &str) -> Value {
+    let project = |line: &str| match subcmd {
+        "status" => {
+            let code = line.get(..2).unwrap_or("").trim();
+            object!({"status": code, "path": line.get(3..).unwrap_or("").trim()})
+        }
+        "log" => {
+            let mut parts = line.splitn(4, '\t');
+            object!({
+                "commit": parts.next().unwrap_or(""),
+                "author": parts.next().unwrap_or(""),
+                "date": parts.next().unwrap_or(""),
+                "subject": parts.next().unwrap_or(""),
+            })
+        }
+        _ => object!({"text": line}),
+    };
+    Value::Array(stdout.lines().filter(|l| !l.is_empty()).map(project).collect())
+}
+fn git_hunks(subcmd: &str, stdout: &str) -> Value {
+    let view = GIT_VIEWS.iter().find(|r| r.0 == subcmd).map(|r| r.1);
+    if view != Some("hunks") { return Value::Null; }
+    let mut file = String::new();
+    let mut hunks = Vec::new();
+    for line in stdout.lines() {
+        match line.strip_prefix("+++ b/") {
+            Some(rel) => file = rel.to_string(),
+            None if line.starts_with("@@") => hunks.push(object!({"file": file, "header": line})),
+            None => {}
+        }
+    }
+    Value::Array(hunks)
+}
+
+/// S5: the only public Git entry. Borrows the one session connection.
+fn cmd_git(argv: &[String]) -> ExitCode {
+    match open_command_session(argv) {
+        Ok(mut session) => cmd_git_in(&mut session, argv),
+        Err(e) => reject_json("DB_OPEN_FAILED", &e),
+    }
+}
+fn cmd_git_in(session: &mut CodeSession, argv: &[String]) -> ExitCode {
+    let started = now_ms();
+    let request = match git_readonly::GitRequest::parse(argv) {
+        Ok(request) => request,
+        Err(e) => return reject_json("GIT_REQUEST_INVALID", &e),
+    };
+    let result = match request.execute() {
+        Ok(result) => result,
+        Err(e) => return reject_json("GIT_EXECUTION_FAILED", &e),
+    };
+    let rc = result.result_code();
+    let status = result.status();
+    let terminal_reason = match (rc, result.truncated) {
+        (4, _) => Some("GIT_FAILED"),
+        (_, true) => Some("GIT_OUTPUT_LIMIT"),
+        _ => None,
+    };
+    let mut output = object!({
+        "schema": "nnanything.nn-code.git.v1",
+        "subcmd": request.subcmd,
+        "status": status,
+        "entries": git_entries(&request.subcmd, &result.stdout),
+        "hunks": git_hunks(&request.subcmd, &result.stdout),
+        "lines": result.stdout.lines().collect::<Vec<_>>(),
+        "truncated": result.truncated,
+        "executionTrace": {
+            "argv": result.argv,
+            "exitCode": result.exit_code,
+            "stderr": result.stderr,
+        },
+    });
+    let args = object!({
+        "subcmd": request.subcmd, "rev": request.rev, "paths": request.paths,
+        "maxEntries": request.max_entries, "compact": request.compact,
+    });
+    let repo_id = short_id_hex(request.repo.to_string_lossy().as_bytes());
+    let run_id = match record_scan(
+        &session.context, &session.db, git_readonly::MODE, &repo_id, &request.repo, &request.paths,
+        Lang::ConfigOrOther, &request.subcmd, started, status, terminal_reason, result.truncated,
+        i64::from(rc), &args, &output.to_string(),
+    ) {
+        Ok(run_id) => run_id,
+        Err(e) => {
+            session.context.failure = Some(e.clone());
+            session.context.emit(&rejection("DB_WRITE_FAILED", &e));
+            return ExitCode::from(4);
+        }
+    };
+    output["runId"] = run_id.into();
+    session.context.emit(&output.to_string());
+    ExitCode::from(rc)
+}
+
+/// S7 adapters. Git and child queries borrow the same session; persistence stays
+/// at this composition root, never in the S7 module.
+struct SessionBackend<'a> {
+    session: &'a mut CodeSession,
+}
+impl diff_impact::Backend for SessionBackend<'_> {
+    fn diff_ranges(&mut self, request: &diff_impact::Request) -> Result<diff_impact::DiffReceipt, String> {
+        let started = now_ms();
+        let out = git_readonly::diff_ranges(&request.repo, &request.base, &request.head, &request.scopes)?;
+        let (status, rc) = (out.status(), out.result_code());
+        let args = object!({"node": "GitDiffRanges", "base": request.base, "head": request.head, "scopes": request.scopes});
+        let repo_id = short_id_hex(request.repo.to_string_lossy().as_bytes());
+        let receipt = object!({"stdout": out.stdout, "truncated": out.truncated, "exitCode": out.exit_code});
+        let run_id = record_scan(
+            &self.session.context, &self.session.db, DIFF_IMPACT_SCAN, &repo_id, &request.repo,
+            &request.scopes, Lang::ConfigOrOther, "diff", started, status,
+            (rc == 4).then_some("GIT_DIFF_FAILED"), out.truncated, i64::from(rc), &args, &receipt.to_string(),
+        )?;
+        Ok(diff_impact::DiffReceipt { stdout: out.stdout, truncated: out.truncated, run_id: Some(run_id), gaps: Vec::new() })
+    }
+    fn query(&mut self, query: &diff_impact::ChildQuery<'_>) -> Result<diff_impact::ChildReceipt, String> {
+        let (cmd, direction) = match query.kind {
+            diff_impact::QueryKind::Callers => ("calls", "callers"),
+            diff_impact::QueryKind::ValueFlow => ("value-flow", "origin"),
+        };
+        let pairs = vec![
+            "--repo".to_string(), query.repo.to_string_lossy().into_owned(),
+            "--scope".to_string(), query.declaration.file.clone(),
+            "--symbol".to_string(), query.declaration.name.clone(),
+            "--direction".to_string(), direction.to_string(),
+            "--max-depth".to_string(), query.depth.max(1).to_string(),
+            "--max-steps".to_string(), query.max_steps.to_string(),
+        ];
+        let (_, text) = telemetry::capture(|| dispatch_read_in(self.session, cmd, &pairs));
+        let entry: Value = serde_json::from_str(text.trim()).map_err(|e| format!("CHILD_RESULT_INVALID:{e}"))?;
+        if entry["status"] == "rejected" {
+            return Err(format!("CHILD_REJECTED:{}", entry["reasonCode"].as_str().unwrap_or("unknown")));
+        }
+        let run_id = entry["runId"].as_str().ok_or("CHILD_RUN_ID_REQUIRED")?.to_string();
+        let steps_used = entry["stepsExecuted"].as_u64().ok_or("CHILD_STEPS_MISSING")? as usize;
+        if steps_used == 0 {
+            return Err("CHILD_STEPS_MISSING".into());
+        }
+        let mut edges = Vec::new();
+        for row in entry["verifiedMatches"].as_array().into_iter().flatten() {
+            let Some(caller) = row["caller"].as_str() else { continue };
+            let (Some(file), Some(line)) = (row["file"].as_str(), row["line"].as_u64()) else { continue };
+            edges.push(diff_impact::CallEdge {
+                caller: diff_impact::Declaration { file: file.to_string(), line: line as usize, name: caller.to_string() },
+                callee: query.declaration.clone(),
+            });
+        }
+        let gaps: Vec<String> = entry["gaps"].as_array().into_iter().flatten()
+            .filter_map(|g| g["code"].as_str().or_else(|| g.as_str()))
+            .map(|code| format!("child_gap:{code}"))
+            .collect();
+        Ok(diff_impact::ChildReceipt {
+            run_id,
+            edges,
+            gaps,
+            coverage_complete: entry["status"].as_str() == Some("achieved"),
+            steps_used,
+        })
+    }
+}
+
+// @table:protocols object=DiffImpactArg module=nn-code protocol=diff-impact-v1
+const DIFF_IMPACT_OPTIONS: &[(&str, bool)] = &[
+    ("--repo", true), ("--rev", true), ("--scope", true), ("--max-depth", true), ("--compact", false),
+    ("--db-path", true), ("--caller", true),
+];
+fn diff_impact_request(argv: &[String]) -> Result<(diff_impact::Request, bool), String> {
+    let mut map = BTreeMap::new();
+    let mut it = argv.iter();
+    while let Some(key) = it.next() {
+        let &(_, takes) = DIFF_IMPACT_OPTIONS.iter().find(|r| r.0 == key)
+            .ok_or_else(|| format!("unknown flag: {key}"))?;
+        let value = if takes {
+            it.next().filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .ok_or_else(|| format!("missing {key}"))?
+                .as_str()
+        } else { "" };
+        if map.insert(key.as_str(), value).is_some() { return Err(format!("duplicate {key}")); }
+    }
+    let repo = fs::canonicalize(map.get("--repo").ok_or("missing --repo")?).map_err(|e| e.to_string())?;
+    let raw_rev = map.get("--rev").map(|s| s.to_string()).unwrap_or_else(|| "HEAD".into());
+    let (base, head) = match raw_rev.split_once("..") {
+        Some((base, head)) => (base.to_string(), head.trim_start_matches('.').to_string()),
+        None => (raw_rev, String::new()),
+    };
+    let scopes = map.get("--scope").map(|s| s.split(',').map(str::to_owned).collect()).unwrap_or_default();
+    let max_depth = map.get("--max-depth").map_or(Ok(2usize), |v| {
+        v.parse::<usize>().ok().filter(|n| (1..=3).contains(n)).ok_or("max depth must be 1..3")
+    })?;
+    Ok((diff_impact::Request {
+        repo, base, head, scopes, max_depth,
+        max_declarations: diff_impact::DECLARATION_CAP,
+        max_steps_per_declaration: diff_impact::STEP_CAP,
+        include_flow: false,
+    }, map.contains_key("--compact")))
+}
+fn cmd_diff_impact(argv: &[String]) -> ExitCode {
+    match open_command_session(argv) {
+        Ok(mut session) => cmd_diff_impact_in(&mut session, argv),
+        Err(e) => reject_json("DB_OPEN_FAILED", &e),
+    }
+}
+fn cmd_diff_impact_in(session: &mut CodeSession, argv: &[String]) -> ExitCode {
+    let started = now_ms();
+    let (request, compact) = match diff_impact_request(argv) {
+        Ok(value) => value,
+        Err(e) => return reject_json("ARGUMENTS_INVALID", &e),
+    };
+    let report = {
+        let mut backend = SessionBackend { session };
+        match diff_impact::execute(&request, &mut backend) {
+            Ok(report) => report,
+            Err(e) => return reject_json("DIFF_IMPACT_FAILED", &e),
+        }
+    };
+    let status = if report.coverage_complete { "achieved" } else { "incomplete" };
+    let rc: u8 = if report.coverage_complete { 0 } else { 2 };
+    let mut output = match serde_json::to_value(&report) {
+        Ok(value) => value,
+        Err(e) => return reject_json("DIFF_IMPACT_FAILED", &e.to_string()),
+    };
+    let mut shim = SessionBackend { session };
+    output["status"] = status.into();
+    output["changedRangeCount"] = report.changed_ranges.len().into();
+    output["declarationCount"] = report.declarations.len().into();
+    output["edgeCount"] = report.edges.len().into();
+    if compact {
+        for key in ["changedRanges", "declarations", "edges", "executedNodes"] {
+            if let Some(map) = output.as_object_mut() { map.remove(key); }
+        }
+    }
+    let args = object!({
+        "node": "MergeImpactReport", "base": request.base, "head": request.head,
+        "scopes": request.scopes, "maxDepth": request.max_depth,
+        "maxDeclarations": request.max_declarations, "maxStepsPerDeclaration": request.max_steps_per_declaration,
+    });
+    let repo_id = short_id_hex(request.repo.to_string_lossy().as_bytes());
+    let run_id = match record_scan(
+        &shim.session.context, &shim.session.db, DIFF_IMPACT_SCAN, &repo_id, &request.repo,
+        &request.scopes, Lang::ConfigOrOther, "diff-impact", started, status,
+        (!report.coverage_complete).then_some("BOUNDED_OR_UNCOVERED"), false, i64::from(rc),
+        &args, &output.to_string(),
+    ) {
+        Ok(run_id) => run_id,
+        Err(e) => {
+            shim.session.context.failure = Some(e.clone());
+            shim.session.context.emit(&rejection("DB_WRITE_FAILED", &e));
+            return ExitCode::from(4);
+        }
+    };
+    output["runId"] = run_id.into();
+    shim.session.context.emit(&output.to_string());
+    ExitCode::from(rc)
+}
+
 fn handle_table_subcommand(args: &[String]) -> ExitCode {
     let action = args.first().map(String::as_str).unwrap_or("status");
     let mut repo_raw: Option<String> = None;
@@ -1872,6 +2139,7 @@ pub(crate) fn dispatch_read_in(session: &mut CodeSession, cmd: &str, argv: &[Str
     }
     type Read = fn(&mut CodeSession, &[String]) -> ExitCode;
     const READS: &[(&str, Read)] = &[
+        ("git", cmd_git_in), ("diff-impact", cmd_diff_impact_in),
         ("files", files::run_in), ("slice", code_slice::run_in), ("struct", struct_query::run_in),
     ];
     if let Some((_, run)) = READS.iter().find(|(name, _)| *name == cmd) {
@@ -1913,6 +2181,7 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
 
     type ReadCommand = fn(&[String]) -> ExitCode;
     const READ_COMMANDS: &[(&str, ReadCommand)] = &[
+        ("git", cmd_git), ("diff-impact", cmd_diff_impact),
         ("files", files::run), ("slice", code_slice::run), ("struct", struct_query::run), ("batch", files::batch),
     ];
     if let Some((_, run)) = READ_COMMANDS.iter().find(|(name, _)| *name == sub) {
@@ -1963,6 +2232,8 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
         };
         let replay = || -> Result<(), String> {
             let json = render_episode_response(&db, &db_path, &rid, true, false)?;
+            serde_json::from_str::<Value>(&json)
+                .map_err(|e| format!("TRACE_RESULT_INVALID:{e}"))?;
             let meta = db.prepare("SELECT caller_app,model_source,binary_version,model_blake3 FROM episodes WHERE run_id=?1 AND binary_version IS NOT NULL")?;
             meta.bind_text(1, &rid)?;
             if meta.step()? == SQLITE_ROW {

@@ -9,6 +9,14 @@ description: "代码搜索、Debug、重构和影响面核验。准备使用 gre
 
 `nn-code struct --repo . --file package.json --path scripts.build` 返回原类型的 `value`。数组用 `nodes.0.id` 或 RFC 6901 指针 `/nodes/0/id`。按扩展名推断格式，或用 `--format auto|json|toml|yaml`。限仓内 2 MiB 以内的 UTF-8 文件。不支持 jq 表达式。命中退出 0，路径不存在退出 1，非法输入或解析失败退出 4，失败看 `errorCode`。
 
+## Git 与变更影响（候选入口）
+
+`nn-code git status --repo "$PWD"` 使用硬化只读 Git 请求。子命令仅 `status|diff|log|show|blame`；修订用 `--rev`，路径用 `--path`，日志条数用 `--max-entries`。不能提交、切分支或写配置。实际 Git 拒绝返回 4；输出截断返回 2。Seatbelt 固定黑盒入口尚未定义，隔离验收仍为 unknown，不能据此声称已通过。
+
+`nn-code diff-impact --repo "$PWD" --rev HEAD --scope src --db-path /absolute/fixture.db --caller replay-fixture` 复用单个 CodeSession 和 SQLite 连接执行 Git 差异与子查询。`--db-path` 仅供隔离测试/CI，日常调用省略；调用方可用 `--caller` 标识。`runId` 与 `childRunIds` 均可用 `nn-code trace --run-id ID --db-path /absolute/fixture.db` 在新进程回读。GitDiffRanges 回执把原差异文本存为 JSON 的 `stdout` 字段；历史坏 JSON 回放明确返回 `TRACE_RESULT_INVALID`，不替换为空结果。
+
+影响分析有界，顶层声明范围与宏上下文不完整时保留 `gaps`、`coverageComplete=false` 和退出 2。不得将 `incomplete` 当作完整影响面。此候选还依赖 schema 合流：唯一 `EPISODE_QUERY_KINDS` 须同时包含 `git`、`diff-impact` 与 S8 的 `locate-read`；schema 7 不能跳过 CHECK 检测。
+
 ## 1. 从目标开始
 
 在仓库根目录执行。先选一个问题，将示例中的范围和符号换成实际目标。已有当前版本的查询证据时直接复用。

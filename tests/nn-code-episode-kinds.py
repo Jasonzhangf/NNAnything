@@ -23,7 +23,7 @@ def check_slice(home, path):
     visible = [(e['queryKind'], e['flywheelQueued']) for e in table['episodes'] if e['runId'] == run]
     assert visible == [('slice', False)], visible
     with closing(sqlite3.connect(path)) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (6,)
+        assert db.execute('PRAGMA user_version').fetchone() == (7,)
         assert not db.execute('PRAGMA foreign_key_check').fetchall()
         row = db.execute('''SELECT query_kind, op, flywheel_queued FROM episodes
             JOIN receipts USING(run_id) WHERE run_id=?''', (run,)).fetchall()
