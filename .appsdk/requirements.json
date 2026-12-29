@@ -404,9 +404,36 @@
         "version": 4
       },
       "version": 15
+    },
+    {
+      "request": {
+        "authorization": {
+          "original_text": "Explicit已批准正规生成receipt，approval本身不是receipt。按变更实际性质生成合法receipt，绑定S4真实候选及红测/正式feature或合法拆分流程。",
+          "role": "user",
+          "source": "S4治理writer定向授权，2026-12-29；docs/implementation/nncode-shell-replacement-roadmap.md S4 FEAT-proj-cb4a27fd-0005"
+        },
+        "base_version": 0,
+        "operation": "create",
+        "project_id": "nnanything",
+        "request_id": "nnanything-stdin-batch-20261228-create",
+        "requirement_id": "req-nn-code-stdin-batch",
+        "text": "FEAT-proj-cb4a27fd-0005：nn-code batch --stdin接收有序结构化只读请求，在每次batch内共享CodeSession与唯一Db，保留子请求回执及真实失败状态、输入上限和逐请求caller隔离。Context记录write_failed时不得宣称已持久化。\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0005\",\"files\":[\"scripts/native/code_slice.rs\",\"scripts/native/files.rs\",\"scripts/native/nn_code.rs\",\"scripts/native/struct_query.rs\",\"scripts/native/telemetry.rs\",\"tests/nn-code-stdin-batch.test.mjs\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && node --test tests/nn-code-stdin-batch.test.mjs\"}"
+      },
+      "result": {
+        "authorization": {
+          "original_text": "Explicit已批准正规生成receipt，approval本身不是receipt。按变更实际性质生成合法receipt，绑定S4真实候选及红测/正式feature或合法拆分流程。",
+          "role": "user",
+          "source": "S4治理writer定向授权，2026-12-29；docs/implementation/nncode-shell-replacement-roadmap.md S4 FEAT-proj-cb4a27fd-0005"
+        },
+        "requirement_id": "req-nn-code-stdin-batch",
+        "status": "active",
+        "text": "FEAT-proj-cb4a27fd-0005：nn-code batch --stdin接收有序结构化只读请求，在每次batch内共享CodeSession与唯一Db，保留子请求回执及真实失败状态、输入上限和逐请求caller隔离。Context记录write_failed时不得宣称已持久化。\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0005\",\"files\":[\"scripts/native/code_slice.rs\",\"scripts/native/files.rs\",\"scripts/native/nn_code.rs\",\"scripts/native/struct_query.rs\",\"scripts/native/telemetry.rs\",\"tests/nn-code-stdin-batch.test.mjs\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && node --test tests/nn-code-stdin-batch.test.mjs\"}",
+        "version": 1
+      },
+      "version": 16
     }
   ],
   "project_id": "nnanything",
   "schema_version": 1,
-  "version": 15
+  "version": 16
 }

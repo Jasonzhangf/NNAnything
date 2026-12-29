@@ -86,7 +86,7 @@ pub fn emit(
     output["binaryVersion"] = object!(binary);
     output["modelSource"] = object!(source);
     output["modelDigest"] = object!(digest);
-    println!("{output}");
+    output_line(&output.to_string());
 }
 
 pub fn summary(args: &[String]) -> Result<Value, String> {
@@ -146,4 +146,28 @@ pub fn summary(args: &[String]) -> Result<Value, String> {
     Ok(
         object!({"totalRuns":total,"byCallerApp":groups[0],"byBinaryVersion":groups[1],"byModelSource":groups[2],"byStatus":statuses,"topErrorCodes":top(4),"topBlockingGaps":top(5),"latencyMs":{"p50":percentile(50),"p95":percentile(95)},"flywheelPool":{"total":total,"queued":queued,"ready":ready}}),
     )
+}
+
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+pub(crate) fn output_line(text: &str) {
+    CAPTURE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_mut() {
+            Some(out) => out.push_str(text),
+            None => println!("{text}"),
+        }
+    });
+}
+pub(crate) fn capture(run: impl FnOnce() -> ExitCode) -> (ExitCode, String) {
+    struct CaptureGuard;
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) { CAPTURE.with(|slot| { slot.borrow_mut().take(); }); }
+    }
+    CAPTURE.with(|slot| *slot.borrow_mut() = Some(String::new()));
+    let _guard = CaptureGuard;
+    let rc = run();
+    let text = CAPTURE.with(|slot| slot.borrow_mut().take().expect("active capture"));
+    (rc, text)
 }

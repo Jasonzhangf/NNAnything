@@ -364,6 +364,17 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+// Single owner for run ids. Batch execution runs many requests per process in one
+// millisecond, so the discriminator must include a monotonic process-local
+// sequence: timestamps and payload keywords alone collide and violate
+// `episodes.run_id` UNIQUE.
+fn mint_run_id(started: i64, discriminator: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seed = format!("{started}:{}:{seq}:{discriminator}", std::process::id());
+    format!("nn-code-{started}-{}", &short_id_hex(seed.as_bytes())[..8])
+}
+
 fn resolve_home_dir() -> PathBuf {
     if let Some(h) = env::var_os("NN_CODE_USER_HOME") {
         return PathBuf::from(h);
@@ -549,8 +560,7 @@ fn record_scan(
 ) -> Result<String, String> {
     ensure_write_schema(db)?;
     let dur = (now_ms() - started).max(0);
-    let seed = format!("{started}:{}:search:{sym}", std::process::id());
-    let run_id = format!("nn-code-{started}-{}", &short_id_hex(seed.as_bytes())[..8]);
+    let run_id = mint_run_id(started, &format!("search:{sym}:{kind}"));
     let scopes_json = format!(
         "[{}]",
         norm_scopes.iter().map(|s| escape_json_str(s)).collect::<Vec<_>>().join(",")
@@ -603,7 +613,7 @@ fn rejection(code: &str, msg: &str) -> String {
 }
 
 fn reject_json(code: &str, msg: &str) -> ExitCode {
-    println!("{}", rejection(code, msg));
+    telemetry::output_line(&rejection(code, msg));
     ExitCode::from(4)
 }
 
@@ -660,8 +670,7 @@ fn run_single_symbol_episode_raw<'a>(
     context_consumer: bool,
 ) -> Result<(String, u8), String> {
     let started = now_ms();
-    let seed_bytes = format!("{started}:{}:{symbol}:{}:{}", std::process::id(), query_kind.as_str(), lang.as_str());
-    let run_id = format!("nn-code-{started}-{}", &short_id_hex(seed_bytes.as_bytes())[..8]);
+    let run_id = mint_run_id(started, &format!("{symbol}:{}:{}", query_kind.as_str(), lang.as_str()));
     let scopes_json = format!(
         "[{}]",
         scopes.iter().map(|s| escape_json_str(s)).collect::<Vec<_>>().join(",")
@@ -1823,8 +1832,62 @@ fn rg_code(message:&str, default:&'static str)->&'static str {
     [default,rg_exec::MISSING][usize::from(message.starts_with(rg_exec::MISSING))]
 }
 
+pub(crate) struct CodeSession {
+    pub context: telemetry::Context,
+    pub db: Db,
+    pub fallback: Option<String>,
+    caller: String,
+    model: Option<(PathBuf, &'static str, std::rc::Rc<Model>)>,
+}
+impl CodeSession {
+    pub fn open(path: PathBuf, caller: Option<String>) -> Result<Self, String> {
+        let mut context = telemetry::Context::new(path, caller);
+        let db = context.open()?;
+        let (fallback, caller) = (context.failure.clone(), context.caller.clone());
+        Ok(Self { context, db, fallback, caller, model: None })
+    }
+    fn policy(&mut self, explicit: Option<&str>) -> Result<(&'static str, PathBuf, std::rc::Rc<Model>), String> {
+        let (source, path) = policy_file(explicit)?;
+        if let Some((cached_path, cached_source, model)) = &self.model {
+            if *cached_path == path && *cached_source == source {
+                return Ok((source, path, model.clone()));
+            }
+        }
+        let model = std::rc::Rc::new(read_policy(source, &path)?);
+        self.model = Some((path.clone(), source, model.clone()));
+        Ok((source, path, model))
+    }
+}
+fn open_command_session(argv: &[String]) -> Result<CodeSession, String> {
+    let option = |flag: &str| argv.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str());
+    CodeSession::open(resolve_db_path(option("--db-path")), option("--caller").map(str::to_owned))
+}
+pub(crate) fn dispatch_read_in(session: &mut CodeSession, cmd: &str, argv: &[String]) -> ExitCode {
+    session.context.source = "unknown";
+    session.context.digest = None;
+    session.context.failure = session.fallback.clone();
+    session.context.caller = session.caller.clone();
+    if let Some(caller) = argv.windows(2).find(|w| w[0] == "--caller").map(|w| w[1].as_str()) {
+        session.context.caller = caller.to_owned();
+    }
+    type Read = fn(&mut CodeSession, &[String]) -> ExitCode;
+    const READS: &[(&str, Read)] = &[
+        ("files", files::run_in), ("slice", code_slice::run_in), ("struct", struct_query::run_in),
+    ];
+    if let Some((_, run)) = READS.iter().find(|(name, _)| *name == cmd) {
+        return run(session, argv);
+    }
+    if !["search", "symbols", "calls", "value-flow"].contains(&cmd) {
+        return reject_json("UNSUPPORTED_SUBCOMMAND", &format!("unsupported batch command: {cmd}"));
+    }
+    let mut args = vec![cmd.to_owned()];
+    args.extend_from_slice(argv);
+    command_main(args, Some(session))
+}
 fn main() -> ExitCode {
-    let argv: Vec<String> = env::args().skip(1).collect();
+    command_main(env::args().skip(1).collect(), None)
+}
+fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCode {
     if argv.is_empty() || matches!(argv[0].as_str(), "--help" | "-h" | "help") {
         print_help();
         return ExitCode::SUCCESS;
@@ -1850,7 +1913,7 @@ fn main() -> ExitCode {
 
     type ReadCommand = fn(&[String]) -> ExitCode;
     const READ_COMMANDS: &[(&str, ReadCommand)] = &[
-        ("files", files::run), ("slice", code_slice::run), ("struct", struct_query::run),
+        ("files", files::run), ("slice", code_slice::run), ("struct", struct_query::run), ("batch", files::batch),
     ];
     if let Some((_, run)) = READ_COMMANDS.iter().find(|(name, _)| *name == sub) {
         return run(&argv[1..]);
@@ -2137,22 +2200,30 @@ fn main() -> ExitCode {
         },
         other => return reject_json("INVALID_QUERY_KIND", &format!("unsupported --kind: {other}")),
     };
-    let mut context=telemetry::Context::new(db_path.clone(),caller);
-    let db=match context.open(){Ok(db)=>db, Err(e)=>return reject_json("DB_OPEN_FAILED",&e)};
+    let mut owned;
+    let session = match supplied {
+        Some(session) => session,
+        None => {
+            owned = match CodeSession::open(db_path.clone(), caller.clone()) {
+                Ok(session) => session, Err(e) => return reject_json("DB_OPEN_FAILED", &e),
+            };
+            &mut owned
+        }
+    };
+    let policy = session.policy(model_raw.as_deref());
+    let CodeSession { context, db, .. } = session;
+    if let Some(caller) = caller { context.caller = caller; }
     let fail=|context:&mut telemetry::Context,code:&str,error:&str| {
         let out=rejection(code,error);
         let mode:ScanMode=if sub=="search" { SEARCH_SCAN_BY_REGEX[usize::from(match_mode == RgMatchMode::Regex)].1 } else { ("QUERY_ERROR","unavailable","unavailable",query_kind.as_str()) };
         if let Err(e)=record_scan(context,&db,mode,&repo_id,&repo_canon,&norm_scopes,explicit_lang.unwrap_or(Lang::ConfigOrOther),symbols.first().map(String::as_str).unwrap_or(""),now_ms(),"rejected",Some(code),false,4,&object!({}),&out){context.failure=Some(e);}
         context.emit(&out);ExitCode::from(4)
     };
-    let (source,model_path)=match policy_file(model_raw.as_deref()) {
-        Ok(v)=>v, Err(e)=>return fail(&mut context,"POLICY_MODEL_INVALID",&e),
+    let (source, model_path, model) = match policy {
+        Ok(value) => value, Err(e) => return fail(context, "POLICY_MODEL_INVALID", &e),
     };
-    context.source=source;
-    let model=match read_policy(source,&model_path) {
-        Ok(m)=>{context.digest=Some(m.digest.clone());m},
-        Err(e)=>return fail(&mut context,"POLICY_MODEL_INVALID",&e),
-    };
+    context.source = source;
+    context.digest = Some(model.digest.clone());
     if list || streaming {
         let started = now_ms();
         let lang = explicit_lang.unwrap_or(Lang::ConfigOrOther);
@@ -2182,14 +2253,20 @@ fn main() -> ExitCode {
                     .map_err(|e| ("SEARCH_RG_FAILED", e))
             })
         };
-        let (out, status, reason, exit, truncated) = result.unwrap_or_else(|(code, message)| {
+        let (mut out, status, reason, exit, truncated) = result.unwrap_or_else(|(code, message)| {
             (rejection(code, &message), "rejected", Some(code), 4, false)
         });
         let mode = [SEARCH_SCAN_BY_REGEX[usize::from(regex)].1, SYMBOL_SCAN][usize::from(list)];
         let args = object!({"symbol":target, "scopes":norm_scopes, "maxResults":limit, "regex":regex, "filesOnly":files_only, "count":count, "multiline":multiline});
-        if let Err(e) = record_scan(&context, &db, mode, &repo_id, &repo_canon, &norm_scopes, lang, target,
+        match record_scan(&context, &db, mode, &repo_id, &repo_canon, &norm_scopes, lang, target,
             started, status, reason, truncated, i64::from(exit), &args, &out) {
-            context.failure=Some(e);
+            Ok(id) => {
+                out = serde_json::from_str::<Value>(&out).map(|mut value| {
+                    value["runId"] = id.into();
+                    value.to_string()
+                }).unwrap_or(out);
+            }
+            Err(e) => context.failure = Some(e),
         }
         context.emit(&out);
         return ExitCode::from(exit);
@@ -2219,7 +2296,7 @@ fn main() -> ExitCode {
         for sc in &norm_scopes {
             let (hits, scope_truncated, scope_exit, cmd) = match run_rg_json(&repo_canon, sc, lang, match_mode, sym) {
                 Ok(observation) => observation,
-                Err(e) => return fail(&mut context,rg_code(&e,"SEARCH_RG_FAILED"),&e),
+                Err(e) => return fail(context,rg_code(&e,"SEARCH_RG_FAILED"),&e),
             };
             all_hits.extend(hits);
             truncated |= scope_truncated;
@@ -2314,7 +2391,7 @@ fn main() -> ExitCode {
         match rg_exec::discover_languages(&repo_canon, &norm_scopes) {
             Ok((found, _)) if found.is_empty() => return reject_json("NO_SUPPORTED_LANGUAGE_FILES", "no supported language files in scope"),
             Ok((found, skipped)) => (found, skipped, true),
-            Err(e) => return fail(&mut context,rg_code(&e,"SCOPE_SCAN_FAILED"),&e),
+            Err(e) => return fail(context,rg_code(&e,"SCOPE_SCAN_FAILED"),&e),
         }
     };
 

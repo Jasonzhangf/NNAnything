@@ -168,12 +168,18 @@ pub fn execute<'a>(root: &Path, ranges: &'a [String], budget: usize) -> Result<R
 }
 
 pub fn run(argv: &[String]) -> std::process::ExitCode {
-    use crate::{now_ms, record_scan, reject_json, resolve_db_path, short_id_hex, telemetry, Lang};
+    match crate::open_command_session(argv) {
+        Ok(mut session) => run_in(&mut session, argv),
+        Err(e) => crate::reject_json("DB_OPEN_FAILED", &e),
+    }
+}
+pub(crate) fn run_in(session: &mut crate::CodeSession, argv: &[String]) -> std::process::ExitCode {
+    use crate::{now_ms, record_scan, reject_json, short_id_hex, Lang};
     use serde_json::json;
     let started = now_ms();
     let mut args = argv.iter().map(String::as_str);
     let mut ranges = Vec::new();
-    let (mut repo, mut db_path, mut caller) = (".", None, None);
+    let mut repo = ".";
     let mut budget = DEFAULT_LINES;
     while let Some(flag) = args.next() {
         if flag == "--compact" {
@@ -184,8 +190,8 @@ pub fn run(argv: &[String]) -> std::process::ExitCode {
         };
         match flag {
             "--repo" => repo = value,
-            "--db-path" => db_path = Some(value),
-            "--caller" => caller = Some(value.to_owned()),
+            "--db-path" => {},
+            "--caller" => session.context.caller = value.to_owned(),
             "--range" => ranges.push(value.to_owned()),
             "--max-total-lines" => budget = value.parse().unwrap_or(0),
             _ => return reject_json("ARGUMENTS_INVALID", flag),
@@ -195,12 +201,8 @@ pub fn run(argv: &[String]) -> std::process::ExitCode {
         Ok(path) if path.is_dir() => path,
         _ => return reject_json("INVALID_REPO", "--repo must be an accessible directory"),
     };
-    let mut context = telemetry::Context::new(resolve_db_path(db_path), caller);
+    let crate::CodeSession { context, db, .. } = session;
     context.source = "deterministic_scan";
-    let db = match context.open() {
-        Ok(db) => db,
-        Err(e) => return reject_json("DB_OPEN_FAILED", &e),
-    };
     let (report, error) = match execute(&root, &ranges, budget) {
         Ok(report) => (report, None),
         Err(e) => (
