@@ -1587,7 +1587,7 @@ pub(crate) fn run_flywheel_tick(
     let rep = FlywheelCycleReport {
         cycle_id,
         prior_digest,
-        candidate_digest: reloaded.digest,
+        candidate_digest: reloaded.digest.chars().take(24).collect(),
         train_groups: train_groups.len(),
         dev_groups: dev_audit.len(),
         verification_groups: verif_groups.len(),
