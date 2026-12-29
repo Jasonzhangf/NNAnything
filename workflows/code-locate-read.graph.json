@@ -1,0 +1,17 @@
+{
+  "id": "code-locate-read",
+  "version": "0.1.0",
+  "inputs": [{"id":"locate_read_request","schema":"Object"}],
+  "nodes": [
+    {"id":"LocateHits","operator":"nn-code.locate-hits","operator_version":"0.1.0","inputs":["locate_read_request"],"output":{"id":"locate_hits","schema":"Object"},"input_selector":{"include":[],"exclude":[]},"output_selector":{"include":[],"exclude":[]},"iterator":"Whole"},
+    {"id":"MergeLineWindows","operator":"nn-code.merge-line-windows","operator_version":"0.1.0","inputs":["locate_hits"],"output":{"id":"merged_windows","schema":"Object"},"input_selector":{"include":[],"exclude":[]},"output_selector":{"include":[],"exclude":[]},"iterator":"Whole"},
+    {"id":"BoundedSlice","operator":"nn-code.bounded-slice","operator_version":"0.1.0","inputs":["merged_windows"],"output":{"id":"bounded_slices","schema":"Object"},"input_selector":{"include":[],"exclude":[]},"output_selector":{"include":[],"exclude":[]},"iterator":"Whole"},
+    {"id":"MergeLocateReadReport","operator":"nn-code.merge-locate-read-report","operator_version":"0.1.0","inputs":["bounded_slices"],"output":{"id":"locate_read_report","schema":"Object"},"input_selector":{"include":[],"exclude":[]},"output_selector":{"include":[],"exclude":[]},"iterator":"Whole"}
+  ],
+  "edges": [
+    {"from":"LocateHits","to":"MergeLineWindows","arc_id":"locate_hits"},
+    {"from":"MergeLineWindows","to":"BoundedSlice","arc_id":"merged_windows"},
+    {"from":"BoundedSlice","to":"MergeLocateReadReport","arc_id":"bounded_slices"}
+  ],
+  "outputs": ["locate_read_report"]
+}

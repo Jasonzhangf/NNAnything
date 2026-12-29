@@ -24,7 +24,7 @@ pub const SQLITE_DONE: c_int = 101;
 const SQLITE_NULL: c_int = 5;
 
 // v7 rebuilds episodes so its query_kind CHECK also accepts the read modes added
-// after v6 (git, diff-impact); v5 created flywheel_worktrees but could keep the v4 CHECK.
+// after v6 (git, diff-impact, locate-read); v5 created flywheel_worktrees but could keep the v4 CHECK.
 pub const NN_CODE_SCHEMA_VERSION: i64 = 7;
 
 // Episode query kinds shared by schema generation and migration checks.
@@ -41,6 +41,7 @@ pub const EPISODE_QUERY_KINDS: &[&str] = &[
     "struct",
     "git",
     "diff-impact",
+    "locate-read",
 ];
 
 // The CHECK list and the upgrade detector are both derived from EPISODE_QUERY_KINDS

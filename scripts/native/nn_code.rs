@@ -19,6 +19,7 @@ mod diff_impact;
 mod symbol_list;
 mod sqlite;
 mod table_policy;
+mod locate_read;
 mod telemetry;
 
 use encoder64::{Lang, QueryKind};
@@ -122,7 +123,7 @@ const OUTPUT_MODE_SPECS: &[OutputSpec] = &[
     OutputSpec { flags: (true, false), trace: false, unverified: 10, loose_sample: 20, loose_display: 5, indexed_queries: &["calls", "symbols", "value_flow_origin", "value_flow_sink", "value_flow_both"], fields: Some(&[
         "schema", "runId", "calleeRunId", "status", "queryKind", "direction", "symbol", "language", "stepsExecuted", "durationMs",
         "terminalReason", "verifiedCount", "verifiedMatches", "gaps", "unverifiedCandidates",
-        "executionTrace", "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount", "matchTruncated", "regex", "resolvedAnchor", "candidateAnchors",
+        "diagnosticHint", "skippedExtensions", "executionTrace", "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount", "matchTruncated", "regex", "resolvedAnchor", "candidateAnchors", "mode", "symbolCount", "symbols", "skippedFiles", "truncated",
     ]) },
 ];
 
@@ -164,6 +165,7 @@ struct OutputView {
     body: bool,
     radius: usize,
     remaining: usize,
+    with_trace: bool,
 }
 
 fn confined_bytes(root: &Path, file: &str) -> Result<Vec<u8>, &'static str> {
@@ -207,6 +209,40 @@ fn verified_source(root: &Path, item: &Value) -> Result<String, &'static str> {
     let bytes = confined_bytes(root, item["file"].as_str().ok_or("span_unavailable")?)?;
     (sha256::sha256_hex(&bytes) == digest).then_some(()).ok_or("stale_since_verify")?;
     String::from_utf8(bytes).map_err(|_| "span_unavailable")
+}
+
+// Output policy is shared by live responses and replay. It never executes tools.
+fn decorate_trace(out: &mut Value) {
+    let status = out["status"].as_str().unwrap_or("").to_owned();
+    let target = out["pattern"].as_str().or_else(|| out["symbol"].as_str()).unwrap_or("").to_owned();
+    let query = out["queryKind"].as_str().unwrap_or("search").to_owned();
+    let trace = out.as_object_mut().unwrap().entry("executionTrace").or_insert_with(|| object!({"steps":[]}));
+    let trace = trace.as_object_mut().unwrap();
+    trace.entry("skippedExtensions").or_insert_with(|| object!([]));
+    trace.entry("mode").or_insert_with(|| object!("not_executed"));
+    trace.entry("resolvedScopes").or_insert_with(|| object!([]));
+    trace.entry("languageGlobs").or_insert_with(|| object!([]));
+    trace.entry("rgExitCode").or_insert(Value::Null);
+    trace.insert("commandSummary".into(), object!(format!("{} resolvedScopes={} languageGlobs={} rgExitCode={} skippedExtensions={}",
+        trace["mode"].as_str().unwrap(), trace["resolvedScopes"], trace["languageGlobs"], trace["rgExitCode"], trace["skippedExtensions"])));
+    if let Some(args) = trace.get("args").and_then(Value::as_array) {
+        trace.insert("commandLine".into(), object!(format!("rg {}", args.iter().map(Value::to_string).collect::<Vec<_>>().join(" "))));
+    }
+    if let Some(id) = out["runId"].as_str() { out["provenanceCommand"] = format!("nn-code trace --run-id {id}").into(); }
+    if status == "not_found" && out["regex"] != true {
+        let rows = out.as_object_mut().unwrap().entry("looseMatches").or_insert_with(|| object!([]));
+        if let Some(rows) = rows.as_array_mut() { rows.truncate(5); }
+        out["diagnosticHint"] = diagnostic_hint(&query, &target).into();
+    }
+}
+// @table:decisions object=DiagnosticHint module=nn-code protocol=miss-diagnosis
+fn diagnostic_hint(query: &str, target: &str) -> &'static str {
+    let rows = [
+        (query == "search" && ["|", ".*"].iter().any(|s| target.contains(s)), "Literal search: use --regex for regex syntax."),
+        (query == "symbols" && target.chars().any(char::is_whitespace), "Pass an identifier to symbols, or use search for a code fragment."),
+        (true, "Check the effective scopes, language and exact identifier or pattern."),
+    ];
+    rows.iter().find(|r| r.0).unwrap().1
 }
 
 impl OutputView {
@@ -262,8 +298,8 @@ impl OutputView {
     }
 
     fn project(&mut self, root: &Path, raw: String) -> Result<String, String> {
-        if self.spec.fields.is_none() && !self.body && self.radius == 0 { return Ok(raw); }
         let mut out: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        if (self.spec.fields.is_some() || self.with_trace) && out["executionTrace"].get("graphId").is_none() { decorate_trace(&mut out); }
         let indexed = out["queryKind"].as_str().is_some_and(|q| self.spec.indexed_queries.contains(&q));
         let indexed_matches = self.spec.fields.is_some() && out.get("matches").and_then(Value::as_array).is_some();
         let compact_indexed = indexed || indexed_matches;
@@ -284,7 +320,7 @@ impl OutputView {
             }
             if achieved {
                 for key in ["executionTrace", "schema", "provenanceCommand"] {
-                    obj.remove(key);
+                    if key == "schema" || !self.with_trace { obj.remove(key); }
                 }
                 if obj.get("terminalReason").is_some_and(Value::is_null) {
                     obj.remove("terminalReason");
@@ -493,7 +529,7 @@ Usage:
   nn-code value-flow      --repo <dir> --scope <rel_path> [--language <lang>] --symbol <var> [--direction <origin|sink|both>]
   nn-code search          --repo <dir> --scope <rel_path> --pattern <text> [--regex | --word] [--language <lang>]
   nn-code symbols         --scope <rel_path> --list [--max-results <n>]
-  nn-code trace           --run-id <run_id> [--db-path <sqlite>]
+  nn-code trace           <--run-id <run_id>|--last [--repo <dir>] [--caller <app>]> [--compact]
   nn-code table           <status|query|episodes|forget> [--repo <dir>] [--file <rel_path>] [--symbol <name>] [--limit <n>]
   nn-code flywheel        <status|history|tick|daemon|label|train|bootstrap> [options]
   nn-code telemetry summary [--since-hours 24] [--caller APP]
@@ -525,6 +561,7 @@ Core Query Options:
   --compact                      Short keys f/l/c/k/fn; calls index files/kinds/callers from zero
   --context-lines <0..40>        Inline surrounding source (400 lines total)
   --include-body                 Inline declarations (symbols/discover-verify, 120 lines each)
+  --with-trace                   Keep executionTrace and provenanceCommand with --compact
   --full                         Include full per-step decision vectors, scores, and raw receipts inline
   --model <path.nnbin>           Explicit 64-dim NNBIN001 policy weights
   --candidate-model <path.nnbin> Evaluate an unapplied candidate policy model
@@ -609,15 +646,15 @@ fn record_scan(
 }
 
 fn rejection(code: &str, msg: &str) -> String {
-    format!(
-        "{{\"schema\":\"nnanything.nn-code.single-table.v1\",\"status\":\"rejected\",\"reasonCode\":{},\"message\":{}}}",
-        escape_json_str(code),
-        escape_json_str(msg)
-    )
+    let mut out = object!({"schema":"nnanything.nn-code.single-table.v1", "status":"rejected", "reasonCode":code, "message":msg});
+    decorate_trace(&mut out);
+    out.to_string()
 }
 
 fn reject_json(code: &str, msg: &str) -> ExitCode {
-    telemetry::output_line(&rejection(code, msg));
+    let mut out: Value = serde_json::from_str(&rejection(code, msg)).unwrap();
+    decorate_trace(&mut out);
+    telemetry::output_line(&out.to_string());
     ExitCode::from(4)
 }
 
@@ -794,15 +831,14 @@ fn run_single_symbol_episode_raw<'a>(
         }
     }
     if final_status == "not_found" {
-        let loose_items = collect_loose_matches_json(repo_root, scopes, lang, &ep.target_symbol, view.spec.loose_sample);
-        if !loose_items.is_empty() && json_out.ends_with('}') {
-            json_out.pop();
-            json_out.push_str(&format!(
-                ",\"looseCount\":{},\"looseMatches\":[{}]}}",
-                loose_items.len(),
-                loose_items.join(",")
-            ));
-        }
+        let loose_items = collect_loose_matches_json(repo_root, scopes, lang, &ep.target_symbol, 5);
+        let loose = format!("[{}]", loose_items.join(","));
+        let st = db.prepare("UPDATE receipts SET raw_payload=json_set(raw_payload,'$.looseMatches',json(?1)) WHERE receipt_id=(SELECT receipt_id FROM receipts WHERE run_id=?2 ORDER BY step_idx LIMIT 1)")?;
+        st.bind_text(1, &loose)?.bind_text(2, &ep.run_id)?.exec_done()?;
+        let mut value: Value = serde_json::from_str(&json_out).map_err(|e| e.to_string())?;
+        value["looseMatches"] = serde_json::from_str(&loose).map_err(|e| e.to_string())?;
+        value["looseCount"] = loose_items.len().into();
+        json_out = value.to_string();
     }
     let context = context_consumer && !declarations_only && ep.anchor_file.is_none()
         && matches!(ep.query_kind, QueryKind::Calls | QueryKind::Symbols)
@@ -892,7 +928,7 @@ fn collect_callees_raw(
                 steps_executed += 1;
                 let (hits, sc_trunc, sc_exit, _) = run_rg_json(repo_canon, sc, lang, RgMatchMode::LiteralWord, &cur_sym)?;
                 truncated |= sc_trunc;
-                trace_steps.push(object!({"op": "RG_EXACT", "scope": sc, "symbol": cur_sym, "rgExitCode": sc_exit}));
+                trace_steps.push(object!({"op": "RG_EXACT", "scope": sc, "params":{"scope":sc,"symbol":cur_sym}, "rgExitCode": sc_exit}));
                 for h in hits {
                     candidate_files.insert(h.rel_path);
                 }
@@ -1000,7 +1036,7 @@ fn collect_callees_raw(
         "unverifiedCandidates": [],
         "provenanceCommand": format!("nn-code trace --run-id {run_id}"),
     });
-    if status != "achieved" {
+    {
         out["executionTrace"] = object!({"steps": trace_steps, "direction": "callees"});
     }
     Ok((out.to_string(), exit_u8))
@@ -1167,6 +1203,14 @@ fn render_episode_response(
     let qk = ep_st.col_text(1);
     let sym = ep_st.col_text(2);
     let lang = ep_st.col_text(3);
+    if qk == "locate-read" {
+        let receipt=db.prepare("SELECT raw_payload FROM receipts WHERE run_id=?1 AND op='LOCATE_READ'")?;
+        receipt.bind_text(1,run_id)?;
+        if receipt.step()? != SQLITE_ROW {return Err("missing LOCATE_READ receipt".into())}
+        let mut value:Value=serde_json::from_str(&receipt.col_text(0)).map_err(|e|e.to_string())?;
+        value["runId"]=serde_json::json!(run_id);
+        return Ok(value.to_string());
+    }
     let scopes_json = ep_st.col_text(4);
     let mode = ep_st.col_text(5);
     let steps_exec = ep_st.col_i64(6);
@@ -1178,6 +1222,18 @@ fn render_episode_response(
     let dur = ep_st.col_i64(12);
     let declarations_only = ep_st.col_opt_i64(13).map(|v| v != 0);
 
+    if is_scan_receipt(&model_id) {
+        let st = db.prepare("SELECT raw_payload FROM receipts WHERE run_id=?1 ORDER BY step_idx DESC LIMIT 1")?;
+        st.bind_text(1, run_id)?;
+        if st.step()? != SQLITE_ROW { return Err("missing scan receipt".into()); }
+        let mut out: Value = serde_json::from_str(&st.col_text(0)).map_err(|e| format!("TRACE_RESULT_INVALID:{e}"))?;
+        out["runId"] = run_id.into();
+        out["status"] = status.into();
+        out["pattern"] = sym.into();
+        out["matchCount"] = out["matches"].as_array().map(Vec::len).unwrap_or(0).into();
+        out["provenanceCommand"] = format!("nn-code trace --run-id {run_id}").into();
+        return Ok(out.to_string());
+    }
     let mut verified_items = Vec::new();
     let mut ast_verified_sites = 0;
     let mut blocking_gaps = Vec::new();
@@ -1317,17 +1373,26 @@ fn render_episode_response(
     }
 
     let mut execution_trace = String::new();
-    if status == "not_found" && !is_scan_receipt(&model_id) {
-        let st = db.prepare("SELECT op, target_arg, exit_code FROM receipts WHERE run_id = ?1 ORDER BY step_idx")?;
+    if !is_scan_receipt(&model_id) {
+        let st = db.prepare("SELECT op, target_arg, exit_code, raw_payload FROM receipts WHERE run_id = ?1 ORDER BY step_idx")?;
         st.bind_text(1, run_id)?;
         let mut steps = Vec::new();
+        let mut rg_evidence = None;
         while st.step()? == SQLITE_ROW {
             let op = st.col_text(0);
-            let arg: Value = serde_json::from_str(&st.col_text(1)).map_err(|e| e.to_string())?;
+            let arg: Value = serde_json::from_str(&st.col_text(1)).map_err(|e| format!("TRACE_RESULT_INVALID:{e}"))?;
             let code = op.starts_with("RG_").then(|| st.col_opt_i64(2));
-            steps.push(object!({"op":op, "scope":arg["scope"], "rgExitCode":code}));
+            let payload: Value = serde_json::from_str(&st.col_text(3)).map_err(|e| format!("TRACE_RESULT_INVALID:{e}"))?;
+            let mut params = arg.clone();
+            if let Some(actual) = payload.get("executionTrace") {
+                params["executionTrace"] = actual.clone();
+                params["pattern"] = payload["pattern"].clone();
+                if rg_evidence.is_none() { rg_evidence = Some(actual.clone()); }
+            }
+            steps.push(object!({"op":op, "scope":arg["scope"], "params":params, "rgExitCode":code}));
         }
-        let trace = object!({"steps":steps, "declarationsOnly":declarations_only, "astVerifiedSites":ast_verified_sites});
+        let mut trace = object!({"mode":"not_executed", "resolvedScopes":serde_json::from_str::<Value>(&scopes_json).map_err(|e| format!("TRACE_RESULT_INVALID:{e}"))?, "languageGlobs":[], "rgExitCode":steps.iter().rev().find_map(|s| s["rgExitCode"].as_i64()), "steps":steps, "declarationsOnly":declarations_only, "astVerifiedSites":ast_verified_sites});
+        if let Some(actual) = rg_evidence { trace.as_object_mut().unwrap().append(&mut actual.as_object().unwrap().clone()); }
         execution_trace = format!(r#","executionTrace":{trace}"#);
     }
     let mut receipts_out = Vec::new();
@@ -1369,7 +1434,7 @@ fn render_episode_response(
         String::new()
     };
 
-    Ok(format!(
+    let rendered = format!(
         "{{\"schema\":\"nnanything.nn-code.single-table.v1\",\"runId\":{},\"status\":{},\"queryKind\":{},\"symbol\":{},\"language\":{},\"authorizedScopes\":{scopes_json},\"resultMode\":{},\"repoRoot\":{},\"dbPath\":{},\"model\":{{\"modelId\":{},\"blake3\":{},\"encoderVersion\":\"nnanything.nn-code.single-table.encoder.v1\"}},\"stepsExecuted\":{steps_exec},\"durationMs\":{dur},\"terminalReason\":{},\"flywheelQueued\":{fw_queued},\"gateRefusals\":[{}],\"verifiedCount\":{},\"verifiedMatches\":[{}],\"gaps\":[{}],\"unrelatedGaps\":[{}],\"unverifiedCandidates\":[{}],\"decisionPath\":[{}]{context_field}{receipts_field}{execution_trace},\"provenanceCommand\":{}}}",
         escape_json_str(run_id),
         escape_json_str(&status),
@@ -1390,7 +1455,14 @@ fn render_episode_response(
         unverified_cands.join(","),
         trace_steps.join(","),
         escape_json_str(&trace_cmd),
-    ))
+    );
+    let mut out: Value = serde_json::from_str(&rendered).map_err(|e| format!("TRACE_RESULT_INVALID:{e}"))?;
+    if status == "not_found" {
+        let st = db.prepare("SELECT json_extract(raw_payload,'$.looseMatches') FROM receipts WHERE run_id=?1 AND json_type(raw_payload,'$.looseMatches')='array' ORDER BY step_idx LIMIT 1")?;
+        st.bind_text(1, run_id)?;
+        if st.step()? == SQLITE_ROW { out["looseMatches"] = serde_json::from_str(&st.col_text(0)).map_err(|e| format!("TRACE_RESULT_INVALID:{e}"))?; }
+    }
+    Ok(out.to_string())
 }
 
 // @table:protocols object=GitView module=nn-code protocol=git-v1
@@ -2182,7 +2254,7 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
     type ReadCommand = fn(&[String]) -> ExitCode;
     const READ_COMMANDS: &[(&str, ReadCommand)] = &[
         ("git", cmd_git), ("diff-impact", cmd_diff_impact),
-        ("files", files::run), ("slice", code_slice::run), ("struct", struct_query::run), ("batch", files::batch),
+        ("files", files::run), ("slice", code_slice::run), ("struct", struct_query::run), ("batch", files::batch), ("locate-read", locate_read::run),
     ];
     if let Some((_, run)) = READ_COMMANDS.iter().find(|(name, _)| *name == sub) {
         return run(&argv[1..]);
@@ -2210,30 +2282,48 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
     }
     if sub == "trace" {
         let mut run_id: Option<String> = None;
-        let mut db_raw: Option<String> = None;
-        let mut i = 1usize;
+        let mut db_raw = None;
+        let mut repo = None;
+        let mut caller = None;
+        let mut last = false;
+        let mut compact = false;
+        let mut i = 1;
         while i < argv.len() {
             match argv[i].as_str() {
-                "--run-id" if i + 1 < argv.len() => { run_id = Some(argv[i + 1].clone()); i += 2; }
-                "--db-path" if i + 1 < argv.len() => { db_raw = Some(argv[i + 1].clone()); i += 2; }
-                _ if !argv[i].starts_with("--") && run_id.is_none() => { run_id = Some(argv[i].clone()); i += 1; }
-                other => {
-                    return reject_json("ARGUMENTS_INVALID", &format!("unrecognized trace flag: {other}"));
+                "--last" => { last = true; i += 1; }
+                "--compact" => { compact = true; i += 1; }
+                "--run-id" | "--db-path" | "--repo" | "--caller" if i + 1 < argv.len() => {
+                    let value = Some(argv[i+1].clone());
+                    match argv[i].as_str() {
+                        "--run-id" => run_id = value,
+                        "--db-path" => db_raw = value,
+                        "--repo" => repo = value,
+                        _ => caller = value,
+                    }
+                    i += 2;
                 }
+                arg if !arg.starts_with("--") && run_id.is_none() => { run_id = Some(arg.into()); i += 1; }
+                other => return reject_json("ARGUMENTS_INVALID", &format!("unrecognized trace flag: {other}")),
             }
         }
-        let Some(rid) = run_id else {
-            return reject_json("MISSING_RUN_ID", "nn-code trace requires --run-id <run_id>");
-        };
+        if last == run_id.is_some() || (!last && (repo.is_some() || caller.is_some())) {
+            return reject_json("ARGUMENTS_INVALID", "choose --last [--repo DIR] [--caller APP] or --run-id ID");
+        }
         let db_path = resolve_db_path(db_raw.as_deref());
-        let db = match Db::open_unified(&db_path) {
-            Ok(d) => d,
-            Err(e) => return reject_json("DB_OPEN_FAILED", &e),
-        };
         let replay = || -> Result<(), String> {
-            let json = render_episode_response(&db, &db_path, &rid, true, false)?;
-            serde_json::from_str::<Value>(&json)
-                .map_err(|e| format!("TRACE_RESULT_INVALID:{e}"))?;
+            let session = CodeSession::open(db_path.clone(), caller.clone())?;
+            let db = &session.db;
+            let root = repo.as_ref().map(fs::canonicalize).transpose().map_err(|e| e.to_string())?;
+            let rid = if last {
+                let st = db.prepare("SELECT run_id FROM episodes WHERE (?1='' OR repo_root=?1) AND (?2='' OR caller_app=?2) ORDER BY started_at_ms DESC, rowid DESC LIMIT 1")?;
+                st.bind_text(1, &root.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())?;
+                st.bind_text(2, caller.as_deref().unwrap_or(""))?;
+                if st.step()? != SQLITE_ROW { return Err("no matching episode".into()); }
+                st.col_text(0)
+            } else { run_id.clone().unwrap() };
+            let raw = render_episode_response(&db, &db_path, &rid, !compact, false)?;
+            let mut view = OutputView {spec: &OUTPUT_MODE_SPECS[usize::from(compact)*2], body:false, radius:0, remaining:CONTEXT_LIMIT, with_trace:true};
+            let json = view.project(root.as_deref().unwrap_or(Path::new(".")), raw)?;
             let meta = db.prepare("SELECT caller_app,model_source,binary_version,model_blake3 FROM episodes WHERE run_id=?1 AND binary_version IS NOT NULL")?;
             meta.bind_text(1, &rid)?;
             if meta.step()? == SQLITE_ROW {
@@ -2243,10 +2333,7 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
             }
             Ok(())
         };
-        return match replay() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => reject_json("TRACE_NOT_FOUND", &e),
-        };
+        return match replay() { Ok(()) => ExitCode::SUCCESS, Err(e) => reject_json(if e.starts_with("TRACE_RESULT_INVALID:") { "TRACE_RESULT_INVALID" } else { "TRACE_NOT_FOUND" }, &e) };
     }
 
     if !matches!(
@@ -2281,6 +2368,7 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
     let mut db_raw: Option<String> = None;
     let mut declarations_only = false;
     let mut modes = (false, false);
+    let mut with_trace = false;
     let mut body = false;
     let mut radius = 0;
 
@@ -2339,6 +2427,7 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
             "--declarations-only" => { declarations_only = true; i += 1; }
             "--full" => { modes.1 = true; i += 1; }
             "--compact" => { modes.0 = true; i += 1; }
+            "--with-trace" => { with_trace = true; i += 1; }
             "--include-body" => { body = true; i += 1; }
             "--context-lines" if i + 1 < argv.len() => {
                 let value = &argv[i + 1];
@@ -2360,7 +2449,7 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
     let Some(spec) = OUTPUT_MODE_SPECS.iter().find(|s| s.flags == modes) else {
         return reject_json("ARGUMENTS_INVALID", "--compact and --full are mutually exclusive");
     };
-    let mut view = OutputView { spec, body: body && BODY_COMMANDS.contains(&sub), radius, remaining: CONTEXT_LIMIT };
+    let mut view = OutputView { spec, body: body && BODY_COMMANDS.contains(&sub), radius, remaining: CONTEXT_LIMIT, with_trace };
     let repo_canon = match fs::canonicalize(&repo_raw) {
         Ok(p) if p.is_dir() => p,
         Ok(_) => return reject_json("INVALID_REPO", "--repo must be a directory"),
@@ -2471,6 +2560,14 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
         },
         other => return reject_json("INVALID_QUERY_KIND", &format!("unsupported --kind: {other}")),
     };
+    let inference = if sub == "search" || list || match_mode == RgMatchMode::Regex {
+        None
+    } else {
+        match code_chips::Inference::bind() {
+            Ok(plan) => Some(plan),
+            Err(error) => return reject_json("INVALID_QUERY_POLICY", &error),
+        }
+    };
     let mut owned;
     let session = match supplied {
         Some(session) => session,
@@ -2519,9 +2616,7 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
                     "matches":rows, "matchCount":rows.len(), "matchTruncated":gap.is_some(),
                     "gaps":gaps, "durationMs":(now_ms() - started).max(0),
                 });
-                view.project(&repo_canon, raw.to_string())
-                    .map(|out| (out, status, gap, exit, gap.is_some()))
-                    .map_err(|e| ("SEARCH_RG_FAILED", e))
+                Ok((raw.to_string(), status, gap, exit, gap.is_some()))
             })
         };
         let (mut out, status, reason, exit, truncated) = result.unwrap_or_else(|(code, message)| {
@@ -2529,27 +2624,15 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
         });
         let mode = [SEARCH_SCAN_BY_REGEX[usize::from(regex)].1, SYMBOL_SCAN][usize::from(list)];
         let args = object!({"symbol":target, "scopes":norm_scopes, "maxResults":limit, "regex":regex, "filesOnly":files_only, "count":count, "multiline":multiline});
-        match record_scan(&context, &db, mode, &repo_id, &repo_canon, &norm_scopes, lang, target,
-            started, status, reason, truncated, i64::from(exit), &args, &out) {
-            Ok(id) => {
-                out = serde_json::from_str::<Value>(&out).map(|mut value| {
-                    value["runId"] = id.into();
-                    value.to_string()
-                }).unwrap_or(out);
-            }
-            Err(e) => context.failure = Some(e),
-        }
+        let recorded = record_scan(&context, &db, mode, &repo_id, &repo_canon, &norm_scopes, lang, target,
+            started, status, reason, truncated, i64::from(exit), &args, &out);
+        let id = match recorded { Ok(id) => id, Err(e) => return reject_json("DB_WRITE_FAILED", &e) };
+        let mut raw: Value = serde_json::from_str(&out).unwrap();
+        raw["runId"] = id.into();
+        let out = match view.project(&repo_canon, raw.to_string()) { Ok(out) => out, Err(e) => return reject_json("OUTPUT_FAILED", &e) };
         context.emit(&out);
         return ExitCode::from(exit);
     }
-    let inference = if sub == "search" {
-        None
-    } else {
-        match code_chips::Inference::bind() {
-            Ok(plan) => Some(plan),
-            Err(error) => return reject_json("INVALID_QUERY_POLICY", &error),
-        }
-    };
     if !(list || sub == "search") && is_using_default_global_db(db_raw.as_deref()) && source == "local_flywheel" && context.failure.is_none() {
         ensure_periodic_daemon_alive(&db_path, &model_path);
     }
@@ -2609,8 +2692,18 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
             "{{\"file\":{},\"line\":{},\"col\":{},\"snippet\":{}}}",
             escape_json_str(&h.rel_path), h.line, h.col, escape_json_str(&h.snippet)
         )).collect::<Vec<_>>().join(",");
+        let loose_items = if status == "not_found" {
+            collect_loose_matches_json(&repo_canon, &norm_scopes, lang, sym, view.spec.loose_sample.min(5))
+        } else {
+            Vec::new()
+        };
+        let loose_field = if loose_items.is_empty() {
+            String::new()
+        } else {
+            format!(",\"looseCount\":{},\"looseMatches\":[{}]", loose_items.len(), loose_items.join(","))
+        };
         let receipt_payload = format!(
-            "{{\"hitCount\":{},\"matches\":[{matches_json}],\"gaps\":[{gaps_json}]}}",
+            "{{\"hitCount\":{},\"matches\":[{matches_json}],\"gaps\":[{gaps_json}],\"executionTrace\":{trace}{loose_field}}}",
             all_hits.len(),
         );
         let dur = (now_ms() - started).max(0);
@@ -2624,16 +2717,6 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
                 return ExitCode::from(4);
             }
             Err(e) => { context.failure=Some(e); String::new() },
-        };
-        let loose_items = if status == "not_found" {
-            collect_loose_matches_json(&repo_canon, &norm_scopes, lang, sym, view.spec.loose_sample)
-        } else {
-            Vec::new()
-        };
-        let loose_field = if loose_items.is_empty() {
-            String::new()
-        } else {
-            format!(",\"looseCount\":{},\"looseMatches\":[{}]", loose_items.len(), loose_items.join(","))
         };
         let raw = format!(
             "{{\"schema\":\"nnanything.nn-code.search.v1\",\"runId\":{},\"status\":{},\"pattern\":{},\"dbPath\":{},\"matchCount\":{},\"matches\":[{matches_json}],\"gaps\":[{gaps_json}]{loose_field},\"executionTrace\":{trace},\"durationMs\":{dur}}}",
@@ -2818,7 +2901,12 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
                     }
                 };
                 codes.insert(code);
-                entries.push(text);
+                let mut value: Value = match serde_json::from_str(&text) { Ok(v) => v, Err(e) => return reject_json("OUTPUT_FAILED", &e.to_string()) };
+                if let Some(trace) = value.get_mut("executionTrace") {
+                    trace["skippedExtensions"] = object!(skipped_extensions);
+                    decorate_trace(&mut value);
+                }
+                entries.push(value.to_string());
             }
         }
         let code = EXIT_PRIORITY.iter().rev().find(|c| codes.contains(*c)).unwrap();
@@ -2849,7 +2937,7 @@ mod output_tests {
             assert_eq!(spec.loose_sample, 20);
             assert_eq!(spec.loose_display, if spec.flags.0 { 5 } else { 20 });
         }
-        let mut view = OutputView { spec: &OUTPUT_MODE_SPECS[0], body: true, radius: 0, remaining: 400 };
+        let mut view = OutputView { spec: &OUTPUT_MODE_SPECS[0], body: true, radius: 0, remaining: 400, with_trace: false };
         for (kind, end, status) in [("reference", 2, "not_declaration"), ("declaration", 0, "span_unavailable"), ("declaration", 2, "span_unavailable")] {
             let mut item = json!({"kind":kind, "line":1, "endLine":end});
             view.inline(Path::new("."), &mut item).unwrap();
@@ -2869,7 +2957,7 @@ mod output_tests {
         fs::write(&path, bytes).unwrap();
         let receipt = json!({"file":"data.ts", "fileBlake3":sha256::sha256_hex(bytes),
             "kind":"declaration", "line":1, "endLine":2});
-        let mut view = OutputView { spec: &OUTPUT_MODE_SPECS[0], body: true, radius: 3, remaining: 400 };
+        let mut view = OutputView { spec: &OUTPUT_MODE_SPECS[0], body: true, radius: 3, remaining: 400, with_trace: false };
         let mut item = receipt.clone();
         view.inline(&root, &mut item).unwrap();
         assert_eq!(item["body"], "first\r\n  second");
@@ -2899,7 +2987,7 @@ mod output_tests {
 #[test]
 fn snapshot_search_projection() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut view = OutputView { spec: &OUTPUT_MODE_SPECS[0], body: false, radius: 2, remaining: CONTEXT_LIMIT };
+    let mut view = OutputView { spec: &OUTPUT_MODE_SPECS[0], body: false, radius: 2, remaining: CONTEXT_LIMIT, with_trace: false };
     let raw = object!({"matches": [{"file":"Cargo.toml", "line":1, "snippet":"[package]"}]});
     let result: Value = serde_json::from_str(&view.project(root, raw.to_string()).unwrap()).unwrap();
     let hit = &result["matches"][0];

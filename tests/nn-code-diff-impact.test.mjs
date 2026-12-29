@@ -21,6 +21,7 @@ test("S7 graph and production module: bounded multi-hop impact, honest gaps and 
   cpSync(resolve("lib/adapters/computer-use"), join(dir, "lib/adapters/computer-use"), { recursive: true });
   mkdirSync(join(dir, "workflows"));
   writeFileSync(join(dir, "workflows/code-diff-impact.graph.json"), JSON.stringify(graph));
+  cpSync(resolve("workflows/code-locate-read.graph.json"), join(dir, "workflows/code-locate-read.graph.json"));
   appendFileSync(join(native, "nn_code.rs"), `\n#[path="diff_impact.rs"] mod s7_test_module;\n${harness}`);
   const run = spawnSync("cargo", ["test", "--locked", "--bin", "nn-code", "s7_contract_tests", "--target-dir", join(dir, "target"), "--", "--nocapture"], {
     cwd: native, encoding: "utf8", timeout: 220000, maxBuffer: 8 * 1024 * 1024,

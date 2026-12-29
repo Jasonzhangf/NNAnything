@@ -257,8 +257,11 @@ test('oversized RG_EXACT receipt raw_payload is capped <= 65536 bytes while VERI
   const repo = join(home, 'repo');
   mkdirSync(repo);
 
-  // Create a valid declaration and a > 90 KB single-line comment mentioning bigNeedle
-  // so the raw RG_EXACT JSON payload exceeds 65,536 bytes.
+  // Keep two hits and the bounded snippet, but grow scope fileVersions enough
+  // to exercise the 65,536-byte receipt cap without exceeding its version budget.
+  for (let i = 0; i < 610; i++) {
+    writeFileSync(join(repo, `zero-${String(i).padStart(4, '0')}.ts`), 'export const unrelated = 1;\n');
+  }
   const filler = 'x'.repeat(95_000);
   writeFileSync(
     join(repo, 'bundle.ts'),

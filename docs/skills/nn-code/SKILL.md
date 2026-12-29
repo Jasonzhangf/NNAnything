@@ -5,6 +5,19 @@ description: "代码搜索、Debug、重构和影响面核验。准备使用 gre
 
 # nn-code 源码查询
 
+## 定位并读取相邻源码
+
+`nn-code locate-read --repo . --scope lib --pattern readBit --context-lines 2`
+返回命中、合并后的行窗和有界源码切片。`--symbol readBit` 改为调用真实
+`symbols` 推理入口；不能与 `--pattern`、`--regex` 或 `--word` 混用。
+字面量搜索可用 `--word`，正则搜索可用 `--regex`。
+
+上下文默认 2 行，可设为 0–20。`--max-total-lines` 默认 400，上限 600。
+重叠或相邻行窗先合并，再分批调用 `slice`。结果含父 `runId`、
+`childRunIds` 和实际 DAG 执行日志；`nn-code trace --run-id <runId>`
+可回放报告。退出码为 0（完整命中）、1（无命中）、2（不完整或截断）、
+4（输入非法或执行失败）。`--compact` 保留相同 JSON 字段。
+
 ## 配置精确取值
 
 `nn-code struct --repo . --file package.json --path scripts.build` 返回原类型的 `value`。数组用 `nodes.0.id` 或 RFC 6901 指针 `/nodes/0/id`。按扩展名推断格式，或用 `--format auto|json|toml|yaml`。限仓内 2 MiB 以内的 UTF-8 文件。不支持 jq 表达式。命中退出 0，路径不存在退出 1，非法输入或解析失败退出 4，失败看 `errorCode`。
