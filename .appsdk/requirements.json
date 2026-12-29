@@ -404,9 +404,171 @@
         "version": 4
       },
       "version": 15
+    },
+    {
+      "request": {
+        "authorization": {
+          "original_text": "Explicit已批准正规生成receipt，approval本身不是receipt。按变更实际性质生成合法receipt，绑定S4真实候选及红测/正式feature或合法拆分流程。",
+          "role": "user",
+          "source": "S4治理writer定向授权，2026-12-29；docs/implementation/nncode-shell-replacement-roadmap.md S4 FEAT-proj-cb4a27fd-0005"
+        },
+        "base_version": 0,
+        "operation": "create",
+        "project_id": "nnanything",
+        "request_id": "nnanything-stdin-batch-20261228-create",
+        "requirement_id": "req-nn-code-stdin-batch",
+        "text": "FEAT-proj-cb4a27fd-0005：nn-code batch --stdin接收有序结构化只读请求，在每次batch内共享CodeSession与唯一Db，保留子请求回执及真实失败状态、输入上限和逐请求caller隔离。Context记录write_failed时不得宣称已持久化。\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0005\",\"files\":[\"scripts/native/code_slice.rs\",\"scripts/native/files.rs\",\"scripts/native/nn_code.rs\",\"scripts/native/struct_query.rs\",\"scripts/native/telemetry.rs\",\"tests/nn-code-stdin-batch.test.mjs\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && node --test tests/nn-code-stdin-batch.test.mjs\"}"
+      },
+      "result": {
+        "authorization": {
+          "original_text": "Explicit已批准正规生成receipt，approval本身不是receipt。按变更实际性质生成合法receipt，绑定S4真实候选及红测/正式feature或合法拆分流程。",
+          "role": "user",
+          "source": "S4治理writer定向授权，2026-12-29；docs/implementation/nncode-shell-replacement-roadmap.md S4 FEAT-proj-cb4a27fd-0005"
+        },
+        "requirement_id": "req-nn-code-stdin-batch",
+        "status": "active",
+        "text": "FEAT-proj-cb4a27fd-0005：nn-code batch --stdin接收有序结构化只读请求，在每次batch内共享CodeSession与唯一Db，保留子请求回执及真实失败状态、输入上限和逐请求caller隔离。Context记录write_failed时不得宣称已持久化。\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0005\",\"files\":[\"scripts/native/code_slice.rs\",\"scripts/native/files.rs\",\"scripts/native/nn_code.rs\",\"scripts/native/struct_query.rs\",\"scripts/native/telemetry.rs\",\"tests/nn-code-stdin-batch.test.mjs\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && node --test tests/nn-code-stdin-batch.test.mjs\"}",
+        "version": 1
+      },
+      "version": 16
+    },
+    {
+      "request": {
+        "authorization": {
+          "original_text": "Explicit已批准正规生成receipt，approval本身不是receipt。按变更实际性质生成合法receipt，绑定S4真实候选及红测/正式feature或合法拆分流程。",
+          "role": "user",
+          "source": "S4治理writer定向授权，2026-12-29；docs/implementation/nncode-shell-replacement-roadmap.md S4 FEAT-proj-cb4a27fd-0006"
+        },
+        "base_version": 0,
+        "operation": "create",
+        "project_id": "nnanything",
+        "request_id": "nnanything-git-readonly-diff-impact-20261228-create",
+        "requirement_id": "req-nn-code-git-readonly-diff-impact",
+        "text": "FEAT-proj-cb4a27fd-0006：nn-code只读Git与diff-impact能力——git read-only查询与diff-impact影响面分析接线到共享命令模型，写入workflows/code-diff-impact.graph.json责任图与对应行为测试。\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0006\",\"files\":[\"docs/skills/nn-code/SKILL.md\",\"scripts/native/diff_impact.rs\",\"scripts/native/git_readonly.rs\",\"scripts/native/nn_code.rs\",\"tests/nn-code-diff-impact-replay.test.mjs\",\"tests/nn-code-diff-impact.test.mjs\",\"tests/nn-code-git-readonly.test.mjs\",\"tests/nn-code-latency-fastpath.test.mjs\",\"workflows/code-diff-impact.graph.json\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && node --test tests/nn-code-git-readonly.test.mjs tests/nn-code-diff-impact.test.mjs tests/nn-code-diff-impact-replay.test.mjs tests/nn-code-latency-fastpath.test.mjs\"}"
+      },
+      "result": {
+        "authorization": {
+          "original_text": "Explicit已批准正规生成receipt，approval本身不是receipt。按变更实际性质生成合法receipt，绑定S4真实候选及红测/正式feature或合法拆分流程。",
+          "role": "user",
+          "source": "S4治理writer定向授权，2026-12-29；docs/implementation/nncode-shell-replacement-roadmap.md S4 FEAT-proj-cb4a27fd-0006"
+        },
+        "requirement_id": "req-nn-code-git-readonly-diff-impact",
+        "status": "active",
+        "text": "FEAT-proj-cb4a27fd-0006：nn-code只读Git与diff-impact能力——git read-only查询与diff-impact影响面分析接线到共享命令模型，写入workflows/code-diff-impact.graph.json责任图与对应行为测试。\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0006\",\"files\":[\"docs/skills/nn-code/SKILL.md\",\"scripts/native/diff_impact.rs\",\"scripts/native/git_readonly.rs\",\"scripts/native/nn_code.rs\",\"tests/nn-code-diff-impact-replay.test.mjs\",\"tests/nn-code-diff-impact.test.mjs\",\"tests/nn-code-git-readonly.test.mjs\",\"tests/nn-code-latency-fastpath.test.mjs\",\"workflows/code-diff-impact.graph.json\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && node --test tests/nn-code-git-readonly.test.mjs tests/nn-code-diff-impact.test.mjs tests/nn-code-diff-impact-replay.test.mjs tests/nn-code-latency-fastpath.test.mjs\"}",
+        "version": 1
+      },
+      "version": 17
+    },
+    {
+      "request": {
+        "authorization": {
+          "original_text": "Explicit已批准正规生成receipt，approval本身不是receipt。按变更实际性质生成合法receipt，绑定S4真实候选及红测/正式feature或合法拆分流程。",
+          "role": "user",
+          "source": "S4治理writer定向授权，2026-12-29；docs/implementation/nncode-shell-replacement-roadmap.md S4 FEAT-proj-cb4a27fd-0006"
+        },
+        "base_version": 1,
+        "operation": "replace",
+        "project_id": "nnanything",
+        "request_id": "nnanything-git-readonly-diff-impact-20261228-complete-files",
+        "requirement_id": "req-nn-code-git-readonly-diff-impact",
+        "text": "FEAT-proj-cb4a27fd-0006：nn-code只读Git与diff-impact能力——git read-only查询与diff-impact影响面分析接线到共享命令模型，写入workflows/code-diff-impact.graph.json责任图与对应行为测试。\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0006\",\"files\":[\"docs/skills/nn-code/SKILL.md\",\"scripts/native/diff_impact.rs\",\"scripts/native/git_readonly.rs\",\"scripts/native/nn_code.rs\",\"scripts/native/sqlite.rs\",\"scripts/native/telemetry.rs\",\"tests/nn-code-diff-impact-replay.test.mjs\",\"tests/nn-code-diff-impact.test.mjs\",\"tests/nn-code-git-readonly.test.mjs\",\"tests/nn-code-latency-fastpath.test.mjs\",\"workflows/code-diff-impact.graph.json\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && node --test tests/nn-code-git-readonly.test.mjs tests/nn-code-diff-impact.test.mjs tests/nn-code-diff-impact-replay.test.mjs tests/nn-code-latency-fastpath.test.mjs\"}"
+      },
+      "result": {
+        "authorization": {
+          "original_text": "Explicit已批准正规生成receipt，approval本身不是receipt。按变更实际性质生成合法receipt，绑定S4真实候选及红测/正式feature或合法拆分流程。",
+          "role": "user",
+          "source": "S4治理writer定向授权，2026-12-29；docs/implementation/nncode-shell-replacement-roadmap.md S4 FEAT-proj-cb4a27fd-0006"
+        },
+        "requirement_id": "req-nn-code-git-readonly-diff-impact",
+        "status": "active",
+        "text": "FEAT-proj-cb4a27fd-0006：nn-code只读Git与diff-impact能力——git read-only查询与diff-impact影响面分析接线到共享命令模型，写入workflows/code-diff-impact.graph.json责任图与对应行为测试。\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0006\",\"files\":[\"docs/skills/nn-code/SKILL.md\",\"scripts/native/diff_impact.rs\",\"scripts/native/git_readonly.rs\",\"scripts/native/nn_code.rs\",\"scripts/native/sqlite.rs\",\"scripts/native/telemetry.rs\",\"tests/nn-code-diff-impact-replay.test.mjs\",\"tests/nn-code-diff-impact.test.mjs\",\"tests/nn-code-git-readonly.test.mjs\",\"tests/nn-code-latency-fastpath.test.mjs\",\"workflows/code-diff-impact.graph.json\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && node --test tests/nn-code-git-readonly.test.mjs tests/nn-code-diff-impact.test.mjs tests/nn-code-diff-impact-replay.test.mjs tests/nn-code-latency-fastpath.test.mjs\"}",
+        "version": 2
+      },
+      "version": 18
+    },
+    {
+      "request": {
+        "authorization": {
+          "original_text": "接收已明确释放task-82fb99da的原S8/S9候选，解决commit RECEIPT_REQUIRED正规门禁并精确提交。只处理候选正常提交所需治理材料，不改业务实现、不push/merge、不新增树、不外部GCM。",
+          "role": "user",
+          "source": "Current scoped commit request; task-a7d2c7bf / task-fd26b3c4; original candidates released by task-73dbb116 seq43"
+        },
+        "base_version": 0,
+        "operation": "create",
+        "project_id": "nnanything",
+        "request_id": "nnanything-s8-commit-governance-20261229",
+        "requirement_id": "req-nn-code-s8",
+        "text": "S8: bounded locate-read with persisted parent trace. Acceptance uses the released candidate public entry tests.\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0008\",\"files\":[\".github/workflows/chip-governance.yml\",\"docs/skills/nn-code/SKILL.md\",\"scripts/native/locate_read.rs\",\"scripts/native/nn_code.rs\",\"scripts/native/sqlite.rs\",\"tests/nn-code-locate-read.py\",\"workflows/code-locate-read.graph.json\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && python3 tests/nn-code-locate-read.py && dagpipe graph validate workflows/code-locate-read.graph.json && cargo test --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code\"}"
+      },
+      "result": {
+        "authorization": {
+          "original_text": "接收已明确释放task-82fb99da的原S8/S9候选，解决commit RECEIPT_REQUIRED正规门禁并精确提交。只处理候选正常提交所需治理材料，不改业务实现、不push/merge、不新增树、不外部GCM。",
+          "role": "user",
+          "source": "Current scoped commit request; task-a7d2c7bf / task-fd26b3c4; original candidates released by task-73dbb116 seq43"
+        },
+        "requirement_id": "req-nn-code-s8",
+        "status": "active",
+        "text": "S8: bounded locate-read with persisted parent trace. Acceptance uses the released candidate public entry tests.\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0008\",\"files\":[\".github/workflows/chip-governance.yml\",\"docs/skills/nn-code/SKILL.md\",\"scripts/native/locate_read.rs\",\"scripts/native/nn_code.rs\",\"scripts/native/sqlite.rs\",\"tests/nn-code-locate-read.py\",\"workflows/code-locate-read.graph.json\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && python3 tests/nn-code-locate-read.py && dagpipe graph validate workflows/code-locate-read.graph.json && cargo test --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code\"}",
+        "version": 1
+      },
+      "version": 19
+    },
+    {
+      "request": {
+        "authorization": {
+          "original_text": "接收已明确释放task-82fb99da的原S8/S9候选，解决commit RECEIPT_REQUIRED正规门禁并精确提交。只处理候选正常提交所需治理材料，不改业务实现、不push/merge、不新增树、不外部GCM。",
+          "role": "user",
+          "source": "Current scoped commit request; task-a7d2c7bf / task-fd26b3c4; original candidates released by task-73dbb116 seq43"
+        },
+        "base_version": 1,
+        "operation": "replace",
+        "project_id": "nnanything",
+        "request_id": "nnanything-s8-commit-governance-20261229-bind-all-staged",
+        "requirement_id": "req-nn-code-s8",
+        "text": "S8: bounded locate-read with persisted parent trace. Acceptance uses the released candidate public entry tests.\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0008\",\"files\":[\".appsdk/requirements.json\",\".github/workflows/chip-governance.yml\",\"docs/skills/nn-code/SKILL.md\",\"scripts/native/locate_read.rs\",\"scripts/native/nn_code.rs\",\"scripts/native/sqlite.rs\",\"tests/nn-code-episode-kinds.py\",\"tests/nn-code-latency-fastpath.test.mjs\",\"tests/nn-code-locate-read.py\",\"workflows/code-locate-read.graph.json\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && python3 tests/nn-code-locate-read.py && dagpipe graph validate workflows/code-locate-read.graph.json && cargo test --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code\"}"
+      },
+      "result": {
+        "authorization": {
+          "original_text": "接收已明确释放task-82fb99da的原S8/S9候选，解决commit RECEIPT_REQUIRED正规门禁并精确提交。只处理候选正常提交所需治理材料，不改业务实现、不push/merge、不新增树、不外部GCM。",
+          "role": "user",
+          "source": "Current scoped commit request; task-a7d2c7bf / task-fd26b3c4; original candidates released by task-73dbb116 seq43"
+        },
+        "requirement_id": "req-nn-code-s8",
+        "status": "active",
+        "text": "S8: bounded locate-read with persisted parent trace. Acceptance uses the released candidate public entry tests.\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0008\",\"files\":[\".appsdk/requirements.json\",\".github/workflows/chip-governance.yml\",\"docs/skills/nn-code/SKILL.md\",\"scripts/native/locate_read.rs\",\"scripts/native/nn_code.rs\",\"scripts/native/sqlite.rs\",\"tests/nn-code-episode-kinds.py\",\"tests/nn-code-latency-fastpath.test.mjs\",\"tests/nn-code-locate-read.py\",\"workflows/code-locate-read.graph.json\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && python3 tests/nn-code-locate-read.py && dagpipe graph validate workflows/code-locate-read.graph.json && cargo test --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code\"}",
+        "version": 2
+      },
+      "version": 20
+    },
+    {
+      "request": {
+        "authorization": {
+          "original_text": "接收已明确释放task-82fb99da的原S8/S9候选，解决commit RECEIPT_REQUIRED正规门禁并精确提交。只处理候选正常提交所需治理材料，不改业务实现、不push/merge、不新增树、不外部GCM。",
+          "role": "user",
+          "source": "Current scoped commit request; task-a7d2c7bf / task-fd26b3c4; original candidates released by task-73dbb116 seq43"
+        },
+        "base_version": 0,
+        "operation": "create",
+        "project_id": "nnanything",
+        "request_id": "nnanything-s9-commit-governance-20261229",
+        "requirement_id": "req-nn-code-s9",
+        "text": "S9: compact execution trace and latest replay. Acceptance uses the released candidate public entry tests.\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0009\",\"files\":[\"docs/skills/nn-code/SKILL.md\",\"scripts/native/nn_code.rs\",\"scripts/native/rg_exec.rs\",\"tests/nn-code-compact-trace.test.mjs\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && node --test tests/nn-code-compact-trace.test.mjs\"}"
+      },
+      "result": {
+        "authorization": {
+          "original_text": "接收已明确释放task-82fb99da的原S8/S9候选，解决commit RECEIPT_REQUIRED正规门禁并精确提交。只处理候选正常提交所需治理材料，不改业务实现、不push/merge、不新增树、不外部GCM。",
+          "role": "user",
+          "source": "Current scoped commit request; task-a7d2c7bf / task-fd26b3c4; original candidates released by task-73dbb116 seq43"
+        },
+        "requirement_id": "req-nn-code-s9",
+        "status": "active",
+        "text": "S9: compact execution trace and latest replay. Acceptance uses the released candidate public entry tests.\nappsdk-feature: {\"feature_id\":\"FEAT-proj-cb4a27fd-0009\",\"files\":[\"docs/skills/nn-code/SKILL.md\",\"scripts/native/nn_code.rs\",\"scripts/native/rg_exec.rs\",\"tests/nn-code-compact-trace.test.mjs\"],\"acceptance_cmd\":\"export CARGO_TARGET_DIR=\\\"$PWD/scripts/native/target\\\" && cargo build --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && export NN_CODE_NO_AUTO_DAEMON=1 NN_CODE_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_TEST_BIN=\\\"$PWD/scripts/native/target/debug/nn-code\\\" NN_CODE_MODEL=\\\"${NN_CODE_MODEL:-$HOME/.nn-node/models/nn-code-policy.nnbin}\\\" && node --test tests/nn-code-compact-trace.test.mjs\"}",
+        "version": 1
+      },
+      "version": 21
     }
   ],
   "project_id": "nnanything",
   "schema_version": 1,
-  "version": 15
+  "version": 21
 }

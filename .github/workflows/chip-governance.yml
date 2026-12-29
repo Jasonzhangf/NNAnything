@@ -108,6 +108,10 @@ jobs:
           rg --version
       - name: Run Rust native unit tests
         run: cargo test --manifest-path scripts/native/Cargo.toml --target-dir dist/browser-target
+      - name: Run locate-read composition entrypoint regression
+        run: |
+          cargo build --manifest-path scripts/native/Cargo.toml --bin nn-code --target-dir dist/browser-target
+          NN_CODE_TEST_BIN=dist/browser-target/debug/nn-code python3 tests/nn-code-locate-read.py
       - name: Build native binaries and TypeScript packages
         run: npm run build
       - name: Expose stable Cargo at the blackbox suite's fixed path

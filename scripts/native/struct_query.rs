@@ -104,6 +104,12 @@ impl StructPathQuery<'_> {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    match open_command_session(args) {
+        Ok(mut session) => run_in(&mut session, args),
+        Err(e) => reject_json("DB_OPEN_FAILED", &e),
+    }
+}
+pub(crate) fn run_in(session: &mut CodeSession, args: &[String]) -> ExitCode {
     let started = now_ms();
     let mut flags = BTreeMap::new();
     for pair in args.chunks(2) {
@@ -127,10 +133,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let Ok(repo) = fs::canonicalize(root) else {
         return reject("INVALID_REPO");
     };
-    let mut context = telemetry::Context::new(
-        resolve_db_path(flags.get("db_path").copied()),
-        flags.get("caller").map(|s| s.to_string()),
-    );
+    let CodeSession { context, db, .. } = session;
     context.source = "deterministic_scan";
     let query = StructPathQuery {
         file,
@@ -151,8 +154,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     let args = object!({"file":file,"path":path,"format":query.format});
     let repo_id = short_id_hex(repo.to_string_lossy().as_bytes());
-    let receipt = context.open().and_then(|db| {
-        record_scan(
+    let receipt = record_scan(
             &context,
             &db,
             ("STRUCT", "struct", "deterministic_scan", "struct"),
@@ -168,8 +170,7 @@ pub fn run(args: &[String]) -> ExitCode {
             rc.into(),
             &args,
             &out.to_string(),
-        )
-    });
+        );
     match receipt {
         Ok(id) => out["runId"] = id.into(),
         Err(e) => context.failure = Some(e),
@@ -179,9 +180,6 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 fn reject(code: &str) -> ExitCode {
-    println!(
-        "{}",
-        object!({"schema":"nnanything.nn-code.struct.v1","status":"rejected","errorCode":code})
-    );
+    telemetry::output_line(&object!({"schema":"nnanything.nn-code.struct.v1","status":"rejected","errorCode":code}).to_string());
     ExitCode::from(4)
 }

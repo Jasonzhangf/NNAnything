@@ -1171,7 +1171,7 @@ pub fn execute_atomic_operator(
 
             let scope_key = rg_scope_key(&ep.repo_root, scope, ep.lang)?;
             let file_versions = observe_rg_scope(&ep.repo_root, scope, ep.lang)?;
-            let (mut hits, exit_code, _) =
+            let (mut hits, exit_code, cmd) =
                 run_rg_json_complete(&ep.repo_root, scope, ep.lang, mode, &pattern)?;
 
             let mut checked = BTreeSet::new();
@@ -1236,6 +1236,7 @@ pub fn execute_atomic_operator(
                     escape_json_str(code)
                 )).collect::<Vec<_>>().join(",")
             )).unwrap_or_default();
+            let scope_gaps = format!("{scope_gaps},\"executionTrace\":{}", rg_trace(&cmd, mode, &[scope.into()], Some(exit_code)));
             let payload = format!(
                 "{{\"pattern\":{},\"scope\":{},\"coverageVersion\":1,\"scopeKey\":{},\"hitCount\":{},\"truncated\":{},\"hits\":[{}],\"fileVersions\":[{}]{scope_gaps}}}",
                 escape_json_str(&pattern),
@@ -1513,7 +1514,7 @@ pub fn execute_atomic_operator(
                 });
                 let snippet = st.col_opt_text(4);
                 let same_line = snippet.as_deref().map(|s| {
-                    source_lines.get(site_line - 1).map(|l| l.trim_end_matches('\r')) == Some(s)
+                    source_lines.get(site_line - 1).map(|l| truncate_snippet(l)).as_deref() == Some(s)
                 }).unwrap_or(false);
                 if version.as_deref() == Some(digest.as_str()) && same_line {
                     sites.push((site_line, site_col));

@@ -244,6 +244,12 @@ impl Inventory {
 }
 
 pub(super) fn run(argv: &[String]) -> ExitCode {
+    match open_command_session(argv) {
+        Ok(mut session) => run_in(&mut session, argv),
+        Err(e) => reject_json("DB_OPEN_FAILED", &e),
+    }
+}
+pub(crate) fn run_in(session: &mut CodeSession, argv: &[String]) -> ExitCode {
     let started = now_ms();
     let a = match parse(argv) {
         Ok(a) => a,
@@ -253,15 +259,8 @@ pub(super) fn run(argv: &[String]) -> ExitCode {
         Ok(r) => r,
         Err(e) => return reject_json("ARGUMENTS_INVALID", &e),
     };
-    let mut ctx = telemetry::Context::new(
-        resolve_db_path(a.get("--db-path").copied()),
-        a.get("--caller").map(|s| s.to_string()),
-    );
+    let CodeSession { context: ctx, db, .. } = session;
     ctx.source = MODE.2;
-    let db = match ctx.open() {
-        Ok(d) => d,
-        Err(e) => return reject_json("DB_OPEN_FAILED", &e),
-    };
     let (mut out, status, exit, truncated) = match req.scan(&a) {
         Ok(r) => r,
         Err(e) => (
@@ -297,4 +296,163 @@ pub(super) fn run(argv: &[String]) -> ExitCode {
     }
     ctx.emit(&out.to_string());
     ExitCode::from(exit)
+}
+
+
+/// One session owns the WAL connection and lazy policy for the ordered batch.
+pub(super) fn batch(argv: &[String]) -> ExitCode {
+    use std::io::Read;
+    if !argv.iter().any(|arg| arg == "--stdin") {
+        return reject_json("ARGUMENTS_INVALID", "batch requires --stdin");
+    }
+    let mut stdin = Vec::new();
+    if std::io::stdin()
+        .take(256 * 1024 + 1)
+        .read_to_end(&mut stdin)
+        .is_err()
+    {
+        return reject_json("STDIN_READ_FAILED", "cannot read batch stdin");
+    }
+    if stdin.len() > 256 * 1024 {
+        return reject_json("BATCH_INPUT_TOO_LARGE", "stdin exceeds 256 KB");
+    }
+    let requests: Vec<Value> = match serde_json::from_slice(&stdin) {
+        Ok(value) => value,
+        Err(error) => return reject_json("INVALID_BATCH_JSON", &error.to_string()),
+    };
+    if requests.len() > 32 {
+        return reject_json("BATCH_REQUEST_LIMIT", "batch exceeds 32 requests");
+    }
+    let mut max_requests = 32usize;
+    let mut continue_on_error = false;
+    let mut repo = ".".to_owned();
+    let mut db_path: Option<String> = None;
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--continue-on-error" => {
+                continue_on_error = true;
+                i += 1;
+            }
+            "--max-requests" => {
+                let Some(value) = argv.get(i + 1).and_then(|v| v.parse().ok()) else {
+                    return reject_json("ARGUMENTS_INVALID", "invalid --max-requests");
+                };
+                max_requests = value;
+                i += 2;
+            }
+            "--repo" => {
+                let Some(value) = argv.get(i + 1) else {
+                    return reject_json("ARGUMENTS_INVALID", "missing --repo");
+                };
+                repo = value.clone();
+                i += 2;
+            }
+            "--db-path" => {
+                let Some(value) = argv.get(i + 1) else {
+                    return reject_json("ARGUMENTS_INVALID", "missing --db-path");
+                };
+                db_path = Some(value.clone());
+                i += 2;
+            }
+            "--stdin" => i += 1,
+            other => {
+                return reject_json("ARGUMENTS_INVALID", &format!("unknown batch flag: {other}"))
+            }
+        }
+    }
+    if !(1..=32).contains(&max_requests) || requests.len() > max_requests {
+        return reject_json(
+            "BATCH_REQUEST_LIMIT",
+            "request count exceeds --max-requests",
+        );
+    }
+    let state = resolve_db_path(db_path.as_deref());
+    let started = now_ms();
+    let mut session = match CodeSession::open(state.clone(), None) {
+        Ok(session) => session,
+        Err(e) => return reject_json("DB_OPEN_FAILED", &e),
+    };
+    let mut results = Vec::with_capacity(requests.len());
+    for request in requests {
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let Some(cmd) = request.get("cmd").and_then(Value::as_str) else {
+            results.push(object!({"id":id,"ok":false,"errorCode":"INVALID_REQUEST"}));
+            if !continue_on_error {
+                break;
+            }
+            continue;
+        };
+        let Some(args) = request.get("args").and_then(Value::as_object) else {
+            results.push(object!({"id":id,"ok":false,"errorCode":"INVALID_REQUEST"}));
+            if !continue_on_error {
+                break;
+            }
+            continue;
+        };
+
+        let mut pairs = Vec::<String>::new();
+        let mut add = |flag: &str, value: &Value| {
+            if let Some(text) = value.as_str() {
+                pairs.push(flag.into());
+                pairs.push(text.into());
+            } else if let Some(values) = value.as_array() {
+                for item in values {
+                    if let Some(text) = item.as_str() {
+                        pairs.push(flag.into());
+                        pairs.push(text.into());
+                    }
+                }
+            } else if value.is_number() {
+                pairs.push(flag.into());
+                pairs.push(value.to_string());
+            } else if let Some(value) = value.as_bool() {
+                if value {
+                    pairs.push(flag.into());
+                }
+            }
+        };
+        for (key, value) in args {
+            let flag = format!("--{}", key.replace('_', "-"));
+            add(&flag, value);
+        }
+        if !args.contains_key("repo") {
+            pairs.extend(["--repo".into(), repo.clone()]);
+        }
+        if !args.contains_key("db-path") {
+            pairs.extend(["--db-path".into(), state.to_string_lossy().into_owned()]);
+        }
+        let (rc, text) = telemetry::capture(|| dispatch_read_in(&mut session, cmd, &pairs));
+        let parsed = match serde_json::from_str::<Value>(&text) {
+            Ok(value) => value,
+            Err(error) => {
+                results.push(object!({"id":id,"ok":false,"errorCode":"INVALID_RESULT","message":error.to_string()}));
+                if !continue_on_error { break; }
+                continue;
+            }
+        };
+        let ok = rc == ExitCode::SUCCESS;
+        let mut row = object!({"id":id,"ok":ok,"result":parsed});
+        if !ok {
+            row["errorCode"] = row["result"]["errorCode"].as_str()
+                .or_else(|| row["result"]["reasonCode"].as_str())
+                .unwrap_or("REQUEST_FAILED").into();
+        }
+        results.push(row);
+        if !ok && !continue_on_error {
+            break;
+        }
+    }
+    let ok_count = results.iter().filter(|r| r["ok"] == true).count();
+    let failed_count = results.len() - ok_count;
+    let telemetry = match session.fallback.as_deref() {
+        None => object!({"status":"persisted","dbPath":state}),
+        Some(e) => object!({"status":"write_failed","dbPath":state,"error":e}),
+    };
+    telemetry::output_line(&object!({"schema":"nnanything.nn-code.batch.v1","count":results.len(),"okCount":ok_count,"failedCount":failed_count,"durationMs":(now_ms()-started).max(0),"results":results,"telemetry":telemetry}).to_string());
+    if failed_count > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
