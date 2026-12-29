@@ -352,6 +352,7 @@ pub fn rg_scope_key(repo_root: &Path, scope: &str, lang: Lang) -> Result<String,
 pub(crate) fn apply_rg_scope(cmd: &mut Command, lang: Lang, skip_globs: bool) {
     cmd.arg("--no-config");
     if !skip_globs {
+        cmd.args(["--max-filesize", "32M"]);
         let auto = AUTO_LANGUAGE.get() && lang != Lang::ConfigOrOther;
         if lang == Lang::ConfigOrOther {
             cmd.args(["-g", "*"]);
