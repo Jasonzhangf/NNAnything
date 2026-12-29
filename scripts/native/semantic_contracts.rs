@@ -225,16 +225,60 @@ mod tests {
 
     #[test]
     fn digest_recompute_covers_every_material_path() {
-        for row in SEMANTIC_CONTRACTS {
-            let digest = computed_digest(row).expect(row.contract_domain);
+        // Keep the oracle paths independent of both production material tables. Read the
+        // source files from disk so changes to legitimate material do not require a new signature.
+        let fixtures: &[(&str, &[&str])] = &[
+            ("cli", &["scripts/native/table_policy.rs"]),
+            ("browser", &["scripts/native/browser_tables.rs"]),
+            (
+                "computer-use",
+                &[
+                    "lib/adapters/computer-use/operations.json",
+                    "scripts/native/computer_ir.rs",
+                ],
+            ),
+        ];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let declared_paths: Vec<_> = SEMANTIC_CONTRACTS
+            .iter()
+            .map(|row| (row.request_domain, material_paths(row)))
+            .collect();
+        let expected_paths: Vec<_> = fixtures
+            .iter()
+            .map(|(domain, paths)| (*domain, paths.to_vec()))
+            .collect();
+        assert_eq!(declared_paths, expected_paths);
+        assert_eq!(
+            MATERIAL_FILES.iter().map(|file| file.rel_path).collect::<Vec<_>>(),
+            fixtures.iter().flat_map(|(_, paths)| paths.iter().copied()).collect::<Vec<_>>()
+        );
+
+        for (domain, paths) in fixtures {
+            let hashes: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    let bytes = std::fs::read(root.join(path)).expect(path);
+                    sha256_hex(&bytes)
+                })
+                .collect();
+            // Spec §2.2: one file uses its raw-byte hash; multiple files hash ordered
+            // path + US + hex + LF records. Do not call the production compose helpers.
+            let expected = (paths.len() == 1)
+                .then(|| hashes[0].clone())
+                .unwrap_or_else(|| {
+                    let records: String = paths
+                        .iter()
+                        .zip(&hashes)
+                        .map(|(path, hex)| format!("{path}\x1f{hex}\n"))
+                        .collect();
+                    sha256_hex(records.as_bytes())
+                });
+            let row = contract_for(domain).expect(domain);
+            let digest = computed_digest(row).expect(domain);
             assert_eq!(digest.len(), 64);
             assert!(digest.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            assert_eq!(digest, expected, "{domain}");
         }
-        let cli = contract_for("cli").expect("cli row");
-        assert_eq!(
-            computed_digest(cli).as_deref(),
-            Some("74eee6dd0b353232836c929c05ac97ed67f8585aa55da1a13b83a9f4b08081e4")
-        );
     }
 
     #[test]
