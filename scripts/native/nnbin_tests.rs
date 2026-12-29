@@ -4,6 +4,12 @@ use crate::film::{self, CalibrationItem, FilmGroup, FilmTrainConfig};
 use crate::nnbin::{self, Model};
 use std::fmt::Write as _;
 
+fn write_numeric_report(name: &str, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let directory = std::path::Path::new("target");
+    std::fs::create_dir_all(directory)?;
+    std::fs::write(directory.join(name), contents)
+}
+
 fn rng(seed: &mut u64) -> f64 {
     // SplitMix64 deterministic stream.
     *seed = seed.wrapping_add(0x9e3779b97f4a7c15);
@@ -284,7 +290,7 @@ fn analytic_grad_matches_central_finite_difference_all_tensors() {
         "worst_index": worst.1, "worst_numeric": worst.2, "worst_analytic": worst.3,
         "max_logit_drift": max_drift, "forward_points": 1 + 2 * n
     });
-    std::fs::write("target/a1-numeric-error-grad.json", report.to_string()).unwrap();
+    write_numeric_report("a1-numeric-error-grad.json", report.to_string()).expect("write gradient report");
     diag_rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
     let mut diag = String::new();
     writeln!(diag, "{{\"max_abs\":{max_abs:.3e},\"worst_25\":[").unwrap();
@@ -293,7 +299,7 @@ fn analytic_grad_matches_central_finite_difference_all_tensors() {
         write!(diag, "{{\"rel\":{rel:.3e},\"tensor\":\"{name}\",\"idx\":{j},\"numeric\":{num:.6e},\"analytic\":{ana:.6e},\"absdiff\":{:.3e},\"ana_abs\":{:.3e}}}", (num - ana).abs(), ana.abs()).unwrap();
     }
     writeln!(diag, "]}}").unwrap();
-    std::fs::write("target/a1-grad-diag.json", diag).unwrap();
+    write_numeric_report("a1-grad-diag.json", diag).expect("write gradient diagnostics");
     assert!(max_rel < 1e-6, "max relative gradient error {max_rel} at {}[{}] (numeric {}, analytic {})",
         worst.0, worst.1, worst.2, worst.3);
     assert!(rel_l2 < 1e-6, "relative L2 gradient error {rel_l2}");
@@ -517,7 +523,7 @@ fn frozen_network_temperature_grid_newton_calibration_ece_drops_argmax_preserved
         res.argmax_preserved, res.total
     )
     .unwrap();
-    std::fs::write("target/a1-numeric-error-calib.json", report).unwrap();
+    write_numeric_report("a1-numeric-error-calib.json", report).expect("write calibration report");
     assert!(res.temperature > 0.0 && res.temperature.is_finite());
     assert!(res.nll_after < res.nll_before, "NLL must decrease");
     assert!(res.ece_after < res.ece_before, "10-bin ECE must strictly decrease: {} -> {}", res.ece_before, res.ece_after);
@@ -638,7 +644,7 @@ fn film_two_candidate_goal_flip_pairing_training_and_shuffle_invariance() {
         groups.len(), outcome.final_loss, outcome.initial_loss, outcome.epochs_run, max_perm_loss_diff
     )
     .unwrap();
-    std::fs::write("target/a1-numeric-error-goal.json", report).unwrap();
+    write_numeric_report("a1-numeric-error-goal.json", report).expect("write goal flip report");
     assert_eq!(flip_rate, 1.0, "Goal flip pass rate must be 100% (final loss {})", outcome.final_loss);
     assert_eq!(paired_rate, 1.0, "paired opposite-Goal flips must be 100%");
     assert_eq!(perm_rate, 1.0, "100 random shuffles per group must agree 100%");
