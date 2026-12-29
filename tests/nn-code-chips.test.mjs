@@ -34,15 +34,18 @@ test("public symbols follows the stop table and rejects duplicate terminal bindi
   const base = run(resolve("dist/bin/nn-code"),join(dir,"base.db"));
   assert.equal(base.code,0);
   assert.equal(base.verifiedCount,1);
+  assert.equal(existsSync(join(dir,"base.db")),true);
   const changed = run(variant("g.verified_matches == 0,", "g.verified_matches < 2,"), join(dir,"changed.db"));
   assert.equal(changed.code,2);
   assert.equal(changed.verifiedCount,1);
   assert.ok(changed.decisionPath.every(d => d.op !== "STOP_ACHIEVED"));
-  const db = join(dir,"conflict.db");
+  const state = join(dir,"rejected");
+  const db = join(state,"conflict.db");
   const denied = run(variant("op: AtomicOp::StopNotFound,", "op: AtomicOp::StopAchieved,"),db);
   assert.equal(denied.code,4);
   assert.equal(denied.message,"TABLE_RULE_AMBIGUOUS");
   assert.equal(existsSync(db),false);
+  assert.equal(existsSync(state),false);
 });
 
 test("non-finite inference rejects the episode before any action or supervision", t => {

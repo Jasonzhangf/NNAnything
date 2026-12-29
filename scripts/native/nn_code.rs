@@ -2111,6 +2111,14 @@ fn main() -> ExitCode {
         },
         other => return reject_json("INVALID_QUERY_KIND", &format!("unsupported --kind: {other}")),
     };
+    let inference = if sub == "search" || list || match_mode == RgMatchMode::Regex {
+        None
+    } else {
+        match code_chips::Inference::bind() {
+            Ok(plan) => Some(plan),
+            Err(error) => return reject_json("INVALID_QUERY_POLICY", &error),
+        }
+    };
     let mut context=telemetry::Context::new(db_path.clone(),caller);
     let db=match context.open(){Ok(db)=>db, Err(e)=>return reject_json("DB_OPEN_FAILED",&e)};
     let fail=|context:&mut telemetry::Context,code:&str,error:&str| {
@@ -2170,14 +2178,6 @@ fn main() -> ExitCode {
         context.emit(&out);
         return ExitCode::from(exit);
     }
-    let inference = if sub == "search" {
-        None
-    } else {
-        match code_chips::Inference::bind() {
-            Ok(plan) => Some(plan),
-            Err(error) => return reject_json("INVALID_QUERY_POLICY", &error),
-        }
-    };
     if !(list || sub == "search") && is_using_default_global_db(db_raw.as_deref()) && source == "local_flywheel" && context.failure.is_none() {
         ensure_periodic_daemon_alive(&db_path, &model_path);
     }
