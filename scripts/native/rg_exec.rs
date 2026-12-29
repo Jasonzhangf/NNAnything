@@ -9,12 +9,26 @@ use crate::sha256::sha256_hex;
 use crate::sqlite::{Db, SQLITE_ROW};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const RG_HIT_CAP: usize = 512;
+const RG_STREAM_BYTE_LIMIT: u64 = 8 * 1024 * 1024;
+const RG_TOTAL_SNIPPET_BYTES: usize = 4 * 1024 * 1024;
+const RG_SNIPPET_MAX_BYTES: usize = 4096;
+const RG_MAX_SUBMATCHES_PER_LINE: usize = 64;
+const RG_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const RG_COMPLETE_BYTE_LIMIT: u64 = 16 * 1024 * 1024;
+const RG_COMPLETE_SNIPPET_BYTES: usize = 8 * 1024 * 1024;
+const RG_COMPLETE_TIMEOUT: Duration = Duration::from_secs(15);
+const RG_LOOSE_BYTE_LIMIT: u64 = 4 * 1024 * 1024;
+const RG_LOOSE_HIT_CAP: usize = 256;
+const RG_LOOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SCOPE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RECEIPT_PAYLOAD_BYTES: usize = 65_536;
 const CPP_CALL_DISCOVERY_LINE_SPLICE: &str = "CPP_CALL_DISCOVERY_LINE_SPLICE";
 
@@ -470,6 +484,11 @@ fn inspect_rg_scope(
     let mut versions = BTreeMap::new();
     for file in scope_files(repo_root, scope, lang)? {
         let path = verify_confined_rel_path(repo_root, &file)?;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("RG_SCOPE_READ_FAILED: {file}: {e}"))?;
+        if meta.len() > MAX_SCOPE_FILE_BYTES {
+            return Err(format!("RG_SCOPE_FILE_TOO_LARGE: {file} ({} bytes)", meta.len()));
+        }
         let bytes = fs::read(path).map_err(|e| format!("RG_SCOPE_READ_FAILED: {file}: {e}"))?;
         inspect(&file, &bytes)?;
         versions.insert(file, sha256_hex(&bytes));
@@ -520,6 +539,161 @@ pub struct RgHit {
     pub snippet: String,
 }
 
+fn truncate_snippet(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+    if trimmed.len() <= RG_SNIPPET_MAX_BYTES {
+        return trimmed.to_string();
+    }
+    let mut end = RG_SNIPPET_MAX_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_string()
+}
+
+fn char_column_bounded(raw_text: &str, byte_start: usize) -> usize {
+    let limit = byte_start.min(raw_text.len());
+    if raw_text.is_ascii() || limit > RG_SNIPPET_MAX_BYTES * 4 {
+        return limit + 1;
+    }
+    raw_text
+        .get(..limit)
+        .map(|s| s.chars().count() + 1)
+        .unwrap_or(limit + 1)
+}
+
+fn drain_stderr_summary(mut err: impl Read) -> io::Result<String> {
+    let mut summary = Vec::new();
+    err.by_ref().take(4096).read_to_end(&mut summary)?;
+    io::copy(&mut err, &mut io::sink())?;
+    Ok(String::from_utf8_lossy(&summary).trim().to_owned())
+}
+
+fn run_rg_stream_cmd(
+    repo_root: &Path,
+    cmd: &mut Command,
+    source_file: Option<&str>,
+    max_hits: usize,
+    byte_limit: u64,
+    snippet_budget: usize,
+    timeout: Duration,
+) -> Result<(Vec<RgHit>, bool, i32, bool), String> {
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(unavailable)?;
+    let out = child.stdout.take().ok_or_else(|| unavailable("missing rg stdout pipe"))?;
+    let err = child.stderr.take().ok_or_else(|| unavailable("missing rg stderr pipe"))?;
+
+    let mut hits = Vec::new();
+    let mut total_snippet_bytes = 0usize;
+    let (stream_res, exit_code, timed_out) = thread::scope(|scope| {
+        let stderr_handle = scope.spawn(move || drain_stderr_summary(err));
+        let reader_handle = scope.spawn(|| -> Result<bool, String> {
+            let mut reader = BufReader::new(out).take(byte_limit);
+            let mut record = Vec::new();
+            loop {
+                record.clear();
+                let n = reader.read_until(b'\n', &mut record).map_err(unavailable)?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                if reader.limit() == 0 && !record.ends_with(b"\n") {
+                    return Ok(true);
+                }
+                let line = String::from_utf8_lossy(&record);
+                if parse_rg_hit_line(
+                    repo_root,
+                    &line,
+                    source_file,
+                    &mut hits,
+                    &mut total_snippet_bytes,
+                    max_hits,
+                    snippet_budget,
+                    if max_hits == usize::MAX {
+                        usize::MAX
+                    } else {
+                        RG_MAX_SUBMATCHES_PER_LINE
+                    },
+                )? {
+                    return Ok(true);
+                }
+                if reader.limit() == 0 {
+                    return Ok(true);
+                }
+            }
+        });
+
+        let mut reader_opt = Some(reader_handle);
+        let mut stream_done: Option<Result<bool, String>> = None;
+        let mut status_opt = None;
+        let mut hit_timeout = false;
+        loop {
+            if reader_opt.as_ref().is_some_and(|h| h.is_finished()) {
+                let res = reader_opt
+                    .take()
+                    .unwrap()
+                    .join()
+                    .unwrap_or_else(|_| Err("RG_READER_PANICKED".to_string()));
+                let should_kill = !matches!(res, Ok(false));
+                stream_done = Some(res);
+                if should_kill {
+                    let _ = child.kill();
+                    status_opt = child.wait().ok();
+                    break;
+                }
+            }
+            if status_opt.is_none() {
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        status_opt = Some(st);
+                        if reader_opt.is_none() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        stream_done = Some(Err(unavailable(e)));
+                        break;
+                    }
+                }
+            } else if reader_opt.is_none() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                hit_timeout = true;
+                let _ = child.kill();
+                status_opt = child.wait().ok();
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(h) = reader_opt {
+            let res = h
+                .join()
+                .unwrap_or_else(|_| Err("RG_READER_PANICKED".to_string()));
+            if stream_done.is_none() {
+                stream_done = Some(res);
+            }
+        }
+        let _ = stderr_handle.join();
+        let code = status_opt.and_then(|s| s.code()).unwrap_or(0);
+        (stream_done.unwrap_or(Ok(false)), code, hit_timeout)
+    });
+
+    if timed_out {
+        return Ok((hits, true, 0, true));
+    }
+    let truncated = stream_res?;
+    let effective_exit = if truncated { 0 } else { exit_code };
+    Ok((hits, truncated, effective_exit, false))
+}
+
 pub fn run_rg_json(
     repo_root: &Path,
     scope: &str,
@@ -527,10 +701,31 @@ pub fn run_rg_json(
     mode: RgMatchMode,
     pattern: &str,
 ) -> Result<(Vec<RgHit>, bool, i32, Command), String> {
-    let (mut hits, exit_code, cmd) = run_rg_json_complete(repo_root, scope, lang, mode, pattern)?;
-    let truncated = hits.len() > RG_HIT_CAP;
-    hits.truncate(RG_HIT_CAP);
-    Ok((hits, truncated, exit_code, cmd))
+    let target = verify_confined_rel_path(repo_root, scope)?;
+    let target_is_file = fs::symlink_metadata(&target).map(|m| m.is_file()).unwrap_or(false);
+
+    let mut cmd = Command::new(resolve_rg_bin()?);
+    cmd.current_dir(repo_root)
+        .arg("--json")
+        .arg("--line-number")
+        .arg("--column")
+        .arg("--no-messages");
+
+    apply_rg_scope(&mut cmd, lang, target_is_file);
+
+    cmd.args(mode.spec().1).arg("--").arg(pattern);
+    cmd.arg(if scope.is_empty() { "." } else { scope });
+
+    let (hits, truncated, exit_code, timed_out) = run_rg_stream_cmd(
+        repo_root,
+        &mut cmd,
+        None,
+        RG_HIT_CAP,
+        RG_STREAM_BYTE_LIMIT,
+        RG_TOTAL_SNIPPET_BYTES,
+        RG_STREAM_TIMEOUT,
+    )?;
+    Ok((hits, truncated || timed_out, exit_code, cmd))
 }
 
 fn run_rg_json_complete(
@@ -555,9 +750,22 @@ fn run_rg_json_complete(
     cmd.args(mode.spec().1).arg("--").arg(pattern);
     cmd.arg(if scope.is_empty() { "." } else { scope });
 
-    let output = cmd.output().map_err(unavailable)?;
-    let exit_code = output.status.code().ok_or_else(|| format!("rg: {}", output.status))?;
-    Ok((parse_rg_hits(repo_root, &output.stdout, None)?, exit_code, cmd))
+    let (hits, truncated, exit_code, timed_out) = run_rg_stream_cmd(
+        repo_root,
+        &mut cmd,
+        None,
+        usize::MAX,
+        RG_COMPLETE_BYTE_LIMIT,
+        RG_COMPLETE_SNIPPET_BYTES,
+        RG_COMPLETE_TIMEOUT,
+    )?;
+    if timed_out {
+        return Err("RG_TIMEOUT: rg exceeded 15s limit".to_string());
+    }
+    if truncated {
+        return Err("RG_OUTPUT_LIMIT: rg output exceeded memory guard".to_string());
+    }
+    Ok((hits, exit_code, cmd))
 }
 
 const LOOSE_MIN_RELEVANCE: f64 = 0.5;
@@ -651,11 +859,21 @@ pub fn run_rg_loose(
     apply_rg_scope(&mut cmd, lang, target_is_file);
     cmd.arg("--").arg(anchor).arg(if scope.is_empty() { "." } else { scope });
 
-    let output = cmd.output().map_err(unavailable)?;
-    if !matches!(output.status.code(), Some(0 | 1)) {
+    let (raw_hits, _truncated, exit_code, timed_out) = match run_rg_stream_cmd(
+        repo_root,
+        &mut cmd,
+        None,
+        RG_LOOSE_HIT_CAP,
+        RG_LOOSE_BYTE_LIMIT,
+        RG_TOTAL_SNIPPET_BYTES / 2,
+        RG_LOOSE_TIMEOUT,
+    ) {
+        Ok(res) => res,
+        Err(_) => return Ok(Vec::new()),
+    };
+    if timed_out || !matches!(exit_code, 0 | 1) {
         return Ok(Vec::new());
     }
-    let raw_hits = parse_rg_hits(repo_root, &output.stdout, None)?;
     let mut scored: Vec<(RgHit, f64)> = Vec::new();
     let mut seen = BTreeSet::new();
     for hit in raw_hits {
@@ -674,62 +892,116 @@ pub fn run_rg_loose(
     Ok(scored)
 }
 
-fn parse_rg_hits(repo_root: &Path, stdout: &[u8], source_file: Option<&str>) -> Result<Vec<RgHit>, String> {
-    let stdout = String::from_utf8_lossy(stdout);
-    let mut hits = Vec::new();
+fn parse_rg_hit_line(
+    repo_root: &Path,
+    raw_line: &str,
+    source_file: Option<&str>,
+    hits: &mut Vec<RgHit>,
+    total_snippet_bytes: &mut usize,
+    max_hits: usize,
+    snippet_budget: usize,
+    max_submatches_per_line: usize,
+) -> Result<bool, String> {
+    let Ok(val) = parse_json(raw_line) else { return Ok(false) };
+    if val.field_str("type") != Some("match") {
+        return Ok(false);
+    }
+    let Some(data) = val.field("data") else { return Ok(false) };
+    let Some(raw_path) = data.field("path").and_then(|p| p.field_str("text")) else {
+        return Ok(false);
+    };
+    let Some(rel_path) = source_file.map(str::to_string).or_else(|| normalize_rel_path(repo_root, raw_path)) else {
+        return Ok(false);
+    };
+    // Only live search supplies untrusted paths. A snapshot already has
+    // a confined name and immutable bytes, even after a rename on disk.
+    if source_file.is_none() {
+        verify_confined_rel_path(repo_root, &rel_path)?;
+    }
+    let line_num = data.field_i64("line_number").unwrap_or(1).max(1) as usize;
+    let raw_text = data
+        .field("lines")
+        .and_then(|l| l.field_str("text"))
+        .unwrap_or("")
+        .trim_end_matches(&['\r', '\n'][..]);
+    let snippet = truncate_snippet(raw_text);
+    let snippet_len = snippet.len();
 
-    for raw_line in stdout.lines() {
-        let Ok(val) = parse_json(raw_line) else { continue };
-        if val.field_str("type") != Some("match") {
-            continue;
-        }
-        let Some(data) = val.field("data") else { continue };
-        let Some(raw_path) = data.field("path").and_then(|p| p.field_str("text")) else {
-            continue;
-        };
-        let Some(rel_path) = source_file.map(str::to_string).or_else(|| normalize_rel_path(repo_root, raw_path)) else {
-            continue;
-        };
-        // Only live search supplies untrusted paths. A snapshot already has
-        // a confined name and immutable bytes, even after a rename on disk.
-        if source_file.is_none() {
-            verify_confined_rel_path(repo_root, &rel_path)?;
-        }
-        let line_num = data.field_i64("line_number").unwrap_or(1).max(1) as usize;
-        let snippet = data
-            .field("lines")
-            .and_then(|l| l.field_str("text"))
-            .unwrap_or("")
-            .trim_end_matches(&['\r', '\n'][..])
-            .to_string();
-
-        if let Some(subs) = data.field("submatches").and_then(JsonVal::as_arr) {
-            if subs.is_empty() {
+    if let Some(subs) = data.field("submatches").and_then(JsonVal::as_arr) {
+        if subs.is_empty() {
+            if hits.len() >= max_hits || *total_snippet_bytes + snippet_len > snippet_budget {
+                return Ok(true);
+            }
+            *total_snippet_bytes += snippet_len;
+            hits.push(RgHit {
+                rel_path,
+                line: line_num,
+                col: 1,
+                snippet,
+            });
+        } else {
+            let line_truncated = subs.len() > max_submatches_per_line;
+            for sub in subs.iter().take(max_submatches_per_line) {
+                if hits.len() >= max_hits || *total_snippet_bytes + snippet_len > snippet_budget {
+                    return Ok(true);
+                }
+                let byte_start = sub.field_i64("start").unwrap_or(0).max(0) as usize;
+                let char_col = char_column_bounded(raw_text, byte_start);
+                *total_snippet_bytes += snippet_len;
                 hits.push(RgHit {
                     rel_path: rel_path.clone(),
                     line: line_num,
-                    col: 1,
+                    col: char_col,
                     snippet: snippet.clone(),
                 });
-            } else {
-                for sub in subs {
-                    let byte_start = sub.field_i64("start").unwrap_or(0).max(0) as usize;
-                    let char_col = snippet
-                        .get(..byte_start.min(snippet.len()))
-                        .map(|s| s.chars().count() + 1)
-                        .unwrap_or(byte_start + 1);
-                    hits.push(RgHit {
-                        rel_path: rel_path.clone(),
-                        line: line_num,
-                        col: char_col,
-                        snippet: snippet.clone(),
-                    });
-                }
             }
+            if line_truncated {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn parse_rg_hits_with_limits(
+    repo_root: &Path,
+    stdout: &[u8],
+    source_file: Option<&str>,
+    max_hits: usize,
+    snippet_budget: usize,
+    max_submatches_per_line: usize,
+) -> Result<Vec<RgHit>, String> {
+    let stdout = String::from_utf8_lossy(stdout);
+    let mut hits = Vec::new();
+    let mut total_snippet_bytes = 0usize;
+
+    for raw_line in stdout.lines() {
+        if parse_rg_hit_line(
+            repo_root,
+            raw_line,
+            source_file,
+            &mut hits,
+            &mut total_snippet_bytes,
+            max_hits,
+            snippet_budget,
+            max_submatches_per_line,
+        )? {
+            break;
         }
     }
 
     Ok(hits)
+}
+
+fn parse_rg_hits(repo_root: &Path, stdout: &[u8], source_file: Option<&str>) -> Result<Vec<RgHit>, String> {
+    parse_rg_hits_with_limits(
+        repo_root,
+        stdout,
+        source_file,
+        RG_HIT_CAP,
+        RG_TOTAL_SNIPPET_BYTES,
+        RG_MAX_SUBMATCHES_PER_LINE,
+    )
 }
 
 #[test]
@@ -741,6 +1013,26 @@ fn loose_query_normalization_and_tokens() {
     assert_eq!(toks, vec!["resolve", "cooldown", "revival"]);
     let camel = extract_loose_tokens("V3TargetInterpreter");
     assert_eq!(camel, vec!["v3", "target", "interpreter"]);
+}
+
+#[test]
+fn rg_hits_truncate_long_line_snippet_and_bound_memory() {
+    let long_text = format!("receiver{}", "a".repeat(256 * 1024));
+    let subs: Vec<String> = (0..200).map(|i| format!("{{\"start\":{i},\"end\":{}}}", i + 1)).collect();
+    let line = format!(
+        "{{\"type\":\"match\",\"data\":{{\"path\":{{\"text\":\"huge.jsonl\"}},\"lines\":{{\"text\":{}}},\"line_number\":1,\"submatches\":[{}]}}}}",
+        escape_json_str(&long_text),
+        subs.join(",")
+    );
+    let hits = parse_rg_hits(Path::new("/tmp"), line.as_bytes(), Some("huge.jsonl")).unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits.len() <= 64, "too many hits from one line: {}", hits.len());
+    let mut total = 0usize;
+    for h in &hits {
+        assert!(h.snippet.len() <= 4096, "snippet too large: {}", h.snippet.len());
+        total += h.snippet.len();
+    }
+    assert!(total <= 4 * 1024 * 1024, "total snippet bytes too large: {total}");
 }
 
 #[test]
@@ -778,7 +1070,14 @@ fn verify_rg_snapshot(
     if !matches!(output.status.code(), Some(0 | 1)) {
         return Err(format!("RG_SNAPSHOT_SEARCH_FAILED: {file}: {}", String::from_utf8_lossy(&output.stderr)));
     }
-    let actual = parse_rg_hits(repo_root, &output.stdout, Some(file))?;
+    let actual = parse_rg_hits_with_limits(
+        repo_root,
+        &output.stdout,
+        Some(file),
+        usize::MAX,
+        RG_COMPLETE_SNIPPET_BYTES,
+        usize::MAX,
+    )?;
     if actual.iter().collect::<Vec<_>>() != expected {
         return Err(format!("RG_SOURCE_VERSION_MISMATCH: {file}: discovery and recorded bytes have different complete hit sets"));
     }
