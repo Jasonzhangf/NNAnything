@@ -118,73 +118,53 @@ pub enum Lang {
     Cpp,
     Swift,
     ConfigOrOther,
+    Ets,
+    Dart,
 }
 
 pub struct LangSpec {
     pub owner: Lang,
     pub extensions: &'static [&'static str],
     pub exact_names: &'static [&'static str],
-    // Historical explicit TS/JS queries intentionally include sibling sources.
-    pub also_for: Option<Lang>,
+    aliases: &'static [&'static str], // canonical spelling first
+    lexer: &'static str,
+    slot: usize,
 }
 
 // @table:protocols object=Lang module=nn-code-encoder protocol=language-extension
-// First match owns a path. Headers use the existing C++ verifier; C is unsupported.
+// Exact filenames take precedence over extensions. Keep the 64-wire layout:
+// ArkTS shares TypeScript's slot; Dart uses the existing other-language wire.
 pub const LANG_SPEC_TABLE: &[LangSpec] = &[
-    LangSpec { owner: Lang::ConfigOrOther, extensions: &[], exact_names: &[
+    LangSpec { owner: Lang::ConfigOrOther, aliases: &["config", "other"], lexer: "javascript", slot: 23, extensions: &[], exact_names: &[
         "cargo.toml", "tsconfig.json", "jsconfig.json", "package.json",
         "pyproject.toml", "cmakelists.txt", "package.swift",
-    ], also_for: None },
-    LangSpec { owner: Lang::Ts, extensions: &[".ts", ".tsx"], exact_names: &[], also_for: Some(Lang::Js) },
-    LangSpec { owner: Lang::Ts, extensions: &[".mts", ".cts"], exact_names: &[], also_for: None },
-    LangSpec { owner: Lang::Js, extensions: &[".js", ".jsx", ".mjs"], exact_names: &[], also_for: Some(Lang::Ts) },
-    LangSpec { owner: Lang::Js, extensions: &[".cjs"], exact_names: &[], also_for: None },
-    LangSpec { owner: Lang::Rust, extensions: &[".rs"], exact_names: &[], also_for: None },
-    LangSpec { owner: Lang::Python, extensions: &[".py"], exact_names: &[], also_for: None },
-    LangSpec { owner: Lang::Cpp, extensions: &[".cpp", ".cc", ".cxx", ".hpp", ".hh", ".h"], exact_names: &[], also_for: None },
-    LangSpec { owner: Lang::Swift, extensions: &[".swift"], exact_names: &[], also_for: None },
+    ] },
+    LangSpec { owner: Lang::Ts, aliases: &["ts", "typescript", "tsjs"], lexer: "typescript", slot: 17, extensions: &[".ts", ".tsx", ".mts", ".cts"], exact_names: &[] },
+    LangSpec { owner: Lang::Js, aliases: &["js", "javascript"], lexer: "javascript", slot: 18, extensions: &[".js", ".jsx", ".mjs", ".cjs"], exact_names: &[] },
+    LangSpec { owner: Lang::Rust, aliases: &["rust", "rs"], lexer: "rust", slot: 19, extensions: &[".rs"], exact_names: &[] },
+    LangSpec { owner: Lang::Python, aliases: &["python", "py"], lexer: "python", slot: 20, extensions: &[".py"], exact_names: &[] },
+    LangSpec { owner: Lang::Cpp, aliases: &["cpp", "c++", "cc", "cxx", "hpp", "h"], lexer: "cpp", slot: 21, extensions: &[".cpp", ".cc", ".cxx", ".hpp", ".hh", ".h"], exact_names: &[] },
+    LangSpec { owner: Lang::Swift, aliases: &["swift"], lexer: "swift", slot: 22, extensions: &[".swift"], exact_names: &[] },
+    LangSpec { owner: Lang::Ets, aliases: &["ets", "arkts"], lexer: "typescript", slot: 17, extensions: &[".ets"], exact_names: &[] },
+    LangSpec { owner: Lang::Dart, aliases: &["dart", "flutter"], lexer: "dart", slot: 23, extensions: &[".dart"], exact_names: &[] },
 ];
 
 impl Lang {
+    pub fn spec(self) -> &'static LangSpec {
+        LANG_SPEC_TABLE.iter().find(|row| row.owner == self).unwrap()
+    }
+
     pub fn cpp_call_conflicts(self, file_lang: Self) -> bool {
         file_lang != Self::ConfigOrOther && (self == Self::Cpp) != (file_lang == Self::Cpp)
     }
 
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Lang::Ts => "ts",
-            Lang::Js => "js",
-            Lang::Rust => "rust",
-            Lang::Python => "python",
-            Lang::Cpp => "cpp",
-            Lang::Swift => "swift",
-            Lang::ConfigOrOther => "config",
-        }
-    }
-
-    pub fn lexer_lang(&self) -> &'static str {
-        match self {
-            Lang::Ts => "typescript",
-            Lang::Js => "javascript",
-            Lang::Rust => "rust",
-            Lang::Python => "python",
-            Lang::Cpp => "cpp",
-            Lang::Swift => "swift",
-            Lang::ConfigOrOther => "javascript",
-        }
-    }
+    pub fn as_str(&self) -> &'static str { self.spec().aliases[0] }
+    pub fn lexer_lang(&self) -> &'static str { self.spec().lexer }
+    pub fn slot(&self) -> usize { self.spec().slot }
 
     pub fn from_alias(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "ts" | "typescript" | "tsjs" => Some(Lang::Ts),
-            "js" | "javascript" => Some(Lang::Js),
-            "rust" | "rs" => Some(Lang::Rust),
-            "python" | "py" => Some(Lang::Python),
-            "cpp" | "c++" | "cc" | "cxx" | "hpp" | "h" => Some(Lang::Cpp),
-            "swift" => Some(Lang::Swift),
-            "config" | "other" => Some(Lang::ConfigOrOther),
-            _ => None,
-        }
+        LANG_SPEC_TABLE.iter().find(|spec| spec.aliases.iter()
+            .any(|alias| alias.eq_ignore_ascii_case(raw.trim()))).map(|spec| spec.owner)
     }
 
     pub fn detect_from_path(rel_path: &str) -> Self {
@@ -193,18 +173,6 @@ impl Lang {
             .find(|spec| spec.exact_names.contains(&low.as_str()) ||
                 spec.extensions.iter().any(|suffix| low.ends_with(suffix)))
             .map_or(Self::ConfigOrOther, |spec| spec.owner)
-    }
-
-    pub fn slot(&self) -> usize {
-        match self {
-            Lang::Ts => 17,
-            Lang::Js => 18,
-            Lang::Rust => 19,
-            Lang::Python => 20,
-            Lang::Cpp => 21,
-            Lang::Swift => 22,
-            Lang::ConfigOrOther => 23,
-        }
     }
 }
 
@@ -555,3 +523,22 @@ pub const ENCODER_PERMISSIONS: &[EncoderPermissionRow] = &[
     EncoderPermissionRow { actor: "nn-code-flywheel", channel: "sqlite-wal", target: "MatchesPendingDep", effect: "Pure", guard: "readonly_table_fact" },
 ];
 // @endtable
+
+#[test]
+fn bug0034_language_ownership() {
+    for (suffix, alias) in [("ets", "ArkTS"), ("dart", "Flutter")] {
+        let lang = Lang::detect_from_path(&format!("src/X.{suffix}"));
+        assert_ne!(lang, Lang::ConfigOrOther, "{suffix}");
+        assert_eq!(Lang::from_alias(alias), Some(lang));
+        assert_eq!(Lang::from_alias(suffix), Some(lang));
+        assert_eq!(lang.as_str(), suffix);
+    }
+    let mut owners = std::collections::HashSet::new();
+    for spec in LANG_SPEC_TABLE {
+        assert!(owners.insert(spec.owner));
+        for suffix in spec.extensions {
+            assert_eq!(Lang::detect_from_path(&format!("x{suffix}")), spec.owner);
+        }
+    }
+    assert_eq!(Lang::detect_from_path("Package.swift"), Lang::ConfigOrOther);
+}

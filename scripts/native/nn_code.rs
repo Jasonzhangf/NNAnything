@@ -546,7 +546,7 @@ Core Query Options:
   --repo <dir>                   Repository root (default: .)
   --scope <path[,path2]>         Authorized repo-relative directory or file scope(s) (default: .)
   --symbol <name[,name2]>        Target symbol name (aliases: --entry-symbol, --anchor-symbol, --pattern)
-  --language <ts|js|rust|python|cpp|swift> (auto-detect by extension when omitted)
+  --language <ts|js|rust|python|cpp|swift|ets|dart> (auto-detect by extension when omitted)
   --list                         List top-level symbols without a model
   --word                         Match whole words instead of literal substrings
   --regex                        Search by ripgrep regex
@@ -2509,7 +2509,7 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
 
     let explicit_lang = lang_raw.as_deref().and_then(Lang::from_alias).filter(|l| *l != Lang::ConfigOrOther);
     if lang_raw.is_some() && explicit_lang.is_none() && (sub != "search" || regex) {
-        return reject_json("UNSUPPORTED_LANGUAGE", "supported: ts, js, rust, python, cpp, swift");
+        return reject_json("UNSUPPORTED_LANGUAGE", "supported: ts, js, rust, python, cpp, swift, ets, dart");
     }
     let db_path = resolve_db_path(db_raw.as_deref());
     let Some(match_mode) = RgMatchMode::search(regex, word) else {
