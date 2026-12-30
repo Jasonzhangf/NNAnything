@@ -13,6 +13,7 @@ pub struct Query<'a> {
     pub db: &'a Db,
     pub model: &'a Model,
     pub ep: EpisodeMeta,
+    pub replay: Replay,
 }
 
 pub enum Outcome {
@@ -180,38 +181,101 @@ const TERMINAL_OUTCOMES: &[(AtomicOp, &str, bool)] = &[
     (AtomicOp::StopIncomplete, "incomplete", true),
 ];
 
+#[derive(Default)]
+pub struct Replay(std::cell::RefCell<Vec<Boundary>>);
+
+struct Boundary {
+    step: usize,
+    candidates: Vec<CandidateAction>,
+    scores: Vec<([f64; 64], f64)>,
+    best: usize,
+    costs: Option<String>,
+}
+
+impl Boundary {
+    fn insert(&self, db: &Db, run: &str, i: usize) -> Result<(), String> {
+        let cand = &self.candidates[i];
+        let (features, score) = &self.scores[i];
+        db.prepare(
+            "INSERT INTO decision_steps (
+                run_id, step_idx, cand_idx, candidate_ref, op, target_arg,
+                features_blob, model_score, is_selected, gate_refused
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+        )?
+        .bind_text(1, run)?
+        .bind_i64(2, self.step as i64)?
+        .bind_i64(3, i as i64)?
+        .bind_text(4, &cand.candidate_ref)?
+        .bind_text(5, cand.op.as_str())?
+        .bind_text(6, &cand.target_arg)?
+        .bind_blob(7, &features_to_blob(features))?
+        .bind_f64(8, *score)?
+        .bind_i64(9, i64::from(i == self.best))?
+        .exec_done()?;
+        Ok(())
+    }
+}
+
+// STOP has no tool effect: only this boundary can be replayed from final facts.
+// The label transaction owns the inserts, not the query write path.
+pub fn restore_terminal(q: &Query, selected: usize, reference: &str, features: &[u8]) -> Result<(), String> {
+    let facts = query_table_global_stats(q.db, &q.ep, q.ep.steps_executed)?;
+    let Continue(enabled) = enumerate(q, Stage::Observed(facts))? else {
+        return Err("LABEL_TERMINAL_EMPTY".into());
+    };
+    let Continue(Stage::Ranked(options, scores, best)) = score(q, enabled)? else {
+        return Err("LABEL_TERMINAL_UNRANKED".into());
+    };
+    gate::require(best == selected && options.candidates[best].candidate_ref == reference
+        && features_to_blob(&scores[best].0).as_slice() == features, "LABEL_TERMINAL_CHANGED")
+        .map_err(|code| code.to_string())?;
+    let boundary = Boundary {step:q.ep.steps_executed, candidates:options.candidates, scores, best, costs:None};
+    (0..boundary.candidates.len()).filter(|&i| i != best)
+        .try_for_each(|i| boundary.insert(q.db, &q.ep.run_id, i))
+}
+
+impl Replay {
+    // Called inside the episode finalization transaction. Only the selected row
+    // owns the ordered arrays; the other rows retain their original indices.
+    pub fn flush(&self, db: &Db, run: &str, queued: bool) -> Result<(), String> {
+        for boundary in self.0.borrow().iter().filter(|_| queued) {
+            let snapshot = candidates_snapshot(&boundary.candidates, &boundary.scores)?;
+            for i in (0..boundary.candidates.len()).filter(|&i| i != boundary.best) {
+                boundary.insert(db, run, i)?;
+            }
+            db.prepare(
+                "UPDATE decision_steps SET candidates_json=?1, candidate_costs_json=?2
+                 WHERE run_id=?3 AND step_idx=?4 AND cand_idx=?5",
+            )?
+            .bind_text(1, &snapshot)?
+            .bind_opt_text(2, boundary.costs.as_deref())?
+            .bind_text(3, run)?
+            .bind_i64(4, boundary.step as i64)?
+            .bind_i64(5, boundary.best as i64)?
+            .exec_done()?;
+        }
+        Ok(())
+    }
+}
+
 fn record(q: &Query, stage: Stage) -> Step {
-    let Stage::Ranked(mut options, scores, best) = stage else {
+    let Stage::Ranked(options, scores, best) = stage else {
         return Err("EXPECTED_RANKED".into());
     };
     let ep = &q.ep;
     let step = ep.steps_executed;
-    let snapshot = candidates_snapshot(&options.candidates, &scores)?;
+    let boundary = Boundary {
+        step,
+        candidates: options.candidates,
+        scores,
+        best,
+        costs: None,
+    };
     let recorded = q.db.with_tx(|| {
         (step == 0)
             .then(|| save_policy_state(q.db, &ep.run_id, step, &options.facts))
             .transpose()?;
-        for (i, cand) in options.candidates.iter().enumerate() {
-            let (features, score) = &scores[i];
-            q.db.prepare(
-                "INSERT INTO decision_steps (
-                   run_id, step_idx, cand_idx, candidate_ref, op, target_arg,
-                   features_blob, model_score, is_selected, gate_refused, candidates_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
-            )?
-            .bind_text(1, &ep.run_id)?
-            .bind_i64(2, step as i64)?
-            .bind_i64(3, i as i64)?
-            .bind_text(4, &cand.candidate_ref)?
-            .bind_text(5, cand.op.as_str())?
-            .bind_text(6, &cand.target_arg)?
-            .bind_blob(7, &features_to_blob(features))?
-            .bind_f64(8, *score)?
-            .bind_i64(9, i64::from(i == best))?
-            .bind_text(10, &snapshot)?
-            .exec_done()?;
-        }
-        Ok(())
+        boundary.insert(q.db, &ep.run_id, best)
     });
     Ok(recorded.map_or_else(
         |error| {
@@ -221,7 +285,8 @@ fn record(q: &Query, stage: Stage) -> Step {
             })
         },
         |()| {
-            let selected = options.candidates.swap_remove(best);
+            let selected = boundary.candidates[best].clone();
+            q.replay.0.borrow_mut().push(boundary);
             TERMINAL_OUTCOMES
                 .iter()
                 .find(|(op, _, _)| *op == selected.op)
@@ -309,40 +374,43 @@ fn post(q: &Query, stage: Stage) -> Step {
     let ep = &q.ep;
     let boundary = ep.steps_executed + 1;
     let capture = || -> Result<TableGlobalStats, String> {
-        let costs = {
+        {
+            let mut replay = q.replay.0.borrow_mut();
+            let ranked = &mut replay[ep.steps_executed];
             let st = q.db.prepare(
-                "SELECT d.candidate_ref, d.op, d.target_arg, d.is_selected,
-                        r.op, r.target_arg, r.raw_payload
-                 FROM decision_steps d LEFT JOIN receipts r
-                   ON r.run_id=d.run_id AND r.step_idx=d.step_idx AND d.is_selected=1
-                 WHERE d.run_id=?1 AND d.step_idx=?2 ORDER BY d.cand_idx",
+                "SELECT op, target_arg, raw_payload FROM receipts WHERE run_id=?1 AND step_idx=?2",
             )?;
             st.bind_text(1, &ep.run_id)?
                 .bind_i64(2, ep.steps_executed as i64)?;
-            let mut rows = Vec::new();
-            while st.step()? == crate::sqlite::SQLITE_ROW {
-                rows.push(CostRow {
-                    candidate_ref: st.col_text(0),
-                    op: st.col_text(1),
-                    target_arg: st.col_text(2),
-                    is_selected: st.col_i64(3) == 1,
-                    receipt: st
-                        .col_opt_text(4)
-                        .map(|op| (op, st.col_text(5), st.col_text(6).as_bytes().len())),
-                });
-            }
-            attribute_costs(&rows)
-                .map_err(|e| format!("{e} run={} step={}", ep.run_id, ep.steps_executed))?
-        };
-        q.db.with_tx(|| {
-            q.db.prepare("UPDATE decision_steps SET receipt_id = ?1, candidate_costs_json = ?2 WHERE run_id = ?3 AND step_idx = ?4")?
-                .bind_text(1, &id)?
-                .bind_text(2, &costs)?
-                .bind_text(3, &ep.run_id)?
-                .bind_i64(4, ep.steps_executed as i64)?
-                .exec_done()?;
-            Ok(())
-        })?;
+            let mut rows = ranked
+                .candidates
+                .iter()
+                .enumerate()
+                .map(|(i, cand)| CostRow {
+                    candidate_ref: cand.candidate_ref.clone(),
+                    op: cand.op.as_str().to_owned(),
+                    target_arg: cand.target_arg.clone(),
+                    is_selected: i == ranked.best,
+                    receipt: None,
+                })
+                .collect::<Vec<_>>();
+            let has_receipt = st.step()? == crate::sqlite::SQLITE_ROW;
+            rows[ranked.best].receipt = has_receipt
+                .then(|| (st.col_text(0), st.col_text(1), st.col_text(2).len()));
+            gate::require(
+                !has_receipt || st.step()? != crate::sqlite::SQLITE_ROW,
+                "COST_RECEIPT_ATTRIBUTION_INCONSISTENT",
+            )?;
+            ranked.costs = Some(
+                attribute_costs(&rows)
+                    .map_err(|e| format!("{e} run={} step={}", ep.run_id, ep.steps_executed))?,
+            );
+        }
+        q.db.prepare("UPDATE decision_steps SET receipt_id=?1 WHERE run_id=?2 AND step_idx=?3 AND is_selected=1")?
+            .bind_text(1, &id)?
+            .bind_text(2, &ep.run_id)?
+            .bind_i64(3, ep.steps_executed as i64)?
+            .exec_done()?;
         let facts = query_table_global_stats(q.db, ep, boundary)?;
         save_policy_state(q.db, &ep.run_id, boundary, &facts)?;
         Ok(facts)

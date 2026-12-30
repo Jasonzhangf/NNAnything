@@ -43,6 +43,7 @@ use sha256::short_id_hex;
 use sqlite::{Db, SQLITE_ROW};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::time::Instant;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -507,6 +508,33 @@ fn read_policy(source: &str, path: &Path) -> Result<Model, String> {
     Ok(model)
 }
 
+struct SymbolQueryClass {
+    commands: &'static [&'static str],
+    list: bool,
+    invalid: &'static [&'static str],
+}
+
+type SymbolRejection = (&'static str, &'static str);
+
+// @table:protocols object=SymbolQueryClass module=nn-code protocol=symbol-validation
+const SYMBOL_QUERY_RULES: &[(Option<SymbolQueryClass>, Option<SymbolRejection>)] = &[
+    (Some(SymbolQueryClass {
+        commands: &["symbols", "calls", "discover-verify", "value-flow"],
+        list: false,
+        invalid: &["", "*", "?"],
+    }), Some(("INVALID_SYMBOL_WILDCARD",
+        "wildcard or empty --symbol is not supported for symbol queries; use `symbols --list` or `nn-code files` instead"))),
+    (None, None),
+];
+
+fn symbol_rejection(sub: &str, list: bool, args: &[String], pattern: Option<&str>) -> Option<SymbolRejection> {
+    appsdk_table_engine::decide(SYMBOL_QUERY_RULES, appsdk_table_engine::Mode::Ordered,
+        |(class, _)| class.as_ref().is_none_or(|rule| rule.commands.contains(&sub) && rule.list == list
+            && args.iter().flat_map(|raw| raw.split(',')).chain(pattern)
+                .any(|part| rule.invalid.contains(&part.trim()))),
+        |row| Ok(row.1)).expect("symbol validation has a default pass rule")[0]
+}
+
 fn split_csv(items: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for raw in items {
@@ -653,14 +681,25 @@ fn record_scan(
 }
 
 fn rejection(code: &str, msg: &str) -> String {
+    rejection_value(code, msg).to_string()
+}
+
+fn rejection_value(code: &str, msg: &str) -> Value {
     let mut out = object!({"schema":"nnanything.nn-code.single-table.v1", "status":"rejected", "reasonCode":code, "message":msg});
     decorate_trace(&mut out);
-    out.to_string()
+    out
 }
 
 fn reject_json(code: &str, msg: &str) -> ExitCode {
-    let mut out: Value = serde_json::from_str(&rejection(code, msg)).unwrap();
-    decorate_trace(&mut out);
+    reject_json_timed(code, msg, None)
+}
+
+fn reject_json_timed(code: &str, msg: &str, started: Option<Instant>) -> ExitCode {
+    let validation_ns = started.map(|start| start.elapsed().as_nanos() as u64);
+    let mut out = rejection_value(code, msg);
+    if let Some(ns) = validation_ns {
+        out["validationNs"] = Value::from(ns);
+    }
     telemetry::output_line(&out.to_string());
     ExitCode::from(4)
 }
@@ -777,7 +816,7 @@ fn run_single_symbol_episode_raw<'a>(
         steps_executed: 0,
     };
 
-    let mut query = code_chips::Query { db, model, ep };
+    let mut query = code_chips::Query { db, model, ep, replay: Default::default() };
     let mut previous = None;
     let (final_status, terminal_reason, state_error) = loop {
         if query.ep.steps_executed >= query.ep.max_steps {
@@ -807,7 +846,7 @@ fn run_single_symbol_episode_raw<'a>(
         _ => return Err(format!("invalid final query status: {final_status}")),
     };
     let duration_ms = (now_ms() - started).max(0);
-    {
+    db.with_tx(|| {
         let up_ep = db.prepare(
             "UPDATE episodes
              SET steps_executed = ?1, status = ?2, terminal_reason = ?3, flywheel_queued = ?4, duration_ms = ?5
@@ -821,9 +860,10 @@ fn run_single_symbol_episode_raw<'a>(
             .bind_i64(5, duration_ms)?
             .bind_text(6, &ep.run_id)?
             .exec_done()?;
-    }
-
-    context.stamp(db, &ep.run_id)?;
+        query.replay.flush(db, &ep.run_id, flywheel_queued)?;
+        context.stamp(db, &ep.run_id)?;
+        Ok(())
+    })?;
     if let Some(error) = state_error {
         return Ok((format!(
             r#"{{"schema":"nnanything.nn-code.single-table.v1","runId":{},"status":"rejected","reasonCode":{},"message":{}}}"#,
@@ -2230,12 +2270,13 @@ pub(crate) fn dispatch_read_in(session: &mut CodeSession, cmd: &str, argv: &[Str
     }
     let mut args = vec![cmd.to_owned()];
     args.extend_from_slice(argv);
-    command_main(args, Some(session))
+    command_main(args, Some(session), None)
 }
 fn main() -> ExitCode {
-    command_main(env::args().skip(1).collect(), None)
+    let started = Instant::now();
+    command_main(env::args().skip(1).collect(), None, Some(started))
 }
-fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCode {
+fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>, started: Option<Instant>) -> ExitCode {
     if argv.is_empty() || matches!(argv[0].as_str(), "--help" | "-h" | "help") {
         print_help();
         return ExitCode::SUCCESS;
@@ -2454,6 +2495,9 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
         }
     }
 
+    if let Some((code, message)) = symbol_rejection(sub, list, &symbol_args, pattern_raw.as_deref()) {
+        return reject_json_timed(code, message, started);
+    }
     let Some(spec) = OUTPUT_MODE_SPECS.iter().find(|s| s.flags == modes) else {
         return reject_json("ARGUMENTS_INVALID", "--compact and --full are mutually exclusive");
     };

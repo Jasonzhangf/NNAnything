@@ -1037,27 +1037,6 @@ fn label_receipted_episode(
             }
         }
 
-        // 3. Load all decision_steps for `run_id` grouped by `step_idx` and compute counterfactual A*(s_t)
-        let mut by_step: BTreeMap<i64, Vec<(i64, String, String, Option<String>, [f64; 64])>> = BTreeMap::new();
-        {
-            let st = db.prepare(
-                "SELECT step_idx, cand_idx, op, target_arg, gate_refused, features_blob
-                 FROM decision_steps WHERE run_id = ?1 ORDER BY step_idx ASC, cand_idx ASC",
-            )?;
-            st.bind_text(1, run_id)?;
-            while st.step()? == SQLITE_ROW {
-                let s_idx = st.col_i64(0);
-                let c_idx = st.col_i64(1);
-                let op_s = st.col_text(2);
-                let targ = st.col_text(3);
-                let gate_ref = st.col_opt_text(4);
-                let blob = st.col_blob(5);
-                if let Ok(feat) = blob_to_features(&blob) {
-                    by_step.entry(s_idx).or_default().push((c_idx, op_s, targ, gate_ref, feat));
-                }
-            }
-        }
-
         let family = if force_train_bucket { None } else {
             Some(training_source(&repo_root, repo_id, &versions, &coverage)
                 .map_err(|e| format!("{e} run={run_id}"))?)
@@ -1082,6 +1061,49 @@ fn label_receipted_episode(
                     save.bind_text(1, run_id)?.bind_text(2, id)?.exec_done()?;
                 }
             }
+            let terminal = db.prepare("SELECT d.step_idx,d.cand_idx,d.candidate_ref,d.features_blob,e.max_steps,e.model_blake3
+                FROM episodes e JOIN decision_steps d USING(run_id)
+                WHERE e.run_id=?1 AND e.flywheel_queued=0 AND e.status IN ('achieved','not_found')
+                AND d.is_selected=1 AND d.op IN ('STOP_ACHIEVED','STOP_NOT_FOUND')
+                AND NOT EXISTS (SELECT 1 FROM decision_steps x WHERE x.run_id=d.run_id
+                    AND x.step_idx=d.step_idx AND x.is_selected=0)")?;
+            terminal.bind_text(1, run_id)?;
+            if terminal.step()? == SQLITE_ROW {
+                let (origin, path) = crate::policy_file(None)?;
+                let model = crate::read_policy(origin, &path)?;
+                if model.digest != terminal.col_text(5) { return Err(format!("LABEL_TERMINAL_MODEL_CHANGED run={run_id}")); }
+                let ep = crate::rg_exec::EpisodeMeta {
+                    run_id:run_id.clone(), repo_id:repo_id.clone(), repo_root:repo_root.clone(), query_kind:qk,
+                    target_symbol:sym.clone(), lang, authorized_scopes:scopes.clone(), result_mode_all:mode_all,
+                    anchor_file:anchor_f.clone(), anchor_line:*anchor_l, anchor_col:*anchor_c,
+                    max_depth:*max_depth as usize, max_steps:terminal.col_i64(4) as usize,
+                    steps_executed:terminal.col_i64(0) as usize,
+                };
+                let q = crate::code_chips::Query {db, model:&model, ep, replay:Default::default()};
+                crate::code_chips::restore_terminal(&q, terminal.col_i64(1) as usize, &terminal.col_text(2), &terminal.col_blob(3))?;
+            }
+            drop(terminal);
+            // 3. Load all decision_steps for `run_id` grouped by `step_idx` and compute counterfactual A*(s_t)
+            let mut by_step: BTreeMap<i64, Vec<(i64, String, String, Option<String>, [f64; 64])>> = BTreeMap::new();
+            {
+                let st = db.prepare(
+                    "SELECT step_idx, cand_idx, op, target_arg, gate_refused, features_blob
+                     FROM decision_steps WHERE run_id = ?1 ORDER BY step_idx ASC, cand_idx ASC",
+                )?;
+                st.bind_text(1, run_id)?;
+                while st.step()? == SQLITE_ROW {
+                    let s_idx = st.col_i64(0);
+                    let c_idx = st.col_i64(1);
+                    let op_s = st.col_text(2);
+                    let targ = st.col_text(3);
+                    let gate_ref = st.col_opt_text(4);
+                    let blob = st.col_blob(5);
+                    if let Ok(feat) = blob_to_features(&blob) {
+                        by_step.entry(s_idx).or_default().push((c_idx, op_s, targ, gate_ref, feat));
+                    }
+                }
+            }
+
             for (_s_idx, cands) in &by_step {
                 if cands.len() < 2 {
                     continue;
@@ -1556,6 +1578,27 @@ fn append_flywheel_log_line(db_path: &Path, line_json: &str) {
     }
 }
 
+// Legacy writers copied each step snapshot onto every candidate. Keep the selected
+// original and all candidate rows: a cleared queue can still supply training groups.
+fn compact_step_snapshots(db: &Db) -> Result<(), String> {
+    ["candidates_json", "candidate_costs_json"].iter().try_for_each(|column| {
+        db.exec(&format!(
+            "UPDATE decision_steps SET {column} = NULL WHERE rowid IN (
+                SELECT copy.rowid FROM decision_steps AS copy
+                JOIN episodes AS e USING (run_id)
+                JOIN decision_steps AS original USING (run_id, step_idx)
+                WHERE copy.is_selected = 0 AND original.is_selected = 1
+                  AND copy.{column} IS NOT NULL
+                  AND e.status != 'running'
+                  AND NOT EXISTS (SELECT 1 FROM flywheel_replay_failures AS f
+                                  WHERE f.run_id = copy.run_id)
+                  AND CAST(copy.{column} AS BLOB) = CAST(original.{column} AS BLOB)
+                LIMIT 512
+            )"
+        ))
+    })
+}
+
 pub fn run_flywheel_tick(
     db_path: &Path,
     base_model_path: &Path,
@@ -1579,6 +1622,8 @@ pub fn run_flywheel_tick(
     };
 
     let db = Db::open_unified(db_path)?;
+    nn_code_state_migration::migrate_nn_code_state(&db)?;
+    compact_step_snapshots(&db)?;
     if let Ok(stale) = db.prepare(
         "UPDATE episodes SET status = 'incomplete', terminal_reason = 'ORPHANED_PROCESS_EXIT', flywheel_queued = 0
          WHERE status = 'running' AND started_at_ms < ?1",
@@ -1711,6 +1756,16 @@ pub fn run_flywheel_tick(
             .and_then(|s| s.exec_done())?;
 
     append_flywheel_log_line(db_path, &detail_json);
+    // Repack only over-budget stores with reusable pages. Never evict unique
+    // episode evidence to meet a size target. VACUUM runs outside transactions.
+    let reclaim = db.prepare("SELECT 1 FROM pragma_page_count, pragma_page_size, pragma_freelist_count
+        WHERE page_count * page_size >= 200000000 AND freelist_count > 0")?;
+    let over_budget = reclaim.step()? == SQLITE_ROW;
+    drop(reclaim);
+    if over_budget {
+        db.exec("VACUUM")?;
+    }
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?;
     if !replay_errors.is_empty() { return Err(replay_errors.join("; ")); }
     Ok(detail_json)
 }
