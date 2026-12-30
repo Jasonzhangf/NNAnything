@@ -86,7 +86,7 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
             continue;
         }
 
-        // Block comments /* ... */ (nested for Rust)
+        // Block comments /* ... */ (nested for Rust and Dart)
         if lang != "python" && c == '/' && i + 1 < n && chars[i + 1] == '*' {
             let mut depth = 1usize;
             i += 2;
@@ -96,7 +96,7 @@ pub fn tokenize(lang: &str, src: &str) -> Vec<Token> {
                     line += 1;
                     col = 1;
                     i += 1;
-                } else if lang == "rust" && chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
+                } else if ["rust", "dart"].contains(&lang) && chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
                     depth += 1;
                     i += 2;
                     col += 2;
