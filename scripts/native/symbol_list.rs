@@ -12,7 +12,7 @@ type Syntax = (
 // @table:protocols object=DeclarationSyntax module=nn-code protocol=top-level-symbols
 const SYNTAX: &[Syntax] = &[
     (
-        &[Lang::Ts, Lang::Js],
+        &[Lang::Ts, Lang::Js, Lang::Ets],
         &[
             "function",
             "class",
@@ -32,6 +32,11 @@ const SYNTAX: &[Syntax] = &[
             "fn", "struct", "enum", "trait", "type", "const", "static", "mod", "union",
         ],
         &["pub"],
+    ),
+    (
+        &[Lang::Dart],
+        &["class", "enum", "mixin", "extension", "typedef", "var"],
+        &[],
     ),
     (&[Lang::Python], &["def", "class"], &[]),
     (
@@ -99,6 +104,49 @@ fn python_exports<'a>(tokens: &[Token], src: &'a str) -> std::collections::BTree
         .collect()
 }
 
+// @table:protocols object=CallableSyntax module=nn-code protocol=callable-bodies
+// A nested signature is a method only inside a type, never inside a function.
+const CALLABLES: &[(Lang, &[&str], Option<&str>)] = &[
+    (Lang::Ets, &["class", "interface"], None),
+    (
+        Lang::Dart,
+        &["class", "enum", "mixin", "extension"],
+        Some("function"),
+    ),
+];
+
+fn callable(
+    tokens: &[Token],
+    lang: Lang,
+    depth: usize,
+    container: Option<&str>,
+) -> Option<&'static str> {
+    let (_, types, top) = CALLABLES.iter().find(|row| row.0 == lang)?;
+    let kind = match depth {
+        0 => (*top)?,
+        1 if types.contains(&container?) => "method",
+        _ => return None,
+    };
+    let name = ident(&tokens[0])?;
+    (tokens[1].kind == TokKind::Punct('(')
+        && !["if", "for", "while", "switch", "catch"].contains(&name))
+    .then_some(())?;
+    let mut nesting = 1;
+    let end = tokens[2..].iter().position(|t| {
+        nesting +=
+            i32::from(t.kind == TokKind::Punct('(')) - i32::from(t.kind == TokKind::Punct(')'));
+        nesting == 0
+    })?;
+    let mut tail = tokens[end + 3..]
+        .iter()
+        .skip_while(|t| matches!(ident(t), Some("async" | "sync")));
+    let next = &tail.next()?.kind;
+    let body = matches!(next, TokKind::Punct('{') | TokKind::Arrow);
+    let typed =
+        lang == Lang::Ets && *next == TokKind::Punct(':') && tail.next().and_then(ident).is_some();
+    (body || typed).then_some(kind)
+}
+
 fn declarations(
     file: &str,
     lang: Lang,
@@ -109,17 +157,29 @@ fn declarations(
     let tokens = tokenize(lang.lexer_lang(), src);
     let names = (lang == Lang::Python).then(|| python_exports(&tokens, src));
     let mut depth = 0usize;
+    let mut container = None;
     let rows = tokens.windows(2).enumerate().filter_map(|(i, pair)| {
         let head = &pair[0];
         match head.kind {
             TokKind::Punct('{' | '(' | '[') => depth += 1,
+            TokKind::Punct('}') if depth == 1 => {
+                container = None;
+                depth = 0;
+            }
             TokKind::Punct('}' | ')' | ']') => depth = depth.saturating_sub(1),
             _ => (),
         }
-        let kind = ident(head).filter(|k| depth == 0 && keywords.contains(k)
-            && (lang != Lang::Python || head.indent == 0))?;
-        let token = &pair[1];
-        let name = ident(token).filter(|n| !(kind == "const" && ["fn", "enum"].contains(n)))?;
+        let keyword = ident(head).filter(|k| depth == 0 && keywords.contains(k)
+            && (lang != Lang::Python || head.indent == 0));
+        let (kind, token) = match keyword {
+            Some(kind) => {
+                container = Some(kind);
+                (kind, &pair[1])
+            }
+            None => (callable(&tokens[i..], lang, depth, container)?, head),
+        };
+        let name = ident(token).filter(|n| !(kind == "const" && ["fn", "enum"].contains(n))
+            && !(kind == "extension" && *n == "on"))?;
         let exported = tokens[..i].iter().rev().map_while(ident)
             .take_while(|word| ["default", "declare", "async", "abstract", "unsafe", "extern", "const", "final"].contains(word) || exports.contains(word))
             .any(|word| exports.contains(&word)) || names.as_ref().is_some_and(|set| set.contains(name));

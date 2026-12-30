@@ -357,10 +357,8 @@ pub(crate) fn apply_rg_scope(cmd: &mut Command, lang: Lang, skip_globs: bool) {
         if lang == Lang::ConfigOrOther {
             cmd.args(["-g", "*"]);
         }
-        for spec in LANG_SPEC_TABLE.iter().filter(|s| s.owner == lang || (!auto && s.also_for == Some(lang))) {
-            for suffix in spec.extensions {
-                cmd.arg(if auto { "--iglob" } else { "-g" }).arg(format!("*{suffix}"));
-            }
+        for suffix in lang.spec().extensions {
+            cmd.arg(if auto { "--iglob" } else { "-g" }).arg(format!("*{suffix}"));
         }
         if auto {
             for name in LANG_SPEC_TABLE.iter().flat_map(|spec| spec.exact_names) {
@@ -513,7 +511,8 @@ fn decl_regex_for(lang: Lang, sym: &str) -> String {
     match lang {
         Lang::Rust => format!(r"\b(fn|struct|enum|trait|type|const|static|mod|macro_rules!)\s+{s}\b"),
         Lang::Python => format!(r"\b(def|class)\s+{s}\b|\b{s}\s*="),
-        Lang::Ts | Lang::Js => format!(r"\b(function|class|interface|type|enum|const|let|var)\s+{s}\b|\b{s}\s*\("),
+        Lang::Ts | Lang::Js | Lang::Ets => format!(r"\b(function|class|interface|type|enum|const|let|var)\s+{s}\b|\b{s}\s*\("),
+        Lang::Dart => format!(r"\b(class|enum|mixin|extension|typedef|const|var)\s+{s}\b|\b{s}\s*\("),
         Lang::Cpp => format!(r"\b(class|struct|enum|namespace|using|typedef)\s+{s}\b|\b{s}\s*\("),
         Lang::Swift => format!(r"\b(func|struct|class|enum|protocol|typealias|let|var)\s+{s}\b"),
         Lang::ConfigOrOther => format!(r"\b{s}\b"),
@@ -525,7 +524,8 @@ fn import_export_regex_for(lang: Lang, stem_or_sym: &str) -> String {
     match lang {
         Lang::Rust => format!(r"\b(pub\s+)?(use|mod)\b.*{s}"),
         Lang::Python => format!(r"\b(from|import)\b.*{s}"),
-        Lang::Ts | Lang::Js => format!(r"\b(import|export|require)\b.*{s}"),
+        Lang::Ts | Lang::Js | Lang::Ets => format!(r"\b(import|export|require)\b.*{s}"),
+        Lang::Dart => format!(r"\b(import|export|part)\b.*{s}"),
         Lang::Cpp => format!(r"#\s*include\b.*{s}"),
         Lang::Swift => format!(r"\bimport\b.*{s}"),
         Lang::ConfigOrOther => format!(r"{s}"),

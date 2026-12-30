@@ -95,7 +95,7 @@ nn-code calls --repo "$PWD" --scope src/engine.cc --language cpp --symbol perfor
 | :--- | :--- | :--- | :--- |
 | `--repo <dir>` | 全部代码查询、`table query/forget` | 推荐显式传 | 默认 `.`，必须为真实存在的目录 |
 | `--scope <rel[,rel2]>` | `discover-verify`, `symbols`, `calls`, `value-flow`, `search` | 推荐显式传 | 默认 `.`，支持逗号分隔或重复传多个子目录/单文件 |
-| `--language <lang>` | `discover-verify`, `symbols`, `calls`, `value-flow` | 可选 | 仅限 `ts`, `js`, `rust`, `python`, `cpp`, `swift` 及其别名 |
+| `--language <lang>` | `discover-verify`, `symbols`, `calls`, `value-flow`, `search` | 可选 | `ts`, `js`, `rust`, `python`, `cpp`, `swift` 及其别名。`symbols --list` 与 `search` 还支持 `ets` / `arkts`（HarmonyOS）和 `dart` / `flutter`。目录搜索按扩展名分开，不交叉扫描 TS 与 JS。 |
 | `--symbol <name[,name2]>` | `discover-verify`, `symbols`, `calls`, `value-flow` | 除 `symbols --list` 外必填 | 目标符号精确标识符（兼容别名 `--entry-symbol`, `--anchor-symbol`） |
 | `--list` | `symbols` | 可选 | 列顶层符号，不传此项且缺符号时返回 RC=4 `MISSING_SYMBOL` |
 | `--pattern <text>` | `search` | 必填 | 默认字面量子串（`rg -F`，兼容 `--symbol`）；保留尾空格，不拆分逗号 |
