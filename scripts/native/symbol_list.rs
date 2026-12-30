@@ -105,45 +105,71 @@ fn python_exports<'a>(tokens: &[Token], src: &'a str) -> std::collections::BTree
 }
 
 // @table:protocols object=CallableSyntax module=nn-code protocol=callable-bodies
-// A nested signature is a method only inside a type, never inside a function.
-const CALLABLES: &[(Lang, &[&str], Option<&str>)] = &[
-    (Lang::Ets, &["class", "interface"], None),
+// Language, depth, permitted containers (empty at file scope), kind, typed return.
+const CALLABLES: &[(Lang, usize, &[&str], &str, bool)] = &[
+    (Lang::Ets, 1, &["class", "interface"], "method", true),
+    (Lang::Dart, 0, &[], "function", false),
     (
         Lang::Dart,
+        1,
         &["class", "enum", "mixin", "extension"],
-        Some("function"),
+        "method",
+        false,
     ),
 ];
 
-fn callable(
-    tokens: &[Token],
-    lang: Lang,
-    depth: usize,
-    container: Option<&str>,
-) -> Option<&'static str> {
-    let (_, types, top) = CALLABLES.iter().find(|row| row.0 == lang)?;
-    let kind = match depth {
-        0 => (*top)?,
-        1 if types.contains(&container?) => "method",
-        _ => return None,
-    };
-    let name = ident(&tokens[0])?;
-    (tokens[1].kind == TokKind::Punct('(')
-        && !["if", "for", "while", "switch", "catch"].contains(&name))
-    .then_some(())?;
-    let mut nesting = 1;
-    let end = tokens[2..].iter().position(|t| {
+const NON_CALLABLES: &[&str] = &["if", "for", "while", "switch", "catch"];
+const NON_NAMES: &[(&str, &str)] = &[("const", "fn"), ("const", "enum"), ("extension", "on")];
+
+fn after_group(tokens: &[Token], open: char, close: char) -> Option<&[Token]> {
+    (tokens.first()?.kind == TokKind::Punct(open)).then_some(())?;
+    let mut nesting = 0;
+    let end = tokens.iter().position(|t| {
         nesting +=
-            i32::from(t.kind == TokKind::Punct('(')) - i32::from(t.kind == TokKind::Punct(')'));
+            i32::from(t.kind == TokKind::Punct(open)) - i32::from(t.kind == TokKind::Punct(close));
         nesting == 0
     })?;
-    let mut tail = tokens[end + 3..]
+    Some(&tokens[end + 1..])
+}
+
+struct Site<'a> {
+    tokens: &'a [Token],
+    lang: Lang,
+    depth: usize,
+    container: Option<&'a str>,
+    keywords: &'static [&'static str],
+}
+
+// @table:protocols object=DeclarationSource module=nn-code protocol=source-priority
+// First matching source wins. The offset locates the declared name.
+const SOURCES: &[(fn(&Site<'_>) -> Option<&'static str>, usize)] = &[(keyword, 1), (callable, 0)];
+
+fn keyword(site: &Site<'_>) -> Option<&'static str> {
+    let head = &site.tokens[0];
+    (site.depth == 0 && (site.lang != Lang::Python || head.indent == 0)).then_some(())?;
+    let word = ident(head)?;
+    site.keywords.iter().copied().find(|k| *k == word)
+}
+
+fn callable(site: &Site<'_>) -> Option<&'static str> {
+    let &(_, _, _, kind, typed_return) =
+        CALLABLES.iter().find(|&&(lang, depth, types, _, _)| {
+            lang == site.lang
+                && depth == site.depth
+                && (types.is_empty() || site.container.is_some_and(|c| types.contains(&c)))
+        })?;
+    ident(&site.tokens[0]).filter(|name| !NON_CALLABLES.contains(name))?;
+    let mut args = &site.tokens[1..];
+    if args[0].kind == TokKind::Punct('<') {
+        args = after_group(args, '<', '>')?;
+    }
+    let mut tail = after_group(args, '(', ')')?
         .iter()
         .skip_while(|t| matches!(ident(t), Some("async" | "sync")));
     let next = &tail.next()?.kind;
     let body = matches!(next, TokKind::Punct('{') | TokKind::Arrow);
     let typed =
-        lang == Lang::Ets && *next == TokKind::Punct(':') && tail.next().and_then(ident).is_some();
+        typed_return && *next == TokKind::Punct(':') && tail.next().and_then(ident).is_some();
     (body || typed).then_some(kind)
 }
 
@@ -169,17 +195,11 @@ fn declarations(
             TokKind::Punct('}' | ')' | ']') => depth = depth.saturating_sub(1),
             _ => (),
         }
-        let keyword = ident(head).filter(|k| depth == 0 && keywords.contains(k)
-            && (lang != Lang::Python || head.indent == 0));
-        let (kind, token) = match keyword {
-            Some(kind) => {
-                container = Some(kind);
-                (kind, &pair[1])
-            }
-            None => (callable(&tokens[i..], lang, depth, container)?, head),
-        };
-        let name = ident(token).filter(|n| !(kind == "const" && ["fn", "enum"].contains(n))
-            && !(kind == "extension" && *n == "on"))?;
+        let site = Site { tokens: &tokens[i..], lang, depth, container, keywords };
+        let (kind, offset) = SOURCES.iter().find_map(|(source, offset)| source(&site).map(|k| (k, *offset)))?;
+        container = (depth == 0).then_some(kind).or(container);
+        let token = &pair[offset];
+        let name = ident(token).filter(|n| !NON_NAMES.contains(&(kind, *n)))?;
         let exported = tokens[..i].iter().rev().map_while(ident)
             .take_while(|word| ["default", "declare", "async", "abstract", "unsafe", "extern", "const", "final"].contains(word) || exports.contains(word))
             .any(|word| exports.contains(&word)) || names.as_ref().is_some_and(|set| set.contains(name));

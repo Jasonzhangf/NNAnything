@@ -16,9 +16,9 @@ fn bug0034_language_cli() {
     );
     fs::create_dir(&repo.0).unwrap();
     let cases: &[(&str, &str, &str, &[(&str, &str)])] = &[
-        ("ets", "arkts", "export class Tunnel { connect(): void { run(); } }\nexport function changeVpn() {}", &[("class", "Tunnel"), ("method", "connect"), ("function", "changeVpn")]),
-        ("dart", "flutter", "class Panel { void draw() { run(); } }\nenum Mode { dark }\nmixin Paint {}\nextension Style on Panel { int size() => 1; }\nFuture<void> start() async {}\n// class Fake {}", &[("class", "Panel"), ("method", "draw"), ("enum", "Mode"), ("mixin", "Paint"), ("extension", "Style"), ("method", "size"), ("function", "start")]),
-        ("ts", "ts", "export class Typed {}", &[("class", "Typed")]),
+        ("ets", "arkts", "export class Tunnel { connect(): void { run(); } }\nexport function changeVpn() {}\nexport function f<T>(x: T): T { return x; }", &[("class", "Tunnel"), ("method", "connect"), ("function", "changeVpn"), ("function", "f")]),
+        ("dart", "flutter", "class Panel { void draw() { run(); } }\nenum Mode { dark }\nmixin Paint {}\nextension Style on Panel { int size() => 1; }\nFuture<void> start() async {}\n// class Fake {}\n/* outer /* inner */ class Ghost {} */ class Real {}\nT id<T>(T x) => x;\nT nested<T extends List<int>>(T x) => x;", &[("class", "Panel"), ("method", "draw"), ("enum", "Mode"), ("mixin", "Paint"), ("extension", "Style"), ("method", "size"), ("function", "start"), ("class", "Real"), ("function", "id"), ("function", "nested")]),
+        ("ts", "ts", "export class Typed {}\nfunction f<T>(x: T): T { return x; }", &[("class", "Typed"), ("function", "f")]),
         ("js", "js", "function plain() {}", &[("function", "plain")]),
         ("rs", "rust", "pub fn native() {}", &[("fn", "native")]),
         ("py", "python", "def script(): pass", &[("def", "script")]),

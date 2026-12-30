@@ -506,30 +506,28 @@ fn regex_escape(lit: &str) -> String {
     out
 }
 
+type SearchSyntax = (&'static [Lang], &'static str, &'static str);
+// @table:protocols object=SearchSyntax module=nn-code protocol=language-regex-templates
+const SEARCH_SYNTAX: &[SearchSyntax] = &[
+    (&[Lang::Rust], r"\b(fn|struct|enum|trait|type|const|static|mod|macro_rules!)\s+{s}\b", r"\b(pub\s+)?(use|mod)\b.*{s}"),
+    (&[Lang::Python], r"\b(def|class)\s+{s}\b|\b{s}\s*=", r"\b(from|import)\b.*{s}"),
+    (&[Lang::Ts, Lang::Js, Lang::Ets], r"\b(function|class|interface|type|enum|const|let|var)\s+{s}\b|\b{s}\s*\(", r"\b(import|export|require)\b.*{s}"),
+    (&[Lang::Dart], r"\b(class|enum|mixin|extension|typedef|const|var)\s+{s}\b|\b{s}\s*\(", r"\b(import|export|part)\b.*{s}"),
+    (&[Lang::Cpp], r"\b(class|struct|enum|namespace|using|typedef)\s+{s}\b|\b{s}\s*\(", r"#\s*include\b.*{s}"),
+    (&[Lang::Swift], r"\b(func|struct|class|enum|protocol|typealias|let|var)\s+{s}\b", r"\bimport\b.*{s}"),
+    (&[Lang::ConfigOrOther], r"\b{s}\b", r"{s}"),
+];
+
+fn search_syntax(lang: Lang) -> &'static SearchSyntax {
+    SEARCH_SYNTAX.iter().find(|row| row.0.contains(&lang)).unwrap()
+}
+
 fn decl_regex_for(lang: Lang, sym: &str) -> String {
-    let s = regex_escape(sym);
-    match lang {
-        Lang::Rust => format!(r"\b(fn|struct|enum|trait|type|const|static|mod|macro_rules!)\s+{s}\b"),
-        Lang::Python => format!(r"\b(def|class)\s+{s}\b|\b{s}\s*="),
-        Lang::Ts | Lang::Js | Lang::Ets => format!(r"\b(function|class|interface|type|enum|const|let|var)\s+{s}\b|\b{s}\s*\("),
-        Lang::Dart => format!(r"\b(class|enum|mixin|extension|typedef|const|var)\s+{s}\b|\b{s}\s*\("),
-        Lang::Cpp => format!(r"\b(class|struct|enum|namespace|using|typedef)\s+{s}\b|\b{s}\s*\("),
-        Lang::Swift => format!(r"\b(func|struct|class|enum|protocol|typealias|let|var)\s+{s}\b"),
-        Lang::ConfigOrOther => format!(r"\b{s}\b"),
-    }
+    search_syntax(lang).1.replace("{s}", &regex_escape(sym))
 }
 
 fn import_export_regex_for(lang: Lang, stem_or_sym: &str) -> String {
-    let s = regex_escape(stem_or_sym);
-    match lang {
-        Lang::Rust => format!(r"\b(pub\s+)?(use|mod)\b.*{s}"),
-        Lang::Python => format!(r"\b(from|import)\b.*{s}"),
-        Lang::Ts | Lang::Js | Lang::Ets => format!(r"\b(import|export|require)\b.*{s}"),
-        Lang::Dart => format!(r"\b(import|export|part)\b.*{s}"),
-        Lang::Cpp => format!(r"#\s*include\b.*{s}"),
-        Lang::Swift => format!(r"\bimport\b.*{s}"),
-        Lang::ConfigOrOther => format!(r"{s}"),
-    }
+    search_syntax(lang).2.replace("{s}", &regex_escape(stem_or_sym))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
