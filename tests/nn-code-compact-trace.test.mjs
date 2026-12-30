@@ -108,3 +108,28 @@ test('trace latest uses start time then row order and does not record replay', t
   assert.equal(run(0, 'trace', '--last', '--caller', 'a').runId, other.runId);
   assert.equal(run(0, 'trace', '--last', '--repo', run.repo, '--caller', 'a').runId, second.runId);
 });
+
+test('diagnosticHint covers regex metachars, symbols wildcards, and non-compact search', t => {
+  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'bug0032-')));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  writeFileSync(join(repo, 'a.ts'), 'export function alpha() {}\n');
+  const raw = (rc, ...args) => {
+    const p = spawnSync(bin, [...args, '--repo', repo, '--scope', 'a.ts'], {
+      encoding: 'utf8',
+      cwd: repo,
+      env: { HOME: repo, PATH: process.env.PATH, NN_CODE_NO_AUTO_DAEMON: '1', NN_CODE_MODEL: model, NN_CODE_DB_PATH: join(repo, 'state.sqlite3') },
+    });
+    assert.ifError(p.error);
+    assert.equal(p.status, rc, p.stderr + p.stdout.slice(0, 500));
+    return JSON.parse(p.stdout);
+  };
+  const def = raw(1, 'search', '--pattern', '^.+');
+  assert.equal(def.status, 'not_found');
+  assert.match(def.diagnosticHint ?? '', /--regex/);
+  const escaped = raw(1, 'search', '--pattern', 'foo\\.bar', '--compact');
+  assert.equal(escaped.status, 'not_found');
+  assert.match(escaped.diagnosticHint ?? '', /--regex/);
+  const wild = raw(1, 'symbols', '--symbol', '*');
+  assert.equal(wild.status, 'not_found');
+  assert.match(wild.diagnosticHint ?? '', /--list/);
+});

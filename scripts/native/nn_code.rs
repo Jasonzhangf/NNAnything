@@ -238,7 +238,8 @@ fn decorate_trace(out: &mut Value) {
 // @table:decisions object=DiagnosticHint module=nn-code protocol=miss-diagnosis
 fn diagnostic_hint(query: &str, target: &str) -> &'static str {
     let rows = [
-        (query == "search" && ["|", ".*"].iter().any(|s| target.contains(s)), "Literal search: use --regex for regex syntax."),
+        (query == "search" && ["|", ".*", ".+", "\\.", "\\(", "\\b", "\\s", "^", "$"].iter().any(|s| target.contains(s)), "Literal search: use --regex for regex syntax."),
+        (query == "symbols" && (target.contains('*') || target.contains('?')), "Pass a concrete identifier to symbols, or use symbols --list or nn-code files instead of wildcards."),
         (query == "symbols" && target.chars().any(char::is_whitespace), "Pass an identifier to symbols, or use search for a code fragment."),
         (true, "Check the effective scopes, language and exact identifier or pattern."),
     ];
@@ -299,7 +300,13 @@ impl OutputView {
 
     fn project(&mut self, root: &Path, raw: String) -> Result<String, String> {
         let mut out: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        if (self.spec.fields.is_some() || self.with_trace) && out["executionTrace"].get("graphId").is_none() { decorate_trace(&mut out); }
+        if (self.spec.fields.is_some() || self.with_trace) && out["executionTrace"].get("graphId").is_none() {
+            decorate_trace(&mut out);
+        } else if out["status"].as_str() == Some("not_found") && out["regex"] != true && out.get("diagnosticHint").is_none() {
+            let query = if out.get("pattern").is_some() { "search" } else { out["queryKind"].as_str().unwrap_or("") };
+            let target = out["pattern"].as_str().or_else(|| out["symbol"].as_str()).unwrap_or("");
+            out["diagnosticHint"] = diagnostic_hint(query, target).into();
+        }
         let indexed = out["queryKind"].as_str().is_some_and(|q| self.spec.indexed_queries.contains(&q));
         let indexed_matches = self.spec.fields.is_some() && out.get("matches").and_then(Value::as_array).is_some();
         let compact_indexed = indexed || indexed_matches;
@@ -2996,4 +3003,23 @@ fn snapshot_search_projection() {
     let mut stale = hit.clone();
     stale["fileBlake3"] = "different".into();
     assert_eq!(verified_source(root, &stale), Err("stale_since_verify"));
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_hint_covers_regex_metachars_and_symbols_wildcards() {
+    for pat in ["^.+", r"foo\.bar", r"foo\(bar", r"\bword\b", r"\s+", "end$", "|", ".*"] {
+        assert!(
+            diagnostic_hint("search", pat).contains("--regex"),
+            "expected --regex hint for search pattern {pat:?}, got {:?}",
+            diagnostic_hint("search", pat)
+        );
+    }
+    for sym in ["*", "foo*bar", "foo?"] {
+        assert!(
+            diagnostic_hint("symbols", sym).contains("--list"),
+            "expected --list hint for symbols target {sym:?}, got {:?}",
+            diagnostic_hint("symbols", sym)
+        );
+    }
 }
