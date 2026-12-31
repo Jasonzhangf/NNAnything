@@ -100,11 +100,20 @@ test('project memory JSONL ledgers and index links are consistent', () => {
   assert.ok(indexTxt.includes('L3/path-nncode-external-foundry-layout-20261231.md'));
 });
 
-test('AppSDK requirements ledger binds FEAT-proj-cb4a27fd-0010 cleanly', () => {
+test('AppSDK requirements ledger binds FEAT-proj-cb4a27fd-0010 and FEAT-proj-cb4a27fd-0011 cleanly', () => {
   const req = JSON.parse(fs.readFileSync(path.join(ROOT, '.appsdk/requirements.json'), 'utf8'));
   assert.equal(req.project_id, 'nnanything');
-  const latest = req.changes.at(-1);
-  assert.equal(latest.result.requirement_id, 'req-nn-code-modular-foundry-dual-promotion');
-  assert.equal(latest.result.status, 'active');
-  assert.ok(latest.result.text.includes('FEAT-proj-cb4a27fd-0010'));
+  const feat10 = req.changes.find(
+    (c) => c.result?.requirement_id === 'req-nn-code-modular-foundry-dual-promotion',
+  );
+  assert.ok(feat10, 'missing req-nn-code-modular-foundry-dual-promotion');
+  assert.equal(feat10.result.status, 'active');
+  assert.ok(feat10.result.text.includes('FEAT-proj-cb4a27fd-0010'));
+
+  const feat11 = req.changes.find(
+    (c) => c.result?.requirement_id === 'req-nn-code-modular-chip-loader-and-foundry-archiver',
+  );
+  assert.ok(feat11, 'missing req-nn-code-modular-chip-loader-and-foundry-archiver');
+  assert.equal(feat11.result.status, 'active');
+  assert.ok(feat11.result.text.includes('FEAT-proj-cb4a27fd-0011'));
 });

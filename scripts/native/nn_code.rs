@@ -20,6 +20,7 @@ mod symbol_list;
 mod sqlite;
 mod table_policy;
 mod locate_read;
+mod modular_chips;
 mod telemetry;
 
 use encoder64::{Lang, QueryKind};
@@ -453,6 +454,37 @@ fn default_global_model_path() -> PathBuf {
     resolve_nn_node_home().join("models").join("nn-code-policy.nnbin")
 }
 
+fn default_global_chips_dir() -> PathBuf {
+    resolve_nn_node_home().join("models").join("chips")
+}
+
+fn resolve_chips_dir(explicit: Option<&str>) -> (PathBuf, bool) {
+    if let Some(p) = explicit {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return (PathBuf::from(trimmed), true);
+        }
+    }
+    if let Some(p) = env::var_os("NN_CODE_CHIPS_DIR") {
+        if !p.is_empty() {
+            return (PathBuf::from(p), true);
+        }
+    }
+    (default_global_chips_dir(), false)
+}
+
+fn resolve_foundry_dir(explicit: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    env::var_os("NN_CODE_FOUNDRY_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
 fn is_using_default_global_db(explicit: Option<&str>) -> bool {
     explicit.map(|s| s.trim().is_empty()).unwrap_or(true)
         && env::var_os("NN_CODE_DB_PATH")
@@ -538,7 +570,7 @@ Usage:
   nn-code symbols         --scope <rel_path> --list [--max-results <n>]
   nn-code trace           <--run-id <run_id>|--last [--repo <dir>] [--caller <app>]> [--compact]
   nn-code table           <status|query|episodes|forget> [--repo <dir>] [--file <rel_path>] [--symbol <name>] [--limit <n>]
-  nn-code flywheel        <status|history|tick|daemon|label|train|bootstrap> [options]
+  nn-code flywheel        <status|history|tick|daemon|label|train|bootstrap|chips-status|sync-chips|harvest-foundry> [options]
   nn-code telemetry summary [--since-hours 24] [--caller APP]
   nn-code --version
 
@@ -572,15 +604,21 @@ Core Query Options:
   --full                         Include full per-step decision vectors, scores, and raw receipts inline
   --model <path.nnbin>           Explicit 64-dim NNBIN001 policy weights
   --candidate-model <path.nnbin> Evaluate an unapplied candidate policy model
+  --chips-dir <dir>              Per-operator NNBIN v2 FiLM micro-chip directory (default: ~/.nn-node/models/chips)
+  --foundry-dir <dir>            Optional modular foundry root for live Git-blob & daily shard harvesting
   --db-path <sqlite3>            Override unified SQLite WAL database path
 
-Self-Evolving Flywheel Options:
+Self-Evolving Flywheel & Modular Foundry Options:
   nn-code flywheel status                           Inspect sample pool, buckets, active model & 2h daemon state
   nn-code flywheel history [--limit <n>]            Inspect periodic 2-hour check & training cycle history
   nn-code flywheel tick [--promote-local]           Run one atomic non-overlapping check -> label -> zero-reg train cycle
   nn-code flywheel daemon <start|stop|status> [--interval-sec 7200]
   nn-code flywheel label [--force-train-bucket]     Run offline Counterfactual Exhaustive Oracle auto-labeling
   nn-code flywheel train [--promote-local]          Run inherited L_group post-training with zero-regression gate
+  nn-code flywheel chips-status [--chips-dir <dir>] Inspect installed NNBIN v2 per-operator micro-chips
+  nn-code flywheel sync-chips --foundry-dir <dir>   Atomically install 5-gate blessed foundry micro-chips
+  nn-code flywheel harvest-foundry --foundry-dir <dir> [--run-id <id>] [--limit <n>]
+                                                    Freeze immutable Git blobs & append daily conflict shards
   --force-train-bucket                             label/tick/train: isolated diagnostic samples only, never promoted"
     );
 }
@@ -694,12 +732,15 @@ fn save_policy_state(db: &Db, run: &str, boundary: usize, g: &encoder64::TableGl
         .bind_text(1, run)?.bind_i64(2, boundary as i64)?.bind_text(3, &stats)?.exec_done()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_single_symbol_episode_raw<'a>(
     context: &telemetry::Context,
     inference: &code_chips::Inference<'a>,
     db: &'a Db,
     db_path: &Path,
     model: &'a Model,
+    chips: Option<&'a modular_chips::OperatorChipBundle>,
+    foundry_dir: Option<&Path>,
     repo_root: &Path,
     repo_id: &str,
     query_kind: QueryKind,
@@ -777,7 +818,13 @@ fn run_single_symbol_episode_raw<'a>(
         steps_executed: 0,
     };
 
-    let mut query = code_chips::Query { db, model, ep };
+    let mut query = code_chips::Query {
+        db,
+        model,
+        chips,
+        declarations_only,
+        ep,
+    };
     let mut previous = None;
     let (final_status, terminal_reason, state_error) = loop {
         if query.ep.steps_executed >= query.ep.max_steps {
@@ -830,6 +877,11 @@ fn run_single_symbol_episode_raw<'a>(
             escape_json_str(&ep.run_id), escape_json_str(terminal_reason.unwrap()), escape_json_str(&error),
         ), exit_u8));
     }
+    if let Some(fdir) = foundry_dir {
+        if flywheel_queued || ep.steps_executed >= 4 {
+            modular_chips::harvest_episodes_to_foundry(db, fdir, Some(&ep.run_id), 1)?;
+        }
+    }
     let mut json_out = render_episode_response(db, db_path, &ep.run_id, view.spec.trace, view.body)?;
     if let Some((line, col)) = resolved_anchor {
         if json_out.ends_with('}') {
@@ -854,12 +906,15 @@ fn run_single_symbol_episode_raw<'a>(
     Ok((json_out, if context { 0 } else { exit_u8 }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_single_symbol_episode<'a>(
     context: &telemetry::Context,
     inference: &code_chips::Inference<'a>,
     db: &'a Db,
     db_path: &Path,
     model: &'a Model,
+    chips: Option<&'a modular_chips::OperatorChipBundle>,
+    foundry_dir: Option<&Path>,
     repo_root: &Path,
     repo_id: &str,
     query_kind: QueryKind,
@@ -879,7 +934,7 @@ fn run_single_symbol_episode<'a>(
     context_consumer: bool,
 ) -> Result<(String, u8), String> {
     let (mut json_out, exit_u8) = run_single_symbol_episode_raw(
-        context, inference, db, db_path, model, repo_root, repo_id, query_kind, symbol, lang,
+        context, inference, db, db_path, model, chips, foundry_dir, repo_root, repo_id, query_kind, symbol, lang,
         scopes, result_mode_all, anchor_file, anchor_line, anchor_col, max_depth, max_steps,
         declarations_only, resolved_anchor, view, context_consumer,
     )?;
@@ -1962,8 +2017,11 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
     let mut pkg_raw: Option<String> = None;
     let mut base_raw: Option<String> = None;
     let mut run_id_raw: Option<String> = None;
+    let mut chips_raw: Option<String> = None;
+    let mut foundry_raw: Option<String> = None;
     let mut interval_sec: u64 = DEFAULT_FLYWHEEL_INTERVAL_SEC;
     let mut limit: i64 = 20;
+    let mut limit_supplied = false;
     let mut promote_local = false;
     let mut force_train = false;
     let mut force_train_bucket = false;
@@ -1985,12 +2043,15 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
             "--package-out" if i + 1 < args.len() => { pkg_raw = Some(args[i + 1].clone()); i += 2; }
             "--base-model" if i + 1 < args.len() => { base_raw = Some(args[i + 1].clone()); i += 2; }
             "--run-id" if i + 1 < args.len() => { run_id_raw = Some(args[i + 1].clone()); i += 2; }
+            "--chips-dir" if i + 1 < args.len() => { chips_raw = Some(args[i + 1].clone()); i += 2; }
+            "--foundry-dir" if i + 1 < args.len() => { foundry_raw = Some(args[i + 1].clone()); i += 2; }
             "--interval-sec" if i + 1 < args.len() => {
                 interval_sec = args[i + 1].parse().unwrap_or(DEFAULT_FLYWHEEL_INTERVAL_SEC).max(1);
                 i += 2;
             }
             "--limit" if i + 1 < args.len() => {
                 limit = args[i + 1].parse().unwrap_or(20).max(1);
+                limit_supplied = true;
                 i += 2;
             }
             "--promote-local" => { promote_local = true; i += 1; }
@@ -2060,6 +2121,20 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
                 force_train_bucket,
             ) {
                 Ok(j) => {
+                    if let Some(fdir) = resolve_foundry_dir(foundry_raw.as_deref()) {
+                        let harvest_limit = if limit_supplied { limit as usize } else { 100 };
+                        match Db::open_unified(&db_path).and_then(|db| {
+                            modular_chips::harvest_episodes_to_foundry(
+                                &db,
+                                &fdir,
+                                run_id_raw.as_deref(),
+                                harvest_limit,
+                            )
+                        }) {
+                            Ok(_) => {}
+                            Err(e) => return reject_json("FOUNDRY_HARVEST_FAILED", &e),
+                        }
+                    }
                     println!("{j}");
                     ExitCode::SUCCESS
                 }
@@ -2168,9 +2243,61 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
                 Err(e) => reject_json("FLYWHEEL_TRAIN_FAILED", &e),
             }
         }
+        "chips-status" => {
+            let (chips_dir, _) = resolve_chips_dir(chips_raw.as_deref());
+            match modular_chips::inspect_installed_chips(&chips_dir) {
+                Ok(j) => {
+                    println!("{j}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => reject_json("CHIPS_STATUS_FAILED", &e),
+            }
+        }
+        "sync-chips" => {
+            let Some(foundry_dir) = resolve_foundry_dir(foundry_raw.as_deref()) else {
+                return reject_json(
+                    "ARGUMENTS_INVALID",
+                    "--foundry-dir <dir> (or NN_CODE_FOUNDRY_DIR) is required for flywheel sync-chips",
+                );
+            };
+            let (chips_dir, _) = resolve_chips_dir(chips_raw.as_deref());
+            match modular_chips::sync_foundry_blessed_chips(&foundry_dir, &chips_dir) {
+                Ok(j) => {
+                    println!("{j}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => reject_json("CHIPS_SYNC_FAILED", &e),
+            }
+        }
+        "harvest-foundry" => {
+            let Some(foundry_dir) = resolve_foundry_dir(foundry_raw.as_deref()) else {
+                return reject_json(
+                    "ARGUMENTS_INVALID",
+                    "--foundry-dir <dir> (or NN_CODE_FOUNDRY_DIR) is required for flywheel harvest-foundry",
+                );
+            };
+            let db_path = resolve_db_path(db_raw.as_deref());
+            let db = match Db::open_unified(&db_path) {
+                Ok(d) => d,
+                Err(e) => return reject_json("DB_OPEN_FAILED", &e),
+            };
+            let harvest_limit = if limit_supplied { limit as usize } else { 100 };
+            match modular_chips::harvest_episodes_to_foundry(
+                &db,
+                &foundry_dir,
+                run_id_raw.as_deref(),
+                harvest_limit,
+            ) {
+                Ok(summary) => {
+                    println!("{}", summary.to_json(&foundry_dir));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => reject_json("FOUNDRY_HARVEST_FAILED", &e),
+            }
+        }
         _ => reject_json(
             "UNKNOWN_FLYWHEEL_ACTION",
-            &format!("unknown flywheel action: {action} (valid: status, history, tick, daemon, label, train, bootstrap)"),
+            &format!("unknown flywheel action: {action} (valid: status, history, tick, daemon, label, train, bootstrap, chips-status, sync-chips, harvest-foundry)"),
         ),
     }
 }
@@ -2185,13 +2312,14 @@ pub(crate) struct CodeSession {
     pub fallback: Option<String>,
     caller: String,
     model: Option<(PathBuf, &'static str, std::rc::Rc<Model>)>,
+    chips: Option<(PathBuf, bool, std::rc::Rc<modular_chips::OperatorChipBundle>)>,
 }
 impl CodeSession {
     pub fn open(path: PathBuf, caller: Option<String>) -> Result<Self, String> {
         let mut context = telemetry::Context::new(path, caller);
         let db = context.open()?;
         let (fallback, caller) = (context.failure.clone(), context.caller.clone());
-        Ok(Self { context, db, fallback, caller, model: None })
+        Ok(Self { context, db, fallback, caller, model: None, chips: None })
     }
     fn policy(&mut self, explicit: Option<&str>) -> Result<(&'static str, PathBuf, std::rc::Rc<Model>), String> {
         let (source, path) = policy_file(explicit)?;
@@ -2203,6 +2331,31 @@ impl CodeSession {
         let model = std::rc::Rc::new(read_policy(source, &path)?);
         self.model = Some((path.clone(), source, model.clone()));
         Ok((source, path, model))
+    }
+    fn modular_chips(
+        &mut self,
+        explicit_chips_dir: Option<&str>,
+        model_source: &str,
+    ) -> Result<Option<std::rc::Rc<modular_chips::OperatorChipBundle>>, String> {
+        let (chips_dir, explicit_dir) = resolve_chips_dir(explicit_chips_dir);
+        let enabled = modular_chips::should_enable_modular_chips(
+            explicit_dir,
+            model_source == "explicit_file",
+        )?;
+        if !enabled {
+            return Ok(None);
+        }
+        if let Some((cached_dir, cached_explicit, bundle)) = &self.chips {
+            if *cached_dir == chips_dir && *cached_explicit == explicit_dir {
+                return Ok(Some(bundle.clone()));
+            }
+        }
+        let bundle = std::rc::Rc::new(modular_chips::OperatorChipBundle::load_from_dir(
+            chips_dir.clone(),
+            explicit_dir,
+        )?);
+        self.chips = Some((chips_dir, explicit_dir, bundle.clone()));
+        Ok(Some(bundle))
     }
 }
 fn open_command_session(argv: &[String]) -> Result<CodeSession, String> {
@@ -2373,6 +2526,8 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
     let mut max_steps: usize = 48;
     let mut caller=None;
     let mut model_raw: Option<String> = None;
+    let mut chips_raw: Option<String> = None;
+    let mut foundry_raw: Option<String> = None;
     let mut db_raw: Option<String> = None;
     let mut declarations_only = false;
     let mut modes = (false, false);
@@ -2429,6 +2584,14 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
             "--caller" if i+1<argv.len()=>{ caller=Some(argv[i+1].clone()); i+=2; }
             "--model" | "--candidate-model" if i + 1 < argv.len() => {
                 model_raw = Some(argv[i + 1].clone());
+                i += 2;
+            }
+            "--chips-dir" if i + 1 < argv.len() => {
+                chips_raw = Some(argv[i + 1].clone());
+                i += 2;
+            }
+            "--foundry-dir" if i + 1 < argv.len() => {
+                foundry_raw = Some(argv[i + 1].clone());
                 i += 2;
             }
             "--db-path" if i + 1 < argv.len() => { db_raw = Some(argv[i + 1].clone()); i += 2; }
@@ -2587,6 +2750,11 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
         }
     };
     let policy = session.policy(model_raw.as_deref());
+    let chips_res = match &policy {
+        Ok((src, _, _)) => Some(session.modular_chips(chips_raw.as_deref(), src)),
+        Err(_) => None,
+    };
+    let active_foundry_dir = resolve_foundry_dir(foundry_raw.as_deref());
     let CodeSession { context, db, .. } = session;
     if let Some(caller) = caller { context.caller = caller; }
     let fail=|context:&mut telemetry::Context,code:&str,error:&str| {
@@ -2597,6 +2765,10 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
     };
     let (source, model_path, model) = match policy {
         Ok(value) => value, Err(e) => return fail(context, "POLICY_MODEL_INVALID", &e),
+    };
+    let chips_bundle = match chips_res.unwrap_or(Ok(None)) {
+        Ok(value) => value,
+        Err(e) => return fail(context, "POLICY_MODEL_INVALID", &e),
     };
     context.source = source;
     context.digest = Some(model.digest.clone());
@@ -2839,7 +3011,7 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
                     }
                     (Some(CallDirection::Both), _) => {
                         let callers_res = run_single_symbol_episode_raw(
-                            &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, QueryKind::Calls, sym, lang,
+                            &context, &inference, &db, &db_path, &model, chips_bundle.as_deref(), active_foundry_dir.as_deref(), &repo_canon, &repo_id, QueryKind::Calls, sym, lang,
                             &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
                             max_depth, max_steps, declarations_only, resolved_anchor, &view, matches!(sub, "calls" | "symbols"),
                         );
@@ -2868,12 +3040,12 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
                     }
                     (_, Some(FlowDirection::Both)) => {
                         let origin_res = run_single_symbol_episode_raw(
-                            &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, QueryKind::ValueFlowOrigin, sym, lang,
+                            &context, &inference, &db, &db_path, &model, chips_bundle.as_deref(), active_foundry_dir.as_deref(), &repo_canon, &repo_id, QueryKind::ValueFlowOrigin, sym, lang,
                             &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
                             max_depth, max_steps, declarations_only, resolved_anchor, &view, false,
                         );
                         let sink_res = run_single_symbol_episode_raw(
-                            &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, QueryKind::ValueFlowSink, sym, lang,
+                            &context, &inference, &db, &db_path, &model, chips_bundle.as_deref(), active_foundry_dir.as_deref(), &repo_canon, &repo_id, QueryKind::ValueFlowSink, sym, lang,
                             &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
                             max_depth, max_steps, declarations_only, resolved_anchor, &view, false,
                         );
@@ -2898,7 +3070,7 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
                     }
                     _ => {
                         match run_single_symbol_episode(
-                            &context, &inference, &db, &db_path, &model, &repo_canon, &repo_id, query_kind, sym, lang,
+                            &context, &inference, &db, &db_path, &model, chips_bundle.as_deref(), active_foundry_dir.as_deref(), &repo_canon, &repo_id, query_kind, sym, lang,
                             &scopes, result_mode_all, norm_anchor_file.clone(), anchor_line, anchor_col,
                             max_depth, max_steps, declarations_only, resolved_anchor, multi.then_some(&mut sites), &mut view,
                             matches!(sub, "calls" | "symbols"),

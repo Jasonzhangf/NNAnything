@@ -27,10 +27,18 @@ function resolveRealUserHome() {
 
 const USER_HOME = resolveRealUserHome();
 
+const DEFAULT_FOUNDRY_DIR = "/Volumes/Intel/nn-code-foundry";
+
 function parseArgs(argv) {
+  const defaultFoundry =
+    process.env.NN_CODE_FOUNDRY_DIR ||
+    (!process.env.NN_CODE_USER_HOME && existsSync(join(DEFAULT_FOUNDRY_DIR, "operators"))
+      ? DEFAULT_FOUNDRY_DIR
+      : null);
   const opts = {
     binDir: process.env.NN_CODE_INSTALL_DIR || join(USER_HOME, ".local", "bin"),
     nnNodeHome: process.env.NN_CODE_HOME || join(USER_HOME, ".nn-node"),
+    foundryDir: defaultFoundry,
     intervalSec: Number(process.env.NN_CODE_FLYWHEEL_INTERVAL_SEC || DEFAULT_FLYWHEEL_INTERVAL_SEC) || DEFAULT_FLYWHEEL_INTERVAL_SEC,
     skipBuild: false,
     installSkill: true,
@@ -41,7 +49,11 @@ function parseArgs(argv) {
     if (arg === "--skip-build") opts.skipBuild = true;
     else if (arg === "--no-skill") opts.installSkill = false;
     else if (arg === "--no-daemon") opts.startDaemon = false;
-    else if (arg === "--interval-sec" && argv[i + 1]) {
+    else if (arg === "--no-foundry-sync") opts.foundryDir = null;
+    else if (arg === "--foundry-dir" && argv[i + 1]) {
+      opts.foundryDir = resolve(argv[i + 1]);
+      i += 1;
+    } else if (arg === "--interval-sec" && argv[i + 1]) {
       opts.intervalSec = Math.max(1, Number(argv[i + 1]) || DEFAULT_FLYWHEEL_INTERVAL_SEC);
       i += 1;
     } else if (arg === "--bin-dir" && argv[i + 1]) {
@@ -146,6 +158,18 @@ async function main() {
     await copyFile(srcModelPkg, destModelPkg);
   }
 
+  const chipsDir = join(modelsDir, "chips");
+  let modularChipsSync = null;
+  if (opts.foundryDir && existsSync(join(opts.foundryDir, "operators"))) {
+    await mkdir(chipsDir, { recursive: true });
+    const syncRaw = execFileSync(
+      nnCodeInstalledBin,
+      ["flywheel", "sync-chips", "--foundry-dir", opts.foundryDir, "--chips-dir", chipsDir],
+      { cwd: REPO_ROOT, encoding: "utf8", env: { ...env, NN_CODE_NO_AUTO_DAEMON: "1" } },
+    ).trim();
+    modularChipsSync = JSON.parse(syncRaw);
+  }
+
   const dbPath = join(opts.nnNodeHome, "nn_code_state.sqlite3");
 
   const plistContent = renderLaunchAgentPlist(nnCodeInstalledBin, dbPath, destModelBin, opts.intervalSec);
@@ -226,6 +250,8 @@ async function main() {
         binDir: opts.binDir,
         installedBins,
         installedModel: destModelBin,
+        installedChipsDir: chipsDir,
+        modularChipsSync,
         unifiedSqliteDb: dbPath,
         launchAgentPlist,
         flywheelDaemon: daemonStatus,

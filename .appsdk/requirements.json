@@ -593,9 +593,36 @@
         "version": 1
       },
       "version": 22
+    },
+    {
+      "request": {
+        "authorization": {
+          "role": "user",
+          "source": "NNAnything nn-code 模块化微芯片加载器与工坊归档接线会话，2026-12-31（America/Los_Angeles）",
+          "original_text": "需要 / 已经合入"
+        },
+        "base_version": 0,
+        "operation": "create",
+        "project_id": "nnanything",
+        "request_id": "nnanything-modular-chip-loader-archiver-20261231",
+        "requirement_id": "req-nn-code-modular-chip-loader-and-foundry-archiver",
+        "text": "FEAT-proj-cb4a27fd-0011：nn-code 原生接入按需模块化微芯片加载器（NNBIN v2 16+64 FiLM rank64_film，100% 兼容 2.0.0-single-table ABI 与 64 槽 decision_steps.features_blob）、五道门禁封版微芯片同步器（flywheel chips-status / sync-chips 及 install-global.mjs 自动同步）与内容寻址 Git-blob 日常分歧分片归档器（flywheel harvest-foundry / --foundry-dir）。\nappsdk-feature: {\"feature_id\": \"FEAT-proj-cb4a27fd-0011\", \"files\": [\".appsdk/requirements.json\", \".tables/modules/production-map.md\", \"application/cli-runner/install-global.mjs\", \"docs/skills/nn-code/SKILL.md\", \"scripts/native/code_chips.rs\", \"scripts/native/modular_chips.rs\", \"scripts/native/nn_code.rs\", \"scripts/native/policy.rs\", \"tests/nn-code-modular-chips-and-foundry.test.mjs\", \"tests/nncode-modular-foundry-governance.test.mjs\"], \"acceptance_cmd\": \"cargo test --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && node --test tests/nn-code-modular-chips-and-foundry.test.mjs tests/nncode-modular-foundry-governance.test.mjs\"}"
+      },
+      "result": {
+        "authorization": {
+          "role": "user",
+          "source": "NNAnything nn-code 模块化微芯片加载器与工坊归档接线会话，2026-12-31（America/Los_Angeles）",
+          "original_text": "需要 / 已经合入"
+        },
+        "requirement_id": "req-nn-code-modular-chip-loader-and-foundry-archiver",
+        "status": "active",
+        "text": "FEAT-proj-cb4a27fd-0011：nn-code 原生接入按需模块化微芯片加载器（NNBIN v2 16+64 FiLM rank64_film，100% 兼容 2.0.0-single-table ABI 与 64 槽 decision_steps.features_blob）、五道门禁封版微芯片同步器（flywheel chips-status / sync-chips 及 install-global.mjs 自动同步）与内容寻址 Git-blob 日常分歧分片归档器（flywheel harvest-foundry / --foundry-dir）。\nappsdk-feature: {\"feature_id\": \"FEAT-proj-cb4a27fd-0011\", \"files\": [\".appsdk/requirements.json\", \".tables/modules/production-map.md\", \"application/cli-runner/install-global.mjs\", \"docs/skills/nn-code/SKILL.md\", \"scripts/native/code_chips.rs\", \"scripts/native/modular_chips.rs\", \"scripts/native/nn_code.rs\", \"scripts/native/policy.rs\", \"tests/nn-code-modular-chips-and-foundry.test.mjs\", \"tests/nncode-modular-foundry-governance.test.mjs\"], \"acceptance_cmd\": \"cargo test --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && node --test tests/nn-code-modular-chips-and-foundry.test.mjs tests/nncode-modular-foundry-governance.test.mjs\"}",
+        "version": 1
+      },
+      "version": 23
     }
   ],
   "project_id": "nnanything",
   "schema_version": 1,
-  "version": 22
+  "version": 23
 }

@@ -163,3 +163,7 @@ nn-code calls --repo "$PWD" --scope src/engine.cc --language cpp --symbol perfor
 - 查看历次 2 小时自动巡检与重训指标明细：`nn-code flywheel history --limit 20`
 - 经授权手动执行一轮巡检用 `nn-code flywheel tick`。普通查询和状态检查无需触发。
 - 管理 2 小时周期守护进程生命周期：`nn-code flywheel daemon <status|start|stop> [--interval-sec 7200]`
+- 模块化微芯片（`NNBIN v2` `16 + 64` FiLM，默认按需加载自 `~/.nn-node/models/chips/op-*.nnbin`，亦可用 `--chips-dir` 覆盖）：
+  - 查看已安装算子微芯片状态：`nn-code flywheel chips-status [--chips-dir <dir>]`
+  - 从外部工坊原子校验并同步已通过五道门禁封版的微芯片：`nn-code flywheel sync-chips --foundry-dir /Volumes/Intel/nn-code-foundry`
+  - 将分歧/未完结/多步执行轨迹冻结为内容寻址 `blobs/<git_blob_sha40>` 并追加至工坊日增量分片：`nn-code flywheel harvest-foundry --foundry-dir /Volumes/Intel/nn-code-foundry [--run-id <id>] [--limit 100]`

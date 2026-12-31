@@ -12,6 +12,8 @@ use std::ops::ControlFlow::{self, Break, Continue};
 pub struct Query<'a> {
     pub db: &'a Db,
     pub model: &'a Model,
+    pub chips: Option<&'a crate::modular_chips::OperatorChipBundle>,
+    pub declarations_only: bool,
     pub ep: EpisodeMeta,
 }
 
@@ -115,18 +117,46 @@ fn score(q: &Query, stage: Stage) -> Step {
         return Err("EXPECTED_ELIGIBLE".into());
     };
     let ep = &q.ep;
+    let canonical: Vec<[f64; 64]> = options
+        .candidates
+        .iter()
+        .map(|cand| {
+            encode_candidate_64(
+                ep.query_kind,
+                ep.result_mode_all,
+                cand.op,
+                ep.lang,
+                &options.facts,
+                &cand.target_features,
+            )
+        })
+        .collect();
     let mut scores = Vec::with_capacity(options.candidates.len());
-    let slots = options.candidates.iter().map(|cand| {
-        Some(encode_candidate_64(
-            ep.query_kind,
-            ep.result_mode_all,
-            cand.op,
-            ep.lang,
+    let best = if let Some((chip_model, goal16, op_vectors)) =
+        crate::modular_chips::select_scoring_chip(
+            q.chips,
+            ep,
+            q.declarations_only,
             &options.facts,
-            &cand.target_features,
-        ))
-    });
-    let best = nn_native::policy::rank64(q.model, slots, |v, s| scores.push((v, s)))?;
+            &options.candidates,
+        )?
+    {
+        let mut raw_scores = Vec::with_capacity(op_vectors.len());
+        let idx = nn_native::policy::rank64_film(
+            chip_model,
+            &goal16,
+            op_vectors.into_iter().map(Some),
+            |_, s| raw_scores.push(s),
+        )?;
+        for (vec64, s) in canonical.into_iter().zip(raw_scores) {
+            scores.push((vec64, s));
+        }
+        idx
+    } else {
+        nn_native::policy::rank64(q.model, canonical.into_iter().map(Some), |v, s| {
+            scores.push((v, s))
+        })?
+    };
     Ok(Continue(Stage::Ranked(options, scores, best)))
 }
 
