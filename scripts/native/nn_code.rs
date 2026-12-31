@@ -43,6 +43,7 @@ use sha256::short_id_hex;
 use sqlite::{Db, SQLITE_ROW};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::time::Instant;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -507,10 +508,37 @@ fn read_policy(source: &str, path: &Path) -> Result<Model, String> {
     Ok(model)
 }
 
-fn split_csv(items: &[String]) -> Vec<String> {
+struct SymbolQueryClass {
+    commands: &'static [&'static str],
+    list: bool,
+    invalid: &'static [&'static str],
+}
+
+type SymbolRejection = (&'static str, &'static str);
+
+// @table:protocols object=SymbolQueryClass module=nn-code protocol=symbol-validation
+const SYMBOL_QUERY_RULES: &[(SymbolQueryClass, SymbolRejection)] = &[
+    (SymbolQueryClass {
+        commands: &["symbols", "calls", "discover-verify", "value-flow"],
+        list: false,
+        invalid: &["", "*", "?"],
+    }, ("INVALID_SYMBOL_WILDCARD",
+        "wildcard or empty --symbol is not supported for symbol queries; use `symbols --list` or `nn-code files` instead")),
+];
+
+#[inline(always)]
+fn symbol_rejection(sub: &str, list: bool, args: &[&str], pattern: Option<&str>) -> Option<SymbolRejection> {
+    appsdk_table_engine::find_rule(SYMBOL_QUERY_RULES, |(rule, _)| {
+        rule.commands.contains(&sub) && rule.list == list
+            && args.iter().flat_map(|raw| raw.split(',')).chain(pattern)
+                .any(|part| rule.invalid.contains(&part.trim()))
+    }).expect("disjoint symbol rules").map(|row| row.1)
+}
+
+fn split_csv(items: &[impl AsRef<str>]) -> Vec<String> {
     let mut out = Vec::new();
     for raw in items {
-        for part in raw.split(',') {
+        for part in raw.as_ref().split(',') {
             let t = part.trim();
             if !t.is_empty() && !out.iter().any(|x| x == t) {
                 out.push(t.to_string());
@@ -653,14 +681,25 @@ fn record_scan(
 }
 
 fn rejection(code: &str, msg: &str) -> String {
+    rejection_value(code, msg).to_string()
+}
+
+fn rejection_value(code: &str, msg: &str) -> Value {
     let mut out = object!({"schema":"nnanything.nn-code.single-table.v1", "status":"rejected", "reasonCode":code, "message":msg});
     decorate_trace(&mut out);
-    out.to_string()
+    out
 }
 
 fn reject_json(code: &str, msg: &str) -> ExitCode {
-    let mut out: Value = serde_json::from_str(&rejection(code, msg)).unwrap();
-    decorate_trace(&mut out);
+    reject_json_timed(code, msg, None)
+}
+
+fn reject_json_timed(code: &str, msg: &str, started: Option<Instant>) -> ExitCode {
+    let validation_ns = started.map(|start| start.elapsed().as_nanos() as u64);
+    let mut out = rejection_value(code, msg);
+    if let Some(ns) = validation_ns {
+        out["validationNs"] = Value::from(ns);
+    }
     telemetry::output_line(&out.to_string());
     ExitCode::from(4)
 }
@@ -777,7 +816,7 @@ fn run_single_symbol_episode_raw<'a>(
         steps_executed: 0,
     };
 
-    let mut query = code_chips::Query { db, model, ep };
+    let mut query = code_chips::Query { db, model, ep, replay: Default::default() };
     let mut previous = None;
     let (final_status, terminal_reason, state_error) = loop {
         if query.ep.steps_executed >= query.ep.max_steps {
@@ -807,7 +846,7 @@ fn run_single_symbol_episode_raw<'a>(
         _ => return Err(format!("invalid final query status: {final_status}")),
     };
     let duration_ms = (now_ms() - started).max(0);
-    {
+    db.with_tx(|| {
         let up_ep = db.prepare(
             "UPDATE episodes
              SET steps_executed = ?1, status = ?2, terminal_reason = ?3, flywheel_queued = ?4, duration_ms = ?5
@@ -821,9 +860,10 @@ fn run_single_symbol_episode_raw<'a>(
             .bind_i64(5, duration_ms)?
             .bind_text(6, &ep.run_id)?
             .exec_done()?;
-    }
-
-    context.stamp(db, &ep.run_id)?;
+        query.replay.flush(db, &ep.run_id, flywheel_queued)?;
+        context.stamp(db, &ep.run_id)?;
+        Ok(())
+    })?;
     if let Some(error) = state_error {
         return Ok((format!(
             r#"{{"schema":"nnanything.nn-code.single-table.v1","runId":{},"status":"rejected","reasonCode":{},"message":{}}}"#,
@@ -2230,12 +2270,13 @@ pub(crate) fn dispatch_read_in(session: &mut CodeSession, cmd: &str, argv: &[Str
     }
     let mut args = vec![cmd.to_owned()];
     args.extend_from_slice(argv);
-    command_main(args, Some(session))
+    command_main(args, Some(session), None)
 }
 fn main() -> ExitCode {
-    command_main(env::args().skip(1).collect(), None)
+    let started = Instant::now();
+    command_main(env::args().skip(1).collect(), None, Some(started))
 }
-fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCode {
+fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>, started: Option<Instant>) -> ExitCode {
     if argv.is_empty() || matches!(argv[0].as_str(), "--help" | "-h" | "help") {
         print_help();
         return ExitCode::SUCCESS;
@@ -2351,29 +2392,29 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
         return reject_json("UNSUPPORTED_SUBCOMMAND", &format!("unsupported subcommand: {sub}"));
     }
 
-    let mut repo_raw = ".".to_string();
-    let mut scope_args: Vec<String> = Vec::new();
-    let mut symbol_args: Vec<String> = Vec::new();
-    let mut pattern_raw: Option<String> = None;
+    let mut repo_raw = ".";
+    let mut scope_args: Vec<&str> = Vec::new();
+    let mut symbol_args: Vec<&str> = Vec::new();
+    let mut pattern_raw: Option<&str> = None;
     let mut list = false;
     let mut regex = false;
     let (mut files_only, mut count, mut multiline) = (false, false, false);
     let mut word = false;
     let mut auto_anchor = false;
     let mut max_results = None;
-    let mut lang_raw: Option<String> = None;
-    let mut kind_raw: Option<String> = None;
-    let mut direction_raw: Option<String> = None;
+    let mut lang_raw: Option<&str> = None;
+    let mut kind_raw: Option<&str> = None;
+    let mut direction_raw: Option<&str> = None;
     let mut result_mode_all = true;
-    let mut anchor_file: Option<String> = None;
+    let mut anchor_file: Option<&str> = None;
     let mut anchor_line: Option<usize> = None;
     let mut anchor_col: Option<usize> = None;
     let mut resolved_anchor: Option<(usize, usize)> = None;
     let mut max_depth: usize = 2;
     let mut max_steps: usize = 48;
     let mut caller=None;
-    let mut model_raw: Option<String> = None;
-    let mut db_raw: Option<String> = None;
+    let mut model_raw: Option<&str> = None;
+    let mut db_raw: Option<&str> = None;
     let mut declarations_only = false;
     let mut modes = (false, false);
     let mut with_trace = false;
@@ -2383,10 +2424,10 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
     let mut i = 1usize;
     while i < argv.len() {
         match argv[i].as_str() {
-            "--repo" if i + 1 < argv.len() => { repo_raw = argv[i + 1].clone(); i += 2; }
-            "--scope" if i + 1 < argv.len() => { scope_args.push(argv[i + 1].clone()); i += 2; }
+            "--repo" if i + 1 < argv.len() => { repo_raw = argv[i + 1].as_str(); i += 2; }
+            "--scope" if i + 1 < argv.len() => { scope_args.push(argv[i + 1].as_str()); i += 2; }
             "--pattern" if i + 1 < argv.len() && pattern_raw.is_none() => {
-                pattern_raw = Some(argv[i + 1].clone());
+                pattern_raw = Some(argv[i + 1].as_str());
                 i += 2;
             }
             "--list" if sub == "symbols" => { list = true; i += 1; }
@@ -2405,17 +2446,17 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
                 i += 2;
             }
             "--symbol" | "--entry-symbol" | "--anchor-symbol" if i + 1 < argv.len() => {
-                symbol_args.push(argv[i + 1].clone());
+                symbol_args.push(argv[i + 1].as_str());
                 i += 2;
             }
-            "--language" if i + 1 < argv.len() => { lang_raw = Some(argv[i + 1].clone()); i += 2; }
-            "--kind" if i + 1 < argv.len() => { kind_raw = Some(argv[i + 1].clone()); i += 2; }
-            "--direction" if i + 1 < argv.len() => { direction_raw = Some(argv[i + 1].clone()); i += 2; }
+            "--language" if i + 1 < argv.len() => { lang_raw = Some(argv[i + 1].as_str()); i += 2; }
+            "--kind" if i + 1 < argv.len() => { kind_raw = Some(argv[i + 1].as_str()); i += 2; }
+            "--direction" if i + 1 < argv.len() => { direction_raw = Some(argv[i + 1].as_str()); i += 2; }
             "--result-mode" if i + 1 < argv.len() => {
                 result_mode_all = argv[i + 1] != "one";
                 i += 2;
             }
-            "--anchor-file" if i + 1 < argv.len() => { anchor_file = Some(argv[i + 1].clone()); i += 2; }
+            "--anchor-file" if i + 1 < argv.len() => { anchor_file = Some(argv[i + 1].as_str()); i += 2; }
             "--anchor-line" if i + 1 < argv.len() => { anchor_line = argv[i + 1].parse().ok(); i += 2; }
             "--anchor-column" | "--anchor-col" if i + 1 < argv.len() => {
                 anchor_col = argv[i + 1].parse().ok();
@@ -2426,12 +2467,12 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
                 max_steps = argv[i + 1].parse().unwrap_or(48).max(1);
                 i += 2;
             }
-            "--caller" if i+1<argv.len()=>{ caller=Some(argv[i+1].clone()); i+=2; }
+            "--caller" if i+1<argv.len()=>{ caller=Some(argv[i+1].as_str()); i+=2; }
             "--model" | "--candidate-model" if i + 1 < argv.len() => {
-                model_raw = Some(argv[i + 1].clone());
+                model_raw = Some(argv[i + 1].as_str());
                 i += 2;
             }
-            "--db-path" if i + 1 < argv.len() => { db_raw = Some(argv[i + 1].clone()); i += 2; }
+            "--db-path" if i + 1 < argv.len() => { db_raw = Some(argv[i + 1].as_str()); i += 2; }
             "--declarations-only" => { declarations_only = true; i += 1; }
             "--full" => { modes.1 = true; i += 1; }
             "--compact" => { modes.0 = true; i += 1; }
@@ -2454,6 +2495,10 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
         }
     }
 
+    if let Some((code, message)) = symbol_rejection(sub, list, &symbol_args, pattern_raw) {
+        return reject_json_timed(code, message, started);
+    }
+    let caller = caller.map(str::to_owned);
     let Some(spec) = OUTPUT_MODE_SPECS.iter().find(|s| s.flags == modes) else {
         return reject_json("ARGUMENTS_INVALID", "--compact and --full are mutually exclusive");
     };
@@ -2502,7 +2547,7 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
     if (pattern_raw.is_some() && !symbol_args.is_empty()) || (auto_anchor && (norm_anchor_file.is_some() || anchor_line.is_some() || anchor_col.is_some())) {
         return reject_json("ARGUMENTS_INVALID", "use one target and one anchor mode");
     }
-    let symbols = pattern_raw.map(|s| vec![s]).unwrap_or_else(|| split_csv(&symbol_args));
+    let symbols = pattern_raw.map(|s| vec![s.to_owned()]).unwrap_or_else(|| split_csv(&symbol_args));
     if symbols.is_empty() && !list {
         return reject_json("MISSING_SYMBOL", "--symbol (or --pattern) is required");
     }
