@@ -131,33 +131,74 @@ fn score(q: &Query, stage: Stage) -> Step {
             )
         })
         .collect();
-    let mut scores = Vec::with_capacity(options.candidates.len());
-    let best = if let Some((chip_model, goal16, op_vectors)) =
-        crate::modular_chips::select_scoring_chip(
-            q.chips,
-            ep,
-            q.declarations_only,
-            &options.facts,
-            &options.candidates,
-        )?
-    {
-        let mut raw_scores = Vec::with_capacity(op_vectors.len());
-        let idx = nn_native::policy::rank64_film(
-            chip_model,
-            &goal16,
-            op_vectors.into_iter().map(Some),
-            |_, s| raw_scores.push(s),
-        )?;
-        for (vec64, s) in canonical.into_iter().zip(raw_scores) {
-            scores.push((vec64, s));
-        }
-        idx
-    } else {
-        nn_native::policy::rank64(q.model, canonical.into_iter().map(Some), |v, s| {
-            scores.push((v, s))
-        })?
-    };
+    let selected = crate::modular_chips::select_scoring_chip(
+        q.chips,
+        ep,
+        q.declarations_only,
+        &options.facts,
+        &options.candidates,
+    )?;
+    let (scores, best) = rank_scoring_backend(q.model, selected, canonical)?;
     Ok(Continue(Stage::Ranked(options, scores, best)))
+}
+
+type SelectedScoringChip<'a> = Option<(&'a Model, [f64; 16], Vec<[f64; 64]>)>;
+type RankedScores = (Vec<([f64; 64], f64)>, usize);
+type ScoringRanker = fn(&Model, SelectedScoringChip<'_>, Vec<[f64; 64]>) -> Result<RankedScores, String>;
+
+// Selection is a pure, exhaustive policy: only a selected chip uses FiLM.
+// @table:decisions object=ScoringRanker module=nn-code
+const SCORING_RANKERS: &[(bool, ScoringRanker)] = &[
+    (false, rank_single_table),
+    (true, rank_operator_film),
+];
+// @endtable
+
+// @chip:circuit-pure
+fn rank_scoring_backend(
+    model: &Model,
+    selected: SelectedScoringChip<'_>,
+    canonical: Vec<[f64; 64]>,
+) -> Result<RankedScores, String> {
+    let ranker = appsdk_table_engine::decide(
+        SCORING_RANKERS,
+        appsdk_table_engine::Mode::Unique,
+        |row| row.0 == selected.is_some(),
+        |row| Ok(row.1),
+    )
+    .map_err(str::to_owned)?[0];
+    ranker(model, selected, canonical)
+}
+
+// @chip:circuit-pure
+fn rank_single_table(
+    model: &Model,
+    _selected: SelectedScoringChip<'_>,
+    canonical: Vec<[f64; 64]>,
+) -> Result<RankedScores, String> {
+    let mut scores = Vec::with_capacity(canonical.len());
+    let best = nn_native::policy::rank64(model, canonical.into_iter().map(Some), |v, s| {
+        scores.push((v, s))
+    })?;
+    Ok((scores, best))
+}
+
+// @chip:circuit-pure
+fn rank_operator_film(
+    _model: &Model,
+    selected: SelectedScoringChip<'_>,
+    canonical: Vec<[f64; 64]>,
+) -> Result<RankedScores, String> {
+    let (chip_model, goal16, op_vectors) = selected.ok_or("SCORING_BACKEND_CHIP_MISSING")?;
+    let mut raw_scores = Vec::with_capacity(op_vectors.len());
+    let best = nn_native::policy::rank64_film(
+        chip_model,
+        &goal16,
+        op_vectors.into_iter().map(Some),
+        |_, s| raw_scores.push(s),
+    )?;
+    let scores = canonical.into_iter().zip(raw_scores).collect();
+    Ok((scores, best))
 }
 
 /// Candidate snapshot: the identity and scored inputs of every candidate this
