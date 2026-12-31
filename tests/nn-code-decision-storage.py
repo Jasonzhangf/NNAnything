@@ -94,17 +94,52 @@ class WhiteBox(Fixture):
         return result['runId']
 
     def test_tick_consumes_queued_replay(self):
+        self.check_retirement('tick')
+
+    def test_label_consumes_queued_replay(self):
+        self.check_retirement('label')
+
+    def check_retirement(self, action):
         run = self.queue_query()
-        tick = self.tick()
-        self.assertEqual(tick['queuedBefore'], 1)
-        self.assertEqual(tick['labeledEpisodes'], 1)
-        self.assertGreater(tick['labeledGroups'], 0)
-        self.assertEqual(tick['errors'], [])
+        before = self.invoke('trace', '--run-id', run)
+        self.assertEqual(before['status'], 'incomplete')
+        self.assertTrue(before['flywheelQueued'])
+        counts = '''SELECT count(candidates_json), count(candidate_costs_json)
+                    FROM decision_steps WHERE run_id=?'''
         with closing(sqlite3.connect(self.db)) as db:
-            self.assertEqual(db.execute('SELECT flywheel_queued FROM episodes WHERE run_id=?',
-                                        (run,)).fetchone(), (0,))
-            self.assertGreater(db.execute('''SELECT count(oracle_allowed) FROM decision_steps
-                                            WHERE run_id=? AND is_selected=0''', (run,)).fetchone()[0], 0)
+            self.assertEqual(db.execute(counts, (run,)).fetchone(), (3, 3))
+        result = self.tick() if action == 'tick' else self.invoke('flywheel', 'label')
+        if action == 'tick':
+            self.assertEqual(result['queuedBefore'], 1)
+            self.assertEqual(result['errors'], [])
+        self.assertEqual(result['labeledEpisodes'], 1)
+        self.assertGreater(result['labeledGroups'], 0)
+        selected = [(d['stepIdx'], d['candidateRef']) for d in before['decisionPath'] if d['selected']]
+        self.assertGreater(len(selected), 2)
+        for phase in (action, 'repeat tick'):
+            if phase == 'repeat tick':
+                repeat = self.tick()
+                self.assertEqual(repeat['queuedBefore'], 0)
+                self.assertEqual(repeat['labeledEpisodes'], 0)
+                self.assertEqual(repeat['errors'], [])
+            trace = self.invoke('trace', '--run-id', run)
+            self.assertEqual(trace['runId'], run)
+            self.assertFalse(trace['flywheelQueued'])
+            self.assertEqual(trace['receipts'], before['receipts'])
+            def history(record):
+                return [{k: v for k, v in d.items() if k not in ('oracleAllowed', 'partitionBucket')}
+                        for d in record['decisionPath']]
+            self.assertEqual(history(trace), history(before))
+            with closing(sqlite3.connect(self.db)) as db:
+                self.assertEqual(db.execute('SELECT flywheel_queued FROM episodes WHERE run_id=?',
+                                            (run,)).fetchone(), (0,))
+                self.assertEqual(db.execute('''SELECT step_idx, candidate_ref FROM decision_steps
+                                               WHERE run_id=? AND is_selected=1 ORDER BY step_idx, cand_idx''',
+                                            (run,)).fetchall(), selected)
+                self.assertGreater(db.execute('''SELECT count(oracle_allowed) FROM decision_steps
+                                                WHERE run_id=? AND is_selected=0''', (run,)).fetchone()[0], 0)
+                with self.subTest(phase=phase):
+                    self.assertEqual(db.execute(counts, (run,)).fetchone(), (0, 0))
 
     def test_tick_compacts_only_identical_legacy_copies(self):
         legacy, failed, running = [self.queue_query() for _ in range(3)]
@@ -124,9 +159,25 @@ class WhiteBox(Fixture):
             self.assertEqual({r[0] for r in before if not r[3] and r[4] and r[5]}, {legacy, failed, running})
         tick = self.tick()
         self.assertEqual(tick['queuedBefore'], 0)
-        expected = [row[:4] + (None, None) if row[0] == legacy and not row[3] else row for row in before]
+        expected = [row[:4] + (None, None) if row[0] == legacy else row for row in before]
         with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute(snapshots).fetchall(), expected)
+
+    def test_tick_preserves_unique_legacy_fields(self):
+        run = self.queue_query()
+        fields = '''SELECT step_idx, candidates_json, candidate_costs_json FROM decision_steps
+                    WHERE run_id=? AND is_selected=1 ORDER BY step_idx'''
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('UPDATE episodes SET flywheel_queued=0 WHERE run_id=?', (run,))
+            db.execute('''UPDATE decision_steps SET candidates_json=?
+                          WHERE run_id=? AND is_selected=1 AND step_idx=0''', ('[{"unique":1}]', run))
+            db.execute('''UPDATE decision_steps SET candidate_costs_json=?
+                          WHERE run_id=? AND is_selected=1 AND step_idx=1''', ('[{"unique":2}]', run))
+        for _ in range(2):
+            self.assertEqual(self.tick()['queuedBefore'], 0)
+            with closing(sqlite3.connect(self.db)) as db:
+                self.assertEqual(db.execute(fields, (run,)).fetchall(),
+                                 [(0, '[{"unique":1}]', None), (1, None, '[{"unique":2}]'), (2, None, None)])
 
     def test_unqueued_selected_only(self):
         rows = self.decisions(False)

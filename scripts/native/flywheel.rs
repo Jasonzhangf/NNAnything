@@ -649,7 +649,8 @@ fn archive_retired(db: &Db, only: Option<&str>) -> Result<(), String> {
             db.prepare("INSERT INTO flywheel_worktrees(run_id,archived_at_ms) VALUES(?1,?2) ON CONFLICT(run_id) DO UPDATE SET archived_at_ms=excluded.archived_at_ms WHERE archived_at_ms IS NULL")?
                 .bind_text(1,&id)?.bind_i64(2,now_ms())?.exec_done()?;
             db.prepare("UPDATE episodes SET flywheel_queued=0 WHERE run_id=?1")?.bind_text(1,&id)?.exec_done()?;
-            db.prepare("DELETE FROM flywheel_replay_failures WHERE run_id=?1")?.bind_text(1,&id)?.exec_done()
+            db.prepare("DELETE FROM flywheel_replay_failures WHERE run_id=?1")?.bind_text(1,&id)?.exec_done()?;
+            retire_step_snapshots(db, &id)
         })?;
     }
     Ok(())
@@ -1173,6 +1174,7 @@ fn label_receipted_episode(
             done_ep.bind_text(1, run_id)?.exec_done()?;
             let clear = db.prepare("DELETE FROM flywheel_replay_failures WHERE run_id = ?1")?;
             clear.bind_text(1, run_id)?.exec_done()?;
+            retire_step_snapshots(db, run_id)?;
             Ok(true)
         })?;
         if !accepted {
@@ -1578,6 +1580,64 @@ fn append_flywheel_log_line(db_path: &Path, line_json: &str) {
     }
 }
 
+// Reconstruct the original code_chips wire from the durable replay rows. Only
+// exact bytes can retire; an unknown wire or extra evidence remains in place.
+// Caller holds the write transaction, including the queue transition.
+fn retire_step_snapshots(db: &Db, run: &str) -> Result<(), String> {
+    let steps = db.prepare("SELECT DISTINCT d.step_idx FROM decision_steps d JOIN episodes e USING(run_id)
+        WHERE d.run_id=?1 AND e.status='incomplete' AND e.flywheel_queued=0
+          AND NOT EXISTS (SELECT 1 FROM flywheel_replay_failures f WHERE f.run_id=d.run_id)
+          AND (d.candidates_json IS NOT NULL OR d.candidate_costs_json IS NOT NULL)")?;
+    steps.bind_text(1, run)?;
+    let mut keys = Vec::new();
+    while steps.step()? == SQLITE_ROW {
+        keys.push(steps.col_i64(0));
+    }
+    drop(steps);
+    for step in keys {
+        let rows = db.prepare("SELECT d.candidate_ref,d.op,d.target_arg,d.features_blob,d.is_selected,
+                length(CAST(r.raw_payload AS BLOB))
+            FROM decision_steps d LEFT JOIN receipts r ON d.is_selected=1 AND r.run_id=d.run_id
+                AND r.step_idx=d.step_idx AND r.op=d.op AND r.target_arg=d.target_arg
+                AND (SELECT count(*) FROM receipts WHERE run_id=?1 AND step_idx=?2)=1
+            WHERE d.run_id=?1 AND d.step_idx=?2 ORDER BY d.cand_idx")?;
+        rows.bind_text(1, run)?.bind_i64(2, step)?;
+        let mut candidates = Vec::new();
+        let mut costs = Vec::new();
+        let mut selected = 0;
+        let mut measured = 0;
+        while rows.step()? == SQLITE_ROW {
+            let reference = escape_json_str(&rows.col_text(0));
+            if let Ok(features) = blob_to_features(&rows.col_blob(3)) {
+                let values = features.iter().map(f64::to_string).collect::<Vec<_>>().join(",");
+                candidates.push(format!(
+                    "{{\"cand_ref\":{reference},\"op\":{},\"target_arg\":{},\"features\":[{values}],\"gate\":null}}",
+                    escape_json_str(&rows.col_text(1)), escape_json_str(&rows.col_text(2))));
+            }
+            selected += rows.col_i64(4);
+            let cost = if rows.col_is_null(5) {
+                r#""calls":null,"bytes":null,"steps":null,"status":"cost_unavailable""#.to_owned()
+            } else {
+                measured += 1;
+                format!(r#""calls":1,"bytes":{},"steps":1,"status":"measured""#, rows.col_i64(5))
+            };
+            costs.push(format!("{{\"cand_ref\":{reference},{cost}}}"));
+        }
+        drop(rows);
+        let projections = [
+            ("candidates_json", candidates.len() == costs.len(), candidates),
+            ("candidate_costs_json", selected == 1 && measured == 1, costs),
+        ];
+        for (column, _, items) in projections.into_iter().filter(|(_, valid, _)| *valid) {
+            db.prepare(&format!("UPDATE decision_steps SET {column}=NULL WHERE run_id=?1 AND step_idx=?2
+                AND CAST({column} AS BLOB)=CAST(?3 AS BLOB)"))?
+                .bind_text(1, run)?.bind_i64(2, step)?
+                .bind_text(3, &format!("[{}]", items.join(",")))?.exec_done()?;
+        }
+    }
+    Ok(())
+}
+
 // Legacy writers copied each step snapshot onto every candidate. Keep the selected
 // original and all candidate rows: a cleared queue can still supply training groups.
 fn compact_step_snapshots(db: &Db) -> Result<(), String> {
@@ -1629,6 +1689,17 @@ pub fn run_flywheel_tick(
          WHERE status = 'running' AND started_at_ms < ?1",
     ) {
         let _ = stale.bind_i64(1, started - 3_600_000).and_then(|s| s.exec_done());
+    }
+    let historical = db.prepare("SELECT DISTINCT d.run_id FROM decision_steps d JOIN episodes e USING(run_id)
+        WHERE e.status='incomplete' AND e.flywheel_queued=0
+          AND (d.candidates_json IS NOT NULL OR d.candidate_costs_json IS NOT NULL)")?;
+    let mut runs = Vec::new();
+    while historical.step()? == SQLITE_ROW {
+        runs.push(historical.col_text(0));
+    }
+    drop(historical);
+    for run in runs {
+        db.with_tx(|| retire_step_snapshots(&db, &run))?;
     }
     let (queued_before, ids) = replay_batch(&db, trigger)?;
     let initial_digest = load_nnbin(base_model_path)
