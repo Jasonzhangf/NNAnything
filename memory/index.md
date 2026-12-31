@@ -21,6 +21,18 @@ _Empty._
 
 ## Level 3 — new or unreviewed
 
+### NN-Code Modular Micro-Chip Foundry & Dual Promotion Architecture (2026-12-31)
+- tags: `architecture`, `cli`, `film`, `flywheel`, `foundry`, `nn-code`, `nnbin-v2`
+- details: [L3/plan-nncode-modular-foundry-dual-promotion-20261230.md](L3/plan-nncode-modular-foundry-dual-promotion-20261230.md)
+
+### Two-Stage Symmetric Multi-Positive Pretraining & Modular Zero-Forgetting Law (2026-12-31)
+- tags: `benchmark`, `calibration`, `continual-learning`, `film`, `lesson`, `nn-code`, `nnbin-v2`
+- details: [L3/lesson-film-two-stage-symmetric-pretrain-20261231.md](L3/lesson-film-two-stage-symmetric-pretrain-20261231.md)
+
+### NN-Code External Operator Foundry Path Contract (/Volumes/Intel/nn-code-foundry)
+- tags: `cli`, `foundry`, `governance`, `nn-code`, `path`
+- details: [L3/path-nncode-external-foundry-layout-20261231.md](L3/path-nncode-external-foundry-layout-20261231.md)
+
 ### NNAnything AppSDK 0.1.0016 治理入口
 - tags: `appsdk`, `governance`
 - details: [L3/nnanything-appsdk-governance-20261206.md](L3/nnanything-appsdk-governance-20261206.md)

@@ -1,0 +1,142 @@
+{
+  "id": "code-modular-chip-dispatch",
+  "version": "0.1.0-design",
+  "inputs": [
+    {
+      "id": "cli_request",
+      "schema": "Object"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "ParseAndValidateProtocol",
+      "operator": "nn-code.parse-protocol-boundary",
+      "operator_version": "0.1.0-design",
+      "inputs": [
+        "cli_request"
+      ],
+      "output": {
+        "id": "validated_request",
+        "schema": "Object"
+      },
+      "input_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "output_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "iterator": "Whole"
+    },
+    {
+      "id": "RouteDeterministicOrChip",
+      "operator": "nn-code.route-deterministic-or-chip",
+      "operator_version": "0.1.0-design",
+      "inputs": [
+        "validated_request"
+      ],
+      "output": {
+        "id": "routed_step_plan",
+        "schema": "Object"
+      },
+      "input_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "output_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "iterator": "Whole"
+    },
+    {
+      "id": "ProjectOperator64AndInferFiLM",
+      "operator": "nn-code.project-op64-infer-film",
+      "operator_version": "0.1.0-design",
+      "inputs": [
+        "routed_step_plan"
+      ],
+      "output": {
+        "id": "selected_action_decision",
+        "schema": "Object"
+      },
+      "input_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "output_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "iterator": "Whole"
+    },
+    {
+      "id": "VerifyDeterministicPosterior",
+      "operator": "nn-code.verify-ast-blob-posterior",
+      "operator_version": "0.1.0-design",
+      "inputs": [
+        "selected_action_decision"
+      ],
+      "output": {
+        "id": "verified_posterior_receipt",
+        "schema": "Object"
+      },
+      "input_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "output_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "iterator": "Whole"
+    },
+    {
+      "id": "PersistEpisodeAndEmitEnvelope",
+      "operator": "nn-code.persist-episode-envelope",
+      "operator_version": "0.1.0-design",
+      "inputs": [
+        "verified_posterior_receipt"
+      ],
+      "output": {
+        "id": "cli_envelope_report",
+        "schema": "Object"
+      },
+      "input_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "output_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "iterator": "Whole"
+    }
+  ],
+  "edges": [
+    {
+      "from": "ParseAndValidateProtocol",
+      "to": "RouteDeterministicOrChip",
+      "arc_id": "validated_request"
+    },
+    {
+      "from": "RouteDeterministicOrChip",
+      "to": "ProjectOperator64AndInferFiLM",
+      "arc_id": "routed_step_plan"
+    },
+    {
+      "from": "ProjectOperator64AndInferFiLM",
+      "to": "VerifyDeterministicPosterior",
+      "arc_id": "selected_action_decision"
+    },
+    {
+      "from": "VerifyDeterministicPosterior",
+      "to": "PersistEpisodeAndEmitEnvelope",
+      "arc_id": "verified_posterior_receipt"
+    }
+  ],
+  "outputs": [
+    "cli_envelope_report"
+  ]
+}

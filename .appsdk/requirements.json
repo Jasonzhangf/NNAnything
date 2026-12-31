@@ -566,9 +566,36 @@
         "version": 1
       },
       "version": 21
+    },
+    {
+      "request": {
+        "authorization": {
+          "role": "user",
+          "source": "NNAnything 架构审计与微芯片工坊落盘会话，2026-12-31（America/Los_Angeles）",
+          "original_text": "可以，先把整体架构文档和项目记忆入库，然后补齐治理，提交"
+        },
+        "base_version": 0,
+        "operation": "create",
+        "project_id": "nnanything",
+        "request_id": "nnanything-modular-foundry-governance-20261231",
+        "requirement_id": "req-nn-code-modular-foundry-dual-promotion",
+        "text": "FEAT-proj-cb4a27fd-0010：入库统一推理路线总纲、三域优化目标与实施蓝图、nn-code 模块化微芯片工坊与双通道自进化架构文档、项目记忆（plan/lesson/path）及两条 SESE 治理工作流图（code-modular-chip-dispatch / code-operator-foundry-promotion）。\nappsdk-feature: {\"feature_id\": \"FEAT-proj-cb4a27fd-0010\", \"files\": [\".appsdk/requirements.json\", \".tables/modules/production-map.md\", \"AGENTS.md\", \"docs/implementation/agent-hands-usability-upgrade.md\", \"docs/implementation/browser.md\", \"docs/implementation/cli.md\", \"docs/implementation/computer-use.md\", \"docs/implementation/nncode-modular-foundry-and-dual-promotion.md\", \"docs/implementation/nncode-shell-replacement-roadmap.md\", \"docs/implementation/self-contained-release-and-telemetry.md\", \"docs/implementation/shared-core-nnbin-v2-and-flywheel.md\", \"docs/objectives/browser.md\", \"docs/objectives/cli.md\", \"docs/objectives/computer-use.md\", \"docs/unified-reasoning-roadmap-and-contract.md\", \"memory/L3/lesson-film-two-stage-symmetric-pretrain-20261231.md\", \"memory/L3/path-nncode-external-foundry-layout-20261231.md\", \"memory/L3/plan-nncode-modular-foundry-dual-promotion-20261230.md\", \"memory/index.md\", \"memory/lesson.jsonl\", \"memory/path.jsonl\", \"memory/plan.jsonl\", \"tests/nncode-modular-foundry-governance.test.mjs\", \"workflows/README.md\", \"workflows/code-modular-chip-dispatch.graph.json\", \"workflows/code-operator-foundry-promotion.graph.json\"], \"acceptance_cmd\": \"node --test tests/nncode-modular-foundry-governance.test.mjs\"}"
+      },
+      "result": {
+        "authorization": {
+          "role": "user",
+          "source": "NNAnything 架构审计与微芯片工坊落盘会话，2026-12-31（America/Los_Angeles）",
+          "original_text": "可以，先把整体架构文档和项目记忆入库，然后补齐治理，提交"
+        },
+        "requirement_id": "req-nn-code-modular-foundry-dual-promotion",
+        "status": "active",
+        "text": "FEAT-proj-cb4a27fd-0010：入库统一推理路线总纲、三域优化目标与实施蓝图、nn-code 模块化微芯片工坊与双通道自进化架构文档、项目记忆（plan/lesson/path）及两条 SESE 治理工作流图（code-modular-chip-dispatch / code-operator-foundry-promotion）。\nappsdk-feature: {\"feature_id\": \"FEAT-proj-cb4a27fd-0010\", \"files\": [\".appsdk/requirements.json\", \".tables/modules/production-map.md\", \"AGENTS.md\", \"docs/implementation/agent-hands-usability-upgrade.md\", \"docs/implementation/browser.md\", \"docs/implementation/cli.md\", \"docs/implementation/computer-use.md\", \"docs/implementation/nncode-modular-foundry-and-dual-promotion.md\", \"docs/implementation/nncode-shell-replacement-roadmap.md\", \"docs/implementation/self-contained-release-and-telemetry.md\", \"docs/implementation/shared-core-nnbin-v2-and-flywheel.md\", \"docs/objectives/browser.md\", \"docs/objectives/cli.md\", \"docs/objectives/computer-use.md\", \"docs/unified-reasoning-roadmap-and-contract.md\", \"memory/L3/lesson-film-two-stage-symmetric-pretrain-20261231.md\", \"memory/L3/path-nncode-external-foundry-layout-20261231.md\", \"memory/L3/plan-nncode-modular-foundry-dual-promotion-20261230.md\", \"memory/index.md\", \"memory/lesson.jsonl\", \"memory/path.jsonl\", \"memory/plan.jsonl\", \"tests/nncode-modular-foundry-governance.test.mjs\", \"workflows/README.md\", \"workflows/code-modular-chip-dispatch.graph.json\", \"workflows/code-operator-foundry-promotion.graph.json\"], \"acceptance_cmd\": \"node --test tests/nncode-modular-foundry-governance.test.mjs\"}",
+        "version": 1
+      },
+      "version": 22
     }
   ],
   "project_id": "nnanything",
   "schema_version": 1,
-  "version": 21
+  "version": 22
 }

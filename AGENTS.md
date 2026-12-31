@@ -2,6 +2,14 @@
 
 ## 当前授权状态
 
+### 2026-12-24 / 2026-12-31 用户裁定：统一纯推理总纲、`nn-code` 模块化微芯片工坊与双通道晋升
+
+唯一长期/短期推理总纲见 [docs/unified-reasoning-roadmap-and-contract.md](docs/unified-reasoning-roadmap-and-contract.md)；`nn-code` 左右双轨分流（确定性 L1 直通 vs. 按算子隔离的 `NNBIN v2` FiLM 微芯片组）、`/Volumes/Intel/nn-code-foundry` 根目录算子训练工坊与双通道晋升规范见 [docs/implementation/nncode-modular-foundry-and-dual-promotion.md](docs/implementation/nncode-modular-foundry-and-dual-promotion.md)。
+
+- 纯推理边界与冻结基线：主仓只训练基于结构化工具观测的目标绑定、对象关系与动作推理；原地冻结纯 GUI 像素识图线（26 个视觉 `.nnbin` 归档）、TS `stage2-13x38` 扩头、旧 `B-R` 重训与 `search-routes.mjs` 新站点硬编码。
+- `nn-code` 模块化微芯片与三盘隔离：确定性无歧义只读语义（`files`/`search`/`slice`/`git`/`struct`/`batch`/`trace`）走表驱动直通（`flywheel_queued=0`）；多候选消歧、选路成本权衡与 `L4 C-G1` 外部只读 CLI 参数角色绑定拆为独立 `NNBIN v2`（FiLM，`16+64` 分槽，`~102 KB`）微芯片，训练快照（`blobs/<sha40>`）与增量分片隔离存放于 `/Volumes/Intel/nn-code-foundry/`，主仓保持零样本与实验权重污染。未过五道证据门禁与单参数温度校准（`ECE <= 0.15`）前一律保持 `uncalibrated/not_applied`。
+
+
 用户在 Codex 线程 `01a1ae9f-debd-7852-947b-d0b68b913fb0` 的 userMessage `01a1b48e-28bb-7e91-90c6-d49ebb38c21d` 直接指示：长程目标为 NNAnything 的 nn-code 与浏览器训练和交付；按目标拉满 peer 工作，按分拆任务维护 longhorizon 订阅，并按完成度修正细节。该指示取代 2026-11-05 “待用户裁定”停工范围，当前可验收 MVP 定义见 `docs/autonomous-capability-roadmap.md` 的「2026-11-07 当前 MVP」。
 
 历史裁定保留：Alice 整体只读符合性审计已获接受；64 维输入、两层、统一格式与固定推理引擎仍是用户直接约束，不因恢复训练交付而重新选择架构。Alice 审计路径与历史结论见 `note.md`。

@@ -58,6 +58,8 @@ source_paths:
   - workflows/cli-read-multi-source.graph.json
   - workflows/cli-file-property.workflow.json
   - workflows/cli-filesystem-training.workflow.json
+  - workflows/code-modular-chip-dispatch.graph.json
+  - workflows/code-operator-foundry-promotion.graph.json
   - workflows/browser-visual-overlay.graph.json
   - workflows/browser-capture.graph.json
   - workflows/node-training.workflow.json
@@ -230,6 +232,7 @@ source_paths:
 | C++ direct calls | scripts/native/rg_exec.rs and flywheel.rs → cpp_call_verify.rs → cpp-direct-call-observation.ts | Versioned RG candidates and confined Clang evidence | The chosen VERIFY_CALL_AT batch sends the retained source bytes to Clang once. Publish edges with a bound same-file declaration and report unsupported scope or depth. Replay compares the original compiler batch before labeling. |
 | nn-browser single-table | scripts/native/nn_browser.rs + browser_tables.rs + browser_features.rs + browser_flywheel.rs + application/browser-runner/driver.mjs | `~/.nn-node/nn_browser_state.sqlite3` + `~/.nn-node/models/nn-browser-policy.nnbin` | Atomic episode and condition ledger. Persist the decision before dispatch. Run and trace reference the observed frames and the matching action receipt. Missing or mismatched receipts leave effects unknown. observation_failures records the failed phase and protocol code atomically with the terminal status. Missing historical phase evidence remains null. Evidence storage errors stop the run. Pure viewport `[0, vw] x [0, vh]`, 5-point hit witness, WeakRef freshness, 12 humanized operators and 5-rule promotion gate. |
 | DOM classify / Extension | lib/browser.ts + browser-classify.ts; extension/content.ts → controller.ts | DOM candidate/basic-kind configs; content imports browser-visual-overlay.graph.json 4N3E and browser-capture.graph.json 1N0E | live DOM → candidates → classify → present; capture separate; top document only, iframe/shadow unobserved coverage not claimed |
+| nn-code modular foundry (design) | docs/implementation/nncode-modular-foundry-and-dual-promotion.md; scripts/native/nn_infer.rs + train_entry.rs + film.rs + flywheel_core.rs | code-modular-chip-dispatch.graph.json (5N4E) & code-operator-foundry-promotion.graph.json (6N5E); external corpus at `/Volumes/Intel/nn-code-foundry` | deterministic L1 ops keep `flywheel_queued=0`; 6 isolated ~102KB `NNBIN v2` FiLM cartridges (`16+64` split slots) verified via 3-process `s1-train-entry-v1` 5-gate PDP (`144/144` holdout, `0` cross-op regressions) |
 | training / model evolution | lib/training.ts; cli-training.ts; cli-goal.ts; scripts/native/browser_flywheel.rs | node-training workflow configs; model-evolution.graph.json and model-conflict-design.graph.json | 5-condition promotion gate (non-empty independent verification, 0 feature collisions, 0 anchor regressions, positive verification gain, reload parity + CAS digest check) |
 
 ## Executable rule owners

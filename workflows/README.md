@@ -7,6 +7,8 @@
 
 | 工作流图文件 | 对应配置文件 | 拓扑规格 | 状态 | 职责与交付范围 |
 | :--- | :--- | :--- | :--- | :--- |
+| `code-modular-chip-dispatch.graph.json` | 设计责任图，无独立运行配置 | 5 节点 4 边 (5N4E SESE) | `0.1.0-design` | `nn-code` 双轨分流与按算子隔离 `NNBIN v2` FiLM 微芯片调度：协议边界校验 → 确定性直通或微芯片选路 → `16+64` 算子特征投影与 FiLM 推理 → AST/`git blob sha` 后验核验 → 状态落库与信封输出。合同见 `docs/implementation/nncode-modular-foundry-and-dual-promotion.md` |
+| `code-operator-foundry-promotion.graph.json` | 外置工坊晋升责任图 | 6 节点 5 边 (6N5E SESE) | `0.1.0-design` | `/Volumes/Intel/nn-code-foundry` 单算子增量晋升：采集 `git blob sha` 锚定分片 → 算子专属表征实时投影 → Stage-1 均匀多正例对称预训练 → Stage-2 `nn-infer train-entry` 强锚定 FiLM 拟合 → 独立 `dev` 温度校准与五道门禁评测 → 原子签发 `.blessed.nnbin` 或保留 `not_applied`。合同见 `docs/implementation/nncode-modular-foundry-and-dual-promotion.md` |
 | `nn-code-repository-table-build.graph.json` | 后台索引责任图 | 3 节点 2 边 (3N2E SESE) | `0.1.0` 试用 | 对账文件输入 → 重抽变动文件及核验受影响关系 → 发布或返回失败回执。后台服务执行一次更新，监听触发下一批。状态迁移来自源码标注表。 |
 | `l2-four-head-step.graph.json` | 内部单步责任设计，无运行配置 | 8 节点 7 边 (8N7E SESE) | `0.1.0-design`，未实现 | 绑定Goal/State→对象关系→条件分解→当前评价→选择当前一步→执行观察→后验评价/范围证伪→归还。四语义头复用既有recursive-goal，不新增执行引擎；数值输出、CLI/browser有限验收与后训练准入见docs/l2-four-head-experiment.md |
 | `search-input-host-binding.graph.json` | 内部责任设计，无独立运行配置 | 4 节点 3 边 (4N3E SESE) | `0.1.0-design`，未实现 | B-A1 搜索输入宿主判定责任链设计：request→生产观测/投影→可选成员推理及显式结果→binder→统一report出口；拒绝/冲突/none/selected 同一report；可选成员节点在基础模式透传。实施复用现有 `bindSearchInputHostScope` 组合与 binder，不新增 runtime 执行器、无回边；合同见 run 目录 alice-combination-plan-review.md 与 r2-evidence-combination-plan.md |

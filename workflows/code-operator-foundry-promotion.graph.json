@@ -1,0 +1,168 @@
+{
+  "id": "code-operator-foundry-promotion",
+  "version": "0.1.0-design",
+  "inputs": [
+    {
+      "id": "operator_foundry_request",
+      "schema": "Object"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "HarvestAnchoredConflictShards",
+      "operator": "foundry.harvest-blob-anchored-shards",
+      "operator_version": "0.1.0-design",
+      "inputs": [
+        "operator_foundry_request"
+      ],
+      "output": {
+        "id": "partitioned_raw_corpus",
+        "schema": "Object"
+      },
+      "input_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "output_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "iterator": "Whole"
+    },
+    {
+      "id": "ProjectRawBlobsByOperator",
+      "operator": "foundry.project-split-16-64",
+      "operator_version": "0.1.0-design",
+      "inputs": [
+        "partitioned_raw_corpus"
+      ],
+      "output": {
+        "id": "projected_film_groups",
+        "schema": "Object"
+      },
+      "input_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "output_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "iterator": "Whole"
+    },
+    {
+      "id": "PretrainSymmetricTrunkStage1",
+      "operator": "foundry.pretrain-symmetric-v1-trunk",
+      "operator_version": "0.1.0-design",
+      "inputs": [
+        "projected_film_groups"
+      ],
+      "output": {
+        "id": "stage1_trunk_receipt",
+        "schema": "Object"
+      },
+      "input_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "output_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "iterator": "Whole"
+    },
+    {
+      "id": "FitFiLMWithAnchorAndReplayStage2",
+      "operator": "nn-infer.train-entry-trainer",
+      "operator_version": "0.1.0-design",
+      "inputs": [
+        "stage1_trunk_receipt"
+      ],
+      "output": {
+        "id": "stage2_candidate_receipt",
+        "schema": "Object"
+      },
+      "input_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "output_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "iterator": "Whole"
+    },
+    {
+      "id": "CalibrateTemperatureAndEvaluate5Gates",
+      "operator": "nn-infer.train-entry-calibrator-evaluator",
+      "operator_version": "0.1.0-design",
+      "inputs": [
+        "stage2_candidate_receipt"
+      ],
+      "output": {
+        "id": "five_gate_evaluation_receipt",
+        "schema": "Object"
+      },
+      "input_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "output_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "iterator": "Whole"
+    },
+    {
+      "id": "BlessOperatorCartridgeOrHold",
+      "operator": "foundry.bless-cartridge-or-hold",
+      "operator_version": "0.1.0-design",
+      "inputs": [
+        "five_gate_evaluation_receipt"
+      ],
+      "output": {
+        "id": "operator_promotion_report",
+        "schema": "Object"
+      },
+      "input_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "output_selector": {
+        "include": [],
+        "exclude": []
+      },
+      "iterator": "Whole"
+    }
+  ],
+  "edges": [
+    {
+      "from": "HarvestAnchoredConflictShards",
+      "to": "ProjectRawBlobsByOperator",
+      "arc_id": "partitioned_raw_corpus"
+    },
+    {
+      "from": "ProjectRawBlobsByOperator",
+      "to": "PretrainSymmetricTrunkStage1",
+      "arc_id": "projected_film_groups"
+    },
+    {
+      "from": "PretrainSymmetricTrunkStage1",
+      "to": "FitFiLMWithAnchorAndReplayStage2",
+      "arc_id": "stage1_trunk_receipt"
+    },
+    {
+      "from": "FitFiLMWithAnchorAndReplayStage2",
+      "to": "CalibrateTemperatureAndEvaluate5Gates",
+      "arc_id": "stage2_candidate_receipt"
+    },
+    {
+      "from": "CalibrateTemperatureAndEvaluate5Gates",
+      "to": "BlessOperatorCartridgeOrHold",
+      "arc_id": "five_gate_evaluation_receipt"
+    }
+  ],
+  "outputs": [
+    "operator_promotion_report"
+  ]
+}
