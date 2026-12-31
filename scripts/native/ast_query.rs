@@ -37,13 +37,14 @@ const AST_OPTIONS: &[(&str, bool)] = &[
 ];
 
 // @table:protocols object=AstStrictness module=nn-code protocol=ast-v1
-const AST_STRICTNESS_MODES: &[&str] = &[
-    "cst",
-    "smart",
-    "ast",
-    "relaxed",
-    "signature",
-    "template",
+// (accepted strictness wire value, canonical ast-grep --strictness value)
+const AST_STRICTNESS_MODES: &[(&str, &str)] = &[
+    ("cst", "cst"),
+    ("smart", "smart"),
+    ("ast", "ast"),
+    ("relaxed", "relaxed"),
+    ("signature", "signature"),
+    ("template", "template"),
 ];
 
 // @table:protocols object=AstGrepLangMap module=nn-code protocol=ast-v1
@@ -110,20 +111,40 @@ fn ast_unavailable(detail: impl std::fmt::Display) -> String {
     )
 }
 
-pub fn resolve_ast_grep_bin() -> Result<PathBuf, String> {
-    // @table:decisions object=AstGrepBinarySource module=nn-code protocol=ast-binary-source
-    // Ordered deterministic probe chain: env override -> sibling -> ~/.nn-node/bin -> system/PATH.
-    if let Some(raw) = env::var_os("NN_AST_GREP_BIN") {
-        let p = PathBuf::from(raw);
-        if is_executable_file(&p) {
-            return std::path::absolute(&p).map_err(ast_unavailable);
-        }
-        return Err(ast_unavailable(format!(
-            "invalid NN_AST_GREP_BIN: {}",
-            p.display()
-        )));
-    }
+type AstGrepBinaryResolver = fn(Option<std::ffi::OsString>) -> Result<PathBuf, String>;
 
+// @table:decisions object=AstGrepBinarySource module=nn-code protocol=ast-binary-source
+// (explicit override supplied, resolver action); an invalid override never falls through.
+const AST_BINARY_SOURCES: &[(bool, AstGrepBinaryResolver)] = &[
+    (true, resolve_ast_grep_override),
+    (false, probe_ast_grep_bin),
+];
+
+pub fn resolve_ast_grep_bin() -> Result<PathBuf, String> {
+    let raw = env::var_os("NN_AST_GREP_BIN");
+    let resolver = appsdk_table_engine::decide(
+        AST_BINARY_SOURCES,
+        appsdk_table_engine::Mode::Unique,
+        |row| row.0 == raw.is_some(),
+        |row| Ok(row.1),
+    )
+    .map_err(ast_unavailable)?[0];
+    resolver(raw)
+}
+
+fn resolve_ast_grep_override(raw: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+    let p = PathBuf::from(raw.expect("override resolver requires NN_AST_GREP_BIN"));
+    if is_executable_file(&p) {
+        return std::path::absolute(&p).map_err(ast_unavailable);
+    }
+    Err(ast_unavailable(format!(
+        "invalid NN_AST_GREP_BIN: {}",
+        p.display()
+    )))
+}
+
+fn probe_ast_grep_bin(_raw: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+    // Ordered deterministic probes: sibling -> ~/.nn-node/bin -> system/PATH.
     let nn_bin = resolve_nn_node_home().join("bin");
     let mut candidates = Vec::new();
     if let Ok(exe) = env::current_exe() {
@@ -290,13 +311,17 @@ impl AstQueryRequest {
             Some(ref st) => {
                 let low = st.trim().to_ascii_lowercase();
                 Some(
-                    *AST_STRICTNESS_MODES
-                        .iter()
-                        .find(|&&m| m == low)
+                    appsdk_table_engine::find_rule(AST_STRICTNESS_MODES, |row| row.0 == low)
+                        .map_err(str::to_owned)?
+                        .map(|row| row.1)
                         .ok_or_else(|| {
                             format!(
                                 "invalid --strictness '{st}' (valid: {})",
-                                AST_STRICTNESS_MODES.join(", ")
+                                AST_STRICTNESS_MODES
+                                    .iter()
+                                    .map(|row| row.0)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
                             )
                         })?,
                 )
