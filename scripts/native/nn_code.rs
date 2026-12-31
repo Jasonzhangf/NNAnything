@@ -128,7 +128,7 @@ const OUTPUT_MODE_SPECS: &[OutputSpec] = &[
         "schema", "runId", "calleeRunId", "status", "queryKind", "direction", "symbol", "language", "stepsExecuted", "durationMs",
         "terminalReason", "verifiedCount", "verifiedMatches", "gaps", "unverifiedCandidates",
         "diagnosticHint", "skippedExtensions", "executionTrace", "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount", "matchTruncated", "regex", "resolvedAnchor", "candidateAnchors", "mode", "symbolCount", "symbols", "skippedFiles", "truncated",
-        "violationCount", "violations", "dismissedCount", "dismissed", "candidateCount", "microChipUsed", "configSource",
+        "violationCount", "violations", "dismissedCount", "dismissed", "candidateCount", "microChipUsed", "configSource", "verdictAuthority",
     ]) },
 ];
 
@@ -571,7 +571,7 @@ Usage:
   nn-code calls           --repo <dir> --scope <rel_path> [--language <lang>] --symbol <callee> [--direction <callers|callees|both>] [--max-depth <n>]
   nn-code value-flow      --repo <dir> --scope <rel_path> [--language <lang>] --symbol <var> [--direction <origin|sink|both>]
   nn-code ast             --repo <dir> [--scope <rel_path[,...]>] --pattern <ast_pat> [--language <lang>] [--selector <kind>] [--strictness <mode>] [--max-results <1..500>] [--compact]
-  nn-code check           --repo <dir> [--staged | --rev <spec> | --all-files] [--scope <rel_path[,...]>] [--config <rel_toml>] [--rule <id[,...]>] [--max-steps <1..64>] [--compact]
+  nn-code check           --repo <dir> [--staged | --rev <spec> | --all-files] [--scope <rel_path[,...]>] [--config <rel_toml>] [--rule <id[,...]>] [--max-steps <1..512>] [--compact]
   nn-code search          --repo <dir> --scope <rel_path> --pattern <text> [--regex | --word] [--language <lang>]
   nn-code symbols         --scope <rel_path> --list [--max-results <n>]
   nn-code trace           <--run-id <run_id>|--last [--repo <dir>] [--caller <app>]> [--compact]

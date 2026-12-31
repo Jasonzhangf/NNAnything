@@ -25,9 +25,10 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::mpsc;
 
-const DEFAULT_MAX_STEPS: usize = 24;
-const MAX_ALLOWED_STEPS: usize = 64;
-const MAX_CANDIDATES_PER_RUN: usize = 64;
+const DEFAULT_MAX_STEPS: usize = 128;
+const MAX_ALLOWED_STEPS: usize = 512;
+const MAX_CANDIDATES_PER_RUN: usize = 256;
+const RAW_AST_SCAN_CAP: usize = 16_384;
 
 // @table:protocols object=AdaptiveCheckArg module=nn-code protocol=check-v1
 const CHECK_OPTIONS: &[(&str, bool)] = &[
@@ -653,6 +654,7 @@ struct CheckRuntimeEnv<'a> {
     repo_id: String,
     diagnose_chip: Option<Model>,
     step_idx: usize,
+    budget_steps_used: usize,
     child_run_ids: Vec<String>,
 }
 
@@ -667,8 +669,8 @@ fn score_and_record_adaptive_choice(
     verified_so_far: usize,
     gaps_so_far: usize,
 ) -> Result<(AdaptiveVerifyOp, bool), String> {
-    let steps_ratio = (env.step_idx as f64) / (env.req.max_steps.max(1) as f64);
-    let budget_tight = (env.req.max_steps.saturating_sub(env.step_idx)) <= 3;
+    let steps_ratio = (env.budget_steps_used as f64) / (env.req.max_steps.max(1) as f64);
+    let budget_tight = (env.req.max_steps.saturating_sub(env.budget_steps_used)) <= 3;
 
     let mut cand_feats = Vec::with_capacity(ops.len());
     for &op in ops {
@@ -931,24 +933,39 @@ fn stage_probe_ast(env: &mut CheckRuntimeEnv<'_>, mut state: Value) -> Result<Va
     let mut ast_truncated = false;
 
     for rule in env.rules.clone() {
+        let effective_scopes: Vec<String> = if diff_active && rule.exclude_tests {
+            target_scopes
+                .iter()
+                .filter(|f| !is_path_obviously_test(f))
+                .cloned()
+                .collect()
+        } else {
+            target_scopes.clone()
+        };
+        if diff_active && effective_scopes.is_empty() {
+            continue;
+        }
         for pat_spec in &rule.patterns {
             let Some(sg_lang) = crate::ast_query::normalize_ast_lang(&pat_spec.lang) else {
                 continue;
             };
             let ast_req = AstQueryRequest {
                 repo_root: env.req.repo_root.clone(),
-                scopes: target_scopes.clone(),
+                scopes: effective_scopes.clone(),
                 pattern: pat_spec.ast.clone(),
                 sg_lang: Some(sg_lang),
                 selector: None,
                 strictness: None,
-                max_results: MAX_CANDIDATES_PER_RUN,
+                max_results: RAW_AST_SCAN_CAP,
                 compact: false,
                 with_trace: false,
             };
             let outcome = query_ast_grep(&ast_req)?;
             ast_truncated |= outcome.truncated;
             for hit in outcome.hits {
+                if rule.exclude_tests && is_path_obviously_test(&hit.file) {
+                    continue;
+                }
                 if is_allowed_by_rule_scopes(&hit.file, &rule.allowed_scopes) {
                     continue;
                 }
@@ -1055,7 +1072,7 @@ fn stage_adaptive_verify(env: &mut CheckRuntimeEnv<'_>, mut state: Value) -> Res
         let mut resolved = false;
 
         while !resolved {
-            if env.step_idx >= env.req.max_steps {
+            if env.budget_steps_used >= env.req.max_steps {
                 gaps.push(object!({
                     "code": "CHECK_STEP_BUDGET_EXHAUSTED",
                     "file": site.hit.file,
@@ -1092,6 +1109,7 @@ fn stage_adaptive_verify(env: &mut CheckRuntimeEnv<'_>, mut state: Value) -> Res
 
             let cur_step = env.step_idx;
             env.step_idx += 1;
+            env.budget_steps_used += 1;
 
             match chosen_op {
                 AdaptiveVerifyOp::ReadSliceScope => {
@@ -1136,7 +1154,9 @@ fn stage_adaptive_verify(env: &mut CheckRuntimeEnv<'_>, mut state: Value) -> Res
                     )?;
 
                     // Dynamic adjustment 1: dismiss immediately if inside test scope and rule excludes tests.
+                    // Test-only dismissals do not consume the production verification step budget.
                     if site.exclude_tests && is_test_ctx {
+                        env.budget_steps_used = env.budget_steps_used.saturating_sub(1);
                         dismissed.push(object!({
                             "ruleId": site.rule_id,
                             "file": site.hit.file,
@@ -1444,6 +1464,7 @@ fn stage_emit_report(env: &mut CheckRuntimeEnv<'_>, state: Value) -> Result<Valu
         "status": status,
         "queryKind": "check",
         "passed": passed,
+        "verdictAuthority": "deterministic_symbolic_receipts",
         "mode": env.req.mode.as_str(),
         "configSource": state["configSource"],
         "microChipUsed": state["microChipUsed"],
@@ -1656,6 +1677,7 @@ pub(crate) fn run_in(session: &mut CodeSession, argv: &[String]) -> ExitCode {
         repo_id,
         diagnose_chip,
         step_idx: 0,
+        budget_steps_used: 0,
         child_run_ids: Vec::new(),
     };
 
@@ -1668,18 +1690,18 @@ pub(crate) fn run_in(session: &mut CodeSession, argv: &[String]) -> ExitCode {
             let status = report["status"].as_str().unwrap_or("achieved").to_string();
             let violation_count = report["violationCount"].as_u64().unwrap_or(0);
             let incomplete = status == "incomplete";
-            let term_reason = if incomplete {
-                Some("CHECK_STEP_BUDGET_EXHAUSTED")
-            } else if violation_count > 0 {
+            let term_reason = if violation_count > 0 {
                 Some("VIOLATIONS_DETECTED")
+            } else if incomplete {
+                Some("CHECK_STEP_BUDGET_EXHAUSTED")
             } else {
                 None
             };
             let flywheel_queued = incomplete;
-            let exit_u8 = if incomplete {
-                2u8
-            } else if violation_count > 0 {
+            let exit_u8 = if violation_count > 0 {
                 1u8
+            } else if incomplete {
+                2u8
             } else {
                 0u8
             };

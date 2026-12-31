@@ -547,3 +547,92 @@ test("nn-code check runs config-driven multi-step AST + slice + value-flow + cal
     rmSync(work, { recursive: true, force: true });
   }
 });
+
+test("nn-code check filters diff ranges before candidate cap, exempts large test commits from step budget, and prioritizes RC=1 over RC=2", () => {
+  const work = mkdtempSync(join(tmpdir(), "nncode-prediff-cap-e2e-"));
+  try {
+    const repo = join(work, "repo");
+    const dbPath = join(work, "state.sqlite3");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    mkdirSync(join(repo, "tests"), { recursive: true });
+
+    runGit(repo, ["init"]);
+    runGit(repo, ["config", "user.email", "test@nnanything.local"]);
+    runGit(repo, ["config", "user.name", "NNAnything Test"]);
+
+    // Baseline file with 120 pre-existing untouched `.unwrap()` sites (> old 64 cap!)
+    const legacyLines = ["pub fn legacy_helper(xs: &[&str]) -> i32 {", "    let mut acc = 0;"];
+    for (let i = 0; i < 120; i += 1) {
+      legacyLines.push(`    acc += xs[${i} % xs.len()].parse::<i32>().unwrap();`);
+    }
+    legacyLines.push("    acc", "}", "");
+    writeFileSync(join(repo, "src", "big_module.rs"), legacyLines.join("\n"));
+    runGit(repo, ["add", "."]);
+    runGit(repo, ["commit", "-m", "chore: legacy baseline with 120 unwraps"]);
+
+    // Append 35 new `.unwrap()` assertions inside `#[cfg(test)] mod tests` + 40 in `tests/integration.rs`
+    const appendedTests = [
+      ...legacyLines.slice(0, -1),
+      "#[cfg(test)]",
+      "mod tests {",
+      "    #[test]",
+      "    fn bulk_unit_assertions() {",
+      "        let mut total = 0;",
+    ];
+    for (let i = 0; i < 35; i += 1) {
+      appendedTests.push(`        total += "${i}".parse::<i32>().unwrap();`);
+    }
+    appendedTests.push("        assert!(total > 0);", "    }", "}", "");
+    writeFileSync(join(repo, "src", "big_module.rs"), appendedTests.join("\n"));
+
+    const integLines = ["#[test]", "fn bulk_integration() {"];
+    for (let i = 0; i < 40; i += 1) {
+      integLines.push(`    let _v${i} = "${i}".parse::<i32>().unwrap();`);
+    }
+    integLines.push("}", "");
+    writeFileSync(join(repo, "tests", "integration.rs"), integLines.join("\n"));
+
+    // Must return RC=0 (zero CHECK_AST_CANDIDATE_LIMIT, zero budget exhaustion!) even with --max-steps 8
+    const cleanLargeTestDiff = runNnCode([
+      "check",
+      "--repo",
+      repo,
+      "--max-steps",
+      "8",
+      "--db-path",
+      dbPath,
+    ]);
+    assert.equal(cleanLargeTestDiff.status, 0, cleanLargeTestDiff.stdout);
+    assert.equal(cleanLargeTestDiff.json.verdictAuthority, "deterministic_symbolic_receipts");
+    assert.equal(cleanLargeTestDiff.json.violationCount, 0);
+    assert.equal(cleanLargeTestDiff.json.dismissedCount, 35);
+    assert.equal(cleanLargeTestDiff.json.gaps.length, 0);
+
+    // Now add 3 real production violations at the bottom of `src/prod_violations.rs` and run with `--max-steps 2`
+    // (enough to confirm violation #1, then hit CHECK_STEP_BUDGET_EXHAUSTED on violation #2).
+    // Exit code MUST be 1 (confirmed violation blocks commit), NEVER 2!
+    writeFileSync(
+      join(repo, "src", "prod_violations.rs"),
+      [
+        "pub fn bad_one(s: &str) -> i32 { s.parse::<i32>().unwrap() }",
+        "pub fn bad_two(s: &str) -> i32 { s.parse::<i32>().unwrap() }",
+        "pub fn bad_three(s: &str) -> i32 { s.parse::<i32>().unwrap() }",
+        "",
+      ].join("\n"),
+    );
+    const partialViolation = runNnCode([
+      "check",
+      "--repo",
+      repo,
+      "--max-steps",
+      "2",
+      "--db-path",
+      dbPath,
+    ]);
+    assert.equal(partialViolation.status, 1, `confirmed violation must return RC=1 even when incomplete: ${partialViolation.stdout}`);
+    assert.ok(partialViolation.json.violationCount >= 1);
+    assert.ok(partialViolation.json.gaps.some((g) => g.code === "CHECK_STEP_BUDGET_EXHAUSTED"));
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});

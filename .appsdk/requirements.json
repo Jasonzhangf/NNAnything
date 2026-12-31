@@ -647,9 +647,36 @@
         "version": 1
       },
       "version": 24
+    },
+    {
+      "request": {
+        "authorization": {
+          "role": "user",
+          "source": "AppSDK 引入 nn-code check 实测反馈与门禁风险收敛会话，2026-12-31（America/Los_Angeles）",
+          "original_text": "实测 nn-code check 在单次 diff 命中 10 个 AST 候选时即触发 CHECK_AST_CANDIDATE_LIMIT 返回退出码 2... 引入前必须规避的 4 个工程风险"
+        },
+        "base_version": 0,
+        "operation": "create",
+        "project_id": "nnanything",
+        "request_id": "nnanything-check-prediff-cap-and-rc-precedence-20261231",
+        "requirement_id": "req-nn-code-check-prediff-cap-and-rc1-precedence",
+        "text": "FEAT-proj-cb4a27fd-0013：针对 AppSDK 实测 routecodex 多提交 diff 暴露的候选截断与退出码掩盖风险，在 nn-code check 中将 ast-grep 原始全文件扫描上限（16384）与 diff 交集后的候选上限（256）解耦、前置剔除 exclude_tests 测试路径且 #[cfg(test)] 测试域豁免不扣减生产步数预算（默认 128 步，上限 512 步）、确立确证违规 RC=1 优先于 RC=2 退出码语义，并在报告显式声明 verdictAuthority=deterministic_symbolic_receipts 单一符号裁决边界。\nappsdk-feature: {\"feature_id\": \"FEAT-proj-cb4a27fd-0013\", \"files\": [\".appsdk/requirements.json\", \"scripts/native/adaptive_check.rs\", \"scripts/native/nn_code.rs\", \"tests/nn-code-auto-harvest-and-ast-check.test.mjs\"], \"acceptance_cmd\": \"cargo test --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && node --test tests/nn-code-auto-harvest-and-ast-check.test.mjs tests/nncode-modular-foundry-governance.test.mjs\"}"
+      },
+      "result": {
+        "authorization": {
+          "role": "user",
+          "source": "AppSDK 引入 nn-code check 实测反馈与门禁风险收敛会话，2026-12-31（America/Los_Angeles）",
+          "original_text": "实测 nn-code check 在单次 diff 命中 10 个 AST 候选时即触发 CHECK_AST_CANDIDATE_LIMIT 返回退出码 2... 引入前必须规避的 4 个工程风险"
+        },
+        "requirement_id": "req-nn-code-check-prediff-cap-and-rc1-precedence",
+        "status": "active",
+        "text": "FEAT-proj-cb4a27fd-0013：针对 AppSDK 实测 routecodex 多提交 diff 暴露的候选截断与退出码掩盖风险，在 nn-code check 中将 ast-grep 原始全文件扫描上限（16384）与 diff 交集后的候选上限（256）解耦、前置剔除 exclude_tests 测试路径且 #[cfg(test)] 测试域豁免不扣减生产步数预算（默认 128 步，上限 512 步）、确立确证违规 RC=1 优先于 RC=2 退出码语义，并在报告显式声明 verdictAuthority=deterministic_symbolic_receipts 单一符号裁决边界。\nappsdk-feature: {\"feature_id\": \"FEAT-proj-cb4a27fd-0013\", \"files\": [\".appsdk/requirements.json\", \"scripts/native/adaptive_check.rs\", \"scripts/native/nn_code.rs\", \"tests/nn-code-auto-harvest-and-ast-check.test.mjs\"], \"acceptance_cmd\": \"cargo test --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && node --test tests/nn-code-auto-harvest-and-ast-check.test.mjs tests/nncode-modular-foundry-governance.test.mjs\"}",
+        "version": 1
+      },
+      "version": 25
     }
   ],
   "project_id": "nnanything",
   "schema_version": 1,
-  "version": 24
+  "version": 25
 }
