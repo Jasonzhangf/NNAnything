@@ -23,6 +23,7 @@ mod locate_read;
 mod modular_chips;
 mod ast_query;
 mod adaptive_check;
+mod unused_verify;
 mod telemetry;
 
 use encoder64::{Lang, QueryKind};
@@ -129,6 +130,7 @@ const OUTPUT_MODE_SPECS: &[OutputSpec] = &[
         "terminalReason", "verifiedCount", "verifiedMatches", "gaps", "unverifiedCandidates",
         "diagnosticHint", "skippedExtensions", "executionTrace", "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount", "matchTruncated", "regex", "resolvedAnchor", "candidateAnchors", "mode", "symbolCount", "symbols", "skippedFiles", "truncated",
         "violationCount", "violations", "dismissedCount", "dismissed", "candidateCount", "microChipUsed", "configSource", "verdictAuthority",
+        "allUnused", "unusedCount", "inUseCount", "notFoundCount", "incompleteCount", "ignoreTests", "results",
     ]) },
 ];
 
@@ -572,6 +574,7 @@ Usage:
   nn-code value-flow      --repo <dir> --scope <rel_path> [--language <lang>] --symbol <var> [--direction <origin|sink|both>]
   nn-code ast             --repo <dir> [--scope <rel_path[,...]>] --pattern <ast_pat> [--language <lang>] [--selector <kind>] [--strictness <mode>] [--max-results <1..500>] [--compact]
   nn-code check           --repo <dir> [--staged | --rev <spec> | --all-files] [--scope <rel_path[,...]>] [--config <rel_toml>] [--rule <id[,...]>] [--max-steps <1..512>] [--compact]
+  nn-code unused          --repo <dir> [--scope <rel_path[,...]>] --symbol <name[,name2]> [--language <lang>] [--anchor-file <rel_path>] [--anchor-line <n>] [--ignore-tests] [--max-steps <1..256>] [--compact]
   nn-code search          --repo <dir> --scope <rel_path> --pattern <text> [--regex | --word] [--language <lang>]
   nn-code symbols         --scope <rel_path> --list [--max-results <n>]
   nn-code trace           <--run-id <run_id>|--last [--repo <dir>] [--caller <app>]> [--compact]
@@ -1289,10 +1292,11 @@ fn render_episode_response(
         value["provenanceCommand"] = serde_json::json!(format!("nn-code trace --run-id {run_id}"));
         return Ok(value.to_string());
     }
-    if qk == "check" {
-        let receipt = db.prepare("SELECT raw_payload FROM receipts WHERE run_id=?1 AND op='ADAPTIVE_CHECK' ORDER BY step_idx DESC LIMIT 1")?;
+    if qk == "check" || qk == "unused" {
+        let op_name = if qk == "check" { "ADAPTIVE_CHECK" } else { "UNUSED_VERIFY" };
+        let receipt = db.prepare(&format!("SELECT raw_payload FROM receipts WHERE run_id=?1 AND op='{op_name}' ORDER BY step_idx DESC LIMIT 1"))?;
         receipt.bind_text(1, run_id)?;
-        if receipt.step()? != SQLITE_ROW { return Err("missing ADAPTIVE_CHECK receipt".into()); }
+        if receipt.step()? != SQLITE_ROW { return Err(format!("missing {op_name} receipt")); }
         let mut value: Value = serde_json::from_str(&receipt.col_text(0)).map_err(|e| e.to_string())?;
         value["runId"] = serde_json::json!(run_id);
         value["provenanceCommand"] = serde_json::json!(format!("nn-code trace --run-id {run_id}"));
@@ -2450,13 +2454,13 @@ pub(crate) fn dispatch_read_in(session: &mut CodeSession, cmd: &str, argv: &[Str
     type Read = fn(&mut CodeSession, &[String]) -> ExitCode;
     const READS: &[(&str, Read)] = &[
         ("git", cmd_git_in), ("diff-impact", cmd_diff_impact_in),
-        ("ast", ast_query::run_in), ("check", adaptive_check::run_in),
+        ("ast", ast_query::run_in), ("check", adaptive_check::run_in), ("unused", unused_verify::run_in),
         ("files", files::run_in), ("slice", code_slice::run_in), ("struct", struct_query::run_in),
     ];
     if let Some((_, run)) = READS.iter().find(|(name, _)| *name == cmd) {
         return run(session, argv);
     }
-    if !["search", "symbols", "calls", "value-flow"].contains(&cmd) {
+    if !["search", "symbols", "calls", "value-flow", "discover-verify"].contains(&cmd) {
         return reject_json("UNSUPPORTED_SUBCOMMAND", &format!("unsupported batch command: {cmd}"));
     }
     let mut args = vec![cmd.to_owned()];
@@ -2493,7 +2497,7 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
     type ReadCommand = fn(&[String]) -> ExitCode;
     const READ_COMMANDS: &[(&str, ReadCommand)] = &[
         ("git", cmd_git), ("diff-impact", cmd_diff_impact),
-        ("ast", ast_query::run), ("check", adaptive_check::run),
+        ("ast", ast_query::run), ("check", adaptive_check::run), ("unused", unused_verify::run),
         ("files", files::run), ("slice", code_slice::run), ("struct", struct_query::run), ("batch", files::batch), ("locate-read", locate_read::run),
     ];
     if let Some((_, run)) = READ_COMMANDS.iter().find(|(name, _)| *name == sub) {

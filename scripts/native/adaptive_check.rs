@@ -423,7 +423,7 @@ fn is_allowed_by_rule_scopes(rel_path: &str, allowed_scopes: &[String]) -> bool 
     false
 }
 
-fn is_path_obviously_test(rel_path: &str) -> bool {
+pub(crate) fn is_path_obviously_test(rel_path: &str) -> bool {
     let low = rel_path.to_ascii_lowercase();
     low.starts_with("tests/")
         || low.contains("/tests/")
@@ -434,6 +434,15 @@ fn is_path_obviously_test(rel_path: &str) -> bool {
         || low.contains(".test.")
         || low.contains(".spec.")
         || low.rsplit('/').next().is_some_and(|f| f.starts_with("test_"))
+}
+
+pub(crate) fn is_line_in_test_context(repo_root: &Path, rel_path: &str, target_line: usize) -> bool {
+    if is_path_obviously_test(rel_path) {
+        return true;
+    }
+    inspect_enclosing_scope(repo_root, rel_path, target_line)
+        .map(|obs| obs.is_test_context)
+        .unwrap_or(false)
 }
 
 struct EnclosingScopeObservation {
@@ -1233,7 +1242,7 @@ fn stage_adaptive_verify(env: &mut CheckRuntimeEnv<'_>, mut state: Value) -> Res
                             "--anchor-line".to_string(),
                             decl_line.to_string(),
                             "--max-steps".to_string(),
-                            "8".to_string(),
+                            "32".to_string(),
                             "--caller".to_string(),
                             env.req.caller.clone(),
                         ];

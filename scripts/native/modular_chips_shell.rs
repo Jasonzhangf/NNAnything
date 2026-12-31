@@ -384,17 +384,17 @@ pub fn harvest_episodes_to_foundry(
                     status, COALESCE(terminal_reason, ''), COALESCE(declarations_only, 0), started_at_ms
              FROM episodes
              WHERE run_id = ?1
-               AND query_kind IN ('symbols', 'calls', 'value_flow_origin', 'value_flow_sink', 'check')"
+               AND query_kind IN ('symbols', 'calls', 'value_flow_origin', 'value_flow_sink', 'check', 'unused')"
         } else {
             "SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter,
                     result_mode, anchor_file, max_depth, max_steps, steps_executed,
                     status, COALESCE(terminal_reason, ''), COALESCE(declarations_only, 0), started_at_ms
              FROM episodes e
-             WHERE e.query_kind IN ('symbols', 'calls', 'value_flow_origin', 'value_flow_sink', 'check')
+             WHERE e.query_kind IN ('symbols', 'calls', 'value_flow_origin', 'value_flow_sink', 'check', 'unused')
                AND (e.flywheel_queued = 1
                     OR e.status = 'incomplete'
                     OR e.steps_executed >= 4
-                    OR (e.query_kind = 'check' AND e.steps_executed >= 2)
+                    OR (e.query_kind IN ('check', 'unused') AND e.steps_executed >= 2)
                     OR EXISTS (SELECT 1 FROM decision_steps d WHERE d.run_id = e.run_id AND d.gate_refused IS NOT NULL))
              ORDER BY e.started_at_ms DESC
              LIMIT ?1"
@@ -455,9 +455,14 @@ pub fn harvest_episodes_to_foundry(
         started_at_ms,
     ) in episodes
     {
+        let decoded_qk = if qk_str == "unused" {
+            Some(QueryKind::Symbols)
+        } else {
+            QueryKind::from_str(&qk_str)
+        };
         let Some((op_id, qk)) = harvest_operator_route(
             qk_str == "check",
-            QueryKind::from_str(&qk_str),
+            decoded_qk,
         )? else {
             continue;
         };
@@ -517,6 +522,18 @@ pub fn harvest_episodes_to_foundry(
         if relevant_files.is_empty() {
             for k in expected_versions.keys().take(4) {
                 relevant_files.insert(k.clone());
+            }
+        }
+        if relevant_files.is_empty() {
+            let st = db.prepare("SELECT target_arg FROM decision_steps WHERE run_id = ?1 ORDER BY step_idx ASC, cand_idx ASC")?;
+            st.bind_text(1, &run_id)?;
+            while st.step()? == SQLITE_ROW && relevant_files.len() < 4 {
+                let targ = st.col_text(0);
+                if let Ok(arg_v) = parse_json(&targ) {
+                    if let Some(f) = arg_v.field_str("file") {
+                        relevant_files.insert(f.to_string());
+                    }
+                }
             }
         }
 

@@ -674,9 +674,36 @@
         "version": 1
       },
       "version": 25
+    },
+    {
+      "request": {
+        "authorization": {
+          "role": "user",
+          "source": "NNCODE 100% 精度红线确立与 Alpha 内测指令会话，2026-12-31（America/Los_Angeles）",
+          "original_text": "保证精度是必须的，不能保证精度的不要做；可以，你来完成，并且我们可以在alpha的时候就内部测试"
+        },
+        "base_version": 0,
+        "operation": "create",
+        "project_id": "nnanything",
+        "request_id": "nnanything-alpha-ast-gap-closure-and-unused-verifier-20261231",
+        "requirement_id": "req-nn-code-deterministic-ast-gap-closure-and-unused-verifier",
+        "text": "FEAT-proj-cb4a27fd-0014：严格遵循用户「保证精度是必须的，不能保证精度的不要做」红线（微芯片仅减少探测步数、绝不改变最终符号真值集合），在 ast_verify.rs 闭环本机实测最高频确定性缺口（Rust 纯表达式求值透明宏白名单穿透与本地重定义/嵌套不透明宏 fail-closed 保护，消除 serde_json::json!/assert_eq!/format!/vec!/anyhow! 假缺口；TS/JS catch(error) 词法块绑定锚定及未逃逸局部变量对 console.error/静态属性键的非别名排除），并落地 4N3E SESE 确定性零消费者死代码消融核验算子 nn-code unused（workflows/code-unused-verify.graph.json + scripts/native/unused_verify.rs，支持 op-symbol-disambig FiLM 1 步早停证伪、自递归排除、跨文件遮蔽/export * 声学守卫、--ignore-tests 测试域分离与结构化配置绑定扫描）。\nappsdk-feature: {\"feature_id\": \"FEAT-proj-cb4a27fd-0014\", \"files\": [\".appsdk/requirements.json\", \".tables/modules/production-map.md\", \"docs/skills/nn-code/SKILL.md\", \"scripts/native/adaptive_check.rs\", \"scripts/native/ast_verify.rs\", \"scripts/native/modular_chips_shell.rs\", \"scripts/native/nn_code.rs\", \"scripts/native/sqlite.rs\", \"scripts/native/unused_verify.rs\", \"tests/nn-code-alpha-precision-and-unused.test.mjs\", \"tests/nn-code-chips.test.mjs\", \"tests/nncode-modular-foundry-governance.test.mjs\", \"workflows/README.md\", \"workflows/code-unused-verify.graph.json\"], \"acceptance_cmd\": \"cargo test --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && node --test tests/nn-code-alpha-precision-and-unused.test.mjs tests/nncode-modular-foundry-governance.test.mjs\"}"
+      },
+      "result": {
+        "authorization": {
+          "role": "user",
+          "source": "NNCODE 100% 精度红线确立与 Alpha 内测指令会话，2026-12-31（America/Los_Angeles）",
+          "original_text": "保证精度是必须的，不能保证精度的不要做；可以，你来完成，并且我们可以在alpha的时候就内部测试"
+        },
+        "requirement_id": "req-nn-code-deterministic-ast-gap-closure-and-unused-verifier",
+        "status": "active",
+        "text": "FEAT-proj-cb4a27fd-0014：严格遵循用户「保证精度是必须的，不能保证精度的不要做」红线（微芯片仅减少探测步数、绝不改变最终符号真值集合），在 ast_verify.rs 闭环本机实测最高频确定性缺口（Rust 纯表达式求值透明宏白名单穿透与本地重定义/嵌套不透明宏 fail-closed 保护，消除 serde_json::json!/assert_eq!/format!/vec!/anyhow! 假缺口；TS/JS catch(error) 词法块绑定锚定及未逃逸局部变量对 console.error/静态属性键的非别名排除），并落地 4N3E SESE 确定性零消费者死代码消融核验算子 nn-code unused（workflows/code-unused-verify.graph.json + scripts/native/unused_verify.rs，支持 op-symbol-disambig FiLM 1 步早停证伪、自递归排除、跨文件遮蔽/export * 声学守卫、--ignore-tests 测试域分离与结构化配置绑定扫描）。\nappsdk-feature: {\"feature_id\": \"FEAT-proj-cb4a27fd-0014\", \"files\": [\".appsdk/requirements.json\", \".tables/modules/production-map.md\", \"docs/skills/nn-code/SKILL.md\", \"scripts/native/adaptive_check.rs\", \"scripts/native/ast_verify.rs\", \"scripts/native/modular_chips_shell.rs\", \"scripts/native/nn_code.rs\", \"scripts/native/sqlite.rs\", \"scripts/native/unused_verify.rs\", \"tests/nn-code-alpha-precision-and-unused.test.mjs\", \"tests/nn-code-chips.test.mjs\", \"tests/nncode-modular-foundry-governance.test.mjs\", \"workflows/README.md\", \"workflows/code-unused-verify.graph.json\"], \"acceptance_cmd\": \"cargo test --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && node --test tests/nn-code-alpha-precision-and-unused.test.mjs tests/nncode-modular-foundry-governance.test.mjs\"}",
+        "version": 1
+      },
+      "version": 26
     }
   ],
   "project_id": "nnanything",
   "schema_version": 1,
-  "version": 25
+  "version": 26
 }

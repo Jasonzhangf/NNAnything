@@ -59,6 +59,7 @@ test('modular foundry SESE workflow graphs are acyclic single-entry single-exit'
   verifySeseAcyclicGraph('workflows/code-modular-chip-dispatch.graph.json', 5, 4);
   verifySeseAcyclicGraph('workflows/code-operator-foundry-promotion.graph.json', 6, 5);
   verifySeseAcyclicGraph('workflows/code-adaptive-check.graph.json', 4, 3);
+  verifySeseAcyclicGraph('workflows/code-unused-verify.graph.json', 4, 3);
 });
 
 test('unified reasoning roadmap and modular foundry docs resolve all relative Markdown links', () => {
@@ -124,4 +125,18 @@ test('AppSDK requirements ledger binds FEAT-proj-cb4a27fd-0010 and FEAT-proj-cb4
   assert.ok(feat12, 'missing req-nn-code-auto-harvest-and-adaptive-ast-check');
   assert.equal(feat12.result.status, 'active');
   assert.ok(feat12.result.text.includes('FEAT-proj-cb4a27fd-0012'));
+
+  const feat13 = req.changes.find(
+    (c) => c.result?.requirement_id === 'req-nn-code-check-prediff-cap-and-rc1-precedence',
+  );
+  assert.ok(feat13, 'missing req-nn-code-check-prediff-cap-and-rc1-precedence');
+  assert.equal(feat13.result.status, 'active');
+  assert.ok(feat13.result.text.includes('FEAT-proj-cb4a27fd-0013'));
+
+  const feat14 = req.changes.find(
+    (c) => c.result?.requirement_id === 'req-nn-code-deterministic-ast-gap-closure-and-unused-verifier',
+  );
+  assert.ok(feat14, 'missing req-nn-code-deterministic-ast-gap-closure-and-unused-verifier');
+  assert.equal(feat14.result.status, 'active');
+  assert.ok(feat14.result.text.includes('FEAT-proj-cb4a27fd-0014'));
 });

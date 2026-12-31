@@ -1,6 +1,6 @@
 ---
 name: nn-code
-description: "代码搜索、通用 AST 结构匹配、值流追踪、提交前自适应违规校验与影响面核验。准备使用 grep、rg、ast-grep 列顶层符号、搜标识符、匹配语法树结构或在提交前校验变更违规时使用。查定义、引用、调用者、值流，多命令自适应复核代码违规。支持 TS、JS、Rust、Python、C/C++、Swift。"
+description: "代码搜索、通用 AST 结构匹配、值流追踪、提交前自适应违规校验、确定性零消费者死代码核验与影响面核验。准备使用 grep、rg、ast-grep 列顶层符号、搜标识符、匹配语法树结构、核验符号是否零消费者可安全删除或在提交前校验变更违规时使用。查定义、引用、调用者、值流、零消费者证明，支持 TS、JS、Rust、Python、C/C++、Swift。"
 ---
 
 # nn-code 源码查询
@@ -27,8 +27,11 @@ description: "代码搜索、通用 AST 结构匹配、值流追踪、提交前�
 `nn-code ast --repo . --scope src --language rust --pattern '$EXPR.unwrap()' [--selector <kind>] [--strictness <cst|smart|ast|relaxed|signature|template>] [--max-results 100]`
 调用只读 Tree-Sitter `ast-grep`（`run --json=stream`），天然跳过注释与字符串字面量，提取单/多元变量至 `captures` 并返回 1-based 行列与 `fileBlake3` 快照。属于确定性扫描（`flywheel_queued = 0`），支持 `batch --stdin` 与 `trace --run-id` 回放。
 
-`nn-code check --repo . [--staged | --rev <base[..head]> | --all-files] [--scope src] [--config .nncode/checks.toml] [--rule <id[,...]>] [--max-steps 24]`
-执行 4 节点 SESE 自适应校验循环（`code-adaptive-check`）：默认加载跨语言通用编程守卫（`silent-swallow`、`panic-unwrap`、`allow-suppress`、`raw-git-exec`），并自动合并仓库 `<repo>/.nncode/checks.toml`（零硬编码规则）。锁定变更行与新增未追踪文件后，由 `op-diagnose-rank.nnbin` FiLM 微芯片对候选复核动作打分，按中间回执动态组合 `ast-grep` → `slice` 词法测试域核验（自动豁免 `#[cfg(test)]`/`#[test]` 等测试代码）→ `value-flow --direction sink`（核验捕获变量是否已流入日志/处理汇点）→ `calls --direction callers`（挂载上游调用链）。零违规退出 `0`，确证违规退出 `1`，步数预算不足退出 `2`，配置或参数错误退出 `4`。
+`nn-code check --repo . [--staged | --rev <base[..head]> | --all-files] [--scope src] [--config .nncode/checks.toml] [--rule <id[,...]>] [--max-steps 128]`
+执行 4 节点 SESE 自适应校验循环（`code-adaptive-check`）：默认加载跨语言通用编程守卫（`silent-swallow`、`panic-unwrap`、`allow-suppress`、`raw-git-exec`），并自动合并仓库 `<repo>/.nncode/checks.toml`（零硬编码规则）。锁定变更行与新增未追踪文件后，由 `op-diagnose-rank.nnbin` FiLM 微芯片对候选复核动作打分，按中间回执动态组合 `ast-grep` → `slice` 词法测试域核验（自动豁免 `#[cfg(test)]`/`#[test]` 等测试代码且不扣减生产步数预算）→ `value-flow --direction sink`（核验捕获变量是否已流入日志/处理汇点）→ `calls --direction callers`（挂载上游调用链）。最终裁决严格由确定性符号回执给出（`verdictAuthority = "deterministic_symbolic_receipts"`）：零违规退出 `0`，确证违规优先退出 `1`，存在未闭合缺口或预算耗尽退出 `2`，配置或参数错误退出 `4`。
+
+`nn-code unused --repo . [--scope src,tests] --symbol <name[,name2]> [--language <lang>] [--anchor-file <rel_path>] [--anchor-line <n>] [--ignore-tests] [--max-steps 64] [--compact]`
+执行 4 节点 SESE 确定性零消费者消融核验（`code-unused-verify`）：先定位唯一声明锚点（多处同名声明未传 `--anchor-file` 时诚实返回 `RC=2` `MULTIPLE_DECLARATIONS_ANCHOR_REQUIRED`），再由 `op-symbol-disambig.nnbin` FiLM 微芯片对候选引用文件按“最可能存在真实生产消费者”排序——一旦核实第 1 处真实消费者立即 1 步早停（`earlyStoppedOnWitness: true`，返回 `RC=1` `in_use_code`）；自动排除声明体内部的自递归调用、跨文件同名 `module_shadow`/`local_shadow` 与（开启 `--ignore-tests` 时的）测试消费者，同时扫描 `.json`/`.toml`/`.yaml` 配置绑定（命中返回 `RC=1` `in_use_config`）。遇到不透明宏或 `export *` 桶重导出无法静态证伪时诚实返回 `RC=2` `incomplete_gap`（`unused: false`）；仅在全范围穷举证伪且零缺口时返回 `RC=0`（`unused: true, verdict: "proven_unused"`）。
 
 ## Git 与变更影响（候选入口）
 

@@ -61,6 +61,7 @@ source_paths:
   - workflows/code-modular-chip-dispatch.graph.json
   - workflows/code-operator-foundry-promotion.graph.json
   - workflows/code-adaptive-check.graph.json
+  - workflows/code-unused-verify.graph.json
   - workflows/browser-visual-overlay.graph.json
   - workflows/browser-capture.graph.json
   - workflows/node-training.workflow.json
@@ -90,8 +91,10 @@ source_paths:
   - scripts/native/nn_code.rs
   - scripts/native/code_chips.rs
   - scripts/native/modular_chips.rs
+  - scripts/native/modular_chips_shell.rs
   - scripts/native/ast_query.rs
   - scripts/native/adaptive_check.rs
+  - scripts/native/unused_verify.rs
   - scripts/native/git_readonly.rs
   - scripts/native/sqlite.rs
   - scripts/native/ast_verify.rs
@@ -238,7 +241,7 @@ source_paths:
 | C++ direct calls | scripts/native/rg_exec.rs and flywheel.rs → cpp_call_verify.rs → cpp-direct-call-observation.ts | Versioned RG candidates and confined Clang evidence | The chosen VERIFY_CALL_AT batch sends the retained source bytes to Clang once. Publish edges with a bound same-file declaration and report unsupported scope or depth. Replay compares the original compiler batch before labeling. |
 | nn-browser single-table | scripts/native/nn_browser.rs + browser_tables.rs + browser_features.rs + browser_flywheel.rs + application/browser-runner/driver.mjs | `~/.nn-node/nn_browser_state.sqlite3` + `~/.nn-node/models/nn-browser-policy.nnbin` | Atomic episode and condition ledger. Persist the decision before dispatch. Run and trace reference the observed frames and the matching action receipt. Missing or mismatched receipts leave effects unknown. observation_failures records the failed phase and protocol code atomically with the terminal status. Missing historical phase evidence remains null. Evidence storage errors stop the run. Pure viewport `[0, vw] x [0, vh]`, 5-point hit witness, WeakRef freshness, 12 humanized operators and 5-rule promotion gate. |
 | DOM classify / Extension | lib/browser.ts + browser-classify.ts; extension/content.ts → controller.ts | DOM candidate/basic-kind configs; content imports browser-visual-overlay.graph.json 4N3E and browser-capture.graph.json 1N0E | live DOM → candidates → classify → present; capture separate; top document only, iframe/shadow unobserved coverage not claimed |
-| nn-code modular foundry & micro-chips | scripts/native/modular_chips.rs + code_chips.rs + ast_query.rs + adaptive_check.rs + flywheel.rs + nn_code.rs (`ast`, `check`, `flywheel tick/chips-status/sync-chips/harvest-foundry`); scripts/native/nn_infer.rs + train_entry.rs + film.rs + flywheel_core.rs | code-modular-chip-dispatch.graph.json (5N4E), code-operator-foundry-promotion.graph.json (6N5E) & code-adaptive-check.graph.json (4N3E); `~/.nn-node/models/chips/op-*.nnbin` & `/Volumes/Intel/nn-code-foundry` | deterministic L0/L1 ops (including `nn-code ast` via `ast-grep`) keep `flywheel_queued=0`; `nn-code check` executes config-driven (`.nncode/checks.toml` + builtin TOML) multi-step `git diff`/`ast-grep`/`slice`/`value-flow`/`calls` verification scored by `op-diagnose-rank.nnbin` (`rank64_film`); 2h `flywheel tick` & `daemon` auto-harvest conflict/incomplete/multi-step episodes (`blobs/<git_blob_sha40>` + daily shards) and hot-sync 5-gate blessed cartridges with `skipped_unmounted` fallback |
+| nn-code modular foundry & micro-chips | scripts/native/modular_chips.rs + code_chips.rs + ast_query.rs + adaptive_check.rs + unused_verify.rs + ast_verify.rs + flywheel.rs + nn_code.rs (`ast`, `check`, `unused`, `flywheel tick/chips-status/sync-chips/harvest-foundry`); scripts/native/nn_infer.rs + train_entry.rs + film.rs + flywheel_core.rs | code-modular-chip-dispatch.graph.json (5N4E), code-operator-foundry-promotion.graph.json (6N5E), code-adaptive-check.graph.json (4N3E) & code-unused-verify.graph.json (4N3E); `~/.nn-node/models/chips/op-*.nnbin` & `/Volumes/Intel/nn-code-foundry` | neural micro-chips strictly optimize step ordering while `verdictAuthority = deterministic_symbolic_receipts` owns 100% of truth sets; `nn-code check` runs config-driven pre-commit adaptive checks; `nn-code unused` proves zero-consumer ablation (with `op-symbol-disambig.nnbin` 1-step witness early-stop, `--ignore-tests`, and config binding checks); 2h `flywheel tick` & `daemon` auto-harvest conflict/incomplete/multi-step episodes and hot-sync 5-gate blessed cartridges |
 | training / model evolution | lib/training.ts; cli-training.ts; cli-goal.ts; scripts/native/browser_flywheel.rs | node-training workflow configs; model-evolution.graph.json and model-conflict-design.graph.json | 5-condition promotion gate (non-empty independent verification, 0 feature collisions, 0 anchor regressions, positive verification gain, reload parity + CAS digest check) |
 
 ## Executable rule owners

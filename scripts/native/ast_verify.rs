@@ -506,6 +506,264 @@ pub fn verify_site_ast(
         target_symbol, line, col, anchor_file, anchor_line, anchor_col, imported_anchor)
 }
 
+// Closed allowlist of Rust expression-evaluating macros whose non-literal tokens evaluate
+// directly in the enclosing lexical scope without binding new pattern identifiers or
+// stringifying raw identifier tokens (`matches!`, `stringify!`, `cfg!`, and `tracing::*`
+// `key = val` field macros are intentionally excluded). Locally defined `macro_rules!` or
+// `use ... as <name>` aliases automatically disable transparency (fail-closed, not a protocol table).
+const RUST_TRANSPARENT_EXPR_MACROS: &[&str] = &[
+    "vec",
+    "format",
+    "format_args",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "write",
+    "writeln",
+    "panic",
+    "unreachable",
+    "todo",
+    "unimplemented",
+    "dbg",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "json",
+    "anyhow",
+    "bail",
+    "ensure",
+];
+
+const HOST_CONSOLE_METHODS: &[&str] = &["log", "info", "warn", "error", "debug", "trace"];
+
+fn is_tsjs_catch_decl(tokens: &[Token], ident_idx: usize) -> Option<(usize, usize)> {
+    if ident_idx < 2 || !matches!(tokens.get(ident_idx).map(|t| &t.kind), Some(TokKind::Ident(_))) {
+        return None;
+    }
+    if tokens[ident_idx - 1].kind != TokKind::Punct('(') {
+        return None;
+    }
+    if !matches!(&tokens[ident_idx - 2].kind, TokKind::Ident(k) if k == "catch")
+        || !tsjs_decl_position(tokens, ident_idx - 2)
+    {
+        return None;
+    }
+    let close_paren = matching_close(tokens, ident_idx - 1, '(', ')')?;
+    if close_paren != ident_idx + 1
+        && tokens.get(ident_idx + 1).map(|t| &t.kind) != Some(&TokKind::Punct(':'))
+    {
+        return None;
+    }
+    if tokens.get(close_paren + 1).map(|t| &t.kind) != Some(&TokKind::Punct('{')) {
+        return None;
+    }
+    let close_brace = matching_close(tokens, close_paren + 1, '{', '}')?;
+    Some((ident_idx - 1, close_brace))
+}
+
+fn is_unmodified_host_console(tokens: &[Token]) -> bool {
+    tokens.iter().enumerate().all(|(idx, tok)| {
+        let TokKind::Ident(name) = &tok.kind else {
+            return true;
+        };
+        if name != "console" {
+            return true;
+        }
+        if idx >= 1 && tokens[idx - 1].kind == TokKind::Punct('.') {
+            return true;
+        }
+        let prev = idx.checked_sub(1).map(|p| &tokens[p].kind);
+        let not_decl = !matches!(
+            prev,
+            Some(TokKind::Ident(k))
+                if matches!(k.as_str(), "let" | "const" | "var" | "function" | "class" | "import" | "as")
+        );
+        let is_method_read = tokens.get(idx + 1).map(|t| &t.kind) == Some(&TokKind::Punct('.'))
+            && matches!(tokens.get(idx + 2).map(|t| &t.kind), Some(TokKind::Ident(_)))
+            && tokens.get(idx + 3).map(|t| &t.kind) != Some(&TokKind::Punct('='));
+        not_decl && is_method_read
+    })
+}
+
+fn is_unmodified_host_string_ctor(tokens: &[Token]) -> bool {
+    tokens.iter().enumerate().all(|(idx, tok)| {
+        let TokKind::Ident(name) = &tok.kind else {
+            return true;
+        };
+        if name != "String" {
+            return true;
+        }
+        if idx >= 1 && tokens[idx - 1].kind == TokKind::Punct('.') {
+            return true;
+        }
+        let prev = idx.checked_sub(1).map(|p| &tokens[p].kind);
+        !matches!(
+            prev,
+            Some(TokKind::Ident(k))
+                if matches!(k.as_str(), "let" | "const" | "var" | "function" | "class" | "import" | "as" | "type" | "interface")
+        ) && tokens.get(idx + 1).map(|t| &t.kind) != Some(&TokKind::Punct('='))
+    })
+}
+
+fn is_direct_arg_of_host_sink(
+    tokens: &[Token],
+    arg_idx: usize,
+    console_pure: bool,
+    string_pure: bool,
+) -> bool {
+    let prev = arg_idx.checked_sub(1).map(|p| &tokens[p].kind);
+    let next = tokens.get(arg_idx + 1).map(|t| &t.kind);
+    if !matches!(prev, Some(TokKind::Punct('(' | ',')))
+        || !matches!(next, Some(TokKind::Punct(')' | ',')))
+    {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut open_paren = None;
+    for k in (0..arg_idx).rev() {
+        match tokens[k].kind {
+            TokKind::Punct(')' | ']' | '}') => depth += 1,
+            TokKind::Punct('[' | '{') => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            TokKind::Punct('(') => {
+                if depth == 0 {
+                    open_paren = Some(k);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    let Some(op_idx) = open_paren else {
+        return false;
+    };
+    if string_pure
+        && op_idx >= 1
+        && matches!(&tokens[op_idx - 1].kind, TokKind::Ident(s) if s == "String")
+        && (op_idx < 2 || tokens[op_idx - 2].kind != TokKind::Punct('.'))
+    {
+        return true;
+    }
+    if console_pure
+        && op_idx >= 3
+        && matches!(&tokens[op_idx - 1].kind, TokKind::Ident(m) if HOST_CONSOLE_METHODS.contains(&m.as_str()))
+        && tokens[op_idx - 2].kind == TokKind::Punct('.')
+        && matches!(&tokens[op_idx - 3].kind, TokKind::Ident(c) if c == "console")
+        && (op_idx < 4 || tokens[op_idx - 4].kind != TokKind::Punct('.'))
+    {
+        return true;
+    }
+    false
+}
+
+fn non_escaping_block_local_independent_of_member(
+    prepared: &PreparedSiteAst<'_>,
+    rel_path: &str,
+    query_kind: QueryKind,
+    site_idx: usize,
+    is_member_site: bool,
+    is_property_key: bool,
+    target_symbol: &str,
+    anchor_file: Option<&str>,
+    anchor_line: Option<usize>,
+    anchor_col: Option<usize>,
+) -> bool {
+    if anchor_file != Some(rel_path) {
+        return false;
+    }
+    let Some(aline) = anchor_line else {
+        return false;
+    };
+    let Ok(Some(decl_idx)) = prepared.lexical_anchor(target_symbol, aline, anchor_col) else {
+        return false;
+    };
+    let Some(locals) = prepared.lexical.get(target_symbol) else {
+        return false;
+    };
+    let Some(binding) = locals.iter().find(|b| b.declaration == decl_idx) else {
+        return false;
+    };
+    let tokens = &prepared.tokens;
+
+    if is_property_key && matches!(query_kind, QueryKind::ValueFlowOrigin | QueryKind::ValueFlowSink) {
+        return true;
+    }
+
+    let console_pure = is_unmodified_host_console(tokens);
+    if is_member_site
+        && console_pure
+        && site_idx >= 2
+        && tokens[site_idx - 1].kind == TokKind::Punct('.')
+        && matches!(&tokens[site_idx - 2].kind, TokKind::Ident(c) if c == "console")
+        && (site_idx < 3 || tokens[site_idx - 3].kind != TokKind::Punct('.'))
+    {
+        return true;
+    }
+
+    let string_pure = is_unmodified_host_string_ctor(tokens);
+    for idx in binding.scope.start..binding.scope.end.min(tokens.len()) {
+        if idx == decl_idx {
+            continue;
+        }
+        if !matches!(&tokens[idx].kind, TokKind::Ident(s) if s == target_symbol) {
+            continue;
+        }
+        if idx >= 1 && tokens[idx - 1].kind == TokKind::Punct('.') {
+            continue;
+        }
+        if tokens.get(idx + 1).map(|t| &t.kind) == Some(&TokKind::Punct(':'))
+            && idx >= 1
+            && matches!(tokens[idx - 1].kind, TokKind::Punct('{' | ','))
+        {
+            continue;
+        }
+        let shadowed_by_inner = locals.iter().any(|inner| {
+            inner.declaration != decl_idx
+                && inner.scope.start > binding.scope.start
+                && inner.scope.contains(&idx)
+        });
+        if shadowed_by_inner {
+            continue;
+        }
+
+        let prev = idx.checked_sub(1).map(|p| &tokens[p].kind);
+        let next1 = tokens.get(idx + 1).map(|t| &t.kind);
+        let next2 = tokens.get(idx + 2).map(|t| &t.kind);
+        let next3 = tokens.get(idx + 3).map(|t| &t.kind);
+        let next4 = tokens.get(idx + 4).map(|t| &t.kind);
+
+        let is_plain_field_read = (next1 == Some(&TokKind::Punct('.'))
+            && matches!(next2, Some(TokKind::Ident(_)))
+            && !matches!(next3, Some(TokKind::Punct('(' | '=')) | Some(TokKind::AugAssign)))
+            || (next1 == Some(&TokKind::Punct('?'))
+                && next2 == Some(&TokKind::Punct('.'))
+                && matches!(next3, Some(TokKind::Ident(_)))
+                && !matches!(next4, Some(TokKind::Punct('(' | '=')) | Some(TokKind::AugAssign)));
+
+        let is_primitive_test = matches!(prev, Some(TokKind::Punct('!')) | Some(TokKind::EqEq))
+            || matches!(prev, Some(TokKind::Ident(k)) if k == "typeof")
+            || matches!(next1, Some(TokKind::EqEq))
+            || matches!(next1, Some(TokKind::Ident(k)) if k == "instanceof");
+
+        let is_host_sink_arg =
+            is_direct_arg_of_host_sink(tokens, idx, console_pure, string_pure);
+
+        if !(is_plain_field_read || is_primitive_test || is_host_sink_arg) {
+            return false;
+        }
+    }
+    true
+}
+
 // Request-local parse only. Its borrowed source cannot outlive or cross the file snapshot.
 pub struct PreparedSiteAst<'a> {
     tokens: Vec<Token>,
@@ -514,6 +772,7 @@ pub struct PreparedSiteAst<'a> {
     lines: Vec<&'a str>,
     blocks: Vec<ItemBlock>,
     macro_ranges: Vec<(usize, usize, String)>,
+    defined_or_aliased_macros: BTreeSet<String>,
     swift_enum_cases: BTreeSet<usize>,
 }
 
@@ -546,6 +805,16 @@ fn lexical_bindings(tokens: &[Token]) -> BTreeMap<String, Vec<LocalBinding>> {
                                 declaration, scope: open..i,
                             });
                         }
+                    }
+                }
+            }
+            TokKind::Ident(kw) if kw == "catch" && tsjs_decl_position(tokens, i) => {
+                if let Some((scope_open, scope_end)) = is_tsjs_catch_decl(tokens, i + 2) {
+                    if let TokKind::Ident(name) = &tokens[i + 2].kind {
+                        bindings.entry(name.clone()).or_default().push(LocalBinding {
+                            declaration: i + 2,
+                            scope: scope_open..scope_end,
+                        });
                     }
                 }
             }
@@ -593,16 +862,26 @@ impl<'a> PreparedSiteAst<'a> {
 
     // Only a uniquely identified outer declaration can supply a direct named import.
     fn lexical_anchor(&self, symbol: &str, line: usize, col: Option<usize>) -> Result<Option<usize>, ()> {
-        let mut declarations = self.tokens.windows(2).enumerate().filter(|(i, pair)| {
-            pair[1].line == line && col.is_none_or(|c| pair[1].col == c)
-                && matches!(&pair[1].kind, TokKind::Ident(s) if s == symbol)
-                && matches!(&pair[0].kind, TokKind::Ident(k) if matches!(k.as_str(), "let" | "const" | "var" | "function" | "class"))
-                && tsjs_decl_position(&self.tokens, *i)
+        let mut declarations = self.tokens.iter().enumerate().filter_map(|(decl_idx, tok)| {
+            if tok.line != line || !col.is_none_or(|c| tok.col == c) {
+                return None;
+            }
+            if !matches!(&tok.kind, TokKind::Ident(s) if s == symbol) {
+                return None;
+            }
+            let kw_decl = decl_idx >= 1
+                && matches!(
+                    &self.tokens[decl_idx - 1].kind,
+                    TokKind::Ident(k) if matches!(k.as_str(), "let" | "const" | "var" | "function" | "class")
+                )
+                && tsjs_decl_position(&self.tokens, decl_idx - 1);
+            let catch_decl = is_tsjs_catch_decl(&self.tokens, decl_idx).is_some();
+            (kw_decl || catch_decl).then_some(decl_idx)
         });
-        let (i, _) = declarations.next().ok_or(())?;
+        let decl_idx = declarations.next().ok_or(())?;
         if declarations.next().is_some() { return Err(()); }
         Ok(self.lexical.get(symbol).and_then(|locals| locals.iter()
-            .find(|b| b.declaration == i + 1).map(|b| b.declaration)))
+            .find(|b| b.declaration == decl_idx).map(|b| b.declaration)))
     }
 }
 
@@ -657,7 +936,27 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
         .collect();
     let mut blocks: Vec<ItemBlock> = Vec::new();
     let mut macro_ranges = Vec::new();
+    let mut defined_or_aliased_macros = BTreeSet::new();
     let mut swift_enum_cases = BTreeSet::new();
+
+    if lang == Lang::Rust {
+        for idx in 0..tokens.len() {
+            if matches!(&tokens[idx].kind, TokKind::Ident(s) if s == "macro_rules")
+                && tokens.get(idx + 1).map(|t| &t.kind) == Some(&TokKind::Punct('!'))
+            {
+                if let Some(TokKind::Ident(defined)) = tokens.get(idx + 2).map(|t| &t.kind) {
+                    defined_or_aliased_macros.insert(defined.clone());
+                }
+            } else if matches!(&tokens[idx].kind, TokKind::Ident(s) if s == "as")
+                && idx >= 1
+                && matches!(tokens[idx - 1].kind, TokKind::Ident(_))
+            {
+                if let Some(TokKind::Ident(alias)) = tokens.get(idx + 1).map(|t| &t.kind) {
+                    defined_or_aliased_macros.insert(alias.clone());
+                }
+            }
+        }
+    }
 
     let mut i = 0usize;
     let mut pending_cfg_non_test = false;
@@ -827,7 +1126,16 @@ fn prepare_site_ast(src: &str, lang: Lang) -> PreparedSiteAst<'_> {
         i += 1;
     }
     let lexical = if matches!(lang, Lang::Ts | Lang::Js) { lexical_bindings(&tokens) } else { BTreeMap::new() };
-    PreparedSiteAst { tokens, lexical, named_imports, lines, blocks, macro_ranges, swift_enum_cases }
+    PreparedSiteAst {
+        tokens,
+        lexical,
+        named_imports,
+        lines,
+        blocks,
+        macro_ranges,
+        defined_or_aliased_macros,
+        swift_enum_cases,
+    }
 }
 
 pub fn verify_prepared_site_ast(
@@ -849,11 +1157,11 @@ pub fn verify_prepared_site_ast(
     let blocks = &prepared.blocks;
     let raw_line = prepared.lines.get(line.saturating_sub(1)).copied().unwrap_or("");
     let mut unrelated_macros = Vec::new();
-    let mut target_inside_macro = None;
+    let mut enclosing_macros: Vec<&str> = Vec::new();
     for (start, end, name) in &prepared.macro_ranges {
         if (tokens[*start].line, tokens[*start].col) < (line, col)
             && (line, col) < (tokens[*end].line, tokens[*end].col) {
-            target_inside_macro = Some(name.clone());
+            enclosing_macros.push(name.as_str());
         } else {
             unrelated_macros.push(tokens[*start].line);
         }
@@ -890,7 +1198,15 @@ pub fn verify_prepared_site_ast(
         };
     };
 
-    if let Some(mac) = target_inside_macro {
+    let followed_by_eq = tokens.get(t_idx + 1).map(|t| &t.kind) == Some(&TokKind::Punct('='));
+    let opaque_macro = enclosing_macros.iter().copied().find(|mac| {
+        !RUST_TRANSPARENT_EXPR_MACROS.contains(mac)
+            || prepared.defined_or_aliased_macros.contains(*mac)
+            || (*mac == "json" && target_symbol == "null")
+            || followed_by_eq
+    });
+
+    if let Some(mac) = opaque_macro {
         return SiteAnalysis {
             fact_state: "blocking_gap",
             entity_kind: match tokens.get(t_idx + 1).map(|t| &t.kind) {
@@ -900,7 +1216,7 @@ pub fn verify_prepared_site_ast(
             end_line: line,
             end_col: tokens[t_idx].col + target_symbol.chars().count(),
             caller_symbol: None,
-            linked_symbol: Some(mac),
+            linked_symbol: Some(mac.to_string()),
             resolved_dep_files: Vec::new(),
             gap_code: Some("RUST_SITE_INSIDE_UNEXPANDED_MACRO".to_string()),
             unrelated_macro_lines: unrelated_macros,
@@ -1015,11 +1331,25 @@ pub fn verify_prepared_site_ast(
         }
     };
     if matches!(lang, Lang::Ts | Lang::Js) && anchor_file.is_some() && (is_member_site || is_property_key) {
-        let independent = anchored_lexical_function
-            && independent_object_property(tokens, t_idx, target_symbol);
+        let independent = (anchored_lexical_function
+            && independent_object_property(tokens, t_idx, target_symbol))
+            || non_escaping_block_local_independent_of_member(
+                prepared,
+                rel_path,
+                query_kind,
+                t_idx,
+                is_member_site,
+                is_property_key,
+                target_symbol,
+                anchor_file,
+                anchor_line,
+                anchor_col,
+            );
         return binding_result(MEMBER_BINDING_RULES, independent, unrelated_macros);
     }
 
+    let is_catch_param_decl = matches!(lang, Lang::Ts | Lang::Js)
+        && is_tsjs_catch_decl(tokens, t_idx).is_some();
     let prev_is_decl_kw = matches!(
         prev1,
         Some(TokKind::Ident(k))
@@ -1110,13 +1440,14 @@ pub fn verify_prepared_site_ast(
 
     let is_plain_assignment = matches!(next1, Some(TokKind::Punct('=')));
     let is_write_site = prev_is_decl_kw
+        || is_catch_param_decl
         || is_plain_assignment
         || matches!(next1, Some(TokKind::AugAssign))
         || enclosing_fn
             .map(|f| f.start_line == line && f.params_and_locals.contains_key(target_symbol))
             .unwrap_or(false);
     // Compound assignment consumes the old value. A plain assignment target does not.
-    let is_pure_decl = (prev_is_decl_kw || is_swift_enum_case || method_head) && !is_call_expr;
+    let is_pure_decl = (prev_is_decl_kw || is_catch_param_decl || is_swift_enum_case || method_head) && !is_call_expr;
     let is_read_site = !is_pure_decl && !is_plain_assignment;
 
     let is_value_flow_site = match query_kind {
@@ -1258,13 +1589,187 @@ mod ast_verify_tests {
     use super::*;
 
     #[test]
-    fn macro_context_respects_token_boundaries() {
-        let src = "seed(); opaque!(seed());";
-        let site = |col| verify_site_ast(std::path::Path::new("."), "a.rs", src, Lang::Rust,
-            QueryKind::Calls, AtomicOp::VerifyCallAt, "seed", 1, col, None, None, None, None);
-        assert_eq!(site(1).fact_state, "verified_match");
-        assert_eq!(site(17).fact_state, "blocking_gap");
-        assert_eq!(site(17).entity_kind, "macro_call_context");
+    fn macro_context_respects_token_boundaries_and_transparent_expr_macros() {
+        let src = "\
+fn run(outcome: i32) -> i32 {
+    seed();
+    opaque!(seed());
+    assert_eq!(seed(), outcome);
+    let _v = serde_json::json!({ \"ok\": outcome, \"bad\": null });
+    opaque!(vec![seed()]);
+    println!(\"{x}\", x = outcome);
+    outcome
+}
+";
+        let call_site = |line, col| {
+            verify_site_ast(
+                std::path::Path::new("."),
+                "a.rs",
+                src,
+                Lang::Rust,
+                QueryKind::Calls,
+                AtomicOp::VerifyCallAt,
+                "seed",
+                line,
+                col,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        assert_eq!(call_site(2, 5).fact_state, "verified_match");
+        assert_eq!(call_site(3, 13).fact_state, "blocking_gap");
+        assert_eq!(call_site(3, 13).entity_kind, "macro_call_context");
+        assert_eq!(call_site(4, 16).fact_state, "verified_match");
+        assert_eq!(call_site(4, 16).caller_symbol.as_deref(), Some("run"));
+        assert_eq!(call_site(6, 18).fact_state, "blocking_gap");
+        assert_eq!(call_site(6, 18).linked_symbol.as_deref(), Some("opaque"));
+
+        let json_outcome = verify_site_ast(
+            std::path::Path::new("."),
+            "a.rs",
+            src,
+            Lang::Rust,
+            QueryKind::ValueFlowSink,
+            AtomicOp::VerifyRefAt,
+            "outcome",
+            5,
+            39,
+            Some("a.rs"),
+            Some(1),
+            None,
+            None,
+        );
+        assert_eq!(json_outcome.fact_state, "verified_match");
+        assert_eq!(json_outcome.entity_kind, "flow_sink_read");
+
+        let json_null = verify_site_ast(
+            std::path::Path::new("."),
+            "a.rs",
+            src,
+            Lang::Rust,
+            QueryKind::Symbols,
+            AtomicOp::VerifyRefAt,
+            "null",
+            5,
+            55,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(json_null.fact_state, "blocking_gap");
+
+        let named_fmt = verify_site_ast(
+            std::path::Path::new("."),
+            "a.rs",
+            src,
+            Lang::Rust,
+            QueryKind::ValueFlowOrigin,
+            AtomicOp::VerifyRefAt,
+            "x",
+            7,
+            21,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(named_fmt.fact_state, "blocking_gap");
+    }
+
+    #[test]
+    fn locally_redefined_macro_stays_fail_closed() {
+        let src = "\
+macro_rules! json { ($x:ident) => { stringify!($x) }; }
+fn demo(outcome: i32) {
+    let _ = json!(outcome);
+}
+";
+        let res = verify_site_ast(
+            std::path::Path::new("."),
+            "a.rs",
+            src,
+            Lang::Rust,
+            QueryKind::ValueFlowSink,
+            AtomicOp::VerifyRefAt,
+            "outcome",
+            3,
+            19,
+            Some("a.rs"),
+            Some(2),
+            None,
+            None,
+        );
+        assert_eq!(res.fact_state, "blocking_gap");
+        assert_eq!(res.gap_code.as_deref(), Some("RUST_SITE_INSIDE_UNEXPANDED_MACRO"));
+    }
+
+    #[test]
+    fn tsjs_catch_local_excludes_non_aliasing_members_and_retains_escaping_gaps() {
+        let src = "\
+function load(cached) {
+    if (cached?.error) return { error: cached.error };
+    try {
+        work();
+    } catch (error) {
+        console.error(error.message);
+        console.warn(error);
+    }
+    console.error('outside');
+}
+";
+        let check_sink = |line, col| {
+            verify_site_ast(
+                std::path::Path::new("."),
+                "routes.js",
+                src,
+                Lang::Js,
+                QueryKind::ValueFlowSink,
+                AtomicOp::VerifyRefAt,
+                "error",
+                line,
+                col,
+                Some("routes.js"),
+                Some(5),
+                None,
+                None,
+            )
+        };
+        assert_eq!(check_sink(2, 17).fact_state, "verified_non_match");
+        assert_eq!(check_sink(2, 33).fact_state, "verified_non_match");
+        assert_eq!(check_sink(2, 47).fact_state, "verified_non_match");
+        assert_eq!(check_sink(5, 14).fact_state, "verified_non_match");
+        assert_eq!(check_sink(6, 17).fact_state, "verified_non_match");
+        assert_eq!(check_sink(6, 23).fact_state, "verified_match");
+        assert_eq!(check_sink(7, 22).fact_state, "verified_match");
+        assert_eq!(check_sink(9, 13).fact_state, "verified_non_match");
+
+        let escaping = "\
+function run() {
+    const seed = () => 1;
+    const alias = { seed };
+    return alias.seed();
+}
+";
+        let esc_res = verify_site_ast(
+            std::path::Path::new("."),
+            "esc.js",
+            escaping,
+            Lang::Js,
+            QueryKind::Calls,
+            AtomicOp::VerifyCallAt,
+            "seed",
+            4,
+            18,
+            Some("esc.js"),
+            Some(2),
+            None,
+            None,
+        );
+        assert_eq!(esc_res.fact_state, "blocking_gap");
+        assert_eq!(esc_res.gap_code.as_deref(), Some("TSJS_MEMBER_BINDING_UNRESOLVED"));
     }
 
     #[test]
