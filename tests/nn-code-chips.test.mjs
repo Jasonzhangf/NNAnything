@@ -12,6 +12,7 @@ test("public symbols follows the stop table and rejects duplicate terminal bindi
   cpSync(resolve("scripts/native"), src, { recursive: true, filter: p => !p.endsWith("/target") });
   cpSync(resolve("lib/adapters/computer-use"), join(dir, "lib", "adapters", "computer-use"), { recursive: true });
   mkdirSync(join(dir, "workflows"));
+  cpSync(resolve("workflows/code-adaptive-check.graph.json"), join(dir, "workflows", "code-adaptive-check.graph.json"));
   cpSync(resolve("workflows/code-diff-impact.graph.json"), join(dir, "workflows", "code-diff-impact.graph.json"));
   cpSync(resolve("workflows/code-locate-read.graph.json"), join(dir, "workflows", "code-locate-read.graph.json"));
   const path = join(src, "table_policy.rs");
