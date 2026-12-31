@@ -1,6 +1,6 @@
 ---
 name: nn-code
-description: "代码搜索、Debug、重构和影响面核验。准备使用 grep、rg、git grep 列顶层符号、搜已知标识符、字面量子串、全词或正则表达式时使用。查定义、引用、调用者、值流，批量定位多个符号，核对旧接口是否还有消费者。支持 TS、JS、Rust、Python、C/C++、Swift。"
+description: "代码搜索、通用 AST 结构匹配、值流追踪、提交前自适应违规校验与影响面核验。准备使用 grep、rg、ast-grep 列顶层符号、搜标识符、匹配语法树结构或在提交前校验变更违规时使用。查定义、引用、调用者、值流，多命令自适应复核代码违规。支持 TS、JS、Rust、Python、C/C++、Swift。"
 ---
 
 # nn-code 源码查询
@@ -21,6 +21,14 @@ description: "代码搜索、Debug、重构和影响面核验。准备使用 gre
 ## 配置精确取值
 
 `nn-code struct --repo . --file package.json --path scripts.build` 返回原类型的 `value`。数组用 `nodes.0.id` 或 RFC 6901 指针 `/nodes/0/id`。按扩展名推断格式，或用 `--format auto|json|toml|yaml`。限仓内 2 MiB 以内的 UTF-8 文件。不支持 jq 表达式。命中退出 0，路径不存在退出 1，非法输入或解析失败退出 4，失败看 `errorCode`。
+
+## 通用 AST 结构搜索与提交前自适应违规巡检
+
+`nn-code ast --repo . --scope src --language rust --pattern '$EXPR.unwrap()' [--selector <kind>] [--strictness <cst|smart|ast|relaxed|signature|template>] [--max-results 100]`
+调用只读 Tree-Sitter `ast-grep`（`run --json=stream`），天然跳过注释与字符串字面量，提取单/多元变量至 `captures` 并返回 1-based 行列与 `fileBlake3` 快照。属于确定性扫描（`flywheel_queued = 0`），支持 `batch --stdin` 与 `trace --run-id` 回放。
+
+`nn-code check --repo . [--staged | --rev <base[..head]> | --all-files] [--scope src] [--config .nncode/checks.toml] [--rule <id[,...]>] [--max-steps 24]`
+执行 4 节点 SESE 自适应校验循环（`code-adaptive-check`）：默认加载跨语言通用编程守卫（`silent-swallow`、`panic-unwrap`、`allow-suppress`、`raw-git-exec`），并自动合并仓库 `<repo>/.nncode/checks.toml`（零硬编码规则）。锁定变更行与新增未追踪文件后，由 `op-diagnose-rank.nnbin` FiLM 微芯片对候选复核动作打分，按中间回执动态组合 `ast-grep` → `slice` 词法测试域核验（自动豁免 `#[cfg(test)]`/`#[test]` 等测试代码）→ `value-flow --direction sink`（核验捕获变量是否已流入日志/处理汇点）→ `calls --direction callers`（挂载上游调用链）。零违规退出 `0`，确证违规退出 `1`，步数预算不足退出 `2`，配置或参数错误退出 `4`。
 
 ## Git 与变更影响（候选入口）
 
@@ -162,8 +170,8 @@ nn-code calls --repo "$PWD" --scope src/engine.cc --language cpp --symbol perfor
 - 查看样本池分桶、当前生效模型及 2 小时守护进程状态：`nn-code flywheel status`
 - 查看历次 2 小时自动巡检与重训指标明细：`nn-code flywheel history --limit 20`
 - 经授权手动执行一轮巡检用 `nn-code flywheel tick`。普通查询和状态检查无需触发。
-- 管理 2 小时周期守护进程生命周期：`nn-code flywheel daemon <status|start|stop> [--interval-sec 7200]`
+- 管理 2 小时周期守护进程生命周期：`nn-code flywheel daemon <status|start|stop> [--interval-sec 7200]`（每 7200s 周期与 `flywheel tick` 默认自动将分歧/多步轨迹与不可变 `blobs/<git_blob_sha40>` 收割至 `/Volumes/Intel/nn-code-foundry` 并热同步新签发的五道门禁 `.blessed.nnbin`；外置盘未挂载时优雅降级为 `skipped_unmounted`，传 `--no-foundry-harvest` 可显式跳过）。
 - 模块化微芯片（`NNBIN v2` `16 + 64` FiLM，默认按需加载自 `~/.nn-node/models/chips/op-*.nnbin`，亦可用 `--chips-dir` 覆盖）：
   - 查看已安装算子微芯片状态：`nn-code flywheel chips-status [--chips-dir <dir>]`
   - 从外部工坊原子校验并同步已通过五道门禁封版的微芯片：`nn-code flywheel sync-chips --foundry-dir /Volumes/Intel/nn-code-foundry`
-  - 将分歧/未完结/多步执行轨迹冻结为内容寻址 `blobs/<git_blob_sha40>` 并追加至工坊日增量分片：`nn-code flywheel harvest-foundry --foundry-dir /Volumes/Intel/nn-code-foundry [--run-id <id>] [--limit 100]`
+  - 手动触发工坊日增量分片收割：`nn-code flywheel harvest-foundry --foundry-dir /Volumes/Intel/nn-code-foundry [--run-id <id>] [--limit 100]`

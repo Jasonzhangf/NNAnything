@@ -953,6 +953,237 @@ impl HarvestSummary {
     }
 }
 
+pub const DEFAULT_EXTERNAL_FOUNDRY_DIR: &str = "/Volumes/Intel/nn-code-foundry";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoFoundryDisposition {
+    Disabled,
+    ExplicitRequired,
+    DefaultIfMounted,
+}
+
+// @table:decisions object=AutoFoundryPolicy module=nn-code-modular-chips
+// (disabled, explicit_supplied, auto_target_enabled) -> disposition
+const AUTO_FOUNDRY_POLICIES: &[((bool, bool, bool), AutoFoundryDisposition)] = &[
+    ((true, false, false), AutoFoundryDisposition::Disabled),
+    ((true, false, true), AutoFoundryDisposition::Disabled),
+    ((true, true, false), AutoFoundryDisposition::Disabled),
+    ((true, true, true), AutoFoundryDisposition::Disabled),
+    ((false, true, false), AutoFoundryDisposition::ExplicitRequired),
+    ((false, true, true), AutoFoundryDisposition::ExplicitRequired),
+    ((false, false, true), AutoFoundryDisposition::DefaultIfMounted),
+    ((false, false, false), AutoFoundryDisposition::Disabled),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoFoundryTarget {
+    Disabled,
+    Explicit(PathBuf),
+    DefaultIfMounted(PathBuf),
+}
+
+pub fn resolve_auto_foundry_target(
+    explicit: Option<PathBuf>,
+    disabled: bool,
+    using_default_global_db: bool,
+) -> Result<AutoFoundryTarget, String> {
+    let auto_override = std::env::var_os("NN_CODE_AUTO_FOUNDRY_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let auto_enabled = using_default_global_db || auto_override.is_some();
+    let disp = appsdk_table_engine::decide(
+        AUTO_FOUNDRY_POLICIES,
+        appsdk_table_engine::Mode::Unique,
+        |r| r.0 == (disabled, explicit.is_some(), auto_enabled),
+        |r| Ok(r.1),
+    )?[0];
+    Ok(match (disp, explicit) {
+        (AutoFoundryDisposition::Disabled, _) => AutoFoundryTarget::Disabled,
+        (AutoFoundryDisposition::ExplicitRequired, Some(p)) => AutoFoundryTarget::Explicit(p),
+        (AutoFoundryDisposition::ExplicitRequired, None) => AutoFoundryTarget::Disabled,
+        (AutoFoundryDisposition::DefaultIfMounted, _) => AutoFoundryTarget::DefaultIfMounted(
+            auto_override.unwrap_or_else(|| PathBuf::from(DEFAULT_EXTERNAL_FOUNDRY_DIR)),
+        ),
+    })
+}
+
+fn foundry_has_pending_blessed_updates(foundry_dir: &Path, chips_dir: &Path) -> bool {
+    let ops_root = foundry_dir.join("operators");
+    if !ops_root.is_dir() {
+        return false;
+    }
+    for spec in OPERATOR_CARTRIDGES {
+        let rel_dir = ops_root.join(spec.wire).join("releases");
+        let blessed_path = rel_dir.join(format!("{}.blessed.nnbin", spec.wire));
+        if !blessed_path.is_file() {
+            continue;
+        }
+        let eval_receipt_path = rel_dir.join("receipt_evaluator.json");
+        if eval_receipt_path.is_file() {
+            let allowed = fs::read_to_string(&eval_receipt_path)
+                .ok()
+                .and_then(|t| parse_json(&t).ok())
+                .and_then(|v| v.field_bool("allowed"))
+                .unwrap_or(false);
+            if !allowed {
+                continue;
+            }
+        }
+        let Ok(blessed_bytes) = fs::read(&blessed_path) else {
+            continue;
+        };
+        if validate_operator_cartridge_bytes(spec, &blessed_bytes).is_err() {
+            continue;
+        }
+        let installed_path = chips_dir.join(format!("{}.nnbin", spec.wire));
+        let same_bytes = fs::read(&installed_path)
+            .map(|cur| cur == blessed_bytes)
+            .unwrap_or(false);
+        if !same_bytes {
+            return true;
+        }
+    }
+    false
+}
+
+/// Runs one unattended periodic foundry harvest + blessed micro-chip sync pass.
+/// When targeting the default external volume (`/Volumes/Intel/nn-code-foundry`) and the
+/// volume is unmounted, gracefully reports `"status":"skipped_unmounted"` without failing `tick`.
+pub fn run_unattended_foundry_cycle(
+    db: &Db,
+    target: &AutoFoundryTarget,
+    chips_dir: &Path,
+    only_run_id: Option<&str>,
+    limit: usize,
+) -> Result<String, String> {
+    let (foundry_dir, required) = match target {
+        AutoFoundryTarget::Disabled => {
+            return Ok("{\"status\":\"disabled\"}".to_string());
+        }
+        AutoFoundryTarget::Explicit(p) => (p.as_path(), true),
+        AutoFoundryTarget::DefaultIfMounted(p) => (p.as_path(), false),
+    };
+
+    if !required && !foundry_dir.join("operators").is_dir() {
+        return Ok(format!(
+            "{{\"status\":\"skipped_unmounted\",\"foundryDir\":{}}}",
+            escape_json_str(&foundry_dir.to_string_lossy())
+        ));
+    }
+
+    let harvest = harvest_episodes_to_foundry(db, foundry_dir, only_run_id, limit)?;
+    let mut chips_synced = false;
+    if only_run_id.is_none() && foundry_has_pending_blessed_updates(foundry_dir, chips_dir) {
+        sync_foundry_blessed_chips(foundry_dir, chips_dir)?;
+        chips_synced = true;
+    }
+    let by_op = harvest
+        .by_operator
+        .iter()
+        .map(|(k, v)| format!("{}:{v}", escape_json_str(k)))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(format!(
+        "{{\"status\":\"ok\",\"foundryDir\":{},\"episodesScanned\":{},\"shardsWritten\":{},\"duplicatesSkipped\":{},\"staleOrMissingSkipped\":{},\"newBlobsFrozen\":{},\"chipsAutoSynced\":{chips_synced},\"byOperator\":{{{by_op}}}}}",
+        escape_json_str(&foundry_dir.to_string_lossy()),
+        harvest.episodes_scanned,
+        harvest.shards_written,
+        harvest.duplicates_skipped,
+        harvest.stale_or_missing_skipped,
+        harvest.new_blobs_frozen,
+    ))
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckCandidateFeatures {
+    pub action_slot: usize,
+    pub io_norm: f64,
+    pub closeness: f64,
+    pub exact_span_match: bool,
+    pub is_vendor_or_generated: bool,
+    pub is_production_module: bool,
+    pub is_test_context: bool,
+    pub touched_in_diff: bool,
+    pub has_panic_or_swallow_pattern: bool,
+    pub needs_flow_or_caller_check: bool,
+    pub already_observed: bool,
+    pub slice_unobserved: bool,
+}
+
+/// Projects competing adaptive `nn-code check` verification actions into `op-diagnose-rank`'s
+/// `16 + 64` FiLM tensor profile (`nnanything.nn-code.op-diagnose-rank.encoder.v1`).
+// @chip:circuit-pure
+pub fn project_diagnose_check_boundary(
+    prefer_diff_focus: bool,
+    want_all_violations: bool,
+    budget_tight: bool,
+    steps_ratio: f64,
+    verified_count: usize,
+    gap_count: usize,
+    candidates: &[CheckCandidateFeatures],
+) -> ([f64; COND_DIM], Vec<[f64; 64]>) {
+    let mut goal = [0.0f64; COND_DIM];
+    goal[0] = b01(prefer_diff_focus);
+    goal[1] = b01(want_all_violations);
+    goal[4] = 1.0;
+    goal[5] = b01(budget_tight);
+    goal[6] = 1.0;
+    goal[9] = b01(!budget_tight);
+
+    let n = candidates.len().max(1);
+    let mean_io = candidates.iter().map(|c| c.io_norm).sum::<f64>() / (n as f64);
+    let max_close = candidates
+        .iter()
+        .map(|c| clamp01(c.closeness))
+        .fold(0.0f64, f64::max);
+    let any_exact = candidates.iter().any(|c| c.exact_span_match);
+    let any_unobs = candidates.iter().any(|c| c.slice_unobserved);
+
+    let mut vectors = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        let mut x = [0.0f64; 64];
+        let act = c.action_slot.min(7);
+        let close = clamp01(c.closeness);
+        let io = clamp01(c.io_norm);
+        x[act] = 1.0;
+        x[8] = clamp01(steps_ratio);
+        x[9] = (candidates.len().min(8) as f64) / 8.0;
+        x[10] = clamp01(((1.0 + verified_count as f64).ln()) / 4.0);
+        x[11] = clamp01(((1.0 + gap_count as f64).ln()) / 4.0);
+        x[12] = io;
+        x[13] = close;
+        x[14] = 1.0;
+        x[15] = b01(c.already_observed);
+        x[16] = clamp01(0.5 + 0.5 * (mean_io - io));
+        x[17] = clamp01(1.0 - (max_close - close));
+        x[18] = b01(any_exact);
+        x[19] = b01(any_unobs);
+
+        x[20] = b01(c.exact_span_match);
+        x[21] = b01(c.is_vendor_or_generated);
+        if !c.slice_unobserved {
+            x[22] = b01(c.is_production_module && !c.is_test_context);
+            x[23] = b01(c.is_test_context);
+            x[28] = b01(c.has_panic_or_swallow_pattern);
+            x[37] = b01(c.is_production_module);
+            x[41] = b01(c.already_observed);
+        }
+        x[24] = b01(c.touched_in_diff);
+        x[26] = b01(c.exact_span_match && c.touched_in_diff);
+        x[27] = b01(c.needs_flow_or_caller_check);
+        x[33] = b01(c.is_vendor_or_generated);
+
+        if c.slice_unobserved {
+            x[55] = 1.0;
+            x[56] = 1.0;
+            x[62] = 1.0;
+        }
+        x[63] = 1.0;
+        vectors.push(x);
+    }
+    (goal, vectors)
+}
+
 /// Harvests competing, incomplete, gap-bearing, or high-step episodes from `nn_code_state.sqlite3`,
 /// verifies confined source file integrity against recorded `file_blake3` receipts, freezes
 /// immutable `blobs/<git_blob_sha40>` snapshots, and appends deduplicated raw observation shards
@@ -978,16 +1209,17 @@ pub fn harvest_episodes_to_foundry(
                     status, COALESCE(terminal_reason, ''), COALESCE(declarations_only, 0), started_at_ms
              FROM episodes
              WHERE run_id = ?1
-               AND query_kind IN ('symbols', 'calls', 'value_flow_origin', 'value_flow_sink')"
+               AND query_kind IN ('symbols', 'calls', 'value_flow_origin', 'value_flow_sink', 'check')"
         } else {
             "SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter,
                     result_mode, anchor_file, max_depth, max_steps, steps_executed,
                     status, COALESCE(terminal_reason, ''), COALESCE(declarations_only, 0), started_at_ms
              FROM episodes e
-             WHERE e.query_kind IN ('symbols', 'calls', 'value_flow_origin', 'value_flow_sink')
+             WHERE e.query_kind IN ('symbols', 'calls', 'value_flow_origin', 'value_flow_sink', 'check')
                AND (e.flywheel_queued = 1
                     OR e.status = 'incomplete'
                     OR e.steps_executed >= 4
+                    OR (e.query_kind = 'check' AND e.steps_executed >= 2)
                     OR EXISTS (SELECT 1 FROM decision_steps d WHERE d.run_id = e.run_id AND d.gate_refused IS NOT NULL))
              ORDER BY e.started_at_ms DESC
              LIMIT ?1"
@@ -1048,10 +1280,13 @@ pub fn harvest_episodes_to_foundry(
         started_at_ms,
     ) in episodes
     {
-        let Some(qk) = QueryKind::from_str(&qk_str) else {
+        let (op_id, qk_stub) = if qk_str == "check" {
+            (OperatorId::DiagnoseRank, QueryKind::Symbols)
+        } else if let Some(qk) = QueryKind::from_str(&qk_str) {
+            (OperatorId::from_query_kind(qk), qk)
+        } else {
             continue;
         };
-        let op_id = OperatorId::from_query_kind(qk);
         let op_wire = op_id.as_str();
         let repo_root = PathBuf::from(&repo_root_str);
         if !repo_root.is_dir() {
@@ -1191,7 +1426,7 @@ pub fn harvest_episodes_to_foundry(
             run_id: run_id.clone(),
             repo_id: repo_id.clone(),
             repo_root: repo_root.clone(),
-            query_kind: qk,
+            query_kind: qk_stub,
             target_symbol: target_symbol.clone(),
             lang: Lang::from_alias(&lang_str).unwrap_or(Lang::Ts),
             authorized_scopes: Vec::new(),
@@ -1205,12 +1440,16 @@ pub fn harvest_episodes_to_foundry(
         };
 
         for (s_idx, cands) in steps_map {
-            let competing_count = cands
-                .iter()
-                .filter(|(_, op_s, _, _, _, _, _)| {
-                    AtomicOp::from_str(op_s).is_some_and(is_disambig_action)
-                })
-                .count();
+            let competing_count = if qk_str == "check" {
+                cands.len()
+            } else {
+                cands
+                    .iter()
+                    .filter(|(_, op_s, _, _, _, _, _)| {
+                        AtomicOp::from_str(op_s).is_some_and(is_disambig_action)
+                    })
+                    .count()
+            };
             if cands.len() < 2 || (competing_count < 2 && status == "achieved") {
                 continue;
             }
@@ -1250,7 +1489,7 @@ pub fn harvest_episodes_to_foundry(
                 .map(|(cref, op_s, targ, score, sel, oa, gref)| {
                     let act_slot = AtomicOp::from_str(op_s)
                         .map(action_class_slot)
-                        .unwrap_or(4);
+                        .unwrap_or(1);
                     format!(
                         "{{\"ref\":{},\"op\":{},\"act_slot\":{act_slot},\"target_arg\":{},\"model_score\":{score},\"selected\":{sel},\"oracle_allowed\":{},\"gate_refused\":{}}}",
                         escape_json_str(cref),

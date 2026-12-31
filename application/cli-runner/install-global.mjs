@@ -77,7 +77,10 @@ async function replaceSymlink(target, linkPath) {
   await symlink(target, linkPath);
 }
 
-function renderLaunchAgentPlist(nnCodeBin, dbPath, modelPath, intervalSec) {
+function renderLaunchAgentPlist(nnCodeBin, dbPath, modelPath, intervalSec, nnNodeHome, autoFoundryDir) {
+  const autoFoundryEntry = autoFoundryDir
+    ? `\n    <key>NN_CODE_AUTO_FOUNDRY_DIR</key>\n    <string>${autoFoundryDir}</string>`
+    : "";
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -93,14 +96,15 @@ function renderLaunchAgentPlist(nnCodeBin, dbPath, modelPath, intervalSec) {
     <string>${dbPath}</string>
     <string>--base-model</string>
     <string>${modelPath}</string>
+    <string>--scheduled</string>
     <string>--promote-local</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${dirname(nnCodeBin)}</string>
+    <string>${join(nnNodeHome, "bin")}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${dirname(nnCodeBin)}</string>
     <key>NN_CODE_USER_HOME</key>
-    <string>${USER_HOME}</string>
+    <string>${USER_HOME}</string>${autoFoundryEntry}
   </dict>
   <key>StartInterval</key>
   <integer>${intervalSec}</integer>
@@ -126,6 +130,8 @@ async function main() {
   }
 
   await mkdir(opts.binDir, { recursive: true });
+  const nnNodeBinDir = join(opts.nnNodeHome, "bin");
+  await mkdir(nnNodeBinDir, { recursive: true });
   const ext = process.platform === "win32" ? ".exe" : "";
   const bins = [`nn-code${ext}`, `nn-infer${ext}`];
   const installedBins = {};
@@ -135,6 +141,10 @@ async function main() {
     const dest = join(opts.binDir, name);
     await chmod(src, 0o755);
     await replaceSymlink(src, dest);
+    const nnNodeDest = join(nnNodeBinDir, name);
+    if (resolve(nnNodeDest) !== resolve(dest)) {
+      await replaceSymlink(src, nnNodeDest);
+    }
     installedBins[name] = { link: dest, target: src };
   }
 
@@ -172,7 +182,14 @@ async function main() {
 
   const dbPath = join(opts.nnNodeHome, "nn_code_state.sqlite3");
 
-  const plistContent = renderLaunchAgentPlist(nnCodeInstalledBin, dbPath, destModelBin, opts.intervalSec);
+  const plistContent = renderLaunchAgentPlist(
+    nnCodeInstalledBin,
+    dbPath,
+    destModelBin,
+    opts.intervalSec,
+    opts.nnNodeHome,
+    opts.foundryDir || DEFAULT_FOUNDRY_DIR,
+  );
   const stagedPlistPath = join(opts.nnNodeHome, "com.nnanything.nn-code-flywheel.plist");
   await writeFile(stagedPlistPath, plistContent, "utf8");
   let launchAgentPlist = stagedPlistPath;

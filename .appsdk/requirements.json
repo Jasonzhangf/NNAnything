@@ -620,9 +620,36 @@
         "version": 1
       },
       "version": 23
+    },
+    {
+      "request": {
+        "authorization": {
+          "role": "user",
+          "source": "NNAnything nn-code 2h 自动收割与通用 AST 自适应校验收敛会话，2026-12-31（America/Los_Angeles）",
+          "original_text": "可以先自动收割，然后继续加算子，以编程为主要目标 / 主要就是搜索代码，值流，还有提交前校验违规 / 应该是nn code调用常见工具比如ast进行检查，和搜索一样，多命令组合，根据结果进行调整 / 我觉得应该用AST这种常见的通用的工具 不然的话 它没有通用性 / A"
+        },
+        "base_version": 0,
+        "operation": "create",
+        "project_id": "nnanything",
+        "request_id": "nnanything-auto-harvest-and-adaptive-ast-check-20261231",
+        "requirement_id": "req-nn-code-auto-harvest-and-adaptive-ast-check",
+        "text": "FEAT-proj-cb4a27fd-0012：按「骨架+算子+配置」落地三项能力：(1) 2h 飞轮周期（flywheel tick / daemon run / LaunchAgent）自动收割分歧与多步轨迹至 /Volumes/Intel/nn-code-foundry 并热同步五道门禁 .blessed.nnbin 微芯片（未挂载自动 skipped_unmounted）；(2) 通用只读 Tree-Sitter AST 结构搜索算子（nn-code ast，基于 ast-grep run --json=stream，支持元变量捕获、batch 与 trace）；(3) 配置驱动多步自适应提交前违规巡检循环（nn-code check + code-adaptive-check 4N3E SESE 图 + 外置 TOML 规则，由 op-diagnose-rank.nnbin FiLM 微芯片驱动 git diff / ast-grep / slice / value-flow / calls 动态复核与豁免）。\nappsdk-feature: {\"feature_id\": \"FEAT-proj-cb4a27fd-0012\", \"files\": [\".appsdk/requirements.json\", \".tables/modules/production-map.md\", \"application/cli-runner/install-global.mjs\", \"docs/skills/nn-code/SKILL.md\", \"scripts/native/adaptive_check.rs\", \"scripts/native/ast_query.rs\", \"scripts/native/flywheel.rs\", \"scripts/native/git_readonly.rs\", \"scripts/native/modular_chips.rs\", \"scripts/native/nn_code.rs\", \"scripts/native/sqlite.rs\", \"tests/nn-code-auto-harvest-and-ast-check.test.mjs\", \"tests/nncode-modular-foundry-governance.test.mjs\", \"workflows/README.md\", \"workflows/code-adaptive-check.graph.json\"], \"acceptance_cmd\": \"cargo test --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && node --test tests/nn-code-auto-harvest-and-ast-check.test.mjs tests/nncode-modular-foundry-governance.test.mjs\"}"
+      },
+      "result": {
+        "authorization": {
+          "role": "user",
+          "source": "NNAnything nn-code 2h 自动收割与通用 AST 自适应校验收敛会话，2026-12-31（America/Los_Angeles）",
+          "original_text": "可以先自动收割，然后继续加算子，以编程为主要目标 / 主要就是搜索代码，值流，还有提交前校验违规 / 应该是nn code调用常见工具比如ast进行检查，和搜索一样，多命令组合，根据结果进行调整 / 我觉得应该用AST这种常见的通用的工具 不然的话 它没有通用性 / A"
+        },
+        "requirement_id": "req-nn-code-auto-harvest-and-adaptive-ast-check",
+        "status": "active",
+        "text": "FEAT-proj-cb4a27fd-0012：按「骨架+算子+配置」落地三项能力：(1) 2h 飞轮周期（flywheel tick / daemon run / LaunchAgent）自动收割分歧与多步轨迹至 /Volumes/Intel/nn-code-foundry 并热同步五道门禁 .blessed.nnbin 微芯片（未挂载自动 skipped_unmounted）；(2) 通用只读 Tree-Sitter AST 结构搜索算子（nn-code ast，基于 ast-grep run --json=stream，支持元变量捕获、batch 与 trace）；(3) 配置驱动多步自适应提交前违规巡检循环（nn-code check + code-adaptive-check 4N3E SESE 图 + 外置 TOML 规则，由 op-diagnose-rank.nnbin FiLM 微芯片驱动 git diff / ast-grep / slice / value-flow / calls 动态复核与豁免）。\nappsdk-feature: {\"feature_id\": \"FEAT-proj-cb4a27fd-0012\", \"files\": [\".appsdk/requirements.json\", \".tables/modules/production-map.md\", \"application/cli-runner/install-global.mjs\", \"docs/skills/nn-code/SKILL.md\", \"scripts/native/adaptive_check.rs\", \"scripts/native/ast_query.rs\", \"scripts/native/flywheel.rs\", \"scripts/native/git_readonly.rs\", \"scripts/native/modular_chips.rs\", \"scripts/native/nn_code.rs\", \"scripts/native/sqlite.rs\", \"tests/nn-code-auto-harvest-and-ast-check.test.mjs\", \"tests/nncode-modular-foundry-governance.test.mjs\", \"workflows/README.md\", \"workflows/code-adaptive-check.graph.json\"], \"acceptance_cmd\": \"cargo test --locked --offline --manifest-path scripts/native/Cargo.toml --bin nn-code && node --test tests/nn-code-auto-harvest-and-ast-check.test.mjs tests/nncode-modular-foundry-governance.test.mjs\"}",
+        "version": 1
+      },
+      "version": 24
     }
   ],
   "project_id": "nnanything",
   "schema_version": 1,
-  "version": 23
+  "version": 24
 }

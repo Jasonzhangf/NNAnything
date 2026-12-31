@@ -148,3 +148,24 @@ pub fn diff_ranges(repo: &Path, base: &str, head: &str, selected: &[String]) -> 
     argv.push("--".into()); argv.extend(selected);
     run(&repo,argv)
 }
+
+/// Hardened zero-context staged (`--cached`) diff for pre-commit `nn-code check --staged`.
+pub fn diff_staged_ranges(repo: &Path, selected: &[String]) -> Result<GitOutput, String> {
+    let repo = fs::canonicalize(repo).map_err(err)?;
+    let selected = paths(&repo, selected)?;
+    let mut argv = hardened(&repo, false)?;
+    argv.extend(["diff","--cached","--no-ext-diff","--no-textconv","--unified=0","--no-color","--no-renames","--ignore-submodules=all"].iter().map(|s|s.to_string()));
+    argv.push("--".into());
+    argv.extend(selected);
+    run(&repo, argv)
+}
+
+/// Hardened untracked file discovery for pre-add `nn-code check` working-tree scans.
+pub fn untracked_files(repo: &Path, selected: &[String]) -> Result<GitOutput, String> {
+    let repo = fs::canonicalize(repo).map_err(err)?;
+    let selected = paths(&repo, selected)?;
+    let mut argv = hardened(&repo, false)?;
+    argv.extend(["ls-files", "--others", "--exclude-standard", "--"].iter().map(|s| s.to_string()));
+    argv.extend(selected);
+    run(&repo, argv)
+}

@@ -42,6 +42,8 @@ pub const EPISODE_QUERY_KINDS: &[&str] = &[
     "git",
     "diff-impact",
     "locate-read",
+    "ast",
+    "check",
 ];
 
 // The CHECK list and the upgrade detector are both derived from EPISODE_QUERY_KINDS

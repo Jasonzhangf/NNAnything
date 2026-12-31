@@ -21,13 +21,16 @@ mod sqlite;
 mod table_policy;
 mod locate_read;
 mod modular_chips;
+mod ast_query;
+mod adaptive_check;
 mod telemetry;
 
 use encoder64::{Lang, QueryKind};
 use flywheel::{
     bootstrap_baseline_policy, daemon_run_loop, daemon_start, daemon_status_json, daemon_stop,
     ensure_periodic_daemon_alive, query_flywheel_history, query_flywheel_status,
-    run_flywheel_label, run_flywheel_tick, run_flywheel_train_outcome, DEFAULT_FLYWHEEL_INTERVAL_SEC,
+    run_flywheel_label, run_flywheel_tick_with_foundry, run_flywheel_train_outcome,
+    DEFAULT_FLYWHEEL_INTERVAL_SEC,
 };
 use json::escape_json_str;
 use nnbin::Model;
@@ -125,6 +128,7 @@ const OUTPUT_MODE_SPECS: &[OutputSpec] = &[
         "schema", "runId", "calleeRunId", "status", "queryKind", "direction", "symbol", "language", "stepsExecuted", "durationMs",
         "terminalReason", "verifiedCount", "verifiedMatches", "gaps", "unverifiedCandidates",
         "diagnosticHint", "skippedExtensions", "executionTrace", "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount", "matchTruncated", "regex", "resolvedAnchor", "candidateAnchors", "mode", "symbolCount", "symbols", "skippedFiles", "truncated",
+        "violationCount", "violations", "dismissedCount", "dismissed", "candidateCount", "microChipUsed", "configSource",
     ]) },
 ];
 
@@ -398,7 +402,7 @@ fn is_scan_receipt(model_id: &str) -> bool {
 }
 
 fn recorded_query_kind<'a>(kind: &'a str, model_id: &str) -> &'a str {
-    [(files::MODE.1, files::MODE.3), ("struct", "struct"),
+    [(files::MODE.1, files::MODE.3), (ast_query::MODE.1, ast_query::MODE.3), ("struct", "struct"),
      (LITERAL_SEARCH_RECEIPT, "search"), (REGEX_SEARCH_RECEIPT, "search")]
         .into_iter().find(|r| r.0 == model_id).map_or(kind, |r| r.1)
 }
@@ -566,6 +570,8 @@ Usage:
   nn-code symbols         --repo <dir> --scope <rel_path> [--language <lang>] --symbol <name[,name2]> [--declarations-only]
   nn-code calls           --repo <dir> --scope <rel_path> [--language <lang>] --symbol <callee> [--direction <callers|callees|both>] [--max-depth <n>]
   nn-code value-flow      --repo <dir> --scope <rel_path> [--language <lang>] --symbol <var> [--direction <origin|sink|both>]
+  nn-code ast             --repo <dir> [--scope <rel_path[,...]>] --pattern <ast_pat> [--language <lang>] [--selector <kind>] [--strictness <mode>] [--max-results <1..500>] [--compact]
+  nn-code check           --repo <dir> [--staged | --rev <spec> | --all-files] [--scope <rel_path[,...]>] [--config <rel_toml>] [--rule <id[,...]>] [--max-steps <1..64>] [--compact]
   nn-code search          --repo <dir> --scope <rel_path> --pattern <text> [--regex | --word] [--language <lang>]
   nn-code symbols         --scope <rel_path> --list [--max-results <n>]
   nn-code trace           <--run-id <run_id>|--last [--repo <dir>] [--caller <app>]> [--compact]
@@ -611,7 +617,8 @@ Core Query Options:
 Self-Evolving Flywheel & Modular Foundry Options:
   nn-code flywheel status                           Inspect sample pool, buckets, active model & 2h daemon state
   nn-code flywheel history [--limit <n>]            Inspect periodic 2-hour check & training cycle history
-  nn-code flywheel tick [--promote-local]           Run one atomic non-overlapping check -> label -> zero-reg train cycle
+  nn-code flywheel tick [--promote-local] [--no-foundry-harvest]
+                                                    Run atomic check -> label -> zero-reg train -> 2h foundry harvest & blessed chip sync
   nn-code flywheel daemon <start|stop|status> [--interval-sec 7200]
   nn-code flywheel label [--force-train-bucket]     Run offline Counterfactual Exhaustive Oracle auto-labeling
   nn-code flywheel train [--promote-local]          Run inherited L_group post-training with zero-regression gate
@@ -1271,6 +1278,64 @@ fn render_episode_response(
         if receipt.step()? != SQLITE_ROW {return Err("missing LOCATE_READ receipt".into())}
         let mut value:Value=serde_json::from_str(&receipt.col_text(0)).map_err(|e|e.to_string())?;
         value["runId"]=serde_json::json!(run_id);
+        return Ok(value.to_string());
+    }
+    if qk == "ast" {
+        let receipt = db.prepare("SELECT raw_payload FROM receipts WHERE run_id=?1 AND op='AST_GREP' ORDER BY step_idx DESC LIMIT 1")?;
+        receipt.bind_text(1, run_id)?;
+        if receipt.step()? != SQLITE_ROW { return Err("missing AST_GREP receipt".into()); }
+        let mut value: Value = serde_json::from_str(&receipt.col_text(0)).map_err(|e| e.to_string())?;
+        value["runId"] = serde_json::json!(run_id);
+        value["provenanceCommand"] = serde_json::json!(format!("nn-code trace --run-id {run_id}"));
+        return Ok(value.to_string());
+    }
+    if qk == "check" {
+        let receipt = db.prepare("SELECT raw_payload FROM receipts WHERE run_id=?1 AND op='ADAPTIVE_CHECK' ORDER BY step_idx DESC LIMIT 1")?;
+        receipt.bind_text(1, run_id)?;
+        if receipt.step()? != SQLITE_ROW { return Err("missing ADAPTIVE_CHECK receipt".into()); }
+        let mut value: Value = serde_json::from_str(&receipt.col_text(0)).map_err(|e| e.to_string())?;
+        value["runId"] = serde_json::json!(run_id);
+        value["provenanceCommand"] = serde_json::json!(format!("nn-code trace --run-id {run_id}"));
+        if include_full_trace {
+            let mut dsteps = Vec::new();
+            let st = db.prepare(
+                "SELECT step_idx, candidate_ref, op, target_arg, model_score, is_selected, receipt_id FROM decision_steps WHERE run_id = ?1 ORDER BY step_idx ASC, cand_idx ASC",
+            )?;
+            st.bind_text(1, run_id)?;
+            while st.step()? == SQLITE_ROW {
+                let targ: Value = serde_json::from_str(&st.col_text(3)).unwrap_or(Value::Null);
+                dsteps.push(object!({
+                    "stepIdx": st.col_i64(0),
+                    "candidateRef": st.col_text(1),
+                    "op": st.col_text(2),
+                    "targetArg": targ,
+                    "score": st.col_f64(4),
+                    "selected": st.col_i64(5) != 0,
+                    "receiptId": st.col_opt_text(6),
+                }));
+            }
+            let mut recs = Vec::new();
+            let rst = db.prepare(
+                "SELECT receipt_id, step_idx, op, target_arg, file_blake3, truncated, exit_code, raw_payload FROM receipts WHERE run_id = ?1 ORDER BY step_idx ASC",
+            )?;
+            rst.bind_text(1, run_id)?;
+            while rst.step()? == SQLITE_ROW {
+                let targ: Value = serde_json::from_str(&rst.col_text(3)).unwrap_or(Value::Null);
+                let pay: Value = serde_json::from_str(&rst.col_text(7)).unwrap_or(Value::Null);
+                recs.push(object!({
+                    "receiptId": rst.col_text(0),
+                    "stepIdx": rst.col_i64(1),
+                    "op": rst.col_text(2),
+                    "targetArg": targ,
+                    "fileBlake3": rst.col_opt_text(4),
+                    "truncated": rst.col_i64(5) != 0,
+                    "exitCode": rst.col_i64(6),
+                    "payload": pay,
+                }));
+            }
+            value["decisionPath"] = Value::Array(dsteps);
+            value["receipts"] = Value::Array(recs);
+        }
         return Ok(value.to_string());
     }
     let scopes_json = ep_st.col_text(4);
@@ -2025,6 +2090,8 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
     let mut promote_local = false;
     let mut force_train = false;
     let mut force_train_bucket = false;
+    let mut no_foundry_harvest = false;
+    let mut scheduled_trigger = false;
 
     let mut i = 1usize;
     if action == "daemon" {
@@ -2057,6 +2124,8 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
             "--promote-local" => { promote_local = true; i += 1; }
             "--force-train" => { force_train = true; i += 1; }
             "--force-train-bucket" => { force_train_bucket = true; i += 1; }
+            "--no-foundry-harvest" => { no_foundry_harvest = true; i += 1; }
+            "--scheduled" => { scheduled_trigger = true; i += 1; }
             other => {
                 return reject_json("ARGUMENTS_INVALID", &format!("unrecognized or incomplete flywheel flag: {other}"));
             }
@@ -2112,29 +2181,37 @@ fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
                 Ok(p) => p,
                 Err(e) => return reject_json("BASE_MODEL_NOT_FOUND", &e),
             };
-            match run_flywheel_tick(
+            let (chips_dir, _) = resolve_chips_dir(chips_raw.as_deref());
+            let foundry_target = match modular_chips::resolve_auto_foundry_target(
+                resolve_foundry_dir(foundry_raw.as_deref()),
+                no_foundry_harvest,
+                is_using_default_global_db(db_raw.as_deref()),
+            ) {
+                Ok(t) => t,
+                Err(e) => return reject_json("FOUNDRY_TARGET_INVALID", &e),
+            };
+            let harvest_limit = if limit_supplied { limit as usize } else { 100 };
+            let foundry_opts = flywheel::TickFoundryOptions {
+                foundry_target: &foundry_target,
+                chips_dir: &chips_dir,
+                only_run_id: run_id_raw.as_deref(),
+                harvest_limit,
+            };
+            let trigger = if scheduled_trigger {
+                flywheel::ReplayTrigger::Periodic
+            } else {
+                flywheel::ReplayTrigger::Manual
+            };
+            match run_flywheel_tick_with_foundry(
                 &db_path,
                 &base_path,
-                flywheel::ReplayTrigger::Manual,
+                trigger,
                 promote_local,
                 force_train,
                 force_train_bucket,
+                &foundry_opts,
             ) {
                 Ok(j) => {
-                    if let Some(fdir) = resolve_foundry_dir(foundry_raw.as_deref()) {
-                        let harvest_limit = if limit_supplied { limit as usize } else { 100 };
-                        match Db::open_unified(&db_path).and_then(|db| {
-                            modular_chips::harvest_episodes_to_foundry(
-                                &db,
-                                &fdir,
-                                run_id_raw.as_deref(),
-                                harvest_limit,
-                            )
-                        }) {
-                            Ok(_) => {}
-                            Err(e) => return reject_json("FOUNDRY_HARVEST_FAILED", &e),
-                        }
-                    }
                     println!("{j}");
                     ExitCode::SUCCESS
                 }
@@ -2373,6 +2450,7 @@ pub(crate) fn dispatch_read_in(session: &mut CodeSession, cmd: &str, argv: &[Str
     type Read = fn(&mut CodeSession, &[String]) -> ExitCode;
     const READS: &[(&str, Read)] = &[
         ("git", cmd_git_in), ("diff-impact", cmd_diff_impact_in),
+        ("ast", ast_query::run_in), ("check", adaptive_check::run_in),
         ("files", files::run_in), ("slice", code_slice::run_in), ("struct", struct_query::run_in),
     ];
     if let Some((_, run)) = READS.iter().find(|(name, _)| *name == cmd) {
@@ -2415,6 +2493,7 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
     type ReadCommand = fn(&[String]) -> ExitCode;
     const READ_COMMANDS: &[(&str, ReadCommand)] = &[
         ("git", cmd_git), ("diff-impact", cmd_diff_impact),
+        ("ast", ast_query::run), ("check", adaptive_check::run),
         ("files", files::run), ("slice", code_slice::run), ("struct", struct_query::run), ("batch", files::batch), ("locate-read", locate_read::run),
     ];
     if let Some((_, run)) = READ_COMMANDS.iter().find(|(name, _)| *name == sub) {

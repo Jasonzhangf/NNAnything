@@ -58,6 +58,7 @@ function verifySeseAcyclicGraph(relPath, expectedNodes, expectedEdges) {
 test('modular foundry SESE workflow graphs are acyclic single-entry single-exit', () => {
   verifySeseAcyclicGraph('workflows/code-modular-chip-dispatch.graph.json', 5, 4);
   verifySeseAcyclicGraph('workflows/code-operator-foundry-promotion.graph.json', 6, 5);
+  verifySeseAcyclicGraph('workflows/code-adaptive-check.graph.json', 4, 3);
 });
 
 test('unified reasoning roadmap and modular foundry docs resolve all relative Markdown links', () => {
@@ -116,4 +117,11 @@ test('AppSDK requirements ledger binds FEAT-proj-cb4a27fd-0010 and FEAT-proj-cb4
   assert.ok(feat11, 'missing req-nn-code-modular-chip-loader-and-foundry-archiver');
   assert.equal(feat11.result.status, 'active');
   assert.ok(feat11.result.text.includes('FEAT-proj-cb4a27fd-0011'));
+
+  const feat12 = req.changes.find(
+    (c) => c.result?.requirement_id === 'req-nn-code-auto-harvest-and-adaptive-ast-check',
+  );
+  assert.ok(feat12, 'missing req-nn-code-auto-harvest-and-adaptive-ast-check');
+  assert.equal(feat12.result.status, 'active');
+  assert.ok(feat12.result.text.includes('FEAT-proj-cb4a27fd-0012'));
 });

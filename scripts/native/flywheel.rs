@@ -1564,6 +1564,51 @@ pub fn run_flywheel_tick(
     force_train: bool,
     force_train_bucket: bool,
 ) -> Result<String, String> {
+    let explicit_env = env::var_os("NN_CODE_FOUNDRY_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let disabled_env = env::var_os("NN_CODE_NO_FOUNDRY_HARVEST")
+        .is_some_and(|v| v != "0" && !v.is_empty());
+    let is_global = db_path == crate::default_global_db_path();
+    let target = crate::modular_chips::resolve_auto_foundry_target(
+        explicit_env,
+        disabled_env,
+        is_global,
+    )?;
+    let chips_dir = crate::resolve_chips_dir(None).0;
+    let opts = TickFoundryOptions {
+        foundry_target: &target,
+        chips_dir: &chips_dir,
+        only_run_id: None,
+        harvest_limit: 100,
+    };
+    run_flywheel_tick_with_foundry(
+        db_path,
+        base_model_path,
+        trigger,
+        promote_local,
+        force_train,
+        force_train_bucket,
+        &opts,
+    )
+}
+
+pub struct TickFoundryOptions<'a> {
+    pub foundry_target: &'a crate::modular_chips::AutoFoundryTarget,
+    pub chips_dir: &'a Path,
+    pub only_run_id: Option<&'a str>,
+    pub harvest_limit: usize,
+}
+
+pub fn run_flywheel_tick_with_foundry(
+    db_path: &Path,
+    base_model_path: &Path,
+    trigger: ReplayTrigger,
+    promote_local: bool,
+    force_train: bool,
+    force_train_bucket: bool,
+    foundry_opts: &TickFoundryOptions<'_>,
+) -> Result<String, String> {
     let trigger = &REPLAY_RULES[trigger as usize];
     let trigger_mode = trigger.fact;
     let started = now_ms();
@@ -1670,9 +1715,26 @@ pub fn run_flywheel_tick(
         .op.unwrap_or(training_status.as_str());
     let failures_json = replay_failures_json(&db)?;
 
+    let mut explicit_foundry_err: Option<String> = None;
+    let foundry_json = match crate::modular_chips::run_unattended_foundry_cycle(
+        &db,
+        foundry_opts.foundry_target,
+        foundry_opts.chips_dir,
+        foundry_opts.only_run_id,
+        foundry_opts.harvest_limit,
+    ) {
+        Ok(fj) => fj,
+        Err(ferr) => {
+            if matches!(foundry_opts.foundry_target, crate::modular_chips::AutoFoundryTarget::Explicit(_)) {
+                explicit_foundry_err = Some(ferr.clone());
+            }
+            format!("{{\"status\":\"error\",\"error\":{}}}", escape_json_str(&ferr))
+        }
+    };
+
     let dur = (now_ms() - started).max(0);
     let detail_json = format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-tick.v1\",\"checkedAtMs\":{started},\"triggerMode\":{},\"queuedBefore\":{queued_before},\"labeledEpisodes\":{lbl_ep},\"labeledGroups\":{lbl_grp},\"skippedSourceMutated\":{skip_mut},\"status\":{},\"initialLoss\":{},\"finalLoss\":{},\"newTrainAccuracy\":{},\"regressionsTotal\":{},\"promoted\":{promoted},\"activeModelDigest\":{},\"durationMs\":{dur},\"trainingStatus\":{},\"training\":{},\"replayFailures\":{failures_json},\"errors\":[{}]}}",
+        "{{\"schema\":\"nnanything.nn-code.flywheel-tick.v1\",\"checkedAtMs\":{started},\"triggerMode\":{},\"queuedBefore\":{queued_before},\"labeledEpisodes\":{lbl_ep},\"labeledGroups\":{lbl_grp},\"skippedSourceMutated\":{skip_mut},\"status\":{},\"initialLoss\":{},\"finalLoss\":{},\"newTrainAccuracy\":{},\"regressionsTotal\":{},\"promoted\":{promoted},\"activeModelDigest\":{},\"durationMs\":{dur},\"trainingStatus\":{},\"training\":{},\"foundryHarvest\":{foundry_json},\"replayFailures\":{failures_json},\"errors\":[{}]}}",
         escape_json_str(trigger_mode),
         escape_json_str(&train_status),
         init_l.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".to_string()),
@@ -1711,6 +1773,9 @@ pub fn run_flywheel_tick(
             .and_then(|s| s.exec_done())?;
 
     append_flywheel_log_line(db_path, &detail_json);
+    if let Some(ferr) = explicit_foundry_err {
+        return Err(ferr);
+    }
     if !replay_errors.is_empty() { return Err(replay_errors.join("; ")); }
     Ok(detail_json)
 }
