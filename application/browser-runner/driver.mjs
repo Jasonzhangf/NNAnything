@@ -11,7 +11,7 @@ import { once } from "node:events";
 import { createServer, createConnection } from "node:net";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { appendFile, readFile, mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdir, readFile, mkdtemp, rm } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
@@ -84,6 +84,126 @@ function validateIsolatedProfile(raw) {
     };
   }
   return { ok: true, profileId: trimmed };
+}
+
+const SECRET_SLOT_NAMES = new Set([
+  "password",
+  "passwd",
+  "pwd",
+  "secret",
+  "passcode",
+  "api_key",
+  "apikey",
+  "access_token",
+  "otp",
+  "otp_code",
+]);
+
+function isSecretSlotName(slot) {
+  return SECRET_SLOT_NAMES.has(String(slot || "").trim().toLowerCase());
+}
+
+function isVaultHandle(val) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s.startsWith("vault://")) return false;
+  const rest = s.slice("vault://".length);
+  return rest.length > 0 && !/\s/.test(rest) && [...rest].every((c) => c >= "!" && c <= "~");
+}
+
+async function loadVaultMap() {
+  let rawObj = null;
+  if (process.env.NN_BROWSER_VAULT_JSON) {
+    rawObj = JSON.parse(process.env.NN_BROWSER_VAULT_JSON);
+  } else {
+    const vaultPath =
+      process.env.NN_BROWSER_VAULT_FILE ||
+      join(process.env.NN_NODE_HOME || join(homedir(), ".nn-node"), "vault.json");
+    try {
+      rawObj = JSON.parse(await readFile(vaultPath, "utf8"));
+    } catch {
+      rawObj = null;
+    }
+  }
+  return rawObj && typeof rawObj === "object" ? rawObj : {};
+}
+
+function lookupVaultPath(vaultObj, handle) {
+  if (!isVaultHandle(handle) || !vaultObj || typeof vaultObj !== "object") return undefined;
+  const trimmed = handle.trim();
+  const path = trimmed.slice("vault://".length);
+  if (Object.hasOwn(vaultObj, trimmed) && typeof vaultObj[trimmed] === "string") {
+    return vaultObj[trimmed];
+  }
+  if (Object.hasOwn(vaultObj, path) && typeof vaultObj[path] === "string") {
+    return vaultObj[path];
+  }
+  let cur = vaultObj;
+  for (const seg of path.split("/").filter(Boolean)) {
+    if (!cur || typeof cur !== "object" || !Object.hasOwn(cur, seg)) return undefined;
+    cur = cur[seg];
+  }
+  return typeof cur === "string" ? cur : undefined;
+}
+
+async function buildGoalVaultContext(goal) {
+  const vaultObj = await loadVaultMap();
+  const secretByHandle = new Map();
+  const handleBySlot = new Map();
+  for (const cond of Array.isArray(goal?.conditions) ? goal.conditions : []) {
+    if (cond?.kind === "fill_slot" && isVaultHandle(cond.expectedValue)) {
+      const h = cond.expectedValue.trim();
+      if (cond.slotName) handleBySlot.set(String(cond.slotName), h);
+      const sec = lookupVaultPath(vaultObj, h);
+      if (typeof sec === "string" && sec.length > 0) {
+        secretByHandle.set(h, sec);
+      }
+    }
+  }
+  const resolveHandle = async (handle) => {
+    const h = String(handle || "").trim();
+    if (secretByHandle.has(h)) return secretByHandle.get(h);
+    const freshVault = await loadVaultMap();
+    const sec = lookupVaultPath(freshVault, h);
+    if (typeof sec === "string" && sec.length > 0) {
+      secretByHandle.set(h, sec);
+      return sec;
+    }
+    return undefined;
+  };
+  const sanitizeObservedValue = (rawValue, inputType, targetSlotName) => {
+    const val = String(rawValue ?? "");
+    const slotHandle = targetSlotName ? handleBySlot.get(targetSlotName) : undefined;
+    let matchedHandle;
+    if (val.length > 0) {
+      if (slotHandle && secretByHandle.get(slotHandle) === val) {
+        matchedHandle = slotHandle;
+      } else {
+        for (const [h, sec] of secretByHandle.entries()) {
+          if (sec === val) {
+            matchedHandle = h;
+            break;
+          }
+        }
+      }
+    }
+    const mustRedact =
+      String(inputType || "").toLowerCase() === "password" ||
+      isSecretSlotName(targetSlotName) ||
+      Boolean(slotHandle) ||
+      Boolean(matchedHandle);
+    if (!mustRedact) return val;
+    if (val.length === 0) return "";
+    return matchedHandle || "<redacted:non_empty>";
+  };
+  const containsAnySecret = (text) => {
+    const s = String(text || "");
+    if (!s) return false;
+    for (const sec of secretByHandle.values()) {
+      if (sec && s.includes(sec)) return true;
+    }
+    return false;
+  };
+  return { resolveHandle, sanitizeObservedValue, containsAnySecret, handleBySlot };
 }
 
 // Physical cadence in ms. State transitions require a new observation.
@@ -170,12 +290,32 @@ function classifyContainerMatch(containerText, goal) {
 // ============================================================================
 // Mode A: one viewport loop shared by page hosts with a Playwright Page API.
 // ============================================================================
-async function isolatedChrome() {
-  const {chromium} = createRequire(import.meta.url)(process.env.NN_BROWSER_PLAYWRIGHT);
-  const browser = await chromium.launch({channel:"chrome",headless:true});
+async function isolatedChrome(options = {}) {
+  const { chromium } = createRequire(import.meta.url)(process.env.NN_BROWSER_PLAYWRIGHT);
+  const headless = options?.headless !== false;
+  if (options?.profileTier === "Tier1_ScopedAccount" && options?.profile) {
+    const nnHome = process.env.NN_NODE_HOME || join(homedir(), ".nn-node");
+    const profileDir = join(nnHome, "profiles", String(options.profile));
+    await mkdir(profileDir, { recursive: true });
+    const context = await chromium.launchPersistentContext(profileDir, {
+      channel: "chrome",
+      headless,
+      acceptDownloads: false,
+      serviceWorkers: "block",
+    });
+    try {
+      const page = context.pages()[0] || (await context.newPage());
+      return { page, context, finish: () => context.close() };
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+  }
+  const browser = await chromium.launch({ channel: "chrome", headless: true });
   try {
-    const page = await browser.newPage({acceptDownloads:false,serviceWorkers:"block"});
-    return {page,finish:()=>browser.close()};
+    const context = await browser.newContext({ acceptDownloads: false, serviceWorkers: "block" });
+    const page = await context.newPage();
+    return { page, context, finish: () => browser.close() };
   } catch (error) {
     await browser.close();
     throw error;
@@ -197,16 +337,20 @@ function isPrivateOrUnsafeHost(hostname) {
   return false;
 }
 
-async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
+async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionOpts = {}) {
+  const profileTier = sessionOpts.profileTier || "Tier0_Ephemeral";
+  const initialScrollY = Math.max(0, Number(sessionOpts.initialScrollY || 0));
+  const vaultCtx = await buildGoalVaultContext(goal);
   const space = await spaceFn({
     profile: profileId,
+    profileTier,
     url, goal,
-    headless: process.env.NN_BROWSER_HEADLESS === "1",
+    headless: process.env.NN_BROWSER_HEADLESS !== "0",
   });
   if (!space.media && goal?.allowLoopbackFixture === true && isWebSearch(goal) && goal?.fixtureEngine && isLoopbackHost(new URL(url).hostname)) {
     space.media = searchRoutes.find(([, r]) => r.engine === goal.fixtureEngine)?.[1];
   }
-  const page = space.page || (typeof space.newPage === "function" ? await space.newPage() : null);
+  let page = space.page || (typeof space.newPage === "function" ? await space.newPage() : null);
   if (!page) {
     await (space.finish?.({ keep: [] }) || space.close?.());
     throw new Error("ego-browser taskSpace did not expose a page handle");
@@ -262,11 +406,43 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
     if (ssrfBlocked) throw new Error("REDIRECT_SSRF_BLOCKED");
     throw error;
   }
+  if (initialScrollY > 0) {
+    await page.evaluate((sy) => window.scrollTo(0, sy), initialScrollY).catch(() => {});
+  }
   let cursorPos = { x: 64, y: 64 };
   let lastEdge;
   const trigger=statusTo?.baseline ? statusTo : null;
   let started, revision, proofOwner;
-  let pageNumber=1, expectedUrl=url, nextWitness;
+  let pageNumber=1, nextDocEpoch=1, expectedUrl=url, nextWitness;
+  const windowStack = [{
+    page,
+    docEpoch: 1,
+    layerKind: "root_page",
+    anchorScrollY: 0,
+    savedScrollX: 0,
+    savedScrollY: initialScrollY,
+  }];
+  const pendingChildPages = [];
+  const browserCtx = typeof page.context === "function" ? page.context() : space.context;
+  if (browserCtx && typeof browserCtx.on === "function") {
+    browserCtx.on("page", (childPage) => {
+      if (childPage !== windowStack[0].page) pendingChildPages.push(childPage);
+    });
+  }
+  const syncActiveWindow = async () => {
+    while (windowStack.length > 1 && windowStack[windowStack.length - 1].page.isClosed()) {
+      windowStack.pop();
+      const top = windowStack[windowStack.length - 1];
+      page = top.page;
+      pageNumber = top.docEpoch;
+      await page
+        .evaluate(({ sx, sy }) => window.scrollTo(sx, sy), {
+          sx: top.savedScrollX || 0,
+          sy: top.savedScrollY || 0,
+        })
+        .catch(() => {});
+    }
+  };
   const more=goal?.loadMore===true && space.media?.more;
   const extracted=new Set();
   let remainingChars=goal.maxChars ?? 12000;
@@ -279,6 +455,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
 
   let lastElements;
   const captureFrame = async (watchMs = 0) => {
+    await syncActiveWindow();
     if (watchMs) {
       // Wake on a page change or the next bounded stability check. No input events.
       await page.evaluate(({ms,revision})=>new Promise(resolve=>{
@@ -770,7 +947,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           el.getAttribute("placeholder") ||
           el.innerText ||
           el.textContent ||
-          el.value ||
+          (inputType === "password" ? "" : el.value) ||
           ""
         )
           .replace(/\s+/g, " ")
@@ -870,7 +1047,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
 
         if (exposureState === "exposed") {
           if (surfaceKind === "payment") hasPaymentBarrier = true;
-          if (surfaceKind === "auth") hasAuthBarrier = true;
+          if (surfaceKind === "auth" || inputType === "password") hasAuthBarrier = true;
           if (/(captcha|验证码|verify human)/i.test(label)) hasCaptchaBarrier = true;
         }
 
@@ -1231,6 +1408,30 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
     for (const link of links) delete link.nextHref;
     for (const key of snapshot.seenBeforeSubmit) priorLinks.add(key);
     delete snapshot.seenBeforeSubmit;
+    const activeLayer = windowStack[windowStack.length - 1];
+    snapshot.stackDepth = windowStack.length;
+    snapshot.surfaceLayerKind =
+      windowStack.length > 1
+        ? activeLayer.layerKind
+        : snapshot.hasBlockingModal
+          ? "modal_drawer"
+          : "root_page";
+    snapshot.anchorScrollY =
+      windowStack.length > 1 ? Number(activeLayer.anchorScrollY || 0) : 0;
+    for (const row of snapshot.elements) {
+      if (vaultCtx.containsAnySecret(row.visibleLabel)) {
+        row.visibleLabel = "";
+      }
+      if (row.editable) {
+        row.currentValue = vaultCtx.sanitizeObservedValue(
+          row.currentValue,
+          row.inputType,
+          row.targetSlotName,
+        );
+      }
+    }
+    snapshot.visibleTexts = snapshot.visibleTexts.filter((t) => !vaultCtx.containsAnySecret(t));
+    snapshot.modalTexts = snapshot.modalTexts.filter((t) => !vaultCtx.containsAnySecret(t));
     lastElements = snapshot.elements;
     lastEdge = snapshot.edge;
     return snapshot;
@@ -1341,12 +1542,13 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           if (!el || !el.isConnected) return { fresh: false };
           const tag = el.tagName.toLowerCase();
           if (req.expectedTag && tag !== req.expectedTag) return { fresh: false };
+          const inputType = (el.getAttribute("type") || "").toLowerCase();
           const label = (
             el.getAttribute("aria-label") ||
             el.getAttribute("placeholder") ||
             el.innerText ||
             el.textContent ||
-            el.value ||
+            (inputType === "password" ? "" : el.value) ||
             ""
           )
             .replace(/\s+/g, " ")
@@ -1454,6 +1656,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
               window.__nnViewportState.beforeSearch=new WeakSet(document.querySelectorAll("main a[href]"));
             });
           }
+          pendingChildPages.length = 0;
           await page.mouse.down();
           await sleepMs(Math.max(2, Math.round(traj.holdMs * moveScale)));
           await page.mouse.up();
@@ -1472,15 +1675,53 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           const dwellMs = computeCognitiveDwellMs(visChars, 0, pacingProfile, dwellMult);
           await sleepMs(Math.max(4, Math.round(dwellMs * timeScale)));
         }
+        await syncActiveWindow();
+        if (op === "MOUSE_CLICK_AT" && pendingChildPages.length > 0) {
+          const childPage = pendingChildPages.pop();
+          while (pendingChildPages.length > 0) {
+            await pendingChildPages.pop()?.close?.().catch(() => {});
+          }
+          if (childPage && !childPage.isClosed()) {
+            if (windowStack.length >= 4) {
+              await childPage.close().catch(() => {});
+              return {
+                ok: false,
+                errorCode: "CONTEXT_STACK_OVERFLOW",
+                message: "ContextStack depth exceeded 4",
+              };
+            }
+            const parentEntry = windowStack[windowStack.length - 1];
+            parentEntry.savedScrollX = frameNow.scrollX;
+            parentEntry.savedScrollY = frameNow.scrollY;
+            await childPage.waitForLoadState("domcontentloaded").catch(() => {});
+            const childUrl = typeof childPage.url === "function" ? childPage.url() : "";
+            const layerKind = /(oauth|authorize|sso|auth|login)/i.test(childUrl)
+              ? "oauth_popup"
+              : "child_tab";
+            nextDocEpoch += 1;
+            windowStack.push({
+              page: childPage,
+              docEpoch: nextDocEpoch,
+              layerKind,
+              anchorScrollY: frameNow.scrollY,
+              savedScrollX: 0,
+              savedScrollY: 0,
+            });
+            page = childPage;
+            pageNumber = nextDocEpoch;
+          }
+        }
         if (cmd.revealTrigger) {
           const navigation = await page.evaluate(() => ({newDocument: !window.__nnViewportState, origin: location.origin}));
           if (navigation.newDocument) {
             if (cmd.expectedTag !== "a" || goal.allowRevealNav === false || navigation.origin !== new URL(url).origin)
               throw new Error("REVEAL_NAVIGATION_NOT_ALLOWED");
-            pageNumber++;
+            nextDocEpoch += 1;
+            pageNumber = nextDocEpoch;
+            windowStack[windowStack.length - 1].docEpoch = pageNumber;
           }
         }
-        const afterDomCount = await page.evaluate(() => document.getElementsByTagName("*").length);
+        const afterDomCount = await page.evaluate(() => document.getElementsByTagName("*").length).catch(() => liveCheck.domCount);
         let frame = await observeInPage();
         if(trigger){
           while(!interrupted(frame) && !hasProof(frame)){
@@ -1534,6 +1775,24 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
             frame,
           };
         }
+        let textToType = String(cmd.textPayload || "");
+        const usingVault = isVaultHandle(textToType);
+        if (usingVault) {
+          const resolved = await vaultCtx.resolveHandle(textToType);
+          if (typeof resolved !== "string" || resolved.length === 0) {
+            const frame = await observeInPage();
+            return {
+              ok: true,
+              actuationStatus: "refused_gate",
+              refusalCode: "VAULT_HANDLE_UNRESOLVED",
+              domAddedCount: 0,
+              latencyMs: Date.now() - t0,
+              extractedItems: [],
+              frame,
+            };
+          }
+          textToType = resolved;
+        }
         if (cmd.inputMode === "clear_then_type") {
           await page.evaluate(() => {
             const a = document.activeElement;
@@ -1551,7 +1810,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           await page.keyboard.press("Backspace");
           await sleepMs(Math.max(2, Math.round(45 * timeScale)));
         }
-        const strokes = planDigraphKeystrokes(String(cmd.textPayload || ""), pacingProfile);
+        const strokes = planDigraphKeystrokes(textToType, pacingProfile);
         for (const st of strokes) {
           await page.keyboard.type(st.ch);
           await sleepMs(Math.max(1, Math.round(st.delayMs * timeScale)));
@@ -1565,11 +1824,18 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           domAddedCount: 0,
           latencyMs: Date.now() - t0,
           extractedItems: [],
-          kinematics: {
-            inputMode: cmd.inputMode || "append_or_fill",
-            keystrokeCount: strokes.length,
-            pacingProfile,
-          },
+          kinematics: usingVault
+            ? {
+                inputMode: cmd.inputMode || "append_or_fill",
+                vaultHandle: cmd.textPayload,
+                redacted: true,
+                pacingProfile,
+              }
+            : {
+                inputMode: cmd.inputMode || "append_or_fill",
+                keystrokeCount: strokes.length,
+                pacingProfile,
+              },
           frame,
         };
       }
@@ -1724,7 +1990,21 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       }
 
       if (op === "BROWSER_NAV_OP") {
-        await page.goBack({ waitUntil: "domcontentloaded" }).catch(() => {});
+        if (cmd.navKind === "close_child_and_pop" && windowStack.length > 1) {
+          const childEntry = windowStack.pop();
+          await childEntry.page.close().catch(() => {});
+          const parentTop = windowStack[windowStack.length - 1];
+          page = parentTop.page;
+          pageNumber = parentTop.docEpoch;
+          await page
+            .evaluate(({ sx, sy }) => window.scrollTo(sx, sy), {
+              sx: parentTop.savedScrollX || 0,
+              sy: parentTop.savedScrollY || 0,
+            })
+            .catch(() => {});
+        } else {
+          await page.goBack({ waitUntil: "domcontentloaded" }).catch(() => {});
+        }
         const frame = await observeInPage();
         return {
           ok: true,
@@ -1819,7 +2099,8 @@ function parseViewportSpecFromHtml(html) {
   return { vw, vh, nodes, mutations: [] };
 }
 
-async function openHttpViewportEngine(profileId, url, goal) {
+async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
+  const vaultCtx = await buildGoalVaultContext(goal);
   let html;
   if (String(url).startsWith("file://")) {
     html = await readFile(fileURLToPath(url), "utf8");
@@ -1837,9 +2118,12 @@ async function openHttpViewportEngine(profileId, url, goal) {
   const vw = Number(spec.vw || 1280);
   const vh = Number(spec.vh || 800);
   let docEpoch = Number(spec.docEpoch || 1);
+  let nextDocEpoch = docEpoch;
+  let currentLayerKind = "root_page";
+  const parentStack = [];
   let frameRev = 0;
   let scrollX = 0;
-  let scrollY = 0;
+  let scrollY = Math.max(0, Number(sessionOpts.initialScrollY || spec.initialScrollY || 0));
   let nextKeySeq = 1;
   let cursorPos = { x: 48, y: 48 };
   let activeNodeObj = null;
@@ -1943,6 +2227,9 @@ async function openHttpViewportEngine(profileId, url, goal) {
     }
     return Math.max(0, maxBottom - vh);
   };
+  if (scrollY > 0) {
+    scrollY = Math.min(scrollY, maxScrollYOf());
+  }
 
   const topHitAtPoint = (px, py) => {
     let winner = null;
@@ -2032,12 +2319,17 @@ async function openHttpViewportEngine(profileId, url, goal) {
         }
       }
 
+      const safeVisibleLabel = vaultCtx.containsAnySecret(n.visibleLabel) ? "" : n.visibleLabel;
+      const safeCurrentValue = editable
+        ? vaultCtx.sanitizeObservedValue(n.currentValue, n.inputType, n.targetSlotName)
+        : n.currentValue;
+
       if (exposureState === "exposed") {
         if (surfaceKind === "payment") hasPaymentBarrier = true;
-        if (surfaceKind === "auth") hasAuthBarrier = true;
-        if (riskPrompt.test(n.visibleLabel.trim()) || /(captcha|验证码)/i.test(n.visibleLabel)) hasCaptchaBarrier = true;
-        if (n.visibleLabel) visibleTexts.push(n.visibleLabel);
-        if (n.inModal && n.visibleLabel) modalTexts.push(n.visibleLabel);
+        if (surfaceKind === "auth" || n.inputType === "password") hasAuthBarrier = true;
+        if (riskPrompt.test(safeVisibleLabel.trim()) || /(captcha|验证码)/i.test(safeVisibleLabel)) hasCaptchaBarrier = true;
+        if (safeVisibleLabel) visibleTexts.push(safeVisibleLabel);
+        if (n.inModal && safeVisibleLabel) modalTexts.push(safeVisibleLabel);
       }
 
       const elemKey = nodeToKey.get(n);
@@ -2048,13 +2340,13 @@ async function openHttpViewportEngine(profileId, url, goal) {
         : "none";
 
       const nodeDescriptor = {
-        visibleLabel: n.visibleLabel,
+        visibleLabel: safeVisibleLabel,
         editable,
         targetSlotName: n.targetSlotName,
       };
       const goalMatchScore = scoreGoalMatch(nodeDescriptor, goal);
       const itemFieldsJson = n.itemKey
-        ? JSON.stringify(n.itemFields || { key: n.itemKey, label: n.visibleLabel })
+        ? JSON.stringify(n.itemFields || { key: n.itemKey, label: safeVisibleLabel })
         : "{}";
 
       elements.push({
@@ -2077,7 +2369,7 @@ async function openHttpViewportEngine(profileId, url, goal) {
         hitX: Number((witness ? witness.x : clipped.x + clipped.w * 0.5).toFixed(2)),
         hitY: Number((witness ? witness.y : clipped.y + clipped.h * 0.5).toFixed(2)),
         effectiveOpacity: Number(n.opacity.toFixed(3)),
-        visibleLabel: n.visibleLabel,
+        visibleLabel: safeVisibleLabel,
         ariaExpanded: n.ariaExpanded, ariaControls: n.ariaControls,
         scrollableAxes: (() => {
           const ax = n.scrollableAxes || "none";
@@ -2085,12 +2377,12 @@ async function openHttpViewportEngine(profileId, url, goal) {
           const hasY = ax.includes("y") && n.innerScrollY < n.maxInnerScrollY - 2;
           return hasX && hasY ? "xy" : hasX ? "x" : hasY ? "y" : "none";
         })(),
-        domObservation: false, revealWord: revealWord.test(n.visibleLabel),
-        riskText: riskText.test(`${n.visibleLabel} ${n.inner}`),
+        domObservation: false, revealWord: revealWord.test(safeVisibleLabel),
+        riskText: riskText.test(`${safeVisibleLabel} ${vaultCtx.containsAnySecret(n.inner) ? "" : n.inner}`),
         allowRevealNav: goal.allowRevealNav !== false,
         sameOrigin: n.tag === "a" && Boolean(n.href) && new URL(n.href,url).origin === new URL(url).origin,
         riskPath: n.tag === "a" && riskPath.test(n.href),
-        currentValue: n.currentValue,
+        currentValue: safeCurrentValue,
         targetSlotName: n.targetSlotName,
         goalMatchScore,
         itemKey: n.itemKey,
@@ -2108,6 +2400,18 @@ async function openHttpViewportEngine(profileId, url, goal) {
           activeNodeObj.tag === "textarea"),
     );
 
+    const stackDepth = parentStack.length + 1;
+    const surfaceLayerKind =
+      stackDepth > 1
+        ? currentLayerKind
+        : hasBlockingModal
+          ? "modal_drawer"
+          : "root_page";
+    const anchorScrollY =
+      stackDepth > 1 ? Number(parentStack[parentStack.length - 1].scrollY || 0) : 0;
+    const filteredVisibleTexts = visibleTexts.filter((t) => !vaultCtx.containsAnySecret(t));
+    const filteredModalTexts = modalTexts.filter((t) => !vaultCtx.containsAnySecret(t));
+
     lastElements = elements;
     return {
       docEpoch,
@@ -2117,6 +2421,9 @@ async function openHttpViewportEngine(profileId, url, goal) {
       scrollX,
       scrollY,
       maxScrollY,
+      stackDepth,
+      surfaceLayerKind,
+      anchorScrollY,
       activeElemKey,
       activeEditable,
       hasBlockingModal,
@@ -2127,7 +2434,8 @@ async function openHttpViewportEngine(profileId, url, goal) {
       inflightMutations: visualLoadingSteps > 0 ? 1 : 0,
       unassessedBlockingGap,
       unassessedRegions,
-      visibleTexts, modalTexts,
+      visibleTexts: filteredVisibleTexts,
+      modalTexts: filteredModalTexts,
       elements,
     };
   };
@@ -2162,9 +2470,23 @@ async function openHttpViewportEngine(profileId, url, goal) {
       }
     }
     if (eff.navigateEpoch) {
-      docEpoch += 1;
+      nextDocEpoch += 1;
+      docEpoch = nextDocEpoch;
     }
     return added;
+  };
+
+  const popChildWindow = (parentEffect = null) => {
+    if (parentStack.length === 0) return 0;
+    const parent = parentStack.pop();
+    docEpoch = parent.docEpoch;
+    liveNodes = parent.liveNodes;
+    extraVisibleTexts = parent.extraVisibleTexts;
+    scrollX = parent.scrollX;
+    scrollY = parent.scrollY;
+    activeNodeObj = parent.activeNodeObj;
+    currentLayerKind = parent.layerKind;
+    return parentEffect ? applyEffect(parentEffect) : 0;
   };
 
   const isLocalOrMock = isLocalOrMockRuntime(url);
@@ -2329,7 +2651,47 @@ async function openHttpViewportEngine(profileId, url, goal) {
               if (n.inModal || n.isModalBackdrop) n.connected = false;
             }
           }
-          domAddedCount += applyEffect(target.onClickEffect);
+          const clickEff = target.onClickEffect;
+          if (clickEff?.openChildWindow) {
+            if (parentStack.length + 1 >= 4) {
+              return {
+                ok: false,
+                errorCode: "CONTEXT_STACK_OVERFLOW",
+                message: "ContextStack depth exceeded 4",
+              };
+            }
+            if (clickEff.parentBeforeOpenEffect) {
+              domAddedCount += applyEffect(clickEff.parentBeforeOpenEffect);
+            }
+            parentStack.push({
+              docEpoch,
+              liveNodes,
+              extraVisibleTexts,
+              scrollX,
+              scrollY,
+              activeNodeObj,
+              layerKind: currentLayerKind,
+            });
+            const childSpec = clickEff.openChildWindow;
+            nextDocEpoch += 1;
+            docEpoch = nextDocEpoch;
+            currentLayerKind =
+              childSpec.layerKind === "oauth_popup" ? "oauth_popup" : "child_tab";
+            scrollX = 0;
+            scrollY = 0;
+            activeNodeObj = null;
+            liveNodes = (Array.isArray(childSpec.nodes) ? childSpec.nodes : []).map(
+              instantiateNode,
+            );
+            extraVisibleTexts = Array.isArray(childSpec.visibleTexts)
+              ? [...childSpec.visibleTexts]
+              : [];
+            domAddedCount += liveNodes.length;
+          } else if (clickEff?.closeChildWindow && parentStack.length > 0) {
+            domAddedCount += popChildWindow(clickEff.parentEffect || null);
+          } else {
+            domAddedCount += applyEffect(clickEff);
+          }
           const clickRecord = {
             op,
             profileId,
@@ -2408,28 +2770,61 @@ async function openHttpViewportEngine(profileId, url, goal) {
             frame: observeViewport(),
           };
         }
+        let textToType = String(cmd.textPayload || "");
+        const usingVault = isVaultHandle(textToType);
+        if (usingVault) {
+          const resolved = await vaultCtx.resolveHandle(textToType);
+          if (typeof resolved !== "string" || resolved.length === 0) {
+            return {
+              ok: true,
+              actuationStatus: "refused_gate",
+              refusalCode: "VAULT_HANDLE_UNRESOLVED",
+              domAddedCount: 0,
+              latencyMs: Date.now() - t0,
+              extractedItems: [],
+              frame: observeViewport(),
+            };
+          }
+          textToType = resolved;
+        }
         // Respect explicit inputMode: clear dirty pre-filled text only on clear_then_type
         if (cmd.inputMode === "clear_then_type") {
           activeNodeObj.currentValue = "";
         }
-        const strokes = planDigraphKeystrokes(String(cmd.textPayload || ""), pacingProfile);
+        const strokes = planDigraphKeystrokes(textToType, pacingProfile);
         for (const st of strokes) {
           activeNodeObj.currentValue += st.ch;
           const stSleep = Math.round(st.delayMs * timeScale);
           if (stSleep > 0) await sleepMs(stSleep);
         }
+        const redactKeystrokes =
+          usingVault ||
+          String(activeNodeObj.inputType || "").toLowerCase() === "password" ||
+          isSecretSlotName(activeNodeObj.targetSlotName);
         if (spec.kinematicsLogPath) {
           await appendFile(
             spec.kinematicsLogPath,
-            JSON.stringify({
-              op,
-              profileId,
-              nodeId: activeNodeObj.id,
-              inputMode: cmd.inputMode || "append_or_fill",
-              keystrokeCount: strokes.length,
-              delaysMs: strokes.map((s) => s.delayMs),
-              pacingProfile,
-            }) + "\n",
+            JSON.stringify(
+              redactKeystrokes
+                ? {
+                    op,
+                    profileId,
+                    nodeId: activeNodeObj.id,
+                    inputMode: cmd.inputMode || "append_or_fill",
+                    vaultHandle: usingVault ? cmd.textPayload : "<redacted>",
+                    redacted: true,
+                    pacingProfile,
+                  }
+                : {
+                    op,
+                    profileId,
+                    nodeId: activeNodeObj.id,
+                    inputMode: cmd.inputMode || "append_or_fill",
+                    keystrokeCount: strokes.length,
+                    delaysMs: strokes.map((s) => s.delayMs),
+                    pacingProfile,
+                  },
+            ) + "\n",
             "utf8",
           );
         }
@@ -2441,11 +2836,18 @@ async function openHttpViewportEngine(profileId, url, goal) {
           domAddedCount: 0,
           latencyMs: Date.now() - t0,
           extractedItems: [],
-          kinematics: {
-            inputMode: cmd.inputMode || "append_or_fill",
-            keystrokeCount: strokes.length,
-            pacingProfile,
-          },
+          kinematics: redactKeystrokes
+            ? {
+                inputMode: cmd.inputMode || "append_or_fill",
+                vaultHandle: usingVault ? cmd.textPayload : "<redacted>",
+                redacted: true,
+                pacingProfile,
+              }
+            : {
+                inputMode: cmd.inputMode || "append_or_fill",
+                keystrokeCount: strokes.length,
+                pacingProfile,
+              },
           frame,
         };
       }
@@ -2566,8 +2968,13 @@ async function openHttpViewportEngine(profileId, url, goal) {
       }
 
       if (op === "BROWSER_NAV_OP") {
-        if (navHistory.length > 1) navHistory.pop();
-        docEpoch += 1;
+        if (cmd.navKind === "close_child_and_pop" && parentStack.length > 0) {
+          popChildWindow(null);
+        } else {
+          if (navHistory.length > 1) navHistory.pop();
+          nextDocEpoch += 1;
+          docEpoch = nextDocEpoch;
+        }
         const frame = observeViewport();
         return {
           ok: true,
@@ -2814,13 +3221,22 @@ async function runDriverLoop(input,output,pageHost) {
           }
           if (Object.hasOwn(msg.goal ?? {}, "statusCondition") && !msg.statusTo)
             throw new Error("STATUS_CONDITION_ENGINE_REQUIRED");
+          const sessionOpts = {
+            profileTier: msg.profileTier || "Tier0_Ephemeral",
+            initialScrollY: Number(msg.initialScrollY || 0),
+          };
           if (typeof pageHost === "function") {
             const statusTo = msg.statusTo ?? msg.goal?.whenAppears?.to?.trim();
-            activeSession = await openPageBackend(pageHost, gate.profileId, msg.url, msg.goal, statusTo);
+            activeSession = await openPageBackend(pageHost, gate.profileId, msg.url, msg.goal, statusTo, sessionOpts);
           } else {
-            activeSession = await openHttpViewportEngine(gate.profileId, msg.url, msg.goal);
+            activeSession = await openHttpViewportEngine(gate.profileId, msg.url, msg.goal, sessionOpts);
           }
-          writeJsonLine({ ok: true, mode: activeSession.mode, profileId: gate.profileId });
+          writeJsonLine({
+            ok: true,
+            mode: activeSession.mode,
+            profileId: gate.profileId,
+            profileTier: sessionOpts.profileTier,
+          });
         } catch (err) {
           writeJsonLine({
             ok: false,

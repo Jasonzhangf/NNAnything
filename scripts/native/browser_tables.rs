@@ -14,10 +14,11 @@ pub const MAX_TRIGGER_MS: u64 = 30_000;
 
 // Only protocol codes may enter persistent diagnostics, never driver text or URLs.
 pub const DRIVER_ERROR_CODES: &[&str] = &[
-    "BAD_JSON", "INVALID_PROFILE_IDENTIFIER", "OPEN_FAILED", "SESSION_OPEN_ERROR",
+    "BAD_JSON", "INVALID_PROFILE_IDENTIFIER", "INVALID_PROFILE_TIER", "OPEN_FAILED", "SESSION_OPEN_ERROR",
     "EGO_PROFILE_IS_DEFAULT", "INVALID_EGO_PROFILE", "EGO_PROFILE_NOT_FOUND",
     "INVALID_WEB_SEARCH", "INVALID_MEDIA_SEARCH", "EGO_RUNTIME_REQUIRED",
     "NO_ACTIVE_SESSION", "OBSERVATION_INCOMPLETE", "UNKNOWN_CMD",
+    "VAULT_HANDLE_UNRESOLVED", "CONTEXT_STACK_OVERFLOW",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -239,11 +240,31 @@ pub const BROWSER_BEHAVIORS: &[(&str, &str, &str, &[&str])] = &[
 pub const MIN_EXPOSED_SIDE_PX: f64 = 4.0;
 pub const MIN_EFFECTIVE_OPACITY: f64 = 0.05;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileTier {
+    Ephemeral,
+    ScopedAccount,
+}
+
+impl ProfileTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ephemeral => "Tier0_Ephemeral",
+            Self::ScopedAccount => "Tier1_ScopedAccount",
+        }
+    }
+
+    pub fn allows_scoped_auth(self) -> bool {
+        matches!(self, Self::ScopedAccount)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileGateError {
     MissingProfileId,
     ForbiddenDefaultProfile(String),
     InvalidProfileCharacters(String),
+    InvalidProfileTier(String),
 }
 
 impl ProfileGateError {
@@ -252,6 +273,7 @@ impl ProfileGateError {
             ProfileGateError::MissingProfileId => "MISSING_ISOLATED_PROFILE",
             ProfileGateError::ForbiddenDefaultProfile(_) => "FORBIDDEN_DEFAULT_PROFILE",
             ProfileGateError::InvalidProfileCharacters(_) => "INVALID_PROFILE_IDENTIFIER",
+            ProfileGateError::InvalidProfileTier(_) => "INVALID_PROFILE_TIER",
         }
     }
 
@@ -267,6 +289,10 @@ impl ProfileGateError {
             ),
             ProfileGateError::InvalidProfileCharacters(raw) => format!(
                 "profileId '{}' contains unsafe characters; use [A-Za-z0-9._-]+ only.",
+                raw
+            ),
+            ProfileGateError::InvalidProfileTier(raw) => format!(
+                "profileTier '{}' is invalid; expected Tier0_Ephemeral or Tier1_ScopedAccount.",
                 raw
             ),
         }
@@ -299,6 +325,58 @@ pub fn validate_isolated_profile_id(raw: &str) -> Result<String, ProfileGateErro
         ));
     }
     Ok(trimmed.to_string())
+}
+
+pub fn classify_isolated_profile(
+    raw: &str,
+    explicit_tier: Option<&str>,
+) -> Result<(String, ProfileTier), ProfileGateError> {
+    let id = validate_isolated_profile_id(raw)?;
+    let lower = id.to_ascii_lowercase();
+    if lower == "media-default" {
+        if matches!(explicit_tier, Some("scoped_account" | "Tier1_ScopedAccount")) {
+            return Err(ProfileGateError::InvalidProfileTier(
+                "media-default cannot be elevated to Tier1_ScopedAccount".to_string(),
+            ));
+        }
+        return Ok((id, ProfileTier::Ephemeral));
+    }
+    let tier = match explicit_tier {
+        Some("scoped_account" | "Tier1_ScopedAccount") => ProfileTier::ScopedAccount,
+        Some("ephemeral" | "Tier0_Ephemeral") => ProfileTier::Ephemeral,
+        Some(other) => return Err(ProfileGateError::InvalidProfileTier(other.to_string())),
+        None if (lower.starts_with("scoped-") || lower.starts_with("acct-")) && id.len() >= 8 => {
+            ProfileTier::ScopedAccount
+        }
+        None => ProfileTier::Ephemeral,
+    };
+    Ok((id, tier))
+}
+
+pub fn is_vault_handle(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("vault://") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.starts_with('/')
+        && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+pub fn is_secret_slot_name(slot: &str) -> bool {
+    let s = slot.trim().to_ascii_lowercase();
+    matches!(
+        s.as_str(),
+        "password"
+            | "passwd"
+            | "pwd"
+            | "secret"
+            | "passcode"
+            | "api_key"
+            | "apikey"
+            | "access_token"
+            | "otp"
+            | "otp_code"
+    )
 }
 
 #[allow(dead_code)]
@@ -983,6 +1061,12 @@ pub fn validate_policies() -> Result<(), String> {
     for [in_cooldown, over_1m, over_15m, risk_elevated] in boolean_inputs() {
         decide_origin_pacing(in_cooldown, over_1m, over_15m, risk_elevated)?;
     }
+    for [captcha, pay, auth, scoped_ok] in boolean_inputs() {
+        decide_authority_barrier(captcha, pay, auth, scoped_ok)?;
+    }
+    for [in_child, blocking_modal, has_open, allow_pop] in boolean_inputs() {
+        decide_context_stack(in_child, blocking_modal, has_open, allow_pop)?;
+    }
     Ok(())
 }
 
@@ -1147,6 +1231,99 @@ pub fn decide_origin_pacing(
     let facts = [in_cooldown, over_1m_budget, over_15m_budget, soft_risk_elevated];
     let rows = appsdk_table_engine::decide(
         ORIGIN_PACING_RULES,
+        appsdk_table_engine::Mode::Unique,
+        |row| {
+            row.0
+                .iter()
+                .zip(facts)
+                .all(|(need, val)| need.is_none_or(|v| v == val))
+        },
+        |row| Ok(row.1),
+    )?;
+    Ok(rows[0])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarrierAuthorityDecision {
+    PauseCaptcha,
+    PauseBeforePay,
+    PauseAuthHandoff,
+    AllowExecution,
+}
+
+impl BarrierAuthorityDecision {
+    pub fn requires_human_pause(self) -> bool {
+        !matches!(self, Self::AllowExecution)
+    }
+}
+
+// @table:decisions object=BrowserDecision module=nn-browser
+const AUTHORITY_BARRIER_RULES: &[([Option<bool>; 4], BarrierAuthorityDecision)] = &[
+    ([Some(true), None, None, None], BarrierAuthorityDecision::PauseCaptcha),
+    ([Some(false), Some(true), None, None], BarrierAuthorityDecision::PauseBeforePay),
+    ([Some(false), Some(false), Some(true), Some(false)], BarrierAuthorityDecision::PauseAuthHandoff),
+    ([Some(false), Some(false), Some(true), Some(true)], BarrierAuthorityDecision::AllowExecution),
+    ([Some(false), Some(false), Some(false), None], BarrierAuthorityDecision::AllowExecution),
+];
+
+pub fn decide_authority_barrier(
+    has_captcha_barrier: bool,
+    stop_before_pay_barrier: bool,
+    has_auth_barrier: bool,
+    scoped_auth_allowed: bool,
+) -> Result<BarrierAuthorityDecision, String> {
+    let facts = [
+        has_captcha_barrier,
+        stop_before_pay_barrier,
+        has_auth_barrier,
+        scoped_auth_allowed,
+    ];
+    let rows = appsdk_table_engine::decide(
+        AUTHORITY_BARRIER_RULES,
+        appsdk_table_engine::Mode::Unique,
+        |row| {
+            row.0
+                .iter()
+                .zip(facts)
+                .all(|(need, val)| need.is_none_or(|v| v == val))
+        },
+        |row| Ok(row.1),
+    )?;
+    Ok(rows[0])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextStackDecision {
+    StayRoot,
+    WorkInModal,
+    WorkInChildWindow,
+    PopChildWindow,
+    BlockedChildWindow,
+}
+
+// @table:decisions object=BrowserDecision module=nn-browser
+const CONTEXT_STACK_RULES: &[([Option<bool>; 4], ContextStackDecision)] = &[
+    ([Some(false), Some(false), None, None], ContextStackDecision::StayRoot),
+    ([Some(false), Some(true), None, None], ContextStackDecision::WorkInModal),
+    ([Some(true), None, Some(true), None], ContextStackDecision::WorkInChildWindow),
+    ([Some(true), None, Some(false), Some(true)], ContextStackDecision::PopChildWindow),
+    ([Some(true), None, Some(false), Some(false)], ContextStackDecision::BlockedChildWindow),
+];
+
+pub fn decide_context_stack(
+    in_child_window: bool,
+    has_blocking_modal: bool,
+    layer_has_open_action: bool,
+    allow_stack_pop: bool,
+) -> Result<ContextStackDecision, String> {
+    let facts = [
+        in_child_window,
+        has_blocking_modal,
+        layer_has_open_action,
+        allow_stack_pop,
+    ];
+    let rows = appsdk_table_engine::decide(
+        CONTEXT_STACK_RULES,
         appsdk_table_engine::Mode::Unique,
         |row| {
             row.0

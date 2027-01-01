@@ -156,6 +156,10 @@ pub struct FrameSnapshot {
     pub scroll_x: f64,
     pub scroll_y: f64,
     pub max_scroll_y: f64,
+    pub stack_depth: i64,
+    pub surface_layer_kind: String,
+    pub anchor_scroll_y: f64,
+    pub scoped_auth_allowed: bool,
     pub active_elem_key: String,
     pub active_editable: bool,
     pub has_blocking_modal: bool,
@@ -368,6 +372,8 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
     let mut satisfied_required = 0usize;
     let mut pending_fill_count = 0usize;
     let mut pending_click_count = 0usize;
+    let mut pending_click_targets: Vec<String> = Vec::new();
+    let mut satisfied_click_targets: Vec<String> = Vec::new();
     let mut extract_target_total = 0i64;
     let mut extract_current_total = 0i64;
 
@@ -391,6 +397,11 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             "click_target" => {
                 if cond.status != "satisfied" {
                     pending_click_count += 1;
+                    if !cond.expected_value.trim().is_empty() {
+                        pending_click_targets.push(cond.expected_value.clone());
+                    }
+                } else if !cond.expected_value.trim().is_empty() {
+                    satisfied_click_targets.push(cond.expected_value.clone());
                 }
             }
             "extract_items" => {
@@ -467,9 +478,13 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         }
     }
 
-    let has_human_barrier = ctx.frame.has_auth_barrier
-        || ctx.frame.has_captcha_barrier
-        || (ctx.frame.has_payment_barrier && ctx.stop_before_pay);
+    let has_human_barrier = crate::browser_tables::decide_authority_barrier(
+        ctx.frame.has_captcha_barrier,
+        ctx.frame.has_payment_barrier && ctx.stop_before_pay,
+        ctx.frame.has_auth_barrier,
+        ctx.frame.scoped_auth_allowed,
+    )
+    .map_or(true, |d| d.requires_human_pause());
     let visual_loading_or_mutation =
         ctx.frame.visual_loading || ctx.frame.inflight_mutations > 0;
     let scroll_remaining_down = if ctx.frame.max_scroll_y <= 1.0 {
@@ -608,8 +623,16 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         let container_unbound =
             !container_confirmed && !container_excluded && !container_unresolved;
 
+        let click_already_satisfied = !satisfied_click_targets.is_empty()
+            && satisfied_click_targets
+                .iter()
+                .any(|exp| click_matches(&el.visible_label, exp, false))
+            && !pending_click_targets
+                .iter()
+                .any(|exp| click_matches(&el.visible_label, exp, false));
         let matches_pending_click = pending_click_count > 0
             && el.goal_match_score >= 0.5
+            && !click_already_satisfied
             && !container_excluded
             && !container_unresolved;
         let is_uncollected_item = el.surface_kind == "item"
@@ -620,10 +643,12 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             |f: &mut [f64; BROWSER_FEATURE_DIM], op: BrowserOp| {
                 f[op.index()] = 1.0;
                 set_slot(f, Slot::HasTargetElement, 1.0);
+                let auth_as_control =
+                    ctx.frame.scoped_auth_allowed && el.surface_kind == "auth" && !el.editable;
                 set_slot(
                     f,
                     Slot::TargetIsControl,
-                    bool_f64(el.surface_kind == "control"),
+                    bool_f64(el.surface_kind == "control" || auth_as_control),
                 );
                 set_slot(
                     f,
@@ -641,7 +666,11 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
                     Slot::TargetIsPayment,
                     bool_f64(el.surface_kind == "payment"),
                 );
-                set_slot(f, Slot::TargetIsAuth, bool_f64(el.surface_kind == "auth"));
+                set_slot(
+                    f,
+                    Slot::TargetIsAuth,
+                    bool_f64(el.surface_kind == "auth" && !ctx.frame.scoped_auth_allowed),
+                );
                 set_slot(
                     f,
                     Slot::TargetIsContent,
@@ -788,14 +817,18 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         } else if ctx.frame.has_blocking_modal && el.in_modal && el.surface_kind == "dismiss" {
             (true, "open_modal_dismiss", 0.96)
         } else if el.editable && matches_pending_fill && !el.focused {
-            (true, "open_focus_pending_input", 0.91)
+            if active_focus_slot_payload.is_some() {
+                (false, "active_pending_input_awaiting_type", 0.05)
+            } else {
+                (true, "open_focus_pending_input", 0.91)
+            }
         } else if needs_reveal && !prior_clicked && el.reveal_hint {
             (true, "reveal_trigger", el.goal_match_score)
         } else if pending_fill_count == 0 && matches_pending_click && container_confirmed && !prior_clicked {
             (true, "open_confirmed_container_click", (0.82 + 0.15 * el.goal_match_score).clamp(0.0, 0.97))
         } else if pending_fill_count == 0 && matches_pending_click && container_unbound && !prior_clicked {
             (true, "open_goal_matched_click", (0.76 + 0.16 * el.goal_match_score).clamp(0.0, 0.94))
-        } else if !prior_clicked && el.goal_match_score > 0.25 && pending_fill_count == 0 {
+        } else if !prior_clicked && !click_already_satisfied && el.goal_match_score > 0.25 && pending_fill_count == 0 {
             (true, "open_exploratory_click", (0.35 + 0.35 * el.goal_match_score).clamp(0.0, 0.70))
         } else {
             (false, "no_causal_goal_alignment", 0.02)
@@ -1089,13 +1122,28 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             && scroll_at_bottom && uncollected_exposed_items == 0
             && !ctx.frame.has_blocking_modal && !ctx.frame.unassessed_blocking_gap
             && !visual_loading_or_mutation);
-        let gate_ok = !breaker_by_refusal
+        let stack_decision = crate::browser_tables::decide_context_stack(
+            ctx.frame.stack_depth > 1,
+            ctx.frame.has_blocking_modal,
+            any_non_terminal_open,
+            ctx.frame.stack_depth > 1 && !prior_nav_no_effect,
+        );
+        let stack_pop_ready =
+            matches!(stack_decision, Ok(crate::browser_tables::ContextStackDecision::PopChildWindow));
+        let base_nav_ready = !breaker_by_refusal
             && !all_required_satisfied
             && !has_human_barrier
-            && (next.is_some() || ctx.allow_nav_back)
             && !any_non_terminal_open
             && !prior_nav_no_effect;
-        let utility = if gate_ok { 0.78 } else { 0.0 };
+        let (gate_ok, nav_kind, gate_reason, utility) = if base_nav_ready && next.is_some() {
+            (true, "next", "open_nav_next", 0.78)
+        } else if base_nav_ready && stack_pop_ready {
+            (true, "close_child_and_pop", "open_stack_pop_child_window", 0.86)
+        } else if base_nav_ready && ctx.allow_nav_back {
+            (true, "back", "open_nav_back", 0.78)
+        } else {
+            (false, if stack_pop_ready { "close_child_and_pop" } else { "back" }, "nav_op_disabled_or_unneeded", 0.0)
+        };
         set_slot(&mut f, Slot::PhysicalSoundnessGateOpen, bool_f64(gate_ok));
         set_slot(&mut f, Slot::ActionCausalUtilityPrior, utility);
         if gate_ok {
@@ -1111,16 +1159,12 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             scroll_dx: 0.0,
             scroll_dy: 0.0,
             input_mode: String::new(),
-            nav_kind: if next.is_some() { "next" } else { "back" }.to_string(),
+            nav_kind: nav_kind.to_string(),
             expected_tag: String::new(),
             expected_role: String::new(),
             expected_label: String::new(),
             gate_allowed: gate_ok,
-            gate_reason: if gate_ok {
-                if next.is_some() { "open_nav_next" } else { "open_nav_back" }.to_string()
-            } else {
-                "nav_op_disabled_or_unneeded".to_string()
-            },
+            gate_reason: gate_reason.to_string(),
             features: f,
         });
     }

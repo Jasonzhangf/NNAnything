@@ -207,6 +207,9 @@ struct ParsedGoalSpec {
     status_condition: Option<StatusCondition>,
     kinematics_mode: String,
     pacing_override: Option<browser_tables::PacingProfile>,
+    explicit_profile_tier: Option<String>,
+    resume_token: Option<String>,
+    initial_scroll_y: f64,
     profile_id: String,
     url: String,
     source_family: String,
@@ -509,6 +512,15 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
                 .to_string();
             let slot_name = c.field_str("slotName").unwrap_or("").to_string();
             let expected_value = c.field_str("expectedValue").unwrap_or("").to_string();
+            if cond_kind == "fill_slot"
+                && browser_tables::is_secret_slot_name(&slot_name)
+                && !browser_tables::is_vault_handle(&expected_value)
+            {
+                return Err(format!(
+                    "secret slot '{}' requires an opaque vault:// handle; plaintext credentials are forbidden",
+                    slot_name
+                ));
+            }
             let target_count = if read { c.field_i64("targetCount").unwrap_or(60) } else { c.field_i64("targetCount").unwrap_or(1).max(1) };
             let required = c.field_bool("required").unwrap_or(true);
             conditions.push(LedgerCondition {
@@ -558,12 +570,22 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
                 .ok_or_else(|| "invalid pacingProfile".to_string())?,
         ),
     };
+    let explicit_profile_tier = val.field_str("profileTier").map(str::to_string);
+    let resume_token = val
+        .field_str("resumeToken")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let initial_scroll_y = val.field_f64("initialScrollY").unwrap_or(0.0).max(0.0);
     Ok(ParsedGoalSpec {
         max_chars,
         recovery_ms,
         status_condition: StatusCondition::parse(&val, &conditions)?,
         kinematics_mode,
         pacing_override,
+        explicit_profile_tier,
+        resume_token,
+        initial_scroll_y,
         profile_id,
         url,
         source_family,
@@ -890,6 +912,13 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
             scroll_x,
             scroll_y,
             max_scroll_y,
+            stack_depth: frame_val.field_i64("stackDepth").unwrap_or(1).clamp(1, 4),
+            surface_layer_kind: frame_val
+                .field_str("surfaceLayerKind")
+                .unwrap_or("root_page")
+                .to_string(),
+            anchor_scroll_y: frame_val.field_f64("anchorScrollY").unwrap_or(0.0),
+            scoped_auth_allowed: false,
             active_elem_key,
             active_editable,
             has_blocking_modal,
@@ -920,10 +949,11 @@ fn persist_frame_and_elements(
     let frame_id = db.execute_one(
         "INSERT INTO viewport_frames (
             run_id, step_idx, doc_epoch, frame_rev, vw, vh, scroll_x, scroll_y, max_scroll_y,
+            stack_depth, surface_layer_kind, anchor_scroll_y,
             active_elem_key, active_editable, has_blocking_modal, has_auth_barrier,
             has_captcha_barrier, has_payment_barrier, visual_loading, inflight_mutations,
             unassessed_count, unassessed_blocking_gap, unassessed_json, created_at_ms
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         &[
             SqlParam::Text(run_id.to_string()),
             SqlParam::Int(step_idx),
@@ -934,6 +964,9 @@ fn persist_frame_and_elements(
             SqlParam::Float(f.scroll_x),
             SqlParam::Float(f.scroll_y),
             SqlParam::Float(f.max_scroll_y),
+            SqlParam::Int(f.stack_depth),
+            SqlParam::Text(f.surface_layer_kind.clone()),
+            SqlParam::Float(f.anchor_scroll_y),
             SqlParam::Text(f.active_elem_key.clone()),
             SqlParam::Int(if f.active_editable { 1 } else { 0 }),
             SqlParam::Int(if f.has_blocking_modal { 1 } else { 0 }),
@@ -1297,6 +1330,49 @@ fn record_observation_failure(db: &BrowserDb, id: &str, phase: &str, code: &str,
 #[derive(Clone, Copy)]
 enum ItemOutput<'a> { None, Trace, Inline { limit: usize, db_path: Option<&'a Path>, compact: bool } }
 
+fn mint_resume_checkpoint(
+    db: &BrowserDb,
+    run_id: &str,
+    profile_id: &str,
+    profile_tier: browser_tables::ProfileTier,
+    goal: &ParsedGoalSpec,
+    pause_reason: &str,
+    checkpoint_url: &str,
+    anchor_scroll_y: f64,
+    stack_depth: i64,
+) -> Result<String, String> {
+    let ts = now_ms();
+    let sat_rows = db.query(
+        "SELECT cond_id FROM goal_ledger WHERE run_id = ?1 AND status = 'satisfied' ORDER BY cond_row_id ASC",
+        &[SqlParam::Text(run_id.to_string())],
+    )?;
+    let sat_ids: Vec<String> = sat_rows.iter().map(|r| r[0].as_str().to_string()).collect();
+    let sat_json = serde_json::to_string(&sat_ids).map_err(|e| e.to_string())?;
+    let seed = format!("{run_id}:{profile_id}:{ts}:{pause_reason}");
+    let token = format!("resume-{}", &sha256::sha256_hex(seed.as_bytes())[..24]);
+    db.execute_one(
+        "INSERT INTO resume_checkpoints (
+            resume_token, parent_run_id, profile_id, profile_tier, checkpoint_url,
+            anchor_scroll_y, stack_depth, pause_reason, satisfied_cond_ids_json,
+            goal_json, consumed, created_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)",
+        &[
+            SqlParam::Text(token.clone()),
+            SqlParam::Text(run_id.to_string()),
+            SqlParam::Text(profile_id.to_string()),
+            SqlParam::Text(profile_tier.as_str().to_string()),
+            SqlParam::Text(checkpoint_url.to_string()),
+            SqlParam::Float(anchor_scroll_y),
+            SqlParam::Int(stack_depth.clamp(1, 4)),
+            SqlParam::Text(pause_reason.to_string()),
+            SqlParam::Text(sat_json),
+            SqlParam::Text(goal.raw_json.clone()),
+            SqlParam::Int(ts),
+        ],
+    )?;
+    Ok(token)
+}
+
 fn build_trace_json(db: &BrowserDb, run_id: &str, include_items: bool) -> Result<String, String> {
     project_trace(db, run_id, if include_items { ItemOutput::Trace } else { ItemOutput::None })
 }
@@ -1305,7 +1381,8 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
     let ep_rows = db.query(
         "SELECT profile_id, source_family, split_bucket, goal_kind, status, stop_reason,
                 bound_model_digest, max_steps, step_count, refusal_count, observation_complete,
-                model_source,binary_version,driver_source,caller_app,error_code
+                model_source,binary_version,driver_source,caller_app,error_code,
+                profile_tier,resumed_from_token
          FROM episodes WHERE run_id = ?1",
         &[SqlParam::Text(run_id.to_string())],
     )?;
@@ -1486,23 +1563,37 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
                 unassessed_count, unassessed_blocking_gap, has_captcha_barrier,
                 COALESCE(witness_json,'null'), has_auth_barrier, has_payment_barrier,
                 has_blocking_modal, visual_loading, inflight_mutations,
-                (SELECT count(*) FROM viewport_elements e WHERE e.frame_id=viewport_frames.frame_id)
+                (SELECT count(*) FROM viewport_elements e WHERE e.frame_id=viewport_frames.frame_id),
+                stack_depth, surface_layer_kind, anchor_scroll_y
          FROM viewport_frames LEFT JOIN recovery_witnesses USING(frame_id)
          WHERE run_id = ?1 ORDER BY step_idx, frame_id",
         &[SqlParam::Text(run_id.to_string())],
     )?;
     let frame_json: Vec<_> = frames.iter().map(|f| format!(
-        r#"{{"frameId":{},"stepIdx":{},"docEpoch":{},"frameRev":{},"vw":{},"vh":{},"scrollX":{},"scrollY":{},"unassessedCount":{},"unassessedBlockingGap":{},"hasCaptchaBarrier":{},"recoveryWitness":{},"hasAuthBarrier":{},"hasPaymentBarrier":{},"hasBlockingModal":{},"visualLoading":{},"inflightMutations":{},"elementCount":{}}}"#,
+        r#"{{"frameId":{},"stepIdx":{},"docEpoch":{},"frameRev":{},"vw":{},"vh":{},"scrollX":{},"scrollY":{},"stackDepth":{},"surfaceLayerKind":{},"anchorScrollY":{},"unassessedCount":{},"unassessedBlockingGap":{},"hasCaptchaBarrier":{},"recoveryWitness":{},"hasAuthBarrier":{},"hasPaymentBarrier":{},"hasBlockingModal":{},"visualLoading":{},"inflightMutations":{},"elementCount":{}}}"#,
         f[0].as_i64(), f[1].as_i64(), f[2].as_i64(), f[3].as_i64(),
         f[4].as_f64(), f[5].as_f64(), f[6].as_f64(), f[7].as_f64(),
+        f[18].as_i64(), escape_json_str(f[19].as_str()), f[20].as_f64(),
         f[8].as_i64(), f[9].as_i64() != 0, f[10].as_i64() != 0, f[11].as_str(),
         f[12].as_i64()!=0, f[13].as_i64()!=0, f[14].as_i64()!=0, f[15].as_i64()!=0, f[16].as_i64(), f[17].as_i64(),
     )).collect();
+    let minted_resume_token = db
+        .query(
+            "SELECT resume_token FROM resume_checkpoints WHERE parent_run_id = ?1 ORDER BY created_at_ms DESC LIMIT 1",
+            &[SqlParam::Text(run_id.to_string())],
+        )
+        .ok()
+        .and_then(|rows| rows.first().map(|r| r[0].as_str().to_string()))
+        .filter(|s| !s.is_empty());
+    let resumed_from = (!ep[17].as_str().is_empty()).then(|| ep[17].as_str());
 
     Ok(format!(
-        "{{\"ok\":true,\"runId\":{},\"profileId\":{},\"sourceFamily\":{},\"splitBucket\":{},\"goalKind\":{},\"status\":{},\"stopReason\":{},\"boundModelDigest\":{},\"maxSteps\":{},\"stepCount\":{},\"refusalCount\":{},\"observationComplete\":{},\"framesCount\":{},\"extractedItemsCount\":{},\"goalLedger\":[{}],\"steps\":[{}],\"frames\":[{}]{}}}",
+        "{{\"ok\":true,\"runId\":{},\"profileId\":{},\"profileTier\":{},\"resumeToken\":{},\"resumedFromToken\":{},\"sourceFamily\":{},\"splitBucket\":{},\"goalKind\":{},\"status\":{},\"stopReason\":{},\"boundModelDigest\":{},\"maxSteps\":{},\"stepCount\":{},\"refusalCount\":{},\"observationComplete\":{},\"framesCount\":{},\"extractedItemsCount\":{},\"goalLedger\":[{}],\"steps\":[{}],\"frames\":[{}]{}}}",
         escape_json_str(run_id),
         escape_json_str(ep[0].as_str()),
+        escape_json_str(ep[16].as_str()),
+        json!(minted_resume_token),
+        json!(resumed_from),
         escape_json_str(ep[1].as_str()),
         escape_json_str(ep[2].as_str()),
         escape_json_str(ep[3].as_str()),
@@ -1853,7 +1944,7 @@ fn run_episode_internal(
             }
             "--model-path" => "--model",
             "--driver-path" => "--driver",
-            "--model" | "--driver" | "--db-path" | "--caller" | "--goal" | "--run-id" => k.as_str(),
+            "--model" | "--driver" | "--db-path" | "--caller" | "--goal" | "--run-id" | "--resume-token" => k.as_str(),
             _ => {
                 invalid = Some(k);
                 break;
@@ -1905,33 +1996,39 @@ fn run_episode_internal(
         }
         return (i32::from(body["ok"] != true), None, capture.then_some(text));
     }
-    let Some(input) = get("--goal") else {
-        return reject("MISSING_GOAL", "--goal required", 1);
-    };
-    let raw = if input.trim_start().starts_with('{') {
-        input.to_owned()
-    } else {
-        match fs::read_to_string(input) {
-            Ok(s) => s,
-            Err(e) => return reject("GOAL_READ_ERROR", &e.to_string(), 1),
+    let cli_resume = get("--resume-token").map(str::trim).filter(|s| !s.is_empty());
+    let explicit_goal_opt = match get("--goal") {
+        Some(input) => {
+            let raw = if input.trim_start().starts_with('{') {
+                input.to_owned()
+            } else {
+                match fs::read_to_string(input) {
+                    Ok(s) => s,
+                    Err(e) => return reject("GOAL_READ_ERROR", &e.to_string(), 1),
+                }
+            };
+            match parse_goal_spec(&raw) {
+                Ok(g) => Some(g),
+                Err(e) => return reject("INVALID_GOAL_SPEC", &e, 1),
+            }
         }
+        None if cli_resume.is_some() => None,
+        None => return reject("MISSING_GOAL", "--goal or --resume-token required", 1),
     };
-    let goal = match parse_goal_spec(&raw) {
-        Ok(g) => g,
-        Err(e) => return reject("INVALID_GOAL_SPEC", &e, 1),
-    };
-    if !safe_http_url(&goal.url) {
-        return reject("ARGUMENTS_INVALID", "only http(s) URLs without userinfo are allowed", EXIT_USAGE_OR_ERROR);
+    let active_resume_token = cli_resume
+        .map(str::to_string)
+        .or_else(|| explicit_goal_opt.as_ref().and_then(|g| g.resume_token.clone()));
+    if active_resume_token.is_some() && !paths.db_path.exists() {
+        return reject("INVALID_RESUME_TOKEN", "resume token database does not exist", 1);
     }
-    inline |= goal.goal_kind == "page_read";
-    let verified_profile = match validate_isolated_profile_id(&goal.profile_id) {
-        Ok(p) => p,
-        Err(e) => return reject(e.code(), &e.message(), EXIT_PROFILE_GATE_REFUSED),
-    };
-    let ts = now_ms();
-    let run_id = get("--run-id")
-        .map(String::from)
-        .unwrap_or_else(|| format!("run-{ts}-{}", std::process::id()));
+    if let Some(ref g) = explicit_goal_opt {
+        if !safe_http_url(&g.url) {
+            return reject("ARGUMENTS_INVALID", "only http(s) URLs without userinfo are allowed", EXIT_USAGE_OR_ERROR);
+        }
+        if let Err(e) = browser_tables::classify_isolated_profile(&g.profile_id, g.explicit_profile_tier.as_deref()) {
+            return reject(e.code(), &e.message(), EXIT_PROFILE_GATE_REFUSED);
+        }
+    }
     // A read-only host can still execute with the complete causal ledger in memory.
     // Never replay after dispatch or bypass a rejected ledger transaction.
     let (db, write) = match BrowserDb::open(&paths.db_path) {
@@ -1948,24 +2045,106 @@ fn run_episode_internal(
             }
         },
     };
+    let (mut goal, checkpoint_parent_run_id, resumed_satisfied_ids) = if let Some(ref tok) = active_resume_token {
+        let cp_rows = match db.query(
+            "SELECT parent_run_id, profile_id, checkpoint_url, anchor_scroll_y, satisfied_cond_ids_json, goal_json, consumed
+             FROM resume_checkpoints WHERE resume_token = ?1",
+            &[SqlParam::Text(tok.clone())],
+        ) {
+            Ok(r) => r,
+            Err(e) => return reject("DB_QUERY_ERROR", &e, 1),
+        };
+        let Some(cp) = cp_rows.first() else {
+            return reject("INVALID_RESUME_TOKEN", "unknown resume token", 1);
+        };
+        if cp[6].as_i64() != 0 {
+            return reject("INVALID_RESUME_TOKEN", "resume token already consumed", 1);
+        }
+        let cp_parent = cp[0].as_str().to_string();
+        let cp_profile = cp[1].as_str().to_string();
+        let cp_url = cp[2].as_str().to_string();
+        let cp_scroll = cp[3].as_f64();
+        let sat_set: HashSet<String> = serde_json::from_str::<Vec<String>>(cp[4].as_str())
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let resolved_goal = match explicit_goal_opt {
+            Some(mut g) => {
+                if g.profile_id.trim() != cp_profile {
+                    return reject(
+                        "RESUME_PROFILE_MISMATCH",
+                        "resume token belongs to a different isolated profileId",
+                        EXIT_PROFILE_GATE_REFUSED,
+                    );
+                }
+                if g.initial_scroll_y <= 0.0 {
+                    g.initial_scroll_y = cp_scroll;
+                }
+                g
+            }
+            None => {
+                let mut g = match parse_goal_spec(cp[5].as_str()) {
+                    Ok(parsed) => parsed,
+                    Err(e) => return reject("INVALID_GOAL_SPEC", &e, 1),
+                };
+                g.url = cp_url;
+                g.initial_scroll_y = cp_scroll;
+                g
+            }
+        };
+        (resolved_goal, Some(cp_parent), sat_set)
+    } else {
+        match explicit_goal_opt {
+            Some(g) => (g, None, HashSet::new()),
+            None => return reject("MISSING_GOAL", "--goal required", 1),
+        }
+    };
+    if !safe_http_url(&goal.url) {
+        return reject("ARGUMENTS_INVALID", "only http(s) URLs without userinfo are allowed", EXIT_USAGE_OR_ERROR);
+    }
+    inline |= goal.goal_kind == "page_read";
+    let (verified_profile, profile_tier) = match browser_tables::classify_isolated_profile(
+        &goal.profile_id,
+        goal.explicit_profile_tier.as_deref(),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => return reject(e.code(), &e.message(), EXIT_PROFILE_GATE_REFUSED),
+    };
+    goal.profile_id = verified_profile.clone();
+    let ts = now_ms();
+    let run_id = get("--run-id")
+        .map(String::from)
+        .unwrap_or_else(|| format!("run-{ts}-{}", std::process::id()));
+    let effective_parent = checkpoint_parent_run_id
+        .as_deref()
+        .or(parent_run_id)
+        .unwrap_or("");
     // A run is executable only after all conditions have been committed together.
     let create_episode = || -> Result<(), String> {
         db.exec_batch("BEGIN IMMEDIATE;")?;
+        if let Some(ref tok) = active_resume_token {
+            db.execute_one(
+                "UPDATE resume_checkpoints SET consumed = 1 WHERE resume_token = ?1 AND consumed = 0",
+                &[SqlParam::Text(tok.clone())],
+            )?;
+        }
         db.execute_one(
             "INSERT INTO episodes (
-                run_id, profile_id, source_family, split_bucket, goal_kind, goal_json,
+                run_id, profile_id, profile_tier, resumed_from_token, source_family, split_bucket, goal_kind, goal_json,
                 parent_run_id, status, stop_reason, bound_model_digest, max_steps, step_count,
                 refusal_count, consecutive_waits, observation_complete, created_at_ms, updated_at_ms,
                 caller_app, caller_task_id, binary_version, model_source, driver_source
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'Created', '', ?8, ?9, 0, 0, 0, 1, ?10, ?10, ?11, ?12, ?13, ?14, ?15)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'Created', '', ?10, ?11, 0, 0, 0, 1, ?12, ?12, ?13, ?14, ?15, ?16, ?17)",
             &[
                 SqlParam::Text(run_id.clone()),
                 SqlParam::Text(verified_profile.clone()),
+                SqlParam::Text(profile_tier.as_str().to_string()),
+                SqlParam::Text(active_resume_token.clone().unwrap_or_default()),
                 SqlParam::Text(goal.source_family.clone()),
                 SqlParam::Text(goal.split_bucket.clone()),
                 SqlParam::Text(goal.goal_kind.clone()),
                 SqlParam::Text(goal.raw_json.clone()),
-                SqlParam::Text(parent_run_id.unwrap_or("").to_string()),
+                SqlParam::Text(effective_parent.to_string()),
                 SqlParam::Text(release.digest.clone().unwrap_or_default()),
                 SqlParam::Int(goal.max_steps),
                 SqlParam::Int(ts),
@@ -1976,12 +2155,45 @@ fn run_episode_internal(
                 SqlParam::Text(release.driver_source.into()),
             ],
         )?;
+        let mut carried_items = 0i64;
+        if let Some(ref cp_parent) = checkpoint_parent_run_id {
+            db.execute(
+                "INSERT OR IGNORE INTO extracted_items (run_id, step_idx, item_key, fields_json)
+                 SELECT ?1, 0, item_key, fields_json FROM extracted_items WHERE run_id = ?2",
+                &[
+                    SqlParam::Text(run_id.clone()),
+                    SqlParam::Text(cp_parent.clone()),
+                ],
+            )?;
+            carried_items = db.query_i64(
+                "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1",
+                &[SqlParam::Text(run_id.clone())],
+            )?;
+        }
         for cond in &goal.conditions {
+            let pre_satisfied = resumed_satisfied_ids.contains(&cond.cond_id);
+            let init_count = if pre_satisfied {
+                cond.target_count
+            } else if cond.cond_kind == "extract_items" {
+                carried_items.min(cond.target_count)
+            } else {
+                0
+            };
+            let init_status = if pre_satisfied || (cond.cond_kind == "extract_items" && init_count >= cond.target_count) {
+                "satisfied"
+            } else {
+                "pending"
+            };
+            let init_evidence = if init_status == "satisfied" {
+                format!("resumed_from:{}", effective_parent)
+            } else {
+                String::new()
+            };
             db.execute_one(
                 "INSERT INTO goal_ledger (
                     run_id, cond_id, cond_kind, slot_name, expected_value,
                     target_count, current_count, required, status, evidence
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, 'pending', '')",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 &[
                     SqlParam::Text(run_id.clone()),
                     SqlParam::Text(cond.cond_id.clone()),
@@ -1989,7 +2201,10 @@ fn run_episode_internal(
                     SqlParam::Text(cond.slot_name.clone()),
                     SqlParam::Text(cond.expected_value.clone()),
                     SqlParam::Int(cond.target_count),
+                    SqlParam::Int(init_count),
                     SqlParam::Int(if cond.required { 1 } else { 0 }),
+                    SqlParam::Text(init_status.to_string()),
+                    SqlParam::Text(init_evidence),
                 ],
             )?;
         }
@@ -2020,7 +2235,7 @@ fn run_episode_internal(
                 write.and(status),
             );
         }
-        Ok(model) => execute_episode(&db, &paths, &goal, model, &run_id, &verified_profile, output),
+        Ok(model) => execute_episode(&db, &paths, &goal, model, &run_id, &verified_profile, profile_tier, output),
     };
     let mut saved = write;
     if body["errorCode"] == "EVIDENCE_WRITE_ERROR" {
@@ -2058,6 +2273,7 @@ fn execute_episode(
     bound_model: &nnbin::Model,
     run_id: &str,
     verified_profile: &str,
+    profile_tier: browser_tables::ProfileTier,
     output: ItemOutput<'_>,
 ) -> (i32, Value) {
     let failure = |code: &str, message: String| {
@@ -2110,6 +2326,19 @@ fn execute_episode(
                 ) {
                     return failure("EVIDENCE_WRITE_ERROR", e);
                 }
+                if let Err(e) = mint_resume_checkpoint(
+                    db,
+                    run_id,
+                    verified_profile,
+                    profile_tier,
+                    goal,
+                    "ORIGIN_RATE_COOLDOWN_ACTIVE",
+                    &goal.url,
+                    goal.initial_scroll_y,
+                    1,
+                ) {
+                    return failure("EVIDENCE_WRITE_ERROR", e);
+                }
                 return match project_trace(db, run_id, output)
                     .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
                 {
@@ -2129,9 +2358,11 @@ fn execute_episode(
     };
 
     let open_req = format!(
-        "{{\"cmd\":\"OPEN\",\"runId\":{},\"profileId\":{},\"url\":{},\"statusTo\":{},\"goal\":{}}}",
+        "{{\"cmd\":\"OPEN\",\"runId\":{},\"profileId\":{},\"profileTier\":{},\"initialScrollY\":{:.2},\"url\":{},\"statusTo\":{},\"goal\":{}}}",
         escape_json_str(&run_id),
         escape_json_str(&verified_profile),
+        escape_json_str(profile_tier.as_str()),
+        goal.initial_scroll_y,
         escape_json_str(&goal.url),
         goal.status_condition
             .as_ref()
@@ -2160,7 +2391,7 @@ fn execute_episode(
         Err(e) => return startup_failure("OPEN", "DRIVER_IO_ERROR", &e),
     }
 
-    let achieved = match run_steps(db, run_id, goal, bound_model, &mut driver) {
+    let achieved = match run_steps(db, run_id, goal, profile_tier, bound_model, &mut driver) {
         Ok(achieved) => achieved,
         Err(error) => {
             // Preserve the original write failure even if the database remains unavailable.
@@ -2451,11 +2682,14 @@ fn run_steps(
     db: &BrowserDb,
     run_id: &str,
     goal: &ParsedGoalSpec,
+    profile_tier: browser_tables::ProfileTier,
     bound_model: &nnbin::Model,
     driver: &mut BrowserDriverGuard,
 ) -> Result<bool, String> {
     let observe = browser_chips::OBSERVE.as_ref().map_err(Clone::clone)?;
     let decisions = browser_chips::decisions()?;
+    let scoped_auth_allowed = profile_tier.allows_scoped_auth()
+        && !matches!(goal.goal_kind.as_str(), "page_read" | "web_search");
     set_episode_status(db, run_id, "Observing", "", 0, 0, 0, true)?;
     let mut step_idx = 0i64;
     let mut refusal_count = 0i64;
@@ -2490,9 +2724,10 @@ fn run_steps(
                 }
                 Err(_) => return incomplete("OBSERVE","DRIVER_IO_ERROR", step_idx, refusal_count),
             };
-            let Some(parsed) = obs_resp.field("frame").and_then(|v| parse_driver_frame(v).ok()) else {
+            let Some(mut parsed) = obs_resp.field("frame").and_then(|v| parse_driver_frame(v).ok()) else {
                 return incomplete("FRAME_PARSE","INVALID_FRAME", step_idx, refusal_count);
             };
+            parsed.frame.scoped_auth_allowed = scoped_auth_allowed;
             let fid = persist_frame_and_elements(db, run_id, step_idx, &parsed)?;
             (fid, parsed)
           };
@@ -2658,6 +2893,29 @@ fn run_steps(
                 consecutive_waits,
                 obs_complete && !matches!(stop_reason, "EDGE_UNKNOWN" | "WAIT_LIMIT_REACHED" | "WAIT_SOURCE_MISSING" | "TRIGGER_TIMEOUT"),
             )?;
+            if term_state == "PausedHuman" {
+                let cp_url = before_parsed
+                    .navigation
+                    .as_ref()
+                    .map(|(u, _, _)| u.as_str())
+                    .unwrap_or(&goal.url);
+                let cp_scroll = if before_parsed.frame.stack_depth > 1 {
+                    before_parsed.frame.anchor_scroll_y
+                } else {
+                    before_parsed.frame.scroll_y
+                };
+                mint_resume_checkpoint(
+                    db,
+                    run_id,
+                    &goal.profile_id,
+                    profile_tier,
+                    goal,
+                    stop_reason,
+                    cp_url,
+                    cp_scroll,
+                    before_parsed.frame.stack_depth,
+                )?;
+            }
             return Ok(chosen.op == BrowserOp::StopAchieved);
         }
 
@@ -2714,9 +2972,10 @@ fn run_steps(
         let Some(act_status) = act_resp.field_str("actuationStatus").filter(|s| !s.is_empty()) else {
             return incomplete("ACT","MISSING_ACTUATION_STATUS", step_idx + 1, refusal_count + 1);
         };
-        let Some(after_parsed) = act_resp.field("frame").and_then(|v| parse_driver_frame(v).ok()) else {
+        let Some(mut after_parsed) = act_resp.field("frame").and_then(|v| parse_driver_frame(v).ok()) else {
             return incomplete("AFTER_FRAME_PARSE","INVALID_FRAME", step_idx + 1, refusal_count + 1);
         };
+        after_parsed.frame.scoped_auth_allowed = scoped_auth_allowed;
         let refusal_code = act_resp.field_str("refusalCode").unwrap_or("").to_string();
         attempted |= chosen.op == BrowserOp::MouseClickAt;
         expired = refusal_code == "EDGE_EXPIRED";

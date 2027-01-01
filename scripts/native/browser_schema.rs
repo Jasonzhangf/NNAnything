@@ -160,6 +160,16 @@ impl BrowserDb {
         if db.query_i64("SELECT count(*) FROM pragma_table_info('viewport_elements') WHERE name='scrollable_axes'", &[])? == 0 {
             db.exec_batch("ALTER TABLE viewport_elements ADD COLUMN scrollable_axes TEXT NOT NULL DEFAULT 'none';")?;
         }
+        let frame_columns = db.query("PRAGMA table_info(viewport_frames)", &[])?;
+        for (name, ty) in [
+            ("stack_depth", "INTEGER NOT NULL DEFAULT 1"),
+            ("surface_layer_kind", "TEXT NOT NULL DEFAULT 'root_page'"),
+            ("anchor_scroll_y", "REAL NOT NULL DEFAULT 0.0"),
+        ] {
+            if !frame_columns.iter().any(|r| r[1].as_str() == name) {
+                db.exec_batch(&format!("ALTER TABLE viewport_frames ADD COLUMN {name} {ty}"))?;
+            }
+        }
         let columns=db.query("PRAGMA table_info(episodes)",&[])?;
         for (name,ty) in [
             ("caller_app","TEXT NOT NULL DEFAULT 'unknown'"),
@@ -169,6 +179,8 @@ impl BrowserDb {
             ("error_code","TEXT"),
             ("driver_source","TEXT NOT NULL DEFAULT 'unknown'"),
             ("parent_run_id","TEXT NOT NULL DEFAULT ''"),
+            ("profile_tier","TEXT NOT NULL DEFAULT 'Tier0_Ephemeral'"),
+            ("resumed_from_token","TEXT NOT NULL DEFAULT ''"),
         ] {
             if !columns.iter().any(|r|r[1].as_str()==name) {
                 db.exec_batch(&format!("ALTER TABLE episodes ADD COLUMN {name} {ty}"))?;
@@ -407,6 +419,8 @@ pub const BROWSER_SINGLE_TABLE_DDL: &str = "
 CREATE TABLE IF NOT EXISTS episodes (
     run_id TEXT PRIMARY KEY,
     profile_id TEXT NOT NULL,
+    profile_tier TEXT NOT NULL DEFAULT 'Tier0_Ephemeral',
+    resumed_from_token TEXT NOT NULL DEFAULT '',
     source_family TEXT NOT NULL,
     split_bucket TEXT NOT NULL DEFAULT 'train',
     goal_kind TEXT NOT NULL,
@@ -441,6 +455,9 @@ CREATE TABLE IF NOT EXISTS viewport_frames (
     scroll_x REAL NOT NULL,
     scroll_y REAL NOT NULL,
     max_scroll_y REAL NOT NULL,
+    stack_depth INTEGER NOT NULL DEFAULT 1,
+    surface_layer_kind TEXT NOT NULL DEFAULT 'root_page',
+    anchor_scroll_y REAL NOT NULL DEFAULT 0.0,
     active_elem_key TEXT NOT NULL DEFAULT '',
     active_editable INTEGER NOT NULL DEFAULT 0,
     has_blocking_modal INTEGER NOT NULL DEFAULT 0,
@@ -643,5 +660,20 @@ CREATE TABLE IF NOT EXISTS origin_pacing_ledger (
     cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
     updated_at_ms INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(profile_id, origin)
+);
+
+CREATE TABLE IF NOT EXISTS resume_checkpoints (
+    resume_token TEXT PRIMARY KEY,
+    parent_run_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    profile_tier TEXT NOT NULL,
+    checkpoint_url TEXT NOT NULL,
+    anchor_scroll_y REAL NOT NULL DEFAULT 0.0,
+    stack_depth INTEGER NOT NULL DEFAULT 1,
+    pause_reason TEXT NOT NULL,
+    satisfied_cond_ids_json TEXT NOT NULL DEFAULT '[]',
+    goal_json TEXT NOT NULL,
+    consumed INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL
 );
 ";
