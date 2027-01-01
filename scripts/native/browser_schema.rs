@@ -676,4 +676,20 @@ CREATE TABLE IF NOT EXISTS resume_checkpoints (
     consumed INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS feed_cruise_drills (
+    drill_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    drill_seq INTEGER NOT NULL,
+    card_key TEXT NOT NULL,
+    layer_kind TEXT NOT NULL,
+    entry_anchor_scroll_y REAL NOT NULL DEFAULT 0.0,
+    exit_scroll_y REAL NOT NULL DEFAULT 0.0,
+    anchor_restored INTEGER NOT NULL DEFAULT 0,
+    slide_count INTEGER NOT NULL DEFAULT 0,
+    comment_count INTEGER NOT NULL DEFAULT 0,
+    detail_keys_json TEXT NOT NULL DEFAULT '[]',
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY(run_id) REFERENCES episodes(run_id) ON DELETE CASCADE
+);
 ";

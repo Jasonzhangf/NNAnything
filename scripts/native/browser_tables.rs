@@ -4,6 +4,7 @@
 
 // Shared with the physical WAIT_VISUAL_SETTLE gate.
 pub const MAX_CONSECUTIVE_WAITS: i64 = 2;
+pub const MAX_FEED_CRUISE_STEPS: i64 = 300;
 
 // WHEN event -> required first observation. No implicit time budget.
 pub const TRIGGER_BASELINES: &[(&str,&str)] = &[
@@ -1067,6 +1068,16 @@ pub fn validate_policies() -> Result<(), String> {
     for [in_child, blocking_modal, has_open, allow_pop] in boolean_inputs() {
         decide_context_stack(in_child, blocking_modal, has_open, allow_pop)?;
     }
+    for [in_detail, uncollected, advance_click, drillable, scroll_rem, quota_ok] in boolean_inputs() {
+        decide_feed_cruise_phase(
+            in_detail,
+            uncollected,
+            advance_click,
+            drillable,
+            scroll_rem,
+            quota_ok,
+        )?;
+    }
     Ok(())
 }
 
@@ -1358,13 +1369,70 @@ pub fn reveal_progress(slot_revealed: bool, navigated: bool) -> Result<RevealPro
     Ok(rows[0])
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedCruiseDecision {
+    ExtractLayerItems,
+    AdvanceDetailCarouselClick,
+    ScrollActiveLayer,
+    PopDetailToFeedAnchor,
+    DrillIntoFeedCard,
+    CompleteFeedCruise,
+    ExhaustedFeedUnachievable,
+}
+
+// @table:decisions object=BrowserDecision module=nn-browser
+const FEED_CRUISE_RULES: &[([Option<bool>; 6], FeedCruiseDecision)] = &[
+    ([Some(true), Some(true), None, None, None, None], FeedCruiseDecision::ExtractLayerItems),
+    ([Some(true), Some(false), Some(true), None, None, None], FeedCruiseDecision::AdvanceDetailCarouselClick),
+    ([Some(true), Some(false), Some(false), None, Some(true), None], FeedCruiseDecision::ScrollActiveLayer),
+    ([Some(true), Some(false), Some(false), None, Some(false), None], FeedCruiseDecision::PopDetailToFeedAnchor),
+    ([Some(false), Some(true), None, None, None, None], FeedCruiseDecision::ExtractLayerItems),
+    ([Some(false), Some(false), None, Some(true), None, None], FeedCruiseDecision::DrillIntoFeedCard),
+    ([Some(false), Some(false), None, Some(false), None, Some(true)], FeedCruiseDecision::CompleteFeedCruise),
+    ([Some(false), Some(false), None, Some(false), Some(true), Some(false)], FeedCruiseDecision::ScrollActiveLayer),
+    ([Some(false), Some(false), None, Some(false), Some(false), Some(false)], FeedCruiseDecision::ExhaustedFeedUnachievable),
+];
+
+pub fn decide_feed_cruise_phase(
+    in_detail_layer: bool,
+    has_uncollected_items: bool,
+    has_detail_advance_click: bool,
+    has_drillable_feed_card: bool,
+    has_layer_scroll_remaining: bool,
+    root_quota_satisfied: bool,
+) -> Result<FeedCruiseDecision, String> {
+    let facts = [
+        in_detail_layer,
+        has_uncollected_items,
+        has_detail_advance_click,
+        has_drillable_feed_card,
+        has_layer_scroll_remaining,
+        root_quota_satisfied,
+    ];
+    let rows = appsdk_table_engine::decide(
+        FEED_CRUISE_RULES,
+        appsdk_table_engine::Mode::Unique,
+        |row| {
+            row.0
+                .iter()
+                .zip(facts)
+                .all(|(need, val)| need.is_none_or(|v| v == val))
+        },
+        |row| Ok(row.1),
+    )?;
+    Ok(rows[0])
+}
+
 // Only the matching required condition can supervise a successful actuation.
-pub const FILL_PREREQUISITE_CLICKS: &[&str] = &["reveal_trigger", "open_focus_pending_input"];
+pub const FILL_PREREQUISITE_CLICKS: &[&str] = &["reveal_trigger", "open_focus_pending_input", "open_feed_card_drill", "open_detail_carousel_next"];
 
 pub const PROGRESS_LINKS:&[(BrowserOp,&str)]=&[
     (BrowserOp::MouseClickAt,"click_target"),
     (BrowserOp::MouseClickAt,"dismiss_modal"),
     (BrowserOp::KeyPressCombo,"dismiss_modal"),
+    (BrowserOp::MouseClickAt,"drill_cards"),
+    (BrowserOp::KeyPressCombo,"drill_cards"),
+    (BrowserOp::BrowserNavOp,"drill_cards"),
     (BrowserOp::KeyTypeText,"fill_slot"),
     (BrowserOp::ExtractViewportBatch,"extract_items"),
 ];

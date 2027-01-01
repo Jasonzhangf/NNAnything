@@ -422,6 +422,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
     savedScrollX: 0,
     savedScrollY: initialScrollY,
   }];
+  let modalAnchorScrollY = null;
+  let lastRootScrollY = initialScrollY;
   const pendingChildPages = [];
   const browserCtx = typeof page.context === "function" ? page.context() : space.context;
   if (browserCtx && typeof browserCtx.on === "function") {
@@ -1071,8 +1073,85 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           }
         }
 
-        const targetSlotName = el.getAttribute("data-slot") || el.getAttribute("name") || "";
+        let targetSlotName = el.getAttribute("data-slot") || el.getAttribute("name") || "";
         const currentValue = editable ? String(el.value ?? el.textContent ?? "") : "";
+        let goalMatchScore = 0;
+        if (goalSpec?.goalKind === "feed_cruise") {
+          const cs = goalSpec.cruiseSpec || {};
+          const commentsTop = Number(cs.commentsTop ?? 5);
+          const filterTokens = String(cs.filter || "").toLowerCase().split(/\s+/).filter(Boolean);
+          const inModalNow = Boolean(modalRoot && modalRoot.contains(el));
+          const inDetailNow = inModalNow || stackDepthArg > 1;
+          const postScope =
+            (modalRoot && (modalRoot.getAttribute("data-post-id") || modalRoot.id)) ||
+            location.pathname.replace(/[^a-zA-Z0-9_-]/g, "_") ||
+            "post";
+          if (!inDetailNow && !editable) {
+            const isCardRoot =
+              (tag === "article" || role === "article" || el.hasAttribute("data-card")) &&
+              ch >= 48 &&
+              (el.innerText || "").trim().length >= 8;
+            if (isCardRoot && !itemKey && surfaceKind !== "control") {
+              const cid = el.getAttribute("data-card") || el.id || elemKey;
+              itemKey = cid.startsWith("card:") ? cid : `card:${cid}`;
+              surfaceKind = "item";
+            }
+            if (!targetSlotName && surfaceKind === "control" && containerEl) {
+              const cid =
+                containerEl.getAttribute("data-card") ||
+                (containerEl.getAttribute("data-item-key") || "").replace(/^card:/, "") ||
+                containerEl.id ||
+                containerElemKey;
+              if (cid) targetSlotName = `drill:card:${cid.replace(/^card:/, "")}`;
+            }
+            if (targetSlotName.startsWith("drill:card:")) {
+              const hay = `${containerText} ${label}`.toLowerCase();
+              if (filterTokens.length === 0) {
+                containerMatchState = "confirmed";
+                goalMatchScore = Math.max(goalMatchScore, 0.80);
+              } else if (filterTokens.every((tk) => hay.includes(tk))) {
+                containerMatchState = "confirmed";
+                goalMatchScore = Math.max(goalMatchScore, Math.min(0.98, 0.86 + 0.04 * filterTokens.length));
+              } else {
+                containerMatchState = "excluded";
+                goalMatchScore = 0.05;
+              }
+            }
+          } else if (inDetailNow && !editable) {
+            const ariaLbl = el.getAttribute("aria-label") || "";
+            if (
+              targetSlotName === "carousel_next" ||
+              ((tag === "button" || role === "button") &&
+                (/^(next( slide| image| photo)?|›|»|>|下一张)$/i.test(label.trim()) ||
+                  /next (slide|image|photo)/i.test(ariaLbl)))
+            ) {
+              targetSlotName = "carousel_next";
+              surfaceKind = "control";
+              goalMatchScore = Math.max(goalMatchScore, 0.92);
+            } else if (
+              !itemKey &&
+              (el.hasAttribute("data-slide") ||
+                (el.getAttribute("aria-roledescription") || "").toLowerCase().includes("slide") ||
+                tag === "figure")
+            ) {
+              const sid = el.getAttribute("data-slide") || el.id || elemKey;
+              itemKey = `slide:${postScope}:${sid}`;
+              surfaceKind = "item";
+            } else if (
+              !itemKey &&
+              commentsTop > 0 &&
+              (el.hasAttribute("data-comment") || role === "comment")
+            ) {
+              const cmid = el.getAttribute("data-comment") || el.id || elemKey;
+              itemKey = `comment:${postScope}:${cmid}`;
+              surfaceKind = "item";
+            }
+            if (commentsTop === 0 && itemKey.startsWith("comment:")) {
+              itemKey = "";
+              if (surfaceKind === "item") surfaceKind = "content";
+            }
+          }
+        }
         const itemFieldsJson = block ? JSON.stringify(block) : itemKey
           ? JSON.stringify({ key: itemKey, label:itemLabel, ...(media ? {query:currentUrl.searchParams.get(media.param)} : search ? {query} : {}),
               ...snippetFields(el),
@@ -1081,7 +1160,6 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
               ...(media && goalSpec.followNextPage===true ? {page:pageNumber} : {}) })
           : "{}";
 
-        let goalMatchScore = 0;
         for (const cond of Array.isArray(goalSpec?.conditions) ? goalSpec.conditions : []) {
           if (cond.kind === "fill_slot" && editable) {
             if (cond.slotName && targetSlotName === cond.slotName) goalMatchScore = Math.max(goalMatchScore, 0.96);
@@ -1353,7 +1431,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
       };
     }, {goalSpec: goal, wordSource: revealWord.source, textSource: riskText.source,
       pathSource: riskPath.source, riskSource: riskPrompt.source, statusTo, startUrl:expectedUrl, submitted, query,pageNumber,
-        prior:[...priorLinks],media:space.media,batch});
+        prior:[...priorLinks],media:space.media,batch,stackDepthArg:windowStack.length});
     if(goal.goalKind==="page_read") {
       let available=remainingChars;
       let slots=(goal.conditions[0].targetCount ?? 60)-extracted.size;
@@ -1409,6 +1487,22 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
     for (const key of snapshot.seenBeforeSubmit) priorLinks.add(key);
     delete snapshot.seenBeforeSubmit;
     const activeLayer = windowStack[windowStack.length - 1];
+    if (windowStack.length === 1) {
+      if (snapshot.hasBlockingModal) {
+        if (modalAnchorScrollY === null) {
+          modalAnchorScrollY = lastRootScrollY;
+        }
+      } else {
+        if (modalAnchorScrollY !== null) {
+          if (Math.abs(snapshot.scrollY - modalAnchorScrollY) > 1) {
+            await page.evaluate((sy) => window.scrollTo(0, sy), modalAnchorScrollY).catch(() => {});
+            snapshot.scrollY = modalAnchorScrollY;
+          }
+          modalAnchorScrollY = null;
+        }
+        lastRootScrollY = snapshot.scrollY;
+      }
+    }
     snapshot.stackDepth = windowStack.length;
     snapshot.surfaceLayerKind =
       windowStack.length > 1
@@ -1417,7 +1511,11 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           ? "modal_drawer"
           : "root_page";
     snapshot.anchorScrollY =
-      windowStack.length > 1 ? Number(activeLayer.anchorScrollY || 0) : 0;
+      windowStack.length > 1
+        ? Number(activeLayer.anchorScrollY || 0)
+        : snapshot.hasBlockingModal && modalAnchorScrollY !== null
+          ? Number(modalAnchorScrollY)
+          : 0;
     for (const row of snapshot.elements) {
       if (vaultCtx.containsAnySecret(row.visibleLabel)) {
         row.visibleLabel = "";
@@ -1515,7 +1613,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
       if (op === "EXTRACT_VIEWPORT_BATCH") {
         const frame = frameNow;
         const extractedItems = frame.elements
-          .filter((e) => e.exposureState === "exposed" && e.surfaceKind === "item" && e.itemKey)
+          .filter((e) => e.exposureState === "exposed" && e.surfaceKind === "item" && e.itemKey && (!frame.hasBlockingModal || e.inModal))
           .map((e) => ({ itemKey: e.itemKey, fieldsJson: e.itemFieldsJson }));
         if(goal.goalKind==="page_read") for(const item of extractedItems) {
           remainingChars-=Array.from(JSON.parse(item.fieldsJson).text).length;
@@ -2124,6 +2222,8 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
   let frameRev = 0;
   let scrollX = 0;
   let scrollY = Math.max(0, Number(sessionOpts.initialScrollY || spec.initialScrollY || 0));
+  let modalAnchorScrollY = null;
+  let lastRootScrollY = scrollY;
   let nextKeySeq = 1;
   let cursorPos = { x: 48, y: 48 };
   let activeNodeObj = null;
@@ -2252,6 +2352,26 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
     const hasBlockingModal = liveNodes.some(
       (n) => n.connected && n.isModalBackdrop && n.opacity > 0.05,
     );
+    if (parentStack.length === 0) {
+      if (hasBlockingModal) {
+        if (modalAnchorScrollY === null) modalAnchorScrollY = lastRootScrollY;
+      } else {
+        lastRootScrollY = scrollY;
+      }
+    }
+    const cardKeyByContainerId = new Map();
+    const cardTextByContainerId = new Map();
+    for (const n of liveNodes) {
+      if (!n.connected) continue;
+      if (n.itemKey && n.itemKey.startsWith("card:") && (n.containerId || n.id)) {
+        const cid = n.containerId || n.id;
+        cardKeyByContainerId.set(cid, n.itemKey);
+        cardTextByContainerId.set(
+          cid,
+          `${n.containerText || ""} ${n.visibleLabel || ""} ${n.itemFields ? JSON.stringify(n.itemFields) : ""}`,
+        );
+      }
+    }
 
     const unassessedRegions = [];
     let unassessedBlockingGap = false;
@@ -2335,18 +2455,59 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
       const elemKey = nodeToKey.get(n);
       const focused = activeNodeObj === n && n.connected;
       const containerElemKey = n.containerId ? containerKeyById.get(n.containerId) || "" : "";
-      const containerMatchState = n.containerId
+      let containerMatchState = n.containerId
         ? classifyContainerMatch(n.containerText, goal)
         : "none";
-
+      let effTargetSlotName = n.targetSlotName;
+      let effItemKey = n.itemKey;
       const nodeDescriptor = {
         visibleLabel: safeVisibleLabel,
         editable,
-        targetSlotName: n.targetSlotName,
+        targetSlotName: effTargetSlotName,
       };
-      const goalMatchScore = scoreGoalMatch(nodeDescriptor, goal);
-      const itemFieldsJson = n.itemKey
-        ? JSON.stringify(n.itemFields || { key: n.itemKey, label: safeVisibleLabel })
+      let goalMatchScore = scoreGoalMatch(nodeDescriptor, goal);
+
+      if (goal?.goalKind === "feed_cruise") {
+        const cs = goal.cruiseSpec || {};
+        const commentsTop = Number(cs.commentsTop ?? 5);
+        const filterTokens = String(cs.filter || "").toLowerCase().split(/\s+/).filter(Boolean);
+        const inDetailNow = n.inModal || parentStack.length > 0;
+        if (commentsTop === 0 && effItemKey.startsWith("comment:")) {
+          effItemKey = "";
+          if (surfaceKind === "item") surfaceKind = "content";
+        }
+        if (!inDetailNow && !editable) {
+          if (!effTargetSlotName && surfaceKind === "control" && n.containerId && cardKeyByContainerId.has(n.containerId)) {
+            effTargetSlotName = `drill:${cardKeyByContainerId.get(n.containerId)}`;
+          }
+          if (effTargetSlotName.startsWith("drill:card:")) {
+            const boundCid = n.containerId || effTargetSlotName.slice("drill:card:".length);
+            const hay = `${n.containerText || ""} ${cardTextByContainerId.get(boundCid) || ""} ${safeVisibleLabel}`.toLowerCase();
+            if (filterTokens.length === 0) {
+              containerMatchState = "confirmed";
+              goalMatchScore = Math.max(goalMatchScore, 0.80);
+            } else if (filterTokens.every((tk) => hay.includes(tk))) {
+              containerMatchState = "confirmed";
+              goalMatchScore = Math.max(goalMatchScore, Math.min(0.98, 0.86 + 0.04 * filterTokens.length));
+            } else {
+              containerMatchState = "excluded";
+              goalMatchScore = 0.05;
+            }
+          }
+        } else if (inDetailNow && !editable) {
+          if (
+            effTargetSlotName === "carousel_next" ||
+            (surfaceKind === "control" && /^(next( slide| image| photo)?|›|»|>|下一张)$/i.test(safeVisibleLabel.trim()))
+          ) {
+            effTargetSlotName = "carousel_next";
+            surfaceKind = "control";
+            goalMatchScore = Math.max(goalMatchScore, 0.92);
+          }
+        }
+      }
+
+      const itemFieldsJson = effItemKey
+        ? JSON.stringify(n.itemFields || { key: effItemKey, label: safeVisibleLabel })
         : "{}";
 
       elements.push({
@@ -2383,9 +2544,9 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
         sameOrigin: n.tag === "a" && Boolean(n.href) && new URL(n.href,url).origin === new URL(url).origin,
         riskPath: n.tag === "a" && riskPath.test(n.href),
         currentValue: safeCurrentValue,
-        targetSlotName: n.targetSlotName,
+        targetSlotName: effTargetSlotName,
         goalMatchScore,
-        itemKey: n.itemKey,
+        itemKey: effItemKey,
         itemFieldsJson,
       });
     }
@@ -2408,7 +2569,11 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
           ? "modal_drawer"
           : "root_page";
     const anchorScrollY =
-      stackDepth > 1 ? Number(parentStack[parentStack.length - 1].scrollY || 0) : 0;
+      stackDepth > 1
+        ? Number(parentStack[parentStack.length - 1].scrollY || 0)
+        : hasBlockingModal && modalAnchorScrollY !== null
+          ? Number(modalAnchorScrollY)
+          : 0;
     const filteredVisibleTexts = visibleTexts.filter((t) => !vaultCtx.containsAnySecret(t));
     const filteredModalTexts = modalTexts.filter((t) => !vaultCtx.containsAnySecret(t));
 
@@ -2448,6 +2613,10 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
         if (n.inModal || n.isModalBackdrop) {
           n.connected = false;
         }
+      }
+      if (parentStack.length === 0 && modalAnchorScrollY !== null) {
+        scrollY = modalAnchorScrollY;
+        modalAnchorScrollY = null;
       }
     }
     if (Array.isArray(eff.removeIds)) {
@@ -2503,7 +2672,7 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
       if (op === "EXTRACT_VIEWPORT_BATCH") {
         const frame = observeViewport();
         const extractedItems = frame.elements
-          .filter((e) => e.exposureState === "exposed" && e.surfaceKind === "item" && e.itemKey)
+          .filter((e) => e.exposureState === "exposed" && e.surfaceKind === "item" && e.itemKey && (!frame.hasBlockingModal || e.inModal))
           .map((e) => ({ itemKey: e.itemKey, fieldsJson: e.itemFieldsJson }));
         return {
           ok: true,
@@ -2856,6 +3025,10 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
         if (cmd.comboPayload === "Escape") {
           for (const n of liveNodes) {
             if (n.inModal || n.isModalBackdrop) n.connected = false;
+          }
+          if (parentStack.length === 0 && modalAnchorScrollY !== null) {
+            scrollY = modalAnchorScrollY;
+            modalAnchorScrollY = null;
           }
         }
         const frame = observeViewport();

@@ -201,6 +201,15 @@ impl Drop for BrowserDriverGuard {
 }
 
 #[derive(Clone, Debug)]
+struct CruiseSpec {
+    cards: usize,
+    drill_top: usize,
+    filter: String,
+    max_slides: usize,
+    comments_top: usize,
+}
+
+#[derive(Clone, Debug)]
 struct ParsedGoalSpec {
     max_chars: i64,
     recovery_ms: Option<u64>,
@@ -210,6 +219,7 @@ struct ParsedGoalSpec {
     explicit_profile_tier: Option<String>,
     resume_token: Option<String>,
     initial_scroll_y: f64,
+    cruise_spec: Option<CruiseSpec>,
     profile_id: String,
     url: String,
     source_family: String,
@@ -485,13 +495,22 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
     if follow_next_page && profile_id != "media-default" && goal_kind != "web_search" {
         return Err("followNextPage requires a media or web search".into());
     }
+    let is_cruise = goal_kind == "feed_cruise";
+    let step_cap = if follow_next_page {
+        browser_tables::MAX_PAGED_SEARCH_STEPS
+    } else if is_cruise {
+        browser_tables::MAX_FEED_CRUISE_STEPS
+    } else {
+        200
+    };
+    let default_steps = if is_cruise { 96 } else { DEFAULT_MAX_STEPS };
     let max_steps = val
         .field_i64("maxSteps")
         .or_else(|| val.field_i64("max_steps"))
-        .unwrap_or(DEFAULT_MAX_STEPS)
-        .clamp(1, if follow_next_page { browser_tables::MAX_PAGED_SEARCH_STEPS } else { 200 });
-    let stop_before_pay = read || val.field_bool("stopBeforePay").unwrap_or(true);
-    let allow_nav_back = val.field_bool("allowNavBack").unwrap_or(false);
+        .unwrap_or(default_steps)
+        .clamp(1, step_cap);
+    let stop_before_pay = read || is_cruise || val.field_bool("stopBeforePay").unwrap_or(true);
+    let allow_nav_back = val.field_bool("allowNavBack").unwrap_or(is_cruise);
     let submit_on_enter = val.field_bool("submitOnEnter").unwrap_or(false);
 
     let mut conditions = Vec::new();
@@ -553,11 +572,39 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
             *n >= 1000.0 && *n <= RECOVERY_MAX_MS as f64)
             .ok_or("invalid riskRecovery timeoutMs")? as u64)
     } else { None };
-    if goal_kind == "page_read" && val.field_bool("ssrfGuard") == Some(true) {
+    if matches!(goal_kind.as_str(), "page_read" | "feed_cruise") && val.field_bool("ssrfGuard") == Some(true) {
         if check_safe_read_url(&url, val.field_bool("allowLoopbackFixture") == Some(true)).is_err() {
-            return Err("unsafe page_read URL blocked by SSRF guard".into());
+            return Err("unsafe URL blocked by SSRF guard".into());
         }
     }
+    let cruise_spec = if is_cruise {
+        let cs = val.field("cruiseSpec");
+        let cards = cs.and_then(|v| v.field_i64("cards")).unwrap_or(6);
+        let drill_top = cs.and_then(|v| v.field_i64("drillTop")).unwrap_or(2);
+        let max_slides = cs.and_then(|v| v.field_i64("maxSlides")).unwrap_or(4);
+        let comments_top = cs.and_then(|v| v.field_i64("commentsTop")).unwrap_or(5);
+        if !(1..=50).contains(&cards)
+            || !(0..=10).contains(&drill_top)
+            || !(1..=12).contains(&max_slides)
+            || !(0..=20).contains(&comments_top)
+        {
+            return Err("invalid feed_cruise bounds in cruiseSpec".into());
+        }
+        let filter = cs
+            .and_then(|v| v.field_str("filter"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        Some(CruiseSpec {
+            cards: cards as usize,
+            drill_top: drill_top as usize,
+            filter,
+            max_slides: max_slides as usize,
+            comments_top: comments_top as usize,
+        })
+    } else {
+        None
+    };
     let kinematics_mode = match val.field_str("kinematicsMode") {
         None | Some("auto") => "auto".to_string(),
         Some(m @ ("human_realtime" | "fixture_fast")) => m.to_string(),
@@ -586,6 +633,7 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         explicit_profile_tier,
         resume_token,
         initial_scroll_y,
+        cruise_spec,
         profile_id,
         url,
         source_family,
@@ -1069,6 +1117,14 @@ fn refresh_goal_ledger_from_observation(
         "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1",
         &[SqlParam::Text(run_id.to_string())],
     )?;
+    let extracted_feed_cards = if goal.goal_kind == "feed_cruise" {
+        db.query_i64(
+            "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1 AND item_key LIKE 'card:%'",
+            &[SqlParam::Text(run_id.to_string())],
+        )?
+    } else {
+        extracted_total
+    };
     let rows = db.query(
         "SELECT cond_id, cond_kind, slot_name, expected_value, target_count, current_count, required, status, evidence
          FROM goal_ledger WHERE run_id = ?1 ORDER BY cond_row_id ASC",
@@ -1099,7 +1155,11 @@ fn refresh_goal_ledger_from_observation(
                 }
             }
             "extract_items" => {
-                current_count = extracted_total;
+                current_count = if slot_name == "feed_card" {
+                    extracted_feed_cards
+                } else {
+                    extracted_total
+                };
                 if current_count >= target_count {
                     status = "satisfied".to_string();
                     evidence = format!("extracted_{}_of_{}", current_count, target_count);
@@ -1618,6 +1678,7 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
 const SUBCOMMAND_SPECS: &[(&str, &str, &[&str])] = &[
     ("search", "web_search", &["--engine", "--query", "--top", "--follow-next-page", "--load-more", "--read-top", "--allow-loopback-fixture", "--fixture-search-url"]),
     ("read", "page_read", &["--url", "--max-chars", "--max-steps", "--allow-loopback-fixture"]),
+    ("browse", "feed_cruise", &["--url", "--profile-id", "--cards", "--drill-top", "--filter", "--max-slides", "--comments-top", "--max-steps", "--resume-token", "--allow-loopback-fixture"]),
 ];
 
 fn argument_error(code: &str) -> i32 {
@@ -1835,6 +1896,67 @@ fn shortcut(kind: &str, allowed: &[&str], args: &[String]) -> Result<i32, &'stat
         if flags.insert(key, value).is_some() { return Err(INVALID); }
     }
     let allow_loopback = flags.contains_key("--allow-loopback-fixture");
+    if kind == "feed_cruise" {
+        let resume_tok = flags.get("--resume-token").copied();
+        let url_opt = flags.get("--url").copied();
+        if resume_tok.is_none() && url_opt.is_none() {
+            return Err(INVALID);
+        }
+        if let Some(u) = url_opt {
+            check_safe_read_url(u, allow_loopback)?;
+        }
+        let profile_id = flags.get("--profile-id").copied().unwrap_or("iso-cruise");
+        let cards = flags
+            .get("--cards")
+            .unwrap_or(&"6")
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=50).contains(n))
+            .ok_or(INVALID)?;
+        let drill_top = flags
+            .get("--drill-top")
+            .unwrap_or(&"2")
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n <= 10)
+            .ok_or(INVALID)?;
+        let max_slides = flags
+            .get("--max-slides")
+            .unwrap_or(&"4")
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=12).contains(n))
+            .ok_or(INVALID)?;
+        let comments_top = flags
+            .get("--comments-top")
+            .unwrap_or(&"5")
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n <= 20)
+            .ok_or(INVALID)?;
+        let max_steps = flags
+            .get("--max-steps")
+            .unwrap_or(&"96")
+            .parse::<i64>()
+            .ok()
+            .filter(|n| (1..=browser_tables::MAX_FEED_CRUISE_STEPS).contains(n))
+            .ok_or(INVALID)?;
+        let filter_kw = flags.get("--filter").copied().unwrap_or("");
+        return Ok(run_feed_cruise(
+            url_opt,
+            profile_id,
+            cards,
+            drill_top,
+            filter_kw,
+            max_slides,
+            comments_top,
+            max_steps,
+            resume_tok,
+            allow_loopback,
+            flags.contains_key("--compact"),
+            flags.get("--db-path").copied(),
+        ));
+    }
     let mut run = vec!["--goal".to_owned()];
     if kind == "page_read" {
         let url = flags.get("--url").ok_or(INVALID)?;
@@ -2156,6 +2278,8 @@ fn run_episode_internal(
             ],
         )?;
         let mut carried_items = 0i64;
+        let mut carried_feed_cards = 0i64;
+        let mut carried_drills = 0i64;
         if let Some(ref cp_parent) = checkpoint_parent_run_id {
             db.execute(
                 "INSERT OR IGNORE INTO extracted_items (run_id, step_idx, item_key, fields_json)
@@ -2165,8 +2289,29 @@ fn run_episode_internal(
                     SqlParam::Text(cp_parent.clone()),
                 ],
             )?;
+            db.execute(
+                "INSERT INTO feed_cruise_drills (
+                    run_id, drill_seq, card_key, layer_kind, entry_anchor_scroll_y,
+                    exit_scroll_y, anchor_restored, slide_count, comment_count, detail_keys_json, created_at_ms
+                 )
+                 SELECT ?1, drill_seq, card_key, layer_kind, entry_anchor_scroll_y,
+                        exit_scroll_y, anchor_restored, slide_count, comment_count, detail_keys_json, created_at_ms
+                 FROM feed_cruise_drills WHERE run_id = ?2 ORDER BY drill_row_id ASC",
+                &[
+                    SqlParam::Text(run_id.clone()),
+                    SqlParam::Text(cp_parent.clone()),
+                ],
+            )?;
             carried_items = db.query_i64(
                 "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1",
+                &[SqlParam::Text(run_id.clone())],
+            )?;
+            carried_feed_cards = db.query_i64(
+                "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1 AND item_key LIKE 'card:%'",
+                &[SqlParam::Text(run_id.clone())],
+            )?;
+            carried_drills = db.query_i64(
+                "SELECT COUNT(*) FROM feed_cruise_drills WHERE run_id = ?1 AND anchor_restored = 1",
                 &[SqlParam::Text(run_id.clone())],
             )?;
         }
@@ -2175,11 +2320,16 @@ fn run_episode_internal(
             let init_count = if pre_satisfied {
                 cond.target_count
             } else if cond.cond_kind == "extract_items" {
-                carried_items.min(cond.target_count)
+                let base = if cond.slot_name == "feed_card" { carried_feed_cards } else { carried_items };
+                base.min(cond.target_count)
+            } else if cond.cond_kind == "drill_cards" {
+                carried_drills.min(cond.target_count)
             } else {
                 0
             };
-            let init_status = if pre_satisfied || (cond.cond_kind == "extract_items" && init_count >= cond.target_count) {
+            let init_status = if pre_satisfied
+                || (matches!(cond.cond_kind.as_str(), "extract_items" | "drill_cards") && init_count >= cond.target_count)
+            {
                 "satisfied"
             } else {
                 "pending"
@@ -2636,6 +2786,261 @@ fn run_search_read(
     }
 }
 
+fn run_feed_cruise(
+    url_opt: Option<&str>,
+    profile_id: &str,
+    cards: usize,
+    drill_top: usize,
+    filter_kw: &str,
+    max_slides: usize,
+    comments_top: usize,
+    max_steps: i64,
+    resume_tok: Option<&str>,
+    allow_loopback: bool,
+    compact: bool,
+    db_flag: Option<&str>,
+) -> i32 {
+    let start_ms = now_ms();
+    let mut run_args = Vec::new();
+    if let Some(u) = url_opt {
+        let mut conds = vec![serde_json::json!({
+            "id": "feed_cards",
+            "kind": "extract_items",
+            "slotName": "feed_card",
+            "targetCount": cards,
+            "required": true
+        })];
+        if drill_top > 0 {
+            conds.push(serde_json::json!({
+                "id": "drill_cards",
+                "kind": "drill_cards",
+                "slotName": "feed_card",
+                "expectedValue": filter_kw,
+                "targetCount": drill_top,
+                "required": true
+            }));
+        }
+        let goal = serde_json::json!({
+            "goalKind": "feed_cruise",
+            "profileId": profile_id,
+            "sourceFamily": "browser:feed_cruise",
+            "url": u,
+            "maxSteps": max_steps,
+            "allowNavBack": true,
+            "ssrfGuard": true,
+            "allowLoopbackFixture": allow_loopback,
+            "cruiseSpec": {
+                "cards": cards,
+                "drillTop": drill_top,
+                "filter": filter_kw,
+                "maxSlides": max_slides,
+                "commentsTop": comments_top
+            },
+            "conditions": conds
+        });
+        run_args.extend(["--goal".to_string(), goal.to_string()]);
+    }
+    if let Some(tok) = resume_tok {
+        run_args.extend(["--resume-token".to_string(), tok.to_string()]);
+    }
+    if let Some(p) = db_flag {
+        run_args.extend(["--db-path".to_string(), p.to_string()]);
+    }
+    let (exit_code, run_id_opt, raw_json_opt) =
+        run_episode_internal(&run_args, false, None, None, true);
+    let Some(run_id) = run_id_opt else {
+        if let Some(out) = raw_json_opt {
+            println!("{}", out);
+        }
+        return exit_code;
+    };
+
+    let paths = resolve_paths(db_flag, None, None);
+    let db = match BrowserDb::open(&paths.db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("{}", json!({"ok":false,"errorCode":"DB_OPEN_ERROR","message":e}));
+            return EXIT_USAGE_OR_ERROR;
+        }
+    };
+    let raw_body: Value = raw_json_opt
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| json!({}));
+    let ep_row = db
+        .query(
+            "SELECT status, stop_reason, profile_id, profile_tier, step_count, refusal_count, goal_json
+             FROM episodes WHERE run_id = ?1",
+            &[SqlParam::Text(run_id.clone())],
+        )
+        .ok()
+        .and_then(|r| r.into_iter().next());
+    let (ep_status, stop_reason, ep_profile, ep_tier, step_count, refusal_count, ep_goal_raw) = ep_row
+        .map(|r| {
+            (
+                r[0].as_str().to_string(),
+                r[1].as_str().to_string(),
+                r[2].as_str().to_string(),
+                r[3].as_str().to_string(),
+                r[4].as_i64(),
+                r[5].as_i64(),
+                r[6].as_str().to_string(),
+            )
+        })
+        .unwrap_or_else(|| {
+            (
+                "Unachievable".to_string(),
+                "EPISODE_MISSING".to_string(),
+                profile_id.to_string(),
+                "Tier0_Ephemeral".to_string(),
+                0,
+                0,
+                String::new(),
+            )
+        });
+    let parsed_ep_goal = parse_goal_spec(&ep_goal_raw).ok();
+    let eff_max_slides = parsed_ep_goal
+        .as_ref()
+        .and_then(|g| g.cruise_spec.as_ref().map(|c| c.max_slides))
+        .unwrap_or(max_slides);
+    let eff_comments_top = parsed_ep_goal
+        .as_ref()
+        .and_then(|g| g.cruise_spec.as_ref().map(|c| c.comments_top))
+        .unwrap_or(comments_top);
+    let eff_url = parsed_ep_goal
+        .as_ref()
+        .map(|g| g.url.clone())
+        .or_else(|| url_opt.map(str::to_string))
+        .unwrap_or_default();
+    let eff_filter = parsed_ep_goal
+        .as_ref()
+        .and_then(|g| g.cruise_spec.as_ref().map(|c| c.filter.clone()))
+        .unwrap_or_else(|| filter_kw.to_string());
+
+    let item_rows = db
+        .query(
+            "SELECT item_key, fields_json FROM extracted_items WHERE run_id = ?1 ORDER BY item_row_id ASC",
+            &[SqlParam::Text(run_id.clone())],
+        )
+        .unwrap_or_default();
+    let mut item_by_key: HashMap<String, Value> = HashMap::new();
+    let mut card_list: Vec<Value> = Vec::new();
+    for row in &item_rows {
+        let k = row[0].as_str().to_string();
+        let parsed_fields = serde_json::from_str::<Value>(row[1].as_str())
+            .unwrap_or_else(|_| json!({"raw": row[1].as_str()}));
+        if k.starts_with("card:") {
+            if compact {
+                card_list.push(json!({
+                    "cardKey": k,
+                    "title": parsed_fields.get("title").or_else(|| parsed_fields.get("label")).cloned().unwrap_or(Value::Null)
+                }));
+            } else {
+                card_list.push(json!({
+                    "cardKey": k,
+                    "fields": parsed_fields
+                }));
+            }
+        }
+        item_by_key.insert(k, parsed_fields);
+    }
+
+    let drill_rows = db
+        .query(
+            "SELECT drill_seq, card_key, layer_kind, entry_anchor_scroll_y, exit_scroll_y,
+                    anchor_restored, detail_keys_json
+             FROM feed_cruise_drills WHERE run_id = ?1 ORDER BY drill_row_id ASC",
+            &[SqlParam::Text(run_id.clone())],
+        )
+        .unwrap_or_default();
+    let mut seen_drilled_cards: HashSet<String> = HashSet::new();
+    let mut duplicate_drill_count = 0usize;
+    let mut anchor_loss_count = 0usize;
+    let mut drilled_posts: Vec<Value> = Vec::new();
+    for dr in &drill_rows {
+        let seq = dr[0].as_i64();
+        let ckey = dr[1].as_str().to_string();
+        let lkind = dr[2].as_str().to_string();
+        let entry_y = dr[3].as_f64();
+        let exit_y = dr[4].as_f64();
+        let restored = dr[5].as_i64() != 0;
+        if !seen_drilled_cards.insert(ckey.clone()) {
+            duplicate_drill_count += 1;
+        }
+        if !restored {
+            anchor_loss_count += 1;
+        }
+        let dkeys: Vec<String> =
+            serde_json::from_str(dr[6].as_str()).unwrap_or_default();
+        let mut slides = Vec::new();
+        let mut comments = Vec::new();
+        let mut detail_blocks = Vec::new();
+        for dk in dkeys {
+            let val = item_by_key.get(&dk).cloned().unwrap_or_else(|| json!({"key": dk}));
+            if dk.starts_with("slide:") {
+                if slides.len() < eff_max_slides {
+                    slides.push(val);
+                }
+            } else if dk.starts_with("comment:") {
+                if comments.len() < eff_comments_top {
+                    comments.push(val);
+                }
+            } else {
+                detail_blocks.push(val);
+            }
+        }
+        drilled_posts.push(json!({
+            "drillSeq": seq,
+            "cardKey": ckey,
+            "layerKind": lkind,
+            "entryAnchorScrollY": entry_y,
+            "exitScrollY": exit_y,
+            "anchorRestored": restored,
+            "slideCount": slides.len(),
+            "commentCount": comments.len(),
+            "slides": slides,
+            "comments": comments,
+            "detailBlocks": detail_blocks
+        }));
+    }
+
+    let ok = exit_code == EXIT_OK && ep_status == "Achieved";
+    let resume_token_val = raw_body.get("resumeToken").cloned().unwrap_or(Value::Null);
+    let mut report = json!({
+        "schema": "nnanything.nn-browser.feed-cruise.v1",
+        "workflowId": "browser-feed-cruise@0.1.0",
+        "ok": ok,
+        "status": ep_status,
+        "stopReason": stop_reason,
+        "runId": run_id,
+        "profileId": ep_profile,
+        "profileTier": ep_tier,
+        "url": eff_url,
+        "filter": eff_filter,
+        "stepCount": step_count,
+        "refusalCount": refusal_count,
+        "cardsCount": card_list.len(),
+        "drilledCount": drilled_posts.iter().filter(|p| p["anchorRestored"] == true).count(),
+        "anchorLossCount": anchor_loss_count,
+        "duplicateDrillCount": duplicate_drill_count,
+        "cards": card_list,
+        "drilledPosts": drilled_posts,
+        "resumeToken": resume_token_val,
+        "dbPath": paths.db_path.to_string_lossy(),
+        "durationMs": (now_ms() - start_ms).max(0)
+    });
+    if !ok {
+        let err_code = raw_body
+            .get("errorCode")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| if stop_reason.is_empty() { "UNACHIEVABLE" } else { &stop_reason });
+        report["errorCode"] = json!(err_code);
+    }
+    println!("{}", report);
+    exit_code
+}
+
 // The pause remains terminal. Only OBSERVE is legal here, even after clearance.
 fn observe_risk_release(db: &BrowserDb, run_id: &str, step: i64, driver: &mut BrowserDriverGuard,
                         initial: &Option<RecoveryWitness>, timeout_ms: u64) -> Result<RiskObservation, String> {
@@ -2701,6 +3106,33 @@ fn run_steps(
     let mut timed_out = false;
     let trigger=matches!(goal.status_condition,Some(StatusCondition::Trigger{..}));
 
+    struct ActiveCruiseDrill {
+        card_key: String,
+        layer_kind: String,
+        entry_scroll_y: f64,
+        in_same_tab_detail: bool,
+        detail_doc_epoch: i64,
+        slide_count: usize,
+        comment_count: usize,
+        detail_keys: Vec<String>,
+        last_carousel_click_slides: Option<usize>,
+    }
+    let mut active_drill: Option<ActiveCruiseDrill> = None;
+    let prior_drill_rows = if goal.cruise_spec.is_some() {
+        db.query(
+            "SELECT card_key FROM feed_cruise_drills WHERE run_id = ?1 ORDER BY drill_row_id ASC",
+            &[SqlParam::Text(run_id.to_string())],
+        )
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut drill_seq = prior_drill_rows.len() as i64;
+    let mut drilled_card_keys: HashSet<String> = prior_drill_rows
+        .into_iter()
+        .map(|r| r[0].as_str().to_string())
+        .collect();
+
     loop {
         let incomplete = |phase: &str, code: &str, step, refusals| {
             let reason = if phase == "OBSERVE" && code != "DRIVER_IO_ERROR" { code } else { "OBSERVATION_INCOMPLETE" };
@@ -2759,6 +3191,15 @@ fn run_steps(
         )?;
 
         // 2. Enumerate pure-viewport candidates & score with bound NNBIN001 policy MLP
+        let cruise_ctx = goal.cruise_spec.as_ref().map(|cs| browser_features::FeedCruiseContext {
+            max_slides: cs.max_slides,
+            comments_top: cs.comments_top,
+            drilled_card_keys: drilled_card_keys.clone(),
+            in_same_tab_detail: active_drill.as_ref().is_some_and(|d| d.in_same_tab_detail),
+            active_post_slides: active_drill.as_ref().map_or(0, |d| d.slide_count),
+            active_post_comments: active_drill.as_ref().map_or(0, |d| d.comment_count),
+            last_carousel_click_slides: active_drill.as_ref().and_then(|d| d.last_carousel_click_slides),
+        });
         let ctx = DecisionContext {
             step_idx,
             max_steps: goal.max_steps,
@@ -2776,6 +3217,7 @@ fn run_steps(
             collected_item_keys,
             history_by_elem,
             global_no_effect_ops,
+            cruise: cruise_ctx,
         };
         let restriction = if let Some(rule) = &goal.status_condition {
             let edge = before_parsed.edge.as_ref().filter(|e| {
@@ -2931,11 +3373,16 @@ fn run_steps(
         )?;
 
         // 4. Dispatch physical humanized operation with live frame_rev, L1.5 kinematics & origin pacing
+        let is_deep_read_layer = goal.goal_kind == "page_read"
+            || (goal.goal_kind == "feed_cruise"
+                && (before_parsed.frame.stack_depth > 1
+                    || before_parsed.frame.has_blocking_modal
+                    || active_drill.as_ref().is_some_and(|d| d.in_same_tab_detail)));
         let active_pacing = match goal.pacing_override {
             Some(p) => p,
             None => browser_tables::decide_pacing_profile(
                 trigger,
-                goal.goal_kind == "page_read",
+                is_deep_read_layer,
                 ctx.ledger.iter().any(|c| c.cond_kind == "fill_slot" && c.status != "satisfied"),
             )?,
         };
@@ -2985,6 +3432,7 @@ fn run_steps(
         let latency_ms = act_resp.field_i64("latencyMs").unwrap_or(0);
 
         let mut extracted_delta = 0i64;
+        let mut newly_extracted_keys: Vec<String> = Vec::new();
         if let Some(items_arr) = act_resp.field("extractedItems").and_then(|v| v.as_arr())
             .filter(|_| chosen.op == BrowserOp::ExtractViewportBatch && act_status == "executed"
                 && !after_parsed.frame.has_captcha_barrier) {
@@ -3014,6 +3462,7 @@ fn run_steps(
                         SqlParam::Text(fjson.to_string()),
                     ],
                 )?;
+                newly_extracted_keys.push(ikey.to_string());
                 extracted_delta += 1;
             }
         }
@@ -3119,6 +3568,123 @@ fn run_steps(
             consecutive_waits += 1;
         } else {
             consecutive_waits = 0;
+        }
+
+        if goal.cruise_spec.is_some() && act_status == "executed" {
+            if chosen.op == BrowserOp::MouseClickAt && chosen.gate_reason == "open_feed_card_drill" {
+                if let Some(card_key) = before_parsed
+                    .elements
+                    .iter()
+                    .find(|e| e.elem_key == chosen.target_elem_key)
+                    .and_then(|e| e.target_slot_name.strip_prefix("drill:"))
+                    .map(str::to_string)
+                {
+                    if after_parsed.frame.has_blocking_modal {
+                        active_drill = Some(ActiveCruiseDrill {
+                            card_key,
+                            layer_kind: "modal_drawer".to_string(),
+                            entry_scroll_y: before_parsed.frame.scroll_y,
+                            in_same_tab_detail: false,
+                            detail_doc_epoch: after_parsed.frame.doc_epoch,
+                            slide_count: 0,
+                            comment_count: 0,
+                            detail_keys: Vec::new(),
+                            last_carousel_click_slides: None,
+                        });
+                    } else if after_parsed.frame.stack_depth > 1 {
+                        active_drill = Some(ActiveCruiseDrill {
+                            card_key,
+                            layer_kind: after_parsed.frame.surface_layer_kind.clone(),
+                            entry_scroll_y: after_parsed.frame.anchor_scroll_y,
+                            in_same_tab_detail: false,
+                            detail_doc_epoch: after_parsed.frame.doc_epoch,
+                            slide_count: 0,
+                            comment_count: 0,
+                            detail_keys: Vec::new(),
+                            last_carousel_click_slides: None,
+                        });
+                    } else if after_parsed.frame.doc_epoch != before_parsed.frame.doc_epoch {
+                        active_drill = Some(ActiveCruiseDrill {
+                            card_key,
+                            layer_kind: "same_tab_detail".to_string(),
+                            entry_scroll_y: before_parsed.frame.scroll_y,
+                            in_same_tab_detail: true,
+                            detail_doc_epoch: after_parsed.frame.doc_epoch,
+                            slide_count: 0,
+                            comment_count: 0,
+                            detail_keys: Vec::new(),
+                            last_carousel_click_slides: None,
+                        });
+                    } else {
+                        drilled_card_keys.insert(card_key);
+                    }
+                }
+            } else if chosen.op == BrowserOp::MouseClickAt
+                && chosen.gate_reason == "open_detail_carousel_next"
+            {
+                if let Some(ref mut ad) = active_drill {
+                    ad.last_carousel_click_slides = Some(ad.slide_count);
+                }
+            }
+
+            if let Some(ref mut ad) = active_drill {
+                for ik in &newly_extracted_keys {
+                    if ik.starts_with("slide:") {
+                        ad.slide_count += 1;
+                        ad.detail_keys.push(ik.clone());
+                    } else if ik.starts_with("comment:") {
+                        ad.comment_count += 1;
+                        ad.detail_keys.push(ik.clone());
+                    } else if ik.starts_with("detail:") {
+                        ad.detail_keys.push(ik.clone());
+                    }
+                }
+            }
+
+            let returned_to_root = active_drill.as_ref().is_some_and(|ad| {
+                !after_parsed.frame.has_blocking_modal
+                    && after_parsed.frame.stack_depth == 1
+                    && (!ad.in_same_tab_detail || after_parsed.frame.doc_epoch != ad.detail_doc_epoch)
+            });
+            if let Some(ad) = returned_to_root.then(|| active_drill.take()).flatten() {
+                drilled_card_keys.insert(ad.card_key.clone());
+                drill_seq += 1;
+                let exit_scroll_y = after_parsed.frame.scroll_y;
+                let anchor_delta = (exit_scroll_y - ad.entry_scroll_y).abs();
+                let anchor_restored = anchor_delta <= 4.0 && !ad.detail_keys.is_empty();
+                let detail_keys_json =
+                    serde_json::to_string(&ad.detail_keys).unwrap_or_else(|_| "[]".to_string());
+                db.execute_one(
+                    "INSERT INTO feed_cruise_drills (
+                        run_id, drill_seq, card_key, layer_kind, entry_anchor_scroll_y,
+                        exit_scroll_y, anchor_restored, slide_count, comment_count, detail_keys_json, created_at_ms
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    &[
+                        SqlParam::Text(run_id.to_string()),
+                        SqlParam::Int(drill_seq),
+                        SqlParam::Text(ad.card_key.clone()),
+                        SqlParam::Text(ad.layer_kind.clone()),
+                        SqlParam::Float(ad.entry_scroll_y),
+                        SqlParam::Float(exit_scroll_y),
+                        SqlParam::Int(if anchor_restored { 1 } else { 0 }),
+                        SqlParam::Int(ad.slide_count as i64),
+                        SqlParam::Int(ad.comment_count as i64),
+                        SqlParam::Text(detail_keys_json),
+                        SqlParam::Int(now_ms()),
+                    ],
+                )?;
+                if anchor_restored {
+                    let ev = format!("drilled_and_restored:{}:dy={:.1}", ad.card_key, anchor_delta);
+                    db.execute(
+                        "UPDATE goal_ledger
+                         SET current_count = MIN(target_count, current_count + 1),
+                             status = CASE WHEN current_count + 1 >= target_count THEN 'satisfied' ELSE 'pending' END,
+                             evidence = ?1
+                         WHERE run_id = ?2 AND cond_kind = 'drill_cards'",
+                        &[SqlParam::Text(ev), SqlParam::Text(run_id.to_string())],
+                    )?;
+                }
+            }
         }
 
         // A reveal or focus click is a prerequisite, not evidence of submission.
@@ -3640,6 +4206,7 @@ Usage:
   nn-browser telemetry summary [--since-hours 24] [--caller <app>]
   nn-browser search --engine <engine> --query <text> [--top <1..50>] [--follow-next-page|--load-more] [--read-top <1..5>] [--compact] [--db-path <p>]
   nn-browser read --url <http(s)://...> [--max-chars <n>] [--max-steps <n>] [--db-path <p>]
+  nn-browser browse --url <http(s)://...> [--profile-id <id>] [--cards <1..50>] [--drill-top <0..10>] [--filter <kw>] [--max-slides <1..12>] [--comments-top <0..20>] [--max-steps <1..300>] [--resume-token <tok>] [--compact] [--db-path <p>]
   nn-browser run --goal <json-or-file> [--inline-items] [--caller <app>] [--model <p>] [--driver <p>] [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
   nn-browser trace --run-id <id> [--db-path <p>] [--items]
   nn-browser memory --split <train|dev|verification> [--db-path <p>] [--rebuild]
@@ -3659,7 +4226,7 @@ fn main() {
         print_help();
         std::process::exit(EXIT_USAGE_OR_ERROR);
     }
-    if matches!(argv[1].as_str(), "run" | "search" | "verify-features" | "flywheel" | "behavior-report") {
+    if matches!(argv[1].as_str(), "run" | "search" | "read" | "browse" | "verify-features" | "flywheel" | "behavior-report") {
         if let Err(error) = browser_tables::validate_policies() {
             eprintln!("{}", error);
             std::process::exit(EXIT_VERIFICATION_FAILED);

@@ -1,0 +1,56 @@
+{
+  "id": "browser-feed-cruise",
+  "version": "0.1.0",
+  "inputs": [
+    { "id": "feed_cruise_request", "schema": "Object" }
+  ],
+  "nodes": [
+    {
+      "id": "外层信息流巡航与卡片采样",
+      "operator": "nn-browser.feed.cruise-cards",
+      "operator_version": "0.1.0",
+      "inputs": ["feed_cruise_request"],
+      "output": { "id": "feed_card_stream", "schema": "Object" },
+      "input_selector": { "include": [], "exclude": [] },
+      "output_selector": { "include": [], "exclude": [] },
+      "iterator": "Whole"
+    },
+    {
+      "id": "相关性筛选与未钻取去重",
+      "operator": "nn-browser.feed.select-drill-targets",
+      "operator_version": "0.1.0",
+      "inputs": ["feed_card_stream"],
+      "output": { "id": "selected_drill_cards", "schema": "Array" },
+      "input_selector": { "include": [], "exclude": [] },
+      "output_selector": { "include": [], "exclude": [] },
+      "iterator": "Whole"
+    },
+    {
+      "id": "详情层轮播评论提取与退栈回锚",
+      "operator": "nn-browser.feed.drill-harvest-and-pop",
+      "operator_version": "0.1.0",
+      "inputs": ["selected_drill_cards"],
+      "output": { "id": "drilled_post_outcomes", "schema": "Array" },
+      "input_selector": { "include": [], "exclude": [] },
+      "output_selector": { "include": [], "exclude": [] },
+      "iterator": "Whole"
+    },
+    {
+      "id": "汇总信息流巡航与详情回执",
+      "operator": "nn-browser.feed-cruise.merge-report",
+      "operator_version": "0.1.0",
+      "inputs": ["feed_card_stream", "drilled_post_outcomes"],
+      "output": { "id": "feed_cruise_report", "schema": "Object" },
+      "input_selector": { "include": [], "exclude": [] },
+      "output_selector": { "include": [], "exclude": [] },
+      "iterator": "Whole"
+    }
+  ],
+  "edges": [
+    { "from": "外层信息流巡航与卡片采样", "to": "相关性筛选与未钻取去重", "arc_id": "feed_card_stream" },
+    { "from": "相关性筛选与未钻取去重", "to": "详情层轮播评论提取与退栈回锚", "arc_id": "selected_drill_cards" },
+    { "from": "外层信息流巡航与卡片采样", "to": "汇总信息流巡航与详情回执", "arc_id": "feed_card_stream" },
+    { "from": "详情层轮播评论提取与退栈回锚", "to": "汇总信息流巡航与详情回执", "arc_id": "drilled_post_outcomes" }
+  ],
+  "outputs": ["feed_cruise_report"]
+}

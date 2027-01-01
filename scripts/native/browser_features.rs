@@ -258,6 +258,17 @@ pub struct TargetAttemptHistory {
     pub last_refused_stale: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct FeedCruiseContext {
+    pub max_slides: usize,
+    pub comments_top: usize,
+    pub drilled_card_keys: HashSet<String>,
+    pub in_same_tab_detail: bool,
+    pub active_post_slides: usize,
+    pub active_post_comments: usize,
+    pub last_carousel_click_slides: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DecisionContext {
     pub step_idx: i64,
@@ -273,6 +284,7 @@ pub struct DecisionContext {
     pub collected_item_keys: HashSet<String>,
     pub history_by_elem: HashMap<String, TargetAttemptHistory>,
     pub global_no_effect_ops: HashSet<String>,
+    pub cruise: Option<FeedCruiseContext>,
 }
 
 #[derive(Clone, Debug)]
@@ -376,6 +388,7 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
     let mut satisfied_click_targets: Vec<String> = Vec::new();
     let mut extract_target_total = 0i64;
     let mut extract_current_total = 0i64;
+    let mut pending_drill_count = 0usize;
 
     for cond in &ctx.ledger {
         if cond.required {
@@ -408,6 +421,11 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
                 extract_target_total += cond.target_count.max(0);
                 extract_current_total += cond.current_count.max(0);
             }
+            "drill_cards" => {
+                if cond.status != "satisfied" {
+                    pending_drill_count += (cond.target_count - cond.current_count).max(0) as usize;
+                }
+            }
             _ => {}
         }
     }
@@ -434,8 +452,12 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
     let mut active_focus_slot_payload: Option<(String, String, &'static str)> = None;
     let mut local_scrollable: Option<(String, f64, f64, f64, f64, bool)> = None;
 
+    let cruise_in_detail = ctx.cruise.as_ref().is_some_and(|cr| {
+        ctx.frame.stack_depth > 1 || ctx.frame.has_blocking_modal || cr.in_same_tab_detail
+    });
     for el in &ctx.elements {
         let is_exposed = el.exposure_state == "exposed";
+        let fg_ok = !ctx.frame.has_blocking_modal || el.in_modal;
         if is_exposed && el.in_modal && el.surface_kind == "dismiss" && el.enabled {
             exposed_modal_dismiss = true;
         }
@@ -444,22 +466,52 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             && !el.item_key.is_empty()
             && !ctx.collected_item_keys.contains(&el.item_key)
         {
-            uncollected_exposed_items += 1;
+            let item_wanted = match ctx.cruise.as_ref() {
+                None => true,
+                Some(_) if !fg_ok => false,
+                Some(cr) if cruise_in_detail => {
+                    el.item_key.starts_with("detail:")
+                        || (el.item_key.starts_with("slide:") && cr.active_post_slides < cr.max_slides)
+                        || (el.item_key.starts_with("comment:") && cr.active_post_comments < cr.comments_top)
+                }
+                Some(_) => el.item_key.starts_with("card:"),
+            };
+            if item_wanted {
+                uncollected_exposed_items += 1;
+            }
         }
         if is_exposed
-            && local_scrollable.is_none()
             && matches!(el.scrollable_axes.as_str(), "x" | "y" | "xy")
             && !ctx
                 .history_by_elem
                 .get(&el.elem_key)
                 .is_some_and(|h| h.last_op_no_effect.contains("WHEEL_SCROLL"))
         {
-            let (sdx, sdy) = if el.scrollable_axes == "x" {
-                ((el.clipped_w * 0.72).clamp(160.0, 520.0), 0.0)
-            } else {
-                (0.0, (el.clipped_h * 0.72).clamp(160.0, 480.0))
-            };
-            local_scrollable = Some((el.elem_key.clone(), el.hit_x, el.hit_y, sdx, sdy, el.in_modal));
+            if let Some(ref cr) = ctx.cruise {
+                if fg_ok {
+                    let want_x = el.scrollable_axes.contains('x')
+                        && (!cruise_in_detail || cr.active_post_slides < cr.max_slides);
+                    let want_y = el.scrollable_axes.contains('y')
+                        && (!cruise_in_detail || cr.active_post_comments < cr.comments_top);
+                    let replace = want_x && local_scrollable.as_ref().is_none_or(|(_, _, _, sdx, _, _)| *sdx == 0.0)
+                        || (want_y && local_scrollable.is_none());
+                    if replace {
+                        let (sdx, sdy) = if want_x {
+                            ((el.clipped_w * 0.72).clamp(160.0, 520.0), 0.0)
+                        } else {
+                            (0.0, (el.clipped_h * 0.72).clamp(160.0, 480.0))
+                        };
+                        local_scrollable = Some((el.elem_key.clone(), el.hit_x, el.hit_y, sdx, sdy, el.in_modal));
+                    }
+                }
+            } else if local_scrollable.is_none() {
+                let (sdx, sdy) = if el.scrollable_axes == "x" {
+                    ((el.clipped_w * 0.72).clamp(160.0, 520.0), 0.0)
+                } else {
+                    (0.0, (el.clipped_h * 0.72).clamp(160.0, 480.0))
+                };
+                local_scrollable = Some((el.elem_key.clone(), el.hit_x, el.hit_y, sdx, sdy, el.in_modal));
+            }
         }
         if (el.focused || (!ctx.frame.active_elem_key.is_empty() && el.elem_key == ctx.frame.active_elem_key))
             && el.editable
@@ -1058,7 +1110,7 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             && !scroll_at_bottom
             && scroll_remaining_down > 0.005;
         let container_choice = if !page_scroll_ok && base_scroll_ready {
-            local_scrollable.filter(|(_, _, _, _, _, in_modal)| !ctx.frame.has_blocking_modal || *in_modal)
+            local_scrollable.clone().filter(|(_, _, _, _, _, in_modal)| !ctx.frame.has_blocking_modal || *in_modal)
         } else {
             None
         };
@@ -1211,11 +1263,212 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         });
     }
 
+    let mut cruise_exhausted_unachievable = false;
+    let mut cruise_complete_ready = false;
+    if let Some(ref cr) = ctx.cruise {
+        if !breaker_by_refusal && !has_human_barrier {
+            use crate::browser_tables::FeedCruiseDecision;
+            let elem_by_key: HashMap<&str, &ElementSnapshot> =
+                ctx.elements.iter().map(|e| (e.elem_key.as_str(), e)).collect();
+            let click_usable = |el: &ElementSnapshot| -> bool {
+                el.exposure_state == "exposed"
+                    && el.enabled
+                    && (!ctx.frame.has_blocking_modal || el.in_modal)
+                    && !ctx
+                        .history_by_elem
+                        .get(&el.elem_key)
+                        .is_some_and(|h| h.last_op_no_effect.contains("MOUSE_CLICK_AT"))
+            };
+            let has_detail_advance_click = cruise_in_detail
+                && cr.active_post_slides < cr.max_slides
+                && cr.last_carousel_click_slides != Some(cr.active_post_slides)
+                && ctx
+                    .elements
+                    .iter()
+                    .any(|el| click_usable(el) && el.target_slot_name == "carousel_next");
+            let is_drillable_card = |el: &ElementSnapshot| -> bool {
+                !cruise_in_detail
+                    && pending_drill_count > 0
+                    && click_usable(el)
+                    && el.target_slot_name.starts_with("drill:card:")
+                    && el.container_match_state != "excluded"
+                    && !cr.drilled_card_keys.contains(&el.target_slot_name["drill:".len()..])
+            };
+            let has_drillable_feed_card = ctx.elements.iter().any(&is_drillable_card);
+            let detail_page_scroll_ok = cruise_in_detail
+                && !ctx.frame.has_blocking_modal
+                && !scroll_at_bottom
+                && scroll_remaining_down > 0.005
+                && cr.active_post_comments < cr.comments_top;
+            let root_page_scroll_ok = !cruise_in_detail
+                && !ctx.frame.has_blocking_modal
+                && !scroll_at_bottom
+                && scroll_remaining_down > 0.005;
+            let has_layer_scroll_remaining = if cruise_in_detail {
+                local_scrollable.is_some() || detail_page_scroll_ok
+            } else {
+                root_page_scroll_ok || local_scrollable.is_some()
+            };
+            let phase = crate::browser_tables::decide_feed_cruise_phase(
+                cruise_in_detail,
+                uncollected_exposed_items > 0,
+                has_detail_advance_click,
+                has_drillable_feed_card,
+                has_layer_scroll_remaining,
+                all_required_satisfied,
+            )
+            .unwrap_or(FeedCruiseDecision::ExhaustedFeedUnachievable);
+
+            let settle_first =
+                visual_loading_or_mutation && !wait_cap_reached && uncollected_exposed_items == 0;
+            any_non_terminal_open = false;
+            let step_dy = (vh * 0.72).clamp(240.0, 680.0);
+
+            for c in &mut candidates {
+                let mut open = false;
+                let mut utility = 0.0;
+                let mut reason: Option<&'static str> = None;
+
+                if settle_first {
+                    if c.op == BrowserOp::WaitVisualSettle {
+                        open = true;
+                        utility = 0.90;
+                        reason = Some("open_visual_settle");
+                    }
+                } else {
+                    match phase {
+                        FeedCruiseDecision::ExtractLayerItems => {
+                            if c.op == BrowserOp::ExtractViewportBatch {
+                                open = true;
+                                utility = 0.95;
+                                reason = Some("open_batch_extract");
+                            }
+                        }
+                        FeedCruiseDecision::AdvanceDetailCarouselClick => {
+                            if c.op == BrowserOp::MouseClickAt {
+                                if let Some(el) = elem_by_key.get(c.target_elem_key.as_str()) {
+                                    if click_usable(el) && el.target_slot_name == "carousel_next" {
+                                        open = true;
+                                        utility = 0.94;
+                                        reason = Some("open_detail_carousel_next");
+                                        set_slot(&mut c.features, Slot::TargetPriorAttempted, 0.0);
+                                        set_slot(&mut c.features, Slot::TargetMatchesPendingClickCond, 1.0);
+                                    }
+                                }
+                            }
+                        }
+                        FeedCruiseDecision::DrillIntoFeedCard => {
+                            if c.op == BrowserOp::MouseClickAt {
+                                if let Some(el) = elem_by_key.get(c.target_elem_key.as_str()) {
+                                    if is_drillable_card(el) {
+                                        open = true;
+                                        utility = (0.82 + 0.15 * el.goal_match_score).clamp(0.82, 0.97);
+                                        reason = Some("open_feed_card_drill");
+                                        set_slot(&mut c.features, Slot::TargetMatchesPendingClickCond, 1.0);
+                                        set_slot(&mut c.features, Slot::ContainerConfirmed, 1.0);
+                                        set_slot(&mut c.features, Slot::ContainerUnbound, 0.0);
+                                    }
+                                }
+                            }
+                        }
+                        FeedCruiseDecision::ScrollActiveLayer => {
+                            if c.op == BrowserOp::WheelScroll {
+                                open = true;
+                                utility = 0.88;
+                                if let Some((ref ek, hx, hy, sdx, sdy, _)) = local_scrollable {
+                                    c.target_elem_key = ek.clone();
+                                    c.hit_x = hx;
+                                    c.hit_y = hy;
+                                    c.scroll_dx = sdx;
+                                    c.scroll_dy = sdy;
+                                    reason = Some("open_container_wheel_scroll");
+                                } else {
+                                    c.target_elem_key.clear();
+                                    c.hit_x = (vw * 0.5).round();
+                                    c.hit_y = (vh * 0.5).round();
+                                    c.scroll_dx = 0.0;
+                                    c.scroll_dy = step_dy;
+                                    reason = Some("open_wheel_scroll_down");
+                                }
+                            }
+                        }
+                        FeedCruiseDecision::PopDetailToFeedAnchor => {
+                            if ctx.frame.has_blocking_modal && exposed_modal_dismiss {
+                                if c.op == BrowserOp::MouseClickAt {
+                                    if let Some(el) = elem_by_key.get(c.target_elem_key.as_str()) {
+                                        if click_usable(el) && el.in_modal && el.surface_kind == "dismiss" {
+                                            open = true;
+                                            utility = 0.96;
+                                            reason = Some("open_modal_dismiss");
+                                        }
+                                    }
+                                }
+                            } else if ctx.frame.has_blocking_modal {
+                                if c.op == BrowserOp::KeyPressCombo
+                                    && !ctx.global_no_effect_ops.contains("KEY_PRESS_COMBO")
+                                {
+                                    c.combo_payload = "Escape".to_string();
+                                    open = true;
+                                    utility = 0.94;
+                                    reason = Some("open_key_combo");
+                                }
+                            } else if ctx.frame.stack_depth > 1 {
+                                if c.op == BrowserOp::BrowserNavOp
+                                    && !ctx.global_no_effect_ops.contains("BROWSER_NAV_OP")
+                                {
+                                    c.nav_kind = "close_child_and_pop".to_string();
+                                    c.target_elem_key.clear();
+                                    open = true;
+                                    utility = 0.94;
+                                    reason = Some("open_stack_pop_child_window");
+                                }
+                            } else if cr.in_same_tab_detail && ctx.allow_nav_back {
+                                if c.op == BrowserOp::BrowserNavOp
+                                    && !ctx.global_no_effect_ops.contains("BROWSER_NAV_OP")
+                                {
+                                    c.nav_kind = "back".to_string();
+                                    c.target_elem_key.clear();
+                                    open = true;
+                                    utility = 0.92;
+                                    reason = Some("open_nav_back");
+                                }
+                            }
+                        }
+                        FeedCruiseDecision::CompleteFeedCruise => {
+                            cruise_complete_ready = true;
+                        }
+                        FeedCruiseDecision::ExhaustedFeedUnachievable => {
+                            cruise_exhausted_unachievable = true;
+                        }
+                    }
+                }
+
+                c.gate_allowed = open;
+                if let Some(r) = reason {
+                    c.gate_reason = r.to_string();
+                } else if !open && c.gate_reason.starts_with("open") {
+                    c.gate_reason = "preempted_by_feed_cruise_phase".to_string();
+                }
+                set_slot(&mut c.features, Slot::PhysicalSoundnessGateOpen, bool_f64(open));
+                set_slot(&mut c.features, Slot::ActionCausalUtilityPrior, utility);
+                if open {
+                    any_non_terminal_open = true;
+                }
+            }
+        }
+    }
+
     // 9. Terminal candidate: STOP_ACHIEVED
-    let achieved_ok = all_required_satisfied
-        && !has_human_barrier
-        && !ctx.frame.unassessed_blocking_gap
-        && !modal.blocks_completion;
+    let achieved_ok = if ctx.cruise.is_some() {
+        cruise_complete_ready
+            && !has_human_barrier
+            && !ctx.frame.unassessed_blocking_gap
+    } else {
+        all_required_satisfied
+            && !has_human_barrier
+            && !ctx.frame.unassessed_blocking_gap
+            && !modal.blocks_completion
+    };
     {
         let mut f = [0.0; BROWSER_FEATURE_DIM];
         f[BrowserOp::StopAchieved.index()] = 1.0;
@@ -1316,6 +1569,8 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             gate_allowed: effective_breaker,
             gate_reason: if breaker_by_refusal {
                 "circuit_breaker_or_budget_exhausted".to_string()
+            } else if cruise_exhausted_unachievable {
+                "FEED_EXHAUSTED_QUOTA_UNMET".to_string()
             } else if effective_breaker {
                 "no_sound_action_remaining".to_string()
             } else {
