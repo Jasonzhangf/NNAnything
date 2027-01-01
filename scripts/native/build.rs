@@ -80,12 +80,17 @@ fn main() {
         println!("cargo:rerun-if-changed={refs}");
     }
     println!("cargo:rerun-if-changed=sha256.rs");
-    println!(
-        "cargo:rustc-env=BUILD_GIT_SHA={}",
-        git(&["rev-parse", "--short", "HEAD"])
-            .as_deref()
-            .unwrap_or("unknown")
-    );
+    // An explicit release revision wins over the working-tree HEAD so a binary can be
+    // rebuilt and signed at a fixed revision label, independent of later commits that
+    // only record its digest.
+    let build_git_sha = env::var("NN_BUILD_GIT_SHA")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into())
+        });
+    println!("cargo:rerun-if-env-changed=NN_BUILD_GIT_SHA");
+    println!("cargo:rustc-env=BUILD_GIT_SHA={build_git_sha}");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     code_baseline(&out);
     // Only the browser target includes this expression.
