@@ -33,7 +33,7 @@ const DEFAULT_INTERVAL_SEC = 7200;
 
 // Recorded release input, committed with the source revision. Unknown or rebuilt
 // binaries require a new reviewed digest; never learn this value from the worktree.
-export const DIST_SHA256 = "2ea9df9eab66533e4cc658ed93b6c26e9777f6d27d71dacd54bfd275cb01cba1";
+export const DIST_SHA256 = "29d599a662fdd14497854dfed1f62271d83a3459ae82772e351e1c941db115aa";
 const SOURCE_INPUTS = [
   "application/browser-runner/driver.mjs",
   "application/browser-runner/search-routes.mjs",
