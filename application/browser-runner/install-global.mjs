@@ -33,11 +33,11 @@ const DEFAULT_INTERVAL_SEC = 7200;
 
 // Recorded release input, committed with the source revision. Unknown or rebuilt
 // binaries require a new reviewed digest; never learn this value from the worktree.
-export const DIST_SHA256 = "9fe15ca4d5b57747c6ec8d07fcd69fbcbca9d417b9357dede219fc3fe6375dfd";
+export const DIST_SHA256 = "1a927de5e5378f76c4e343d46bafdfa840780e55f123bec682e79cc26f680c8d";
 // Revision label compiled into the signed binary (build.rs BUILD_GIT_SHA). It is pinned
 // here so a binary rebuilt at another revision cannot satisfy this identity. The value is
 // the exact source revision recorded in successor-build.json, not the commit that records it.
-export const BUILT_REVISION = "72702dfb361514a8fe37822249dacda2c79a4350";
+export const BUILT_REVISION = "e5ff156eaa466cbfad9db20c0aa2308c8b62e287";
 const SOURCE_INPUTS = [
   "application/browser-runner/driver.mjs",
   "application/browser-runner/search-routes.mjs",
