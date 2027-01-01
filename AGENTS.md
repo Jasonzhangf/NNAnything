@@ -15,6 +15,7 @@
 - 严禁在任何脚本、测试或手工命令中传入 `-`、`adhoc`、`ad-hoc` 作为签名身份，严禁回退到无 `TeamIdentifier` 的本地自签证书（如 `ZTerm Local Code Signing`），严禁将 `~/.local/bin/*` 直接软链指向临时 worktree 的 `dist/bin/*`。
 - 唯一签名与核验入口：`scripts/lib/macos-codesign.mjs`。所有原生构建脚本（`scripts/build-native-infer.mjs`、`scripts/build-swift-query-syntax.mjs`、`scripts/build-computer.sh`）与本机全局安装脚本（`application/cli-runner/install-global.mjs`、`application/browser-runner/install-global.mjs`）必须统一调用。macOS 本机默认 Fail-Closed：按 `Developer ID Application:` > `Apple Development:` > `Mac Developer:` > `Apple Distribution:` 优先级选择有效证书（拒收 `CSSMERR_`、`REVOKED` 与非 Apple 自签项），执行 `--force --options runtime --timestamp=none` 签名，并强制通过 `codesign --verify --strict` 与 `codesign -dv --verbose=2`（必须含 `Authority=` 与有效 `TeamIdentifier=` 且绝不含 `Signature=adhoc`）；无有效证书直接报错退出，严禁降级为 ad-hoc。
 - 唯一例外边界：仅限无钥匙串证书的远程无头 GitHub Actions CI（`GITHUB_ACTIONS=true` 且 `CI=true` 且钥匙串无可用 Apple 证书）执行构建与临时目录单测时允许跳过证书签名，且其产物严禁发布、分发或安装到用户本机；本机开发、构建、验收与全局部署一律禁止跳过。
+- 严禁编译、打包、启动或安装需系统权限的临时/自建应用：禁止在任何脚本、测试或夹具中动态生成、编译或启动 macOS `.app` bundle（含已移除的 `Practice.app`、`org.nnanything.practice.*` 与 `tests/fixtures/desktop.swift`），禁止未经用户显式授权编译或安装任何会触发 macOS TCC / 系统权限弹窗（可移动宗卷、辅助功能、录屏、自动化等）的二进制或辅助工具；测试与脚本中严禁保留或运行未经 `scripts/lib/macos-codesign.mjs` 正式签名的裸 `swiftc`/`cc`/`clang` Mach-O 可执行文件。
 
 
 用户在 Codex 线程 `01a1ae9f-debd-7852-947b-d0b68b913fb0` 的 userMessage `01a1b48e-28bb-7e91-90c6-d49ebb38c21d` 直接指示：长程目标为 NNAnything 的 nn-code 与浏览器训练和交付；按目标拉满 peer 工作，按分拆任务维护 longhorizon 订阅，并按完成度修正细节。该指示取代 2026-11-05 “待用户裁定”停工范围，当前可验收 MVP 定义见 `docs/autonomous-capability-roadmap.md` 的「2026-11-07 当前 MVP」。

@@ -4,7 +4,7 @@
 
 ## §1 实现范围与目标文件
 
-- 触及范围：`lib/adapters/computer-use/main.swift`、`lib/adapters/computer-use/operations.json`、`scripts/build-computer.sh`、`tests/fixtures/desktop.swift`、`tests/nn-computer.test.mjs`，以及新建 AX -> 统一 IR 投影与 SQLite 记录桥接模块。
+- 触及范围：`lib/adapters/computer-use/main.swift`、`lib/adapters/computer-use/operations.json`、`scripts/build-computer.sh`、`tests/nn-computer.test.mjs`，以及新建 AX -> 统一 IR 投影与 SQLite 记录桥接模块。已移除会触发 macOS 权限弹窗的自建临时 `Practice.app` 夹具（原 `tests/fixtures/desktop.swift`），严禁重新引入任何需权限或未经 Apple 证书签名的 `.app` 测试夹具。
 - 明确冻结与暂不做：`playground/computer-use/` 纯 GUI 像素线、26 个视觉 `.nnbin`、P0-Y 补采与豆包纯视觉识别修复全部保持 `frozen/archived`；S1 暂不接 `nn-vision`（仅在观测契约预留 `L0` 插槽）；禁止触碰私人草稿/聊天内容、禁止破坏性操作、禁止跨空间盲操控。
 - 闭集算子：保持 `operations.json` 既有 16 个原生 AX 算子封顶。
 
@@ -34,7 +34,7 @@
 
 ### 切片 U4：跨端 S1-A 对照（自建多容器夹具 + 1–2 个标准原生应用只读窗）
 
-1. 扩展 `tests/fixtures/desktop.swift`（自建临时 AppKit 窗口，用后自动销毁），构造 5 类标准竞争与安全场景：
+1. 禁止再编译、打包或启动任何会请求 macOS 系统权限（如 Removable Volumes / Accessibility / Screen Recording）的临时 `.app` 夹具（原 `tests/fixtures/desktop.swift` / `Practice.app` 已移除）。后续如构造竞争与安全场景，仅允许使用纯结构化观测回放数据或零弹窗、零自建 `.app` 的单元测试：
    - 同窗口多容器同名按钮（左侧面板「确认」vs 右侧面板「确认」）
    - 同几何双输入框（相同宽高对齐的「账号」与「备注/密码」字段，测 Goal 翻转）
    - 已满足状态控件（回读值已等于目标值，应输出 `NOOP`）

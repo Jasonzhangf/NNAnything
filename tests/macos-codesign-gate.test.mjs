@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -110,9 +110,38 @@ test("built dist/bin native binaries are non-ad-hoc signed on macOS hosts with A
   }
 });
 
-test("AGENTS.md records the non-ad-hoc signing prohibition and canonical helper", () => {
+test("AGENTS.md records the non-ad-hoc signing prohibition, canonical helper, and permission-app ban", () => {
   const agentsMd = readFileSync(join(REPO_ROOT, "AGENTS.md"), "utf8");
   assert.match(agentsMd, /macOS 代码签名硬禁令/);
   assert.match(agentsMd, /scripts\/lib\/macos-codesign\.mjs/);
   assert.match(agentsMd, /Signature=adhoc/);
+  assert.match(agentsMd, /Practice\.app/);
+  assert.match(agentsMd, /TCC|系统权限/);
+});
+
+test("removed Practice.app fixture does not exist and is absent from tests/ and scripts/", () => {
+  assert.equal(
+    existsSync(join(REPO_ROOT, "tests", "fixtures", "desktop.swift")),
+    false,
+    "tests/fixtures/desktop.swift must remain removed",
+  );
+  const selfPath = join(REPO_ROOT, "tests", "macos-codesign-gate.test.mjs");
+  const hits = [];
+  function walk(dir) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === "node_modules" || entry.name === "target") continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && full !== selfPath) {
+        const text = readFileSync(full, "utf8");
+        if (/Practice\.app|org\.nnanything\.practice/i.test(text)) {
+          hits.push(full);
+        }
+      }
+    }
+  }
+  walk(join(REPO_ROOT, "tests"));
+  walk(join(REPO_ROOT, "scripts"));
+  assert.deepEqual(hits, [], `unexpected Practice.app references: ${hits.join(", ")}`);
 });
