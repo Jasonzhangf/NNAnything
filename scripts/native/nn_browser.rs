@@ -117,6 +117,7 @@ fn resolve_paths_with_chips(
 }
 
 struct BrowserDriverGuard {
+    listing: Option<browser_tables::ListingRoute>,
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
@@ -171,6 +172,7 @@ impl BrowserDriverGuard {
             .take()
             .ok_or_else(|| "failed to open driver stdout".to_string())?;
         Ok(Self {
+            listing: None,
             child,
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
@@ -202,11 +204,54 @@ impl BrowserDriverGuard {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(val) = parse_json(trimmed) {
+            if let Ok(mut val) = parse_json(trimmed) {
+                if let Some(route) = &self.listing {
+                    project_listing(route, payload_line, &mut val)?;
+                }
                 return Ok(val);
             }
         }
     }
+}
+
+// Wire projection: the PDP classifies the fresh observation, then the existing
+// extraction ledger verifies and persists the same projected witnesses.
+fn project_listing(route: &browser_tables::ListingRoute, request: &str, reply: &mut JsonVal) -> Result<(), String> {
+    let JsonVal::Obj(reply) = reply else { return Ok(()) };
+    let mut items = Vec::new();
+    if let Some(JsonVal::Obj(frame)) = reply.get_mut("frame") {
+        let page = frame.remove("listingPage");
+        let blocked = browser_tables::LISTING_BLOCKERS.iter()
+            .any(|key| frame.get(*key).and_then(JsonVal::as_bool) != Some(false));
+        if let Some(JsonVal::Arr(rows)) = frame.get_mut("elements") {
+            for row in rows {
+                let exposed = row.field_str("exposureState") == Some("exposed")
+                    && row.field_str("surfaceKind") == Some("control");
+                let label = row.field_str("visibleLabel").unwrap_or("").to_owned();
+                let JsonVal::Obj(row) = row else { continue };
+                let href = row.remove("observedHref");
+                row.insert("itemKey".into(), JsonVal::Str(String::new()));
+                row.insert("itemFieldsJson".into(), JsonVal::Str("{}".into()));
+                if let Some(key) = route.identity(page.as_ref().and_then(JsonVal::as_str), blocked,
+                    exposed, href.as_ref().and_then(JsonVal::as_str))? {
+                    let fields = json!({"key":key,"label":label}).to_string();
+                    row.insert("surfaceKind".into(), JsonVal::Str("item".into()));
+                    row.insert("itemKey".into(), JsonVal::Str(key.into()));
+                    row.insert("itemFieldsJson".into(), JsonVal::Str(fields.clone()));
+                    items.push(JsonVal::Obj(HashMap::from([
+                        ("itemKey".into(), JsonVal::Str(key.into())),
+                        ("fieldsJson".into(), JsonVal::Str(fields)),
+                    ])));
+                }
+            }
+        }
+    }
+    let cmd = parse_json(request).map_err(|_| "invalid listing request")?;
+    if cmd.field_str("op") == Some("EXTRACT_VIEWPORT_BATCH")
+        && reply.get("actuationStatus").and_then(JsonVal::as_str) == Some("executed") {
+        reply.insert("extractedItems".into(), JsonVal::Arr(items));
+    }
+    Ok(())
 }
 
 impl Drop for BrowserDriverGuard {
@@ -2879,8 +2924,22 @@ fn execute_episode(
         Err(e) => return startup_failure("DRIVER_SPAWN", "DRIVER_SPAWN_ERROR", &e),
     };
 
+    let raw = parse_json(&goal.raw_json).expect("validated goal");
+    let condition = match goal.conditions.as_slice() {
+        [only] if only.required => Some(only.cond_kind.as_str()),
+        _ => None,
+    };
+    driver.listing = match browser_tables::listing_route(&goal.url, &goal.goal_kind, condition,
+        ["searchResults", "riskRecovery", "statusCondition", "whenAppears"].iter().any(|key| raw.field(key).is_some())
+            || goal.follow_next_page || !goal.stop_before_pay || verified_profile == "media-default") {
+        Ok(route) => route,
+        Err(error) => return startup_failure("OPEN", "LISTING_POLICY_ERROR", &error),
+    };
+    let listing = driver.listing.as_ref().map(|_| json!({
+        "ops": browser_tables::LISTING_OPS, "blockers": browser_tables::LISTING_BLOCKERS,
+    }));
     let open_req = format!(
-        "{{\"cmd\":\"OPEN\",\"runId\":{},\"profileId\":{},\"profileTier\":{},\"initialScrollY\":{:.2},\"url\":{},\"statusTo\":{},\"goal\":{}}}",
+        "{{\"cmd\":\"OPEN\",\"runId\":{},\"profileId\":{},\"profileTier\":{},\"initialScrollY\":{:.2},\"url\":{},\"statusTo\":{},\"listing\":{},\"goal\":{}}}",
         escape_json_str(&run_id),
         escape_json_str(&verified_profile),
         escape_json_str(profile_tier.as_str()),
@@ -2889,6 +2948,7 @@ fn execute_episode(
         goal.status_condition
             .as_ref()
             .map_or_else(|| "null".to_string(), StatusCondition::driver_target),
+        listing.map_or(Value::Null, |v| v),
         goal.raw_json
     );
     match driver.request(&open_req) {

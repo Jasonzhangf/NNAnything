@@ -53,12 +53,14 @@ function parseArgs(argv) {
       Number(process.env.NN_BROWSER_FLYWHEEL_INTERVAL_SEC || DEFAULT_INTERVAL_SEC) ||
       DEFAULT_INTERVAL_SEC,
     skipBuild: false,
+    installTimer: true,
     installSkill: true,
     resetModel: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--skip-build") opts.skipBuild = true;
+    else if (arg === "--no-timer") opts.installTimer = false;
     else if (arg === "--no-skill") opts.installSkill = false;
     else if (arg === "--reset-model") opts.resetModel = true;
     else if (arg === "--interval-sec" && argv[i + 1]) {
@@ -204,20 +206,23 @@ async function main() {
   }
 
   const dbPath = join(opts.nnNodeHome, "nn_browser_state.sqlite3");
-  const plistXml = renderBrowserFlywheelPlist(canonicalNnBrowser, opts.nnNodeHome, opts.intervalSec);
-  const stagedPlist = join(opts.nnNodeHome, "com.nnanything.nn-browser-flywheel.plist");
-  await writeFile(stagedPlist, plistXml, "utf8");
+  let activePlistPath = null;
+  if (opts.installTimer) {
+    const plistXml = renderBrowserFlywheelPlist(canonicalNnBrowser, opts.nnNodeHome, opts.intervalSec);
+    const stagedPlist = join(opts.nnNodeHome, "com.nnanything.nn-browser-flywheel.plist");
+    await writeFile(stagedPlist, plistXml, "utf8");
 
-  let activePlistPath = stagedPlist;
-  if (!IN_GEMINI_SANDBOX && process.platform === "darwin") {
-    try {
-      const laDir = join(USER_HOME, "Library", "LaunchAgents");
-      await mkdir(laDir, { recursive: true });
-      const laDest = join(laDir, "com.nnanything.nn-browser-flywheel.plist");
-      await writeFile(laDest, plistXml, "utf8");
-      activePlistPath = laDest;
-    } catch {
-      // keep staged plist in ~/.nn-node when LaunchAgents write is sandboxed
+    activePlistPath = stagedPlist;
+    if (!IN_GEMINI_SANDBOX && process.platform === "darwin") {
+      try {
+        const laDir = join(USER_HOME, "Library", "LaunchAgents");
+        await mkdir(laDir, { recursive: true });
+        const laDest = join(laDir, "com.nnanything.nn-browser-flywheel.plist");
+        await writeFile(laDest, plistXml, "utf8");
+        activePlistPath = laDest;
+      } catch {
+        // keep staged plist in ~/.nn-node when LaunchAgents write is sandboxed
+      }
     }
   }
 
@@ -246,8 +251,8 @@ async function main() {
         modularChipsSync,
         modularChipsPermute,
         launchAgentPlist: activePlistPath,
-        intervalSec: opts.intervalSec,
-        scheduleMode: "launchd_single_shot_tick",
+        intervalSec: opts.installTimer ? opts.intervalSec : null,
+        scheduleMode: opts.installTimer ? "launchd_single_shot_tick" : null,
         skillInstalledPath,
         featureVerification: JSON.parse(tickOut),
       },

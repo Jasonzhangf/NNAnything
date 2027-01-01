@@ -33,3 +33,4 @@ appsdk-table-engine = { git = "https://github.com/Jasonzhangf/routecodex.git", r
 glob = "0.3"
 serde_yaml = "0.9"
 toml = "0.8"
+regex = "1"

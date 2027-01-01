@@ -338,6 +338,7 @@ function isPrivateOrUnsafeHost(hostname) {
 }
 
 async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionOpts = {}) {
+  const {listing} = sessionOpts;
   const profileTier = sessionOpts.profileTier || "Tier0_Ephemeral";
   const initialScrollY = Math.max(0, Number(sessionOpts.initialScrollY || 0));
   const vaultCtx = await buildGoalVaultContext(goal);
@@ -468,7 +469,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
       }),{ms:watchMs,revision});
     }
-    const snapshot = await page.evaluate(async ({goalSpec, wordSource, textSource, pathSource, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber,batch}) => {
+    const snapshot = await page.evaluate(async ({goalSpec, wordSource, textSource, pathSource, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber,batch,measureLinks}) => {
       const revealWord = new RegExp(wordSource, "i");
       const riskText = new RegExp(textSource, "i");
       const riskPath = new RegExp(pathSource, "i");
@@ -967,7 +968,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           activeEditable = editable;
         }
 
-        const explicitKind = media ? "" : el.getAttribute("data-surface-kind") || "";
+        const explicitKind = media || measureLinks ? "" : el.getAttribute("data-surface-kind") || "";
         let nextHref;
         const numbered=cursor?.numbered && el.matches(cursor.numbered) && el.innerText.trim()===String(pageNumber+1);
         if (cursor && witnessPt && (numbered || el.matches(cursor.link))
@@ -989,7 +990,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
             } else if(value===String(current+cursor.step)) nextHref=link.href;
           }
         }
-        let itemKey = search || media ? "" : el.getAttribute("data-item-key") || "";
+        let itemKey = search || media || measureLinks ? "" : el.getAttribute("data-item-key") || "";
         let itemLabel = label;
         let linkKind;
         let looseMatch = null;
@@ -1189,6 +1190,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           });
         }
         elements.push({
+          observedHref: measureLinks && witnessPt && tag === "a" && el.hasAttribute("href") && !el.hasAttribute("download")
+            ? el.href : undefined,
           nextHref,
           elemKey,
           containerElemKey,
@@ -1431,6 +1434,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
       if(!media?.engine || !hasCaptchaBarrier) checkLocation();
       if(challenge) hasCaptchaBarrier=true;
       return {
+        listingPage:measureLinks ? location.href : undefined,
         pageUrl:media && goalSpec.followNextPage===true ? location.href : undefined,
         edge,recoveryWitness,observedRevision,
         docEpoch: st.docEpoch,
@@ -1461,7 +1465,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
       };
     }, {goalSpec: goal, wordSource: revealWord.source, textSource: riskText.source,
       pathSource: riskPath.source, riskSource: riskPrompt.source, statusTo, startUrl:expectedUrl, submitted, query,pageNumber,
-        prior:[...priorLinks],media:space.media,batch,stackDepthArg:windowStack.length});
+        prior:[...priorLinks],media:space.media,batch,measureLinks:Boolean(listing),stackDepthArg:windowStack.length});
     if(goal.goalKind==="page_read") {
       let available=remainingChars;
       let slots=(goal.conditions[0].targetCount ?? 60)-extracted.size;
@@ -1598,13 +1602,14 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
       const timeScale = resolveTimeScale(cmd.kinematicsMode || "auto", isLocalOrMock);
       const next=op==="BROWSER_NAV_OP" && cmd.navKind==="next";
       const loadingMore=more && op==="MOUSE_CLICK_AT";
+      if (listing && !listing.ops.includes(op)) throw new Error("LISTING_OP_NOT_AUTHORIZED");
       if (goal.goalKind==="page_read" && !SEARCH_READ_OPS.has(op)) throw new Error("PAGE_READ_ONLY");
       if (space.media && !SEARCH_READ_OPS.has(op) && !next && !loadingMore) throw new Error("MEDIA_READ_ONLY");
       const previous=nextWitness;
       const priorElements = lastElements;
       const boundEdge = lastEdge;
       const frameNow = await observeInPage();
-      if (frameNow.hasCaptchaBarrier || (goal.goalKind==="page_read" && (frameNow.hasAuthBarrier || frameNow.hasPaymentBarrier))) {
+      if (listing?.blockers.some(key=>frameNow[key]!==false) || frameNow.hasCaptchaBarrier || (goal.goalKind==="page_read" && (frameNow.hasAuthBarrier || frameNow.hasPaymentBarrier))) {
         return {ok:true, actuationStatus:"refused_risk", refusalCode:"RISK_CONTROL_DETECTED",
           frame:frameNow, extractedItems:[], latencyMs:Date.now() - t0};
       }
@@ -3561,11 +3566,13 @@ async function runDriverLoop(input,output,pageHost) {
           const sessionOpts = {
             profileTier: msg.profileTier || "Tier0_Ephemeral",
             initialScrollY: Number(msg.initialScrollY || 0),
+            listing: msg.listing,
           };
           if (typeof pageHost === "function") {
             const statusTo = msg.statusTo ?? msg.goal?.whenAppears?.to?.trim();
             activeSession = await openPageBackend(pageHost, gate.profileId, msg.url, msg.goal, statusTo, sessionOpts);
           } else {
+            if (msg.listing) throw new Error("PAGE_BACKEND_REQUIRED");
             activeSession = await openHttpViewportEngine(gate.profileId, msg.url, msg.goal, sessionOpts);
           }
           writeJsonLine({

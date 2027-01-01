@@ -46,6 +46,26 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 适配新页面的搜索框、提交、结果列表或续取锚点时，先用 [nn-page-search](../nn-page-search/SKILL.md)。只填写页面目标并回放验收。缺少通用算子时单独交回开发，不在适配过程中修改驱动或规则表。
 
+## Installation (schedule-neutral option)
+
+Default install keeps the 2-hour flywheel LaunchAgent. To install the same binaries and driver without registering any timer or LaunchAgent, use the supported installer flag:
+
+```sh
+node application/browser-runner/install-global.mjs --skip-build --no-timer
+```
+
+`--no-timer` still copies the binary, the driver, `search-routes.mjs`, `kinematics.mjs`, the model, and the Skill. It skips plist staging and the `~/Library/LaunchAgents` write, and the JSON receipt reports `launchAgentPlist: null`, `intervalSec: null`, and `scheduleMode: null`. Copy the reported `driverPath`, `modelPath`, and binary paths as the installed identity. `package.json` `deploy:global` still installs both timers.
+
+## Public publisher listings
+
+Contract A supports these exact homepage URLs: `https://www.ithome.com/`, `https://www.theverge.com/`, and `https://techcrunch.com/`. Use the existing command:
+
+```sh
+nn browser extract_items '{"profileId":"iso-search","url":"https://www.ithome.com/","targetCount":1,"maxSteps":24}'
+```
+
+The Rust route data in `scripts/native/publisher-routes.json` contains article path grammars, not selectors. The Table Engine assigns canonical same-origin article URLs to exposed links. Query strings and fragments are excluded, not removed. This is read-only and does not follow article links or pagination. Existing STOP requirements still apply. Report the actual count and stop reason, and inspect the returned `data.runId` with `nn browser trace` and `items: true`.
+
 ## `page_read` — structured page content
 
 Use `page_read` for a read-only extraction of visible content blocks from an HTTP(S) page. It returns ordered `heading`, `paragraph`, `code`, `table`, and `list_item` blocks collected from the main readable content. Navigation, header, footer, aside, and other page chrome are excluded. Repeated paragraphs are preserved in page order. The character budget is controlled by `maxChars` (default 12000; accepted range 1–60000).

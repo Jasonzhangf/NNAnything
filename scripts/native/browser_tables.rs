@@ -1736,3 +1736,85 @@ pub fn supervise(legal:bool, achieved:bool, progressed:bool, executed:bool)->Res
         |r|r.0.iter().zip(facts).all(|(need,value)|need.is_none_or(|v|v==value)),|r|Ok(r.1))?;
     Ok(plans[0])
 }
+
+// The publisher policy consumes only top-document foreground link facts.
+pub const LISTING_OPS: &[&str] = &[
+    "OBSERVE_VIEWPORT", "EXTRACT_VIEWPORT_BATCH", "WHEEL_SCROLL", "WAIT_VISUAL_SETTLE",
+];
+pub const LISTING_BLOCKERS: &[&str] = &[
+    "hasCaptchaBarrier", "hasAuthBarrier", "hasPaymentBarrier", "hasBlockingModal", "unassessedBlockingGap",
+];
+pub struct ListingRoute {
+    home: String,
+    path: regex::Regex,
+}
+
+pub fn listing_route(home: &str, goal_kind: &str, condition: Option<&str>, special: bool)
+    -> Result<Option<ListingRoute>, String>
+{
+    let rows: Vec<(String, String)> = serde_json::from_str(include_str!("publisher-routes.json"))
+        .map_err(|e| e.to_string())?;
+    appsdk_table_engine::decide(&rows, appsdk_table_engine::Mode::Unique,
+        |row| row.0 == home && goal_kind == "browser_goal" && condition == Some("extract_items") && !special,
+        |row| Ok(ListingRoute { home: row.0.clone(), path: regex::Regex::new(&row.1).map_err(|_| "invalid publisher path")? }))
+        .map(|plans| plans.into_iter().next())
+        .or_else(|error| if error == "TABLE_NO_MATCH" { Ok(None) } else { Err(error.into()) })
+}
+
+const LISTING_IDENTITY: &[([Option<bool>; 3], bool)] = &[
+    ([Some(false), None, None], false),
+    ([Some(true), Some(false), None], false),
+    ([Some(true), Some(true), Some(false)], false),
+    ([Some(true), Some(true), Some(true)], true),
+];
+impl ListingRoute {
+    pub fn identity<'a>(&self, page: Option<&str>, blocked: bool, exposed_control: bool,
+        href: Option<&'a str>) -> Result<Option<&'a str>, String> {
+        let path = href.and_then(|url| url.strip_prefix(self.home.trim_end_matches('/')));
+        let facts = [page == Some(self.home.as_str()) && !blocked, exposed_control,
+            path.is_some_and(|p| self.path.is_match(p))];
+        let plans = appsdk_table_engine::decide(LISTING_IDENTITY, appsdk_table_engine::Mode::Unique,
+            |row| row.0.iter().zip(facts).all(|(need, value)| need.is_none_or(|v| v == value)),
+            |row| Ok(row.1))?;
+        Ok(href.filter(|_| plans[0]))
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::listing_route;
+
+    #[test]
+    fn listing_requires_exact_home_and_single_extraction() {
+        let home = "https://techcrunch.com/";
+        for (url, kind, condition, special) in [
+            ("https://techcrunch.com/?q=x", "browser_goal", Some("extract_items"), false),
+            (home, "page_read", Some("extract_items"), false),
+            (home, "browser_goal", None, false),
+            (home, "browser_goal", Some("extract_items"), true),
+        ] {
+            assert!(listing_route(url, kind, condition, special).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn listing_identity_is_canonical_and_requires_clear_foreground() {
+        for (home, path) in [
+            ("https://techcrunch.com/", "2027/01/01/alpha-beta/"),
+            ("https://www.ithome.com/", "1/050/753.htm"),
+            ("https://www.theverge.com/", "tech/123456/alpha-beta"),
+        ] {
+            let route = listing_route(home, "browser_goal", Some("extract_items"), false).unwrap().unwrap();
+            let article = format!("{home}{path}");
+            assert_eq!(route.identity(Some(home), false, true, Some(&article)).unwrap(), Some(article.as_str()));
+            for bad in [format!("{article}?"), format!("{article}#"), format!("https://other.example/{path}"),
+                format!("{home}category/alpha/"), article.replace("https://", "https://user@"),
+            ] {
+                assert_eq!(route.identity(Some(home), false, true, Some(&bad)).unwrap(), None);
+            }
+            assert_eq!(route.identity(Some(home), true, true, Some(&article)).unwrap(), None);
+            assert_eq!(route.identity(Some(home), false, false, Some(&article)).unwrap(), None);
+            assert_eq!(route.identity(Some(&article), false, true, Some(&article)).unwrap(), None);
+        }
+    }
+}
