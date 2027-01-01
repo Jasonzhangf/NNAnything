@@ -180,6 +180,29 @@ async function main() {
   const tickOut = execFileSync(canonicalNnBrowser, ["verify-features"], {
     cwd: REPO_ROOT, encoding: "utf8", env,
   }).trim();
+
+  // Sync 4 blessed NNBIN v2 FiLM cartridges + calibration sidecars from foundry (when present)
+  const foundryDir =
+    process.env.NN_BROWSER_FOUNDRY_DIR || "/Volumes/Intel/nn-browser-foundry";
+  const chipsDestDir = join(opts.nnNodeHome, "chips", "nn-browser");
+  let modularChipsSync = null;
+  let modularChipsPermute = null;
+  if (existsSync(join(foundryDir, "operators"))) {
+    await mkdir(chipsDestDir, { recursive: true });
+    const syncRaw = execFileSync(
+      canonicalNnBrowser,
+      ["chips", "sync", "--foundry-dir", foundryDir, "--chips-dir", chipsDestDir],
+      { cwd: REPO_ROOT, encoding: "utf8", env },
+    ).trim();
+    modularChipsSync = JSON.parse(syncRaw);
+    const permRaw = execFileSync(
+      canonicalNnBrowser,
+      ["chips", "permute-check", "--chips-dir", chipsDestDir, "--rounds", "25"],
+      { cwd: REPO_ROOT, encoding: "utf8", env },
+    ).trim();
+    modularChipsPermute = JSON.parse(permRaw);
+  }
+
   const dbPath = join(opts.nnNodeHome, "nn_browser_state.sqlite3");
   const plistXml = renderBrowserFlywheelPlist(canonicalNnBrowser, opts.nnNodeHome, opts.intervalSec);
   const stagedPlist = join(opts.nnNodeHome, "com.nnanything.nn-browser-flywheel.plist");
@@ -219,6 +242,9 @@ async function main() {
         driverPath: driverDest,
         dbPath,
         modelPath: destModelBin,
+        chipsDir: modularChipsSync ? chipsDestDir : null,
+        modularChipsSync,
+        modularChipsPermute,
         launchAgentPlist: activePlistPath,
         intervalSec: opts.intervalSec,
         scheduleMode: "launchd_single_shot_tick",

@@ -278,3 +278,15 @@ goal='{"profileId":"iso-search","goalKind":"web_search","url":"https://duckduckg
 ### 搜索结果回放
 
 只读取 `observed` 条目的 `fieldsJson`，核对 `engine`、`query`、可见标题片段 `label` 和去重键 `key`。`linkKind=redirect` 仅表示引擎跳转引用，可能依赖原页面。`direct` 表示直接地址。两类均未验证落地页。开启翻页后按 `page` 分组，在 `trace.json` 中用 `navigation[].receiptId` 对应实际操作，核对 `source`、`href`、`arrived` 的查询词与连续页码或偏移量。回执省略引擎临时参数，维基百科可能追加 `ns0=1`。另查 `refusalCount`，如实报告中途拒绝。
+
+## Full-Lifecycle v2 Capabilities (Phases B1–B6)
+
+- **Waterfall Feed Cruise & Selective Card Drill-Down (`browse`)**:
+  `nn-browser browse --url <http(s)://...> [--profile-id <isolated-id>] [--cards <1..50>] [--drill-top <0..10>] [--filter <kw>] [--max-slides <1..12>] [--comments-top <0..20>] [--resume-token <tok>]`
+- **3-Tier Profile Isolation & Zero-Plaintext `vault://` Handles**:
+  Personal browser profiles (`Default`, `Profile 1`, `Personal`, `System`, `User`) are hard-refused (`RC=4`). Use `isolated-*` (`Tier0_Ephemeral`) for anonymous runs and `scoped-*` (`Tier1_ScopedAccount`) with `vault://<namespace>/<key>` handles (resolved exclusively at driver typing time via `NN_BROWSER_VAULT_JSON`) for authenticated sessions.
+- **4 Modular `NNBIN v2` (`16+64` FiLM) Cartridges (`chips`)**:
+  `nn-browser chips <status|sync|permute-check> [--chips-dir <p>] [--foundry-dir <p>] [--rounds <n>]` manages `op-slot-bind`, `op-trigger-actuate`, `op-card-disambig`, and `op-stack-and-phase` in `~/.nn-node/chips/nn-browser/`.
+- **Online `oMLX` Pure-Viewport Teacher & Closed-Loop Foundry Flywheel (`foundry`)**:
+  Pass `--teacher-url <http://127.0.0.1:PORT/v1/chat/completions>` (or `NN_BROWSER_TEACHER_URL`) and `--teacher-tau <0..1>` on `nn-browser run` to escalate low-margin/stalled competing steps via zero-secret, zero-URL `nnanything.nn-browser.teacher-viewport-ir.v1` (hallucinations fail closed to local legal candidates). Distill and evolve cartridges via `nn-browser foundry <harvest|amplify|evolve> [--foundry-dir /Volumes/Intel/nn-browser-foundry] [--chips-dir ~/.nn-node/chips/nn-browser]`.
+
