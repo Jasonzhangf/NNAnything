@@ -1010,6 +1010,22 @@ pub const BROWSER_CONFIG: &[ConfigRow] = &[
         "no",
         "no",
     ),
+    (
+        "NN_BROWSER_CHIPS_DIR",
+        "path",
+        "cli_flag > env > $NN_BROWSER_HOME/chips/nn-browser",
+        "~/.nn-node/chips/nn-browser",
+        "no",
+        "no",
+    ),
+    (
+        "NN_BROWSER_FOUNDRY_DIR",
+        "path",
+        "cli_flag > env > /Volumes/Intel/nn-browser-foundry",
+        "/Volumes/Intel/nn-browser-foundry",
+        "no",
+        "no",
+    ),
 ];
 // @endtable
 
@@ -1692,7 +1708,7 @@ pub fn lookup_post_witness_spec(kind: PostWitnessKind) -> Result<PostWitnessSpec
 }
 
 // Only the matching required condition can supervise a successful actuation.
-pub const FILL_PREREQUISITE_CLICKS: &[&str] = &["reveal_trigger", "open_focus_pending_input", "open_feed_card_drill", "open_detail_carousel_next", "open_cascade_prerequisite"];
+pub const FILL_PREREQUISITE_CLICKS: &[&str] = &["reveal_trigger", "open_focus_pending_input", "open_ambiguous_slot_input", "open_feed_card_drill", "open_detail_carousel_next", "open_cascade_prerequisite"];
 
 pub const PROGRESS_LINKS:&[(BrowserOp,&str)]=&[
     (BrowserOp::MouseClickAt,"click_target"),

@@ -280,6 +280,13 @@ pub struct LifecycleContext {
     pub stream_stall_cap_reached: bool,
     pub cascade_click_missing: bool,
     pub deferred_commit_targets: Vec<String>,
+    pub active_slot_role: Option<crate::browser_tables::SlotRole>,
+    pub active_click_attachment: bool,
+    pub active_click_artifact: bool,
+    pub active_click_sustained: bool,
+    pub active_click_armed: bool,
+    pub prefer_media_card: bool,
+    pub prefer_compact_card: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -393,7 +400,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
 
     let needs_reveal = !missing_required_slots(&ctx.ledger, &ctx.elements).is_empty();
     let mut pending_fill_by_slot: HashMap<String, String> = HashMap::new();
+    let mut first_pending_fill_expected: Option<String> = None;
     let mut echoed_fill_slots: HashSet<String> = HashSet::new();
+    let mut satisfied_fill_values: HashSet<String> = HashSet::new();
     let mut total_required = 0usize;
     let mut satisfied_required = 0usize;
     let mut pending_fill_count = 0usize;
@@ -415,10 +424,16 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             "fill_slot" => {
                 if cond.status != "satisfied" {
                     pending_fill_count += 1;
+                    if first_pending_fill_expected.is_none() && !cond.expected_value.is_empty() {
+                        first_pending_fill_expected = Some(cond.expected_value.clone());
+                    }
                     pending_fill_by_slot
                         .insert(cond.slot_name.clone(), cond.expected_value.clone());
                 } else {
                     echoed_fill_slots.insert(cond.slot_name.clone());
+                    if !cond.expected_value.is_empty() {
+                        satisfied_fill_values.insert(cond.expected_value.clone());
+                    }
                 }
             }
             "click_target" => {
@@ -474,6 +489,14 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
     let cruise_in_detail = ctx.cruise.as_ref().is_some_and(|cr| {
         ctx.frame.stack_depth > 1 || ctx.frame.has_blocking_modal || cr.in_same_tab_detail
     });
+    let any_exposed_password_input = ctx.elements.iter().any(|e| {
+        e.editable
+            && e.exposure_state == "exposed"
+            && e.input_type.eq_ignore_ascii_case("password")
+    });
+    let active_role_requires_pwd = ctx.lifecycle.as_ref().is_some_and(|lc| {
+        lc.active_slot_role == Some(crate::browser_tables::SlotRole::SecretVaultRef)
+    }) && any_exposed_password_input;
     for el in &ctx.elements {
         let is_exposed = el.exposure_state == "exposed";
         let fg_ok = !ctx.frame.has_blocking_modal || el.in_modal;
@@ -535,7 +558,23 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         if (el.focused || (!ctx.frame.active_elem_key.is_empty() && el.elem_key == ctx.frame.active_elem_key))
             && el.editable
         {
-            if let Some(expected) = pending_fill_by_slot.get(&el.target_slot_name) {
+            let unbound_holds_satisfied =
+                !el.current_value.is_empty() && satisfied_fill_values.contains(&el.current_value);
+            let unbound_pwd_type_ok =
+                !active_role_requires_pwd || el.input_type.eq_ignore_ascii_case("password");
+            let resolved_expected = pending_fill_by_slot.get(&el.target_slot_name).or_else(|| {
+                (el.target_slot_name.is_empty()
+                    && !unbound_holds_satisfied
+                    && unbound_pwd_type_ok
+                    && !ctx.elements.iter().any(|e| {
+                        e.editable
+                            && e.exposure_state == "exposed"
+                            && pending_fill_by_slot.contains_key(&e.target_slot_name)
+                    }))
+                .then_some(first_pending_fill_expected.as_ref())
+                .flatten()
+            });
+            if let Some(expected) = resolved_expected {
                 if el.current_value != *expected {
                     let mode = if el.current_value.is_empty() {
                         "append_or_fill"
@@ -548,6 +587,21 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             }
         }
     }
+    let any_exact_pending_fill_exposed = ctx.elements.iter().any(|e| {
+        e.editable
+            && e.exposure_state == "exposed"
+            && pending_fill_by_slot.contains_key(&e.target_slot_name)
+    });
+    let any_reveal_trigger_exposed = needs_reveal
+        && ctx.elements.iter().any(|e| {
+            e.exposure_state == "exposed"
+                && e.enabled
+                && e.reveal_hint
+                && !ctx
+                    .history_by_elem
+                    .get(&e.elem_key)
+                    .is_some_and(|h| h.attempted_ops.contains("MOUSE_CLICK_AT"))
+        });
 
     let has_human_barrier = crate::browser_tables::decide_authority_barrier(
         ctx.frame.has_captcha_barrier,
@@ -679,11 +733,19 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         let is_exposed = el.exposure_state == "exposed";
         let is_occluded = el.exposure_state == "occluded";
         let hist = ctx.history_by_elem.get(&el.elem_key);
+        let unbound_already_echoed = el.editable
+            && el.target_slot_name.is_empty()
+            && !el.current_value.is_empty()
+            && (satisfied_fill_values.contains(&el.current_value)
+                || first_pending_fill_expected
+                    .as_ref()
+                    .is_some_and(|exp| el.current_value == *exp));
         let matches_pending_fill = pending_fill_by_slot
             .get(&el.target_slot_name)
             .map(|exp| el.current_value != *exp)
             .unwrap_or(false);
         let fill_already_echoed = echoed_fill_slots.contains(&el.target_slot_name)
+            || unbound_already_echoed
             || pending_fill_by_slot
                 .get(&el.target_slot_name)
                 .map(|exp| !exp.is_empty() && el.current_value == *exp)
@@ -887,7 +949,7 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             } else {
                 (false, "load_more_not_ready", 0.0)
             }
-        } else if el.editable && el.focused && matches_pending_fill {
+        } else if el.editable && el.focused && (matches_pending_fill || active_focus_slot_payload.is_some()) {
             (false, "input_already_focused_use_key_type", 0.05)
         } else if el.editable && fill_already_echoed {
             (false, "fill_slot_already_satisfied", 0.05)
@@ -898,6 +960,19 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
                 (false, "active_pending_input_awaiting_type", 0.05)
             } else {
                 (true, "open_focus_pending_input", 0.91)
+            }
+        } else if el.editable
+            && el.target_slot_name.is_empty()
+            && !el.focused
+            && pending_fill_count > 0
+            && !any_exact_pending_fill_exposed
+            && !any_reveal_trigger_exposed
+            && !prior_clicked
+        {
+            if active_focus_slot_payload.is_some() {
+                (false, "active_pending_input_awaiting_type", 0.05)
+            } else {
+                (true, "open_ambiguous_slot_input", 0.88)
             }
         } else if commit_deferred {
             (false, "awaiting_commit_prerequisites", 0.02)

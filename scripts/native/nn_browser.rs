@@ -8,6 +8,7 @@ mod browser_chips;
 mod browser_features;
 mod browser_flywheel;
 mod browser_memory;
+mod browser_modular_chips;
 mod browser_release;
 mod browser_telemetry;
 use browser_release::{Release,VERSION};
@@ -53,8 +54,10 @@ struct ResolvedPaths {
     home_dir: PathBuf,
     db_path: PathBuf,
     model_path: PathBuf,
+    chips_dir: PathBuf,
     driver_path: Option<PathBuf>,
     explicit_model: bool,
+    explicit_chips: bool,
     training_target: bool,
 }
 fn default_nn_home()->PathBuf {
@@ -66,6 +69,15 @@ fn resolve_paths(
     db_flag: Option<&str>,
     model_flag: Option<&str>,
     driver_flag: Option<&str>,
+) -> ResolvedPaths {
+    resolve_paths_with_chips(db_flag, model_flag, driver_flag, None)
+}
+
+fn resolve_paths_with_chips(
+    db_flag: Option<&str>,
+    model_flag: Option<&str>,
+    driver_flag: Option<&str>,
+    chips_flag: Option<&str>,
 ) -> ResolvedPaths {
     let home_dir = default_nn_home();
     let db_path = db_flag
@@ -80,11 +92,25 @@ fn resolve_paths(
     let model=model_flag.map(PathBuf::from).or_else(||env::var_os("NN_BROWSER_MODEL_PATH").map(PathBuf::from));
     let explicit_model=model.is_some();
     let model_path=model.unwrap_or_else(||home_dir.join("models/nn-browser-policy.nnbin"));
+    let chips = chips_flag
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("NN_BROWSER_CHIPS_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        });
+    let explicit_chips = chips.is_some();
+    let chips_dir = chips.unwrap_or_else(|| home_dir.join("chips/nn-browser"));
     let driver_path=driver_flag.map(PathBuf::from).or_else(||["NN_BROWSER_DRIVER","NN_BROWSER_DRIVER_PATH"].into_iter().find_map(env::var_os).map(PathBuf::from));
     ResolvedPaths {
-        explicit_model, training_target: false, home_dir,
+        explicit_model,
+        explicit_chips,
+        training_target: false,
+        home_dir,
         db_path,
         model_path,
+        chips_dir,
         driver_path,
     }
 }
@@ -241,6 +267,7 @@ struct ParsedGoalSpec {
     initial_scroll_y: f64,
     cruise_spec: Option<CruiseSpec>,
     idempotent_anchor: Option<String>,
+    prefer_card_style: Option<String>,
     require_zero_validation_errors: bool,
     require_fresh_results_after_filter: bool,
     authorized_attachments: HashMap<String, AuthorizedAttachment>,
@@ -775,6 +802,11 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         initial_scroll_y,
         cruise_spec,
         idempotent_anchor,
+        prefer_card_style: val
+            .field_str("preferCardStyle")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         require_zero_validation_errors,
         require_fresh_results_after_filter,
         authorized_attachments,
@@ -1374,8 +1406,26 @@ fn refresh_goal_ledger_from_observation(
                         )?;
                     }
                 }
+                let has_explicit_slot_elem =
+                    parsed.elements.iter().any(|e| e.editable && e.target_slot_name == slot_name);
+                let has_exposed_password_elem = parsed.elements.iter().any(|e| {
+                    e.editable
+                        && e.exposure_state == "exposed"
+                        && e.input_type.eq_ignore_ascii_case("password")
+                });
+                let requires_pwd_elem = !has_explicit_slot_elem
+                    && has_exposed_password_elem
+                    && meta.is_some_and(|m| {
+                        m.slot_role == Some(browser_tables::SlotRole::SecretVaultRef)
+                    });
                 for el in &parsed.elements {
-                    if el.target_slot_name == slot_name && el.current_value == expected_value {
+                    let slot_bound = el.target_slot_name == slot_name
+                        || (!has_explicit_slot_elem
+                            && el.editable
+                            && el.target_slot_name.is_empty()
+                            && (!requires_pwd_elem
+                                || el.input_type.eq_ignore_ascii_case("password")));
+                    if slot_bound && !expected_value.is_empty() && el.current_value == expected_value {
                         current_count = 1;
                         status = "satisfied".to_string();
                         evidence = format!("echoed_in_{}", el.elem_key);
@@ -1776,7 +1826,8 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
                 COALESCE(r.dom_added_count, 0),
                 COALESCE(r.extracted_delta, 0),
                 COALESCE(r.no_effect, 0), pre.frame_id, r.receipt_id, post.frame_id,
-                COALESCE(p.sub_progress_reason,d.label_reason), p.progressed, d.decision_id, d.chosen_idx, d.candidates_json, p.sub_progress_reason IS NOT NULL
+                COALESCE(p.sub_progress_reason,d.label_reason), p.progressed, d.decision_id, d.chosen_idx, d.candidates_json, p.sub_progress_reason IS NOT NULL,
+                d.bound_model_digest
          FROM decision_steps d
          LEFT JOIN decision_progress p ON p.decision_id=d.decision_id
          LEFT JOIN viewport_frames pre ON pre.frame_id = d.frame_id
@@ -1810,9 +1861,14 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
             let progress=match r[17] {SqlParam::Int(1)=>"true",SqlParam::Int(0)=>"false",_=>"null"};
             let count=browser_flywheel::deserialize_candidates_json(r[20].as_str())
                 .map(|(_,g,_)|g.iter().filter(|x|**x).count().to_string()).unwrap_or_else(|_|"null".into());
+            let chip_json = r[22]
+                .as_str()
+                .split_once(':')
+                .filter(|(w, _)| w.starts_with("op-"))
+                .map_or_else(|| "null".to_string(), |(w, _)| escape_json_str(w));
             format!(
-                "{{\"decisionId\":{},\"chosenIndex\":{},\"legalCount\":{},\"labelReason\":{},\"goalProgress\":{},\"subProgress\":{},\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{},\"beforeFrameId\":{},\"receiptId\":{},\"afterFrameId\":{}}}",
-                r[18].as_i64(),r[19].as_i64(),count,escape_json_str(r[16].as_str()),progress,r[21].as_i64()!=0,
+                "{{\"decisionId\":{},\"chosenIndex\":{},\"legalCount\":{},\"scoringChip\":{},\"labelReason\":{},\"goalProgress\":{},\"subProgress\":{},\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{},\"beforeFrameId\":{},\"receiptId\":{},\"afterFrameId\":{}}}",
+                r[18].as_i64(),r[19].as_i64(),count,chip_json,escape_json_str(r[16].as_str()),progress,r[21].as_i64()!=0,
                 r[0].as_i64(),
                 escape_json_str(r[1].as_str()),
                 escape_json_str(r[2].as_str()),
@@ -2354,7 +2410,7 @@ fn run_episode_internal(
             }
             "--model-path" => "--model",
             "--driver-path" => "--driver",
-            "--model" | "--driver" | "--db-path" | "--caller" | "--goal" | "--run-id" | "--resume-token" => k.as_str(),
+            "--model" | "--driver" | "--db-path" | "--chips-dir" | "--caller" | "--goal" | "--run-id" | "--resume-token" => k.as_str(),
             _ => {
                 invalid = Some(k);
                 break;
@@ -2367,7 +2423,7 @@ fn run_episode_internal(
         opts.insert(key, v.as_str());
     }
     let get = |key: &str| opts.get(key).copied();
-    let paths = resolve_paths(get("--db-path"), get("--model"), get("--driver"));
+    let paths = resolve_paths_with_chips(get("--db-path"), get("--model"), get("--driver"), get("--chips-dir"));
     let release = Release::resolve(&paths);
     let caller = browser_telemetry::Caller::new(get("--caller").map(String::from));
     let finish = |run_id: Option<String>, mut body: Value, exit: i32, written: Result<(), String>| -> (i32, Option<String>, Option<String>) {
@@ -2829,7 +2885,15 @@ fn execute_episode(
         Err(e) => return startup_failure("OPEN", "DRIVER_IO_ERROR", &e),
     }
 
-    let achieved = match run_steps(db, run_id, goal, profile_tier, bound_model, &mut driver) {
+    let chip_bundle = match browser_modular_chips::should_enable_browser_chips(paths.explicit_chips, paths.explicit_model) {
+        Ok(true) => match browser_modular_chips::BrowserChipBundle::load_from_dir(paths.chips_dir.clone(), paths.explicit_chips) {
+            Ok(b) => Some(b),
+            Err(e) => return failure("CHIP_BUNDLE_INVALID", e),
+        },
+        Ok(false) => None,
+        Err(e) => return failure("POLICY_TABLE_ERROR", e),
+    };
+    let achieved = match run_steps(db, run_id, goal, profile_tier, bound_model, chip_bundle.as_ref(), &mut driver) {
         Ok(achieved) => achieved,
         Err(error) => {
             // Preserve the original write failure even if the database remains unavailable.
@@ -3377,6 +3441,7 @@ fn run_steps(
     goal: &ParsedGoalSpec,
     profile_tier: browser_tables::ProfileTier,
     bound_model: &nnbin::Model,
+    modular_chips: Option<&browser_modular_chips::BrowserChipBundle>,
     driver: &mut BrowserDriverGuard,
 ) -> Result<bool, String> {
     let observe = browser_chips::OBSERVE.as_ref().map_err(Clone::clone)?;
@@ -3571,7 +3636,33 @@ fn run_steps(
         }
         let monotonic_stream_active = before_parsed.stream_active
             || ledger.iter().any(|c| c.cond_kind == "await_stream" && c.status != "satisfied");
+        let active_slot_role = ledger
+            .iter()
+            .find(|c| c.status != "satisfied" && c.cond_kind == "fill_slot")
+            .or_else(|| ledger.iter().find(|c| c.status != "satisfied" && c.cond_kind == "click_target"))
+            .and_then(|c| goal.cond_meta.get(&c.cond_id))
+            .and_then(|m| m.slot_role);
+        let active_click_meta = ledger
+            .iter()
+            .find(|c| c.status != "satisfied" && c.cond_kind == "click_target")
+            .and_then(|c| goal.cond_meta.get(&c.cond_id));
+        let active_click_attachment = active_click_meta.is_some_and(|m| {
+            m.attachment_id.is_some() || m.slot_role == Some(browser_tables::SlotRole::AttachmentTrigger)
+        });
+        let active_click_artifact = active_click_meta.is_some_and(|m| m.require_artifact_bytes);
+        let active_click_sustained = active_click_meta.is_some_and(|m| m.sustained_witness);
+        let active_click_armed = active_click_meta.is_some_and(|m| m.wait_for_enabled);
+        let prefer_media_card = goal.prefer_card_style.as_deref() == Some("media_rich");
+        let prefer_compact_card = goal.prefer_card_style.as_deref() == Some("compact_direct");
+        let has_chip_intent = active_slot_role.is_some()
+            || active_click_attachment
+            || active_click_artifact
+            || active_click_sustained
+            || active_click_armed
+            || prefer_media_card
+            || prefer_compact_card;
         let lifecycle_ctx = (has_lifecycle_features
+            || has_chip_intent
             || cascade_click_missing
             || !deferred_commit_targets.is_empty())
         .then(|| browser_features::LifecycleContext {
@@ -3584,6 +3675,13 @@ fn run_steps(
             stream_stall_cap_reached: stream_stall_windows >= browser_tables::MAX_STREAM_STALL_WINDOWS,
             cascade_click_missing,
             deferred_commit_targets,
+            active_slot_role,
+            active_click_attachment,
+            active_click_artifact,
+            active_click_sustained,
+            active_click_armed,
+            prefer_media_card,
+            prefer_compact_card,
         });
         let ctx = DecisionContext {
             step_idx,
@@ -3635,11 +3733,21 @@ fn run_steps(
             };
             Some((decision, edge.map_or("", |e| e.target.as_str()).to_owned()))
         } else { None };
+        let has_restriction = restriction.is_some();
         let request = browser_chips::Decision {
             context: ctx, armed: trigger && step_idx == 0, restriction, model: bound_model,
         };
-        let (candidates, chosen_idx) = decisions.run(&request, browser_chips::Stage::Start)?;
+        let (candidates, mut chosen_idx) = decisions.run(&request, browser_chips::Stage::Start)?;
         let ctx = request.context;
+        let mut step_model_digest = bound_model.digest.clone();
+        if !has_restriction {
+            if let Some((chip_idx, chip_wire, chip_digest)) =
+                browser_modular_chips::maybe_rank_with_modular_chip(modular_chips, &ctx, &candidates)?
+            {
+                chosen_idx = chip_idx;
+                step_model_digest = format!("{chip_wire}:{chip_digest}");
+            }
+        }
         if goal.status_condition.is_some() && step_idx == 0 {
             first_edge = before_parsed.edge;
         }
@@ -3658,7 +3766,7 @@ fn run_steps(
                 SqlParam::Int(before_frame_id),
                 SqlParam::Text(goal.source_family.clone()),
                 SqlParam::Text(goal.split_bucket.clone()),
-                SqlParam::Text(bound_model.digest.clone()),
+                SqlParam::Text(step_model_digest),
                 SqlParam::Int(chosen_idx as i64),
                 SqlParam::Text(chosen.op.as_str().to_string()),
                 SqlParam::Text(chosen.target_elem_key.clone()),
@@ -4651,6 +4759,136 @@ fn cmd_flywheel(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_chips(args: &[String]) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let mut chips_flag: Option<String> = None;
+    let mut foundry_flag: Option<String> = None;
+    let mut rounds: usize = 100;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--chips-dir" if i + 1 < args.len() => {
+                chips_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--foundry-dir" if i + 1 < args.len() => {
+                foundry_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--rounds" if i + 1 < args.len() => {
+                rounds = args[i + 1].parse::<usize>().unwrap_or(100).clamp(1, 10_000);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let paths = resolve_paths_with_chips(None, None, None, chips_flag.as_deref());
+    let foundry_dir = foundry_flag
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("NN_BROWSER_FOUNDRY_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from(browser_modular_chips::DEFAULT_BROWSER_FOUNDRY_DIR));
+
+    let result = match sub {
+        "status" => browser_modular_chips::inspect_browser_chips(&paths.chips_dir),
+        "sync" => browser_modular_chips::sync_foundry_blessed_browser_chips(&foundry_dir, &paths.chips_dir),
+        "permute-check" => browser_modular_chips::run_all_chips_permutation_check(&paths.chips_dir, rounds),
+        other => Err(format!("UNKNOWN_CHIPS_SUBCOMMAND: {other}")),
+    };
+    match result {
+        Ok(report) => {
+            println!("{report}");
+            EXIT_OK
+        }
+        Err(err) => {
+            println!(
+                "{{\"ok\":false,\"errorCode\":\"CHIPS_COMMAND_FAILED\",\"message\":{}}}",
+                escape_json_str(&err)
+            );
+            EXIT_VERIFICATION_FAILED
+        }
+    }
+}
+
+fn cmd_foundry(args: &[String]) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("harvest");
+    let mut db_flag: Option<String> = None;
+    let mut foundry_flag: Option<String> = None;
+    let mut run_id_flag: Option<String> = None;
+    let mut limit: usize = 200;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db-path" if i + 1 < args.len() => {
+                db_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--foundry-dir" if i + 1 < args.len() => {
+                foundry_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--run-id" if i + 1 < args.len() => {
+                run_id_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--limit" if i + 1 < args.len() => {
+                limit = args[i + 1].parse::<usize>().unwrap_or(200).clamp(1, 10_000);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    if sub != "harvest" {
+        println!(
+            "{{\"ok\":false,\"errorCode\":\"UNKNOWN_FOUNDRY_SUBCOMMAND\",\"message\":{}}}",
+            escape_json_str(sub)
+        );
+        return EXIT_USAGE_OR_ERROR;
+    }
+    let paths = resolve_paths(db_flag.as_deref(), None, None);
+    let foundry_dir = foundry_flag
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("NN_BROWSER_FOUNDRY_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from(browser_modular_chips::DEFAULT_BROWSER_FOUNDRY_DIR));
+    let db = match BrowserDb::open(&paths.db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            println!(
+                "{{\"ok\":false,\"errorCode\":\"DB_OPEN_ERROR\",\"message\":{}}}",
+                escape_json_str(&e)
+            );
+            return EXIT_USAGE_OR_ERROR;
+        }
+    };
+    match browser_modular_chips::harvest_browser_episodes_to_foundry(
+        &db,
+        &foundry_dir,
+        run_id_flag.as_deref(),
+        limit,
+    ) {
+        Ok(summary) => {
+            println!("{}", summary.to_json(&foundry_dir));
+            EXIT_OK
+        }
+        Err(err) => {
+            println!(
+                "{{\"ok\":false,\"errorCode\":\"FOUNDRY_HARVEST_FAILED\",\"message\":{}}}",
+                escape_json_str(&err)
+            );
+            EXIT_VERIFICATION_FAILED
+        }
+    }
+}
+
 fn print_help() {
     println!(
         "nn-browser (single-table pure-viewport browser engine)
@@ -4660,7 +4898,7 @@ Usage:
   nn-browser search --engine <engine> --query <text> [--top <1..50>] [--follow-next-page|--load-more] [--read-top <1..5>] [--compact] [--db-path <p>]
   nn-browser read --url <http(s)://...> [--max-chars <n>] [--max-steps <n>] [--db-path <p>]
   nn-browser browse --url <http(s)://...> [--profile-id <id>] [--cards <1..50>] [--drill-top <0..10>] [--filter <kw>] [--max-slides <1..12>] [--comments-top <0..20>] [--max-steps <1..300>] [--resume-token <tok>] [--compact] [--db-path <p>]
-  nn-browser run --goal <json-or-file> [--inline-items] [--caller <app>] [--model <p>] [--driver <p>] [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
+  nn-browser run --goal <json-or-file> [--inline-items] [--caller <app>] [--model <p>] [--driver <p>] [--chips-dir <p>] [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
   nn-browser trace --run-id <id> [--db-path <p>] [--items]
   nn-browser memory --split <train|dev|verification> [--db-path <p>] [--rebuild]
   nn-browser doctor --profile-id <isolated-alias>
@@ -4669,6 +4907,8 @@ Usage:
   nn-browser table status [--db-path <p>] [--model-path <p>]
   nn-browser table properties
   nn-browser table relations
+  nn-browser chips <status|sync|permute-check> [--chips-dir <p>] [--foundry-dir <p>] [--rounds <n>]
+  nn-browser foundry harvest [--db-path <p>] [--foundry-dir <p>] [--run-id <id>] [--limit <n>]
   nn-browser flywheel <bootstrap|label|tick|status|history|conflicts> [--promote-local] [--db-path <p>] [--model-path <p>]"
     );
 }
@@ -4679,8 +4919,8 @@ fn main() {
         print_help();
         std::process::exit(EXIT_USAGE_OR_ERROR);
     }
-    if matches!(argv[1].as_str(), "run" | "search" | "read" | "browse" | "verify-features" | "flywheel" | "behavior-report") {
-        if let Err(error) = browser_tables::validate_policies() {
+    if matches!(argv[1].as_str(), "run" | "search" | "read" | "browse" | "verify-features" | "flywheel" | "behavior-report" | "chips" | "foundry") {
+        if let Err(error) = browser_tables::validate_policies().and_then(|()| browser_modular_chips::validate_browser_chip_policies()) {
             eprintln!("{}", error);
             std::process::exit(EXIT_VERIFICATION_FAILED);
         }
@@ -4719,6 +4959,8 @@ fn main() {
             _ => { eprintln!("expected --model-path <p>"); EXIT_USAGE_OR_ERROR }
         },
         "table" => cmd_table(&argv[2..]),
+        "chips" => cmd_chips(&argv[2..]),
+        "foundry" => cmd_foundry(&argv[2..]),
         "flywheel" => cmd_flywheel(&argv[2..]),
         "--help" | "-h" | "help" => {
             print_help();
