@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { createServer } from "node:http";
+import { assertNonAdhocSigned, signMachoBinary } from "../scripts/lib/macos-codesign.mjs";
 
 test("browser observation wiring follows its table and rejects overlap before writing", async t => {
   const dir = mkdtempSync(join(tmpdir(), "nn-chip-policy-"));
@@ -12,7 +13,7 @@ test("browser observation wiring follows its table and rejects overlap before wr
   const src = join(dir, "scripts", "native");
   cpSync(resolve("scripts/native"), src, { recursive: true, filter: p => !p.endsWith("/target") });
   cpSync(resolve("lib/adapters/computer-use"), join(dir, "lib", "adapters", "computer-use"), { recursive: true });
-  for (const file of ["driver.mjs", "search-routes.mjs"]) {
+  for (const file of ["driver.mjs", "search-routes.mjs", "kinematics.mjs"]) {
     const asset = join("application/browser-runner", file);
     cpSync(resolve(asset), join(dir, asset));
   }
@@ -52,8 +53,12 @@ test("browser observation wiring follows its table and rejects overlap before wr
       {cwd:src,encoding:"utf8",timeout:120000});
     assert.ifError(build.error);
     assert.equal(build.status,0,build.stderr);
-    return join(dir,"target","debug",exe);
+    const bin = join(dir,"target","debug",exe);
+    const signature = signMachoBinary(bin, "org.nnanything.test.browser-chips");
+    console.log(JSON.stringify({case:"signed_variant", replacement, signature}));
+    return bin;
   }
+  assertNonAdhocSigned(resolve("dist/bin",exe));
   const base = await run(resolve("dist/bin",exe),join(dir,"base.db"));
   assert.equal(base.status,0,base.stderr + base.stdout);
   assert.equal(JSON.parse(base.stdout).extractedItemsCount,1);

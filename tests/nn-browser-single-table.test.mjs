@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,6 +9,8 @@ import test, { after, before } from "node:test";
 import { Worker } from "node:worker_threads";
 import { once } from "node:events";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { DIST_SHA256, verifySourceRevision } from "../application/browser-runner/install-global.mjs";
+import { assertNonAdhocSigned } from "../scripts/lib/macos-codesign.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
@@ -303,6 +306,34 @@ test("browser installer preserves an already installed nn-code table audit", () 
     const stateDir = join(sb.dir, "state");
     const project = join(sb.dir, "project");
     const suffix = process.platform === "win32" ? ".exe" : "";
+    // The installer fixture consumes only the actual sealed clean successor revision.
+    // It never manufactures a temporary commit from dirty worktree inputs, so a dirty
+    // worktree fails here instead of being laundered into fixture-only seal evidence.
+    const headStatus = spawnSync("git", ["status", "--porcelain", "--untracked-files=normal"],
+      {cwd: REPO_ROOT, encoding: "utf8"});
+    assert.equal(headStatus.status, 0, headStatus.stderr);
+    assert.equal(headStatus.stdout.trim(), "",
+      "INSTALLER_FIXTURE_REQUIRES_SEALED_CLEAN_SOURCE: seal the successor revision before running this fixture");
+    const sealedSource = join(sb.dir, "sealed-source");
+    const git = (cwd, args) => execFileSync("git", args, {cwd, encoding:"utf8"});
+    const revision = git(REPO_ROOT, ["rev-parse", "HEAD"]).trim();
+    mkdirSync(sealedSource);
+    git(sealedSource, ["init", "--quiet"]);
+    git(sealedSource, ["fetch", "--quiet", "--no-tags", REPO_ROOT, revision]);
+    git(sealedSource, ["checkout", "--quiet", "FETCH_HEAD"]);
+    assert.equal(git(sealedSource, ["rev-parse", "HEAD"]).trim(), revision);
+    // dist/bin is ignored, so the retained signed binary is supplied without altering
+    // any tracked input of the sealed revision.
+    const browserPath = `dist/bin/nn-browser${suffix}`;
+    mkdirSync(join(sealedSource, "dist/bin"), {recursive:true});
+    copyFileSync(NN_BROWSER_BIN, join(sealedSource, browserPath));
+    const sha256 = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+    assert.equal(sha256(join(sealedSource, browserPath)), DIST_SHA256);
+    assert.equal(sha256(NN_BROWSER_BIN), DIST_SHA256);
+    assertNonAdhocSigned(join(sealedSource, browserPath));
+    const identity = verifySourceRevision(sealedSource, revision);
+    assert.equal(identity.sourceRevision, revision);
+    assert.equal(identity.binarySha256, DIST_SHA256);
     mkdirSync(binDir);
     mkdirSync(project);
     assert.equal(spawnSync("git", ["init", "-q", project]).status, 0);
@@ -328,18 +359,31 @@ test("browser installer preserves an already installed nn-code table audit", () 
     assert.equal(JSON.parse(before.stdout).results[0].classification, "facade_only");
 
     const installBrowser = () => spawnSync(process.execPath, [
-      join(REPO_ROOT, "application", "browser-runner", "install-global.mjs"),
-      "--skip-build", "--no-skill", "--bin-dir", binDir, "--nn-node-home", stateDir,
-    ], { encoding: "utf8", env: { ...process.env, HOME: sb.dir, NN_BROWSER_USER_HOME: sb.dir } });
+      join(sealedSource, "application", "browser-runner", "install-global.mjs"),
+      "--skip-build", "--no-skill", "--no-timer", "--from-commit", revision,
+      "--bin-dir", binDir, "--nn-node-home", stateDir,
+    ], { cwd: sealedSource, encoding: "utf8", env: { ...process.env, HOME: sb.dir, NN_BROWSER_USER_HOME: sb.dir } });
+    const checkInstall = result => {
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      const receipt = JSON.parse(result.stdout);
+      assert.equal(receipt.sourceIdentity.sourceRevision, revision);
+      assert.equal(receipt.sourceIdentity.binarySha256, DIST_SHA256);
+      assert.equal(receipt.installedIdentity[join(stateDir, "bin", `nn-browser${suffix}`)], DIST_SHA256);
+      assert.equal(receipt.launchAgentPlist, null);
+      assert.equal(receipt.scheduleMode, null);
+      assert.equal(receipt.intervalSec, null);
+      assert.equal(existsSync(join(stateDir, "com.nnanything.nn-browser-flywheel.plist")), false);
+      assert.equal(existsSync(join(sb.dir, "Library", "LaunchAgents")), false);
+      assert.equal(sha256(join(stateDir, "bin", `nn-browser${suffix}`)), DIST_SHA256);
+      console.log(JSON.stringify({case:"isolated_install", revision, binarySha256:DIST_SHA256,
+        launchAgentPlist:receipt.launchAgentPlist, scheduleMode:receipt.scheduleMode, intervalSec:receipt.intervalSec}));
+    };
     const install = installBrowser();
-    assert.equal(install.status, 0, install.stderr || install.stdout);
-    const plist = readFileSync(JSON.parse(install.stdout).launchAgentPlist, "utf8");
-    assert.ok(plist.includes(`<key>NN_NODE_HOME</key>\n    <string>${stateDir}</string>`));
-    assert.doesNotMatch(plist, /--db-path|--model-path|NN_BROWSER_DRIVER_PATH/);
+    checkInstall(install);
     const installedModel = join(stateDir, "models", "nn-browser-policy.nnbin");
     const inode = statSync(installedModel).ino;
     const reinstall = installBrowser();
-    assert.equal(reinstall.status, 0, reinstall.stderr || reinstall.stdout);
+    checkInstall(reinstall);
     assert.equal(statSync(installedModel).ino, inode);
     const driver = spawnSync(process.execPath, [join(stateDir, "share", "nn-browser", "driver.mjs")],
       { input: '{"cmd":"CLOSE"}\n', encoding: "utf8" });

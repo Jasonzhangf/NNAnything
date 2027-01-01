@@ -68,6 +68,43 @@ test('isolated browser release: Chrome loopback, cache, migration, precedence an
 
 const approved = process.env.NN_BROWSER_EMBED_MODEL || join(homedir(),'.nn-node/models/nn-browser-policy.nnbin');
 
+test('default native embedded driver does not turn an unpublished conference date into publication', {timeout:60000}, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'browser-publication-'));
+  t.after(() => rmSync(home, {recursive:true, force:true}));
+  const stamp = '2026-12-29 12:00:00';
+  const server = createServer((_, res) => {
+    res.writeHead(200, {'Content-Type':'text/html; charset=utf-8'});
+    res.end(`<main><h1>AI processor launch</h1><p>Unpublished conference date: ${stamp}</p><p>The manufacturer describes the new AI processor architecture and provides performance figures and a detailed shipment schedule.</p></main>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  // Deliberately omit all external driver/model overrides. Exercise native materialization.
+  const env = {PATH:process.env.PATH, HOME:home, NN_NODE_HOME:join(home,'state'),
+    NN_BROWSER_BACKEND:'http-viewport', NN_BROWSER_PLAYWRIGHT:process.env.NN_BROWSER_PLAYWRIGHT || '/opt/homebrew/lib/node_modules/playwright'};
+  const url = `http://127.0.0.1:${server.address().port}/`;
+  const goal = {goalKind:'page_read',profileId:'iso-publication-negative',url,maxSteps:8,
+    conditions:[{id:'blocks',kind:'extract_items',targetCount:3}]};
+  const binary = resolve(process.env.NN_BROWSER_TEST_BIN || 'dist/bin/nn-browser');
+  const args = ['run','--goal',JSON.stringify(goal),'--inline-items'];
+  const {stdout} = await promisify(execFile)(binary,args,{env,timeout:45000});
+  const report = JSON.parse(stdout);
+  assert.equal(report.driverSource,'embedded_cached');
+  assert.equal(report.modelSource,'embedded');
+  assert.equal(report.telemetry.status,'persisted');
+  const bytes = readFileSync('application/browser-runner/driver.mjs');
+  const driverDigest = createHash('sha256').update(bytes).digest('hex');
+  assert.deepEqual(readFileSync(join(env.NN_NODE_HOME,'cache',`driver-${driverDigest.slice(0,12)}.mjs`)),bytes);
+  const blocks = report.items.map(item => JSON.parse(item.fieldsJson));
+  assert.ok(blocks.length >= 2);
+  assert.ok(blocks.every(block => block.contentRoot === 'main' && block.landedUrl === url));
+  assert.ok(blocks.every(block => block.publishedVisible === stamp));
+  assert.ok(blocks.every(block => block.publicationEvidence.visibleTimestamp === 'observed'));
+  assert.ok(blocks.every(block => block.publicationEvidence.originalVisibleTimestamp === 'absent'));
+  assert.ok(blocks.every(block => !('publishedAt' in block) && !('publishedSource' in block)));
+  t.diagnostic(JSON.stringify({binary,args,binaryVersion:report.binaryVersion,driverSource:report.driverSource,
+    modelSource:report.modelSource,driverDigest,blocks}));
+});
+
 test('missing environment input cannot seed a scheduled tick', async t => {
   const home = mkdtempSync(join(tmpdir(),'browser-env-'));
   t.after(() => rmSync(home,{recursive:true,force:true}));
