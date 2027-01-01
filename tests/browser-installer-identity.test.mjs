@@ -63,6 +63,14 @@ test('installer fails closed on dirty/mismatched source and passes on clean seal
     assert.equal(JSON.parse(sealed.stdout).sourceIdentity.binarySha256,DIST_SHA256);
     assert.equal(existsSync(join(probe,'nn-node')),false);
 
+    writeFileSync(recorded, readFileSync(recorded,'utf8').replace(/(BUILT_REVISION = ")[a-f0-9]+/, '$1abcdef0'));
+    git(probe,['add','--',files[3]]);
+    git(probe,['commit','--quiet','-m','isolate wrong revision label']);
+    const wrongRevision = run(destination(probe));
+    assert.equal(wrongRevision.status,1);
+    assert.match(wrongRevision.stderr,/UNSEALED_SOURCE: dist binary revision mismatch/);
+    assert.equal(existsSync(join(probe,'nn-node')),false);
+
     writeFileSync(join(probe,files[0]),readFileSync(join(probe,files[0]),'utf8')+'\n// mismatch\n');
     const mismatch = run([...destination(probe),'--from-commit',revision]);
     assert.equal(mismatch.status,1);

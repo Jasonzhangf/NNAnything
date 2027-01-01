@@ -635,12 +635,14 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           el.getClientRects().length > 0 && effOpacity(el) > 0.05);
         const timeValue = timeEl?.getAttribute("datetime");
         const visibleValue = root && publishedStamp.exec(regionText(root))?.[0];
-        const originalText = root && [...root.querySelectorAll('[itemprop~="datePublished"],time,p,span')]
+        const publicationLabel = /^(?:(?:originally published|published)(?: on| at)?|publication (?:date|time)|发布时间|发表时间|發佈時間|發布時間)(?:\s*[:：]\s*|\s+)/i;
+        const originalVisible = root && [...root.querySelectorAll('[itemprop~="datePublished"],time,p,span')]
           .filter(el => !el.closest(exclude) && el.getClientRects().length && effOpacity(el) > 0.05)
-          .map(el => regionText(el))
-          .find(text => /(?:published|publication|发布时间|发表时间|發佈時間|發布時間)/i.test(text) &&
-            !/(?:updated|modified|更新|修改)/i.test(text));
-        const originalVisible = originalText && publishedStamp.exec(originalText)?.[0];
+          .map(el => regionText(el).trim())
+          .filter(text => publicationLabel.test(text))
+          .map(text => text.replace(publicationLabel, ""))
+          .map(text => publishedStamp.exec(text))
+          .find(match => match?.index === 0)?.[0];
         const candidates = [
           [metaValue, "meta:article:published_time"],
           [timeValue, "time[datetime]"],

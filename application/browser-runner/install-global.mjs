@@ -62,7 +62,12 @@ export function verifySourceRevision(root, revision = "HEAD") {
   const binaryPath = `dist/bin/nn-browser${process.platform === "win32" ? ".exe" : ""}`;
   if (!digest || sha256(readFileSync(join(root, binaryPath))) !== digest)
     throw new Error("UNSEALED_SOURCE: dist binary digest mismatch");
-  return {sourceRevision, inputs, binaryPath, binarySha256:digest};
+  const revisionLabel = /export const BUILT_REVISION = "([a-f0-9]{7,40})";/.exec(recordedInstaller)?.[1];
+  if (!revisionLabel) throw new Error("UNSEALED_SOURCE: missing build revision");
+  const {binaryVersion} = JSON.parse(execFileSync(join(root, binaryPath), ["--version"], {encoding:"utf8"}));
+  if (binaryVersion?.split("+")[1] !== revisionLabel)
+    throw new Error("UNSEALED_SOURCE: dist binary revision mismatch");
+  return {sourceRevision, inputs, binaryPath, binarySha256:digest, revisionLabel};
 }
 
 function resolveRealUserHome() {
@@ -170,6 +175,7 @@ async function main() {
     ...process.env,
     PATH: `/opt/homebrew/bin:/usr/local/bin:${join(USER_HOME, ".cargo", "bin")}:${process.env.PATH || "/usr/bin:/bin"}`,
     NN_NODE_HOME: opts.nnNodeHome,
+    NN_BUILD_GIT_SHA: sourceIdentity.revisionLabel,
   };
   delete env.NN_BROWSER_MODEL_PATH;
   delete env.NN_BROWSER_DB_PATH;

@@ -22,10 +22,11 @@ const pages = {
   visible: `<main><h1>AI processor launch</h1><p>Published: ${stamp}</p><p>${detail}</p></main>`,
   metadata: `<meta property="article:published_time" content="${meta}"><article><h1>AI processor launch</h1><p>${detail}</p></article>`,
   generic: `<main><h1>AI processor launch</h1><p>Conference date: ${stamp}</p><p>${detail}</p></main>`,
+  unpublished: `<main><h1>AI processor launch</h1><p>Unpublished conference date: ${stamp}</p><p>${detail}</p></main>`,
   body: `<h1>AI processor launch</h1><p>${detail}</p>`,
 };
 
-for (const [name, root] of [['article','article'],['main','main'],['role','[role="main"]'],['visible','main'],['metadata','article'],['body','body'],['generic','main']]) test('real driver page_read '+name, {timeout:20000}, async t => {
+for (const [name, root] of [['article','article'],['main','main'],['role','[role="main"]'],['visible','main'],['metadata','article'],['body','body'],['generic','main'],['unpublished','main']]) test('real driver page_read '+name, {timeout:20000}, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'page-read-semantic-'));
   const child = spawn(process.execPath, [driver], {env:{...process.env, NN_BROWSER_BACKEND:'http-viewport',
     NN_BROWSER_PLAYWRIGHT:process.env.NN_BROWSER_PLAYWRIGHT || '/opt/homebrew/lib/node_modules/playwright'}, stdio:['pipe','pipe','pipe']});
@@ -69,13 +70,13 @@ for (const [name, root] of [['article','article'],['main','main'],['role','[role
         assert.equal(blocks[0].publishedSource, 'meta:article:published_time');
         assert.equal(blocks[0].publishedMeta, meta);
       } else assert.equal('publishedMeta' in blocks[0], false);
-      if (['article','main','role','visible','generic'].includes(name)) {
+      if (['article','main','role','visible','generic','unpublished'].includes(name)) {
         assert.equal(blocks[0].publishedVisible, stamp);
         assert.equal(blocks[0].publishedVisibleSource, 'semantic_region:visible_text');
       } else assert.equal('publishedVisible' in blocks[0], false);
       if (['main','role'].includes(name)) assert.equal(blocks[0].publishedSource,'time[datetime]');
       if (name === 'visible') assert.equal(blocks[0].publishedSource,'visible_text');
-      if (['body','generic'].includes(name)) assert.equal('publishedAt' in blocks[0], false);
+      if (['body','generic','unpublished'].includes(name)) assert.equal('publishedAt' in blocks[0], false);
       if (name === 'article') {
         const extracted = await rpc({cmd:'ACTUATE',op:'EXTRACT_VIEWPORT_BATCH',docEpoch:observation.frame.docEpoch,frameRev:observation.frame.frameRev});
         assert.equal(extracted.actuationStatus,'executed');
