@@ -9,6 +9,7 @@ mod browser_features;
 mod browser_flywheel;
 mod browser_memory;
 mod browser_modular_chips;
+mod browser_teacher;
 mod browser_release;
 mod browser_telemetry;
 use browser_release::{Release,VERSION};
@@ -1841,6 +1842,17 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
          ORDER BY d.step_idx ASC, d.decision_id ASC",
         &[SqlParam::Text(run_id.to_string())],
     )?;
+    let teacher_calls = step_rows
+        .iter()
+        .filter(|r| {
+            let d = r[22].as_str();
+            d.starts_with("teacher_ok:") || d.starts_with("teacher_fb:")
+        })
+        .count();
+    let teacher_accepted_count = step_rows
+        .iter()
+        .filter(|r| r[22].as_str().starts_with("teacher_ok:"))
+        .count();
     let steps_json: Vec<String> = step_rows
         .iter()
         .map(|r| {
@@ -1861,13 +1873,19 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
             let progress=match r[17] {SqlParam::Int(1)=>"true",SqlParam::Int(0)=>"false",_=>"null"};
             let count=browser_flywheel::deserialize_candidates_json(r[20].as_str())
                 .map(|(_,g,_)|g.iter().filter(|x|**x).count().to_string()).unwrap_or_else(|_|"null".into());
-            let chip_json = r[22]
-                .as_str()
+            let (t_esc, t_acc, raw_digest) = if let Some(rest) = r[22].as_str().strip_prefix("teacher_ok:") {
+                (true, true, rest)
+            } else if let Some(rest) = r[22].as_str().strip_prefix("teacher_fb:") {
+                (true, false, rest)
+            } else {
+                (false, false, r[22].as_str())
+            };
+            let chip_json = raw_digest
                 .split_once(':')
                 .filter(|(w, _)| w.starts_with("op-"))
                 .map_or_else(|| "null".to_string(), |(w, _)| escape_json_str(w));
             format!(
-                "{{\"decisionId\":{},\"chosenIndex\":{},\"legalCount\":{},\"scoringChip\":{},\"labelReason\":{},\"goalProgress\":{},\"subProgress\":{},\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{},\"beforeFrameId\":{},\"receiptId\":{},\"afterFrameId\":{}}}",
+                "{{\"decisionId\":{},\"chosenIndex\":{},\"legalCount\":{},\"scoringChip\":{},\"teacherEscalated\":{t_esc},\"teacherAccepted\":{t_acc},\"labelReason\":{},\"goalProgress\":{},\"subProgress\":{},\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{},\"beforeFrameId\":{},\"receiptId\":{},\"afterFrameId\":{}}}",
                 r[18].as_i64(),r[19].as_i64(),count,chip_json,escape_json_str(r[16].as_str()),progress,r[21].as_i64()!=0,
                 r[0].as_i64(),
                 escape_json_str(r[1].as_str()),
@@ -2013,7 +2031,7 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
         ledger_json.join(","),
         steps_json.join(","),
         frame_json.join(","),
-        format!(r#"{item_suffix},"observationFailure":{failure},"modelDigest":{},"modelSource":{},"binaryVersion":{},"driverSource":{},"callerApp":{},"errorCode":{}"#,
+        format!(r#"{item_suffix},"teacherCalls":{teacher_calls},"teacherAcceptedCount":{teacher_accepted_count},"observationFailure":{failure},"modelDigest":{},"modelSource":{},"binaryVersion":{},"driverSource":{},"callerApp":{},"errorCode":{}"#,
             json!((ep[6].as_str().len()==64).then_some(ep[6].as_str())),json!(ep[11].as_str()),json!(ep[12].as_str()),json!(ep[13].as_str()),json!(ep[14].as_str()),json!((!ep[15].as_str().is_empty()).then(||ep[15].as_str()))),
     ))
 }
@@ -2410,7 +2428,7 @@ fn run_episode_internal(
             }
             "--model-path" => "--model",
             "--driver-path" => "--driver",
-            "--model" | "--driver" | "--db-path" | "--chips-dir" | "--caller" | "--goal" | "--run-id" | "--resume-token" => k.as_str(),
+            "--model" | "--driver" | "--db-path" | "--chips-dir" | "--caller" | "--goal" | "--run-id" | "--resume-token" | "--teacher-url" | "--teacher-cmd" | "--teacher-model" | "--teacher-tau" => k.as_str(),
             _ => {
                 invalid = Some(k);
                 break;
@@ -2462,6 +2480,15 @@ fn run_episode_internal(
         }
         return (i32::from(body["ok"] != true), None, capture.then_some(text));
     }
+    let teacher_cfg = match browser_teacher::TeacherConfig::from_flags_and_env(
+        get("--teacher-url"),
+        get("--teacher-cmd"),
+        get("--teacher-model"),
+        get("--teacher-tau"),
+    ) {
+        Ok(cfg) => cfg,
+        Err(e) => return reject("INVALID_TEACHER_CONFIG", &e, EXIT_USAGE_OR_ERROR),
+    };
     let cli_resume = get("--resume-token").map(str::trim).filter(|s| !s.is_empty());
     let explicit_goal_opt = match get("--goal") {
         Some(input) => {
@@ -2729,7 +2756,7 @@ fn run_episode_internal(
                 write.and(status),
             );
         }
-        Ok(model) => execute_episode(&db, &paths, &goal, model, &run_id, &verified_profile, profile_tier, output),
+        Ok(model) => execute_episode(&db, &paths, &goal, model, &teacher_cfg, &run_id, &verified_profile, profile_tier, output),
     };
     let mut saved = write;
     if body["errorCode"] == "EVIDENCE_WRITE_ERROR" {
@@ -2765,6 +2792,7 @@ fn execute_episode(
     paths: &ResolvedPaths,
     goal: &ParsedGoalSpec,
     bound_model: &nnbin::Model,
+    teacher_cfg: &browser_teacher::TeacherConfig,
     run_id: &str,
     verified_profile: &str,
     profile_tier: browser_tables::ProfileTier,
@@ -2893,7 +2921,7 @@ fn execute_episode(
         Ok(false) => None,
         Err(e) => return failure("POLICY_TABLE_ERROR", e),
     };
-    let achieved = match run_steps(db, run_id, goal, profile_tier, bound_model, chip_bundle.as_ref(), &mut driver) {
+    let achieved = match run_steps(db, run_id, goal, profile_tier, bound_model, chip_bundle.as_ref(), teacher_cfg, &mut driver) {
         Ok(achieved) => achieved,
         Err(error) => {
             // Preserve the original write failure even if the database remains unavailable.
@@ -3442,6 +3470,7 @@ fn run_steps(
     profile_tier: browser_tables::ProfileTier,
     bound_model: &nnbin::Model,
     modular_chips: Option<&browser_modular_chips::BrowserChipBundle>,
+    teacher_cfg: &browser_teacher::TeacherConfig,
     driver: &mut BrowserDriverGuard,
 ) -> Result<bool, String> {
     let observe = browser_chips::OBSERVE.as_ref().map_err(Clone::clone)?;
@@ -3740,12 +3769,34 @@ fn run_steps(
         let (candidates, mut chosen_idx) = decisions.run(&request, browser_chips::Stage::Start)?;
         let ctx = request.context;
         let mut step_model_digest = bound_model.digest.clone();
+        let mut teacher_pacing_override: Option<browser_tables::PacingProfile> = None;
         if !has_restriction {
             if let Some((chip_idx, chip_wire, chip_digest)) =
                 browser_modular_chips::maybe_rank_with_modular_chip(modular_chips, &ctx, &candidates)?
             {
                 chosen_idx = chip_idx;
                 step_model_digest = format!("{chip_wire}:{chip_digest}");
+            }
+            let (t_out, routed_wire) = browser_teacher::maybe_consult_teacher(
+                teacher_cfg,
+                modular_chips,
+                &goal.goal_kind,
+                &ctx,
+                &candidates,
+                chosen_idx,
+            )?;
+            if t_out.escalated {
+                chosen_idx = t_out.chosen_idx;
+                let base_digest = step_model_digest
+                    .split_once(':')
+                    .filter(|(w, _)| w.starts_with("op-"))
+                    .map_or(step_model_digest.as_str(), |(_, d)| d);
+                if t_out.accepted {
+                    teacher_pacing_override = t_out.pacing_override;
+                    step_model_digest = format!("teacher_ok:{routed_wire}:{base_digest}");
+                } else {
+                    step_model_digest = format!("teacher_fb:{routed_wire}:{base_digest}");
+                }
             }
         }
         if goal.status_condition.is_some() && step_idx == 0 {
@@ -3885,7 +3936,7 @@ fn run_steps(
                 && (before_parsed.frame.stack_depth > 1
                     || before_parsed.frame.has_blocking_modal
                     || active_drill.as_ref().is_some_and(|d| d.in_same_tab_detail)));
-        let active_pacing = match goal.pacing_override {
+        let active_pacing = match goal.pacing_override.or(if trigger || armed_edge_firing { None } else { teacher_pacing_override }) {
             Some(p) => p,
             None => browser_tables::decide_pacing_profile(
                 trigger || armed_edge_firing,
@@ -4818,6 +4869,9 @@ fn cmd_foundry(args: &[String]) -> i32 {
     let sub = args.first().map(String::as_str).unwrap_or("harvest");
     let mut db_flag: Option<String> = None;
     let mut foundry_flag: Option<String> = None;
+    let mut chips_flag: Option<String> = None;
+    let mut nn_infer_flag: Option<String> = None;
+    let mut operator_flag: Option<String> = None;
     let mut run_id_flag: Option<String> = None;
     let mut limit: usize = 200;
     let mut i = 1;
@@ -4831,6 +4885,18 @@ fn cmd_foundry(args: &[String]) -> i32 {
                 foundry_flag = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--chips-dir" if i + 1 < args.len() => {
+                chips_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--nn-infer-bin" if i + 1 < args.len() => {
+                nn_infer_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--operator" if i + 1 < args.len() => {
+                operator_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--run-id" if i + 1 < args.len() => {
                 run_id_flag = Some(args[i + 1].clone());
                 i += 2;
@@ -4842,14 +4908,7 @@ fn cmd_foundry(args: &[String]) -> i32 {
             _ => i += 1,
         }
     }
-    if sub != "harvest" {
-        println!(
-            "{{\"ok\":false,\"errorCode\":\"UNKNOWN_FOUNDRY_SUBCOMMAND\",\"message\":{}}}",
-            escape_json_str(sub)
-        );
-        return EXIT_USAGE_OR_ERROR;
-    }
-    let paths = resolve_paths(db_flag.as_deref(), None, None);
+    let paths = resolve_paths_with_chips(db_flag.as_deref(), None, None, chips_flag.as_deref());
     let foundry_dir = foundry_flag
         .map(PathBuf::from)
         .or_else(|| {
@@ -4859,32 +4918,128 @@ fn cmd_foundry(args: &[String]) -> i32 {
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| PathBuf::from(browser_modular_chips::DEFAULT_BROWSER_FOUNDRY_DIR));
-    let db = match BrowserDb::open(&paths.db_path) {
-        Ok(d) => d,
-        Err(e) => {
-            println!(
-                "{{\"ok\":false,\"errorCode\":\"DB_OPEN_ERROR\",\"message\":{}}}",
-                escape_json_str(&e)
-            );
-            return EXIT_USAGE_OR_ERROR;
+    match sub {
+        "harvest" => {
+            let db = match BrowserDb::open(&paths.db_path) {
+                Ok(d) => d,
+                Err(e) => {
+                    println!(
+                        "{{\"ok\":false,\"errorCode\":\"DB_OPEN_ERROR\",\"message\":{}}}",
+                        escape_json_str(&e)
+                    );
+                    return EXIT_USAGE_OR_ERROR;
+                }
+            };
+            match browser_modular_chips::harvest_browser_episodes_to_foundry(
+                &db,
+                &foundry_dir,
+                run_id_flag.as_deref(),
+                limit,
+            ) {
+                Ok(summary) => {
+                    println!("{}", summary.to_json(&foundry_dir));
+                    EXIT_OK
+                }
+                Err(err) => {
+                    println!(
+                        "{{\"ok\":false,\"errorCode\":\"FOUNDRY_HARVEST_FAILED\",\"message\":{}}}",
+                        escape_json_str(&err)
+                    );
+                    EXIT_VERIFICATION_FAILED
+                }
+            }
         }
-    };
-    match browser_modular_chips::harvest_browser_episodes_to_foundry(
-        &db,
-        &foundry_dir,
-        run_id_flag.as_deref(),
-        limit,
-    ) {
-        Ok(summary) => {
-            println!("{}", summary.to_json(&foundry_dir));
-            EXIT_OK
+        "amplify" => match browser_teacher::amplify_foundry_counterfactual_shards(&foundry_dir) {
+            Ok(summary) => {
+                println!("{}", summary.to_json(&foundry_dir));
+                EXIT_OK
+            }
+            Err(err) => {
+                println!(
+                    "{{\"ok\":false,\"errorCode\":\"FOUNDRY_AMPLIFY_FAILED\",\"message\":{}}}",
+                    escape_json_str(&err)
+                );
+                EXIT_VERIFICATION_FAILED
+            }
+        },
+        "evolve" => {
+            let harvest_val = if db_flag.is_some() || paths.db_path.is_file() {
+                let db = match BrowserDb::open(&paths.db_path) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        println!(
+                            "{{\"ok\":false,\"errorCode\":\"DB_OPEN_ERROR\",\"message\":{}}}",
+                            escape_json_str(&e)
+                        );
+                        return EXIT_USAGE_OR_ERROR;
+                    }
+                };
+                match browser_modular_chips::harvest_browser_episodes_to_foundry(
+                    &db,
+                    &foundry_dir,
+                    run_id_flag.as_deref(),
+                    limit,
+                ) {
+                    Ok(h) => serde_json::from_str::<Value>(&h.to_json(&foundry_dir)).unwrap_or(Value::Null),
+                    Err(err) => {
+                        println!(
+                            "{{\"ok\":false,\"errorCode\":\"FOUNDRY_HARVEST_FAILED\",\"message\":{}}}",
+                            escape_json_str(&err)
+                        );
+                        return EXIT_VERIFICATION_FAILED;
+                    }
+                }
+            } else {
+                Value::Null
+            };
+            let amplify_val = match browser_teacher::amplify_foundry_counterfactual_shards(&foundry_dir) {
+                Ok(a) => serde_json::from_str::<Value>(&a.to_json(&foundry_dir)).unwrap_or(Value::Null),
+                Err(err) => {
+                    println!(
+                        "{{\"ok\":false,\"errorCode\":\"FOUNDRY_AMPLIFY_FAILED\",\"message\":{}}}",
+                        escape_json_str(&err)
+                    );
+                    return EXIT_VERIFICATION_FAILED;
+                }
+            };
+            let sync_chips_opt = if chips_flag.is_some() {
+                Some(paths.chips_dir.as_path())
+            } else {
+                None
+            };
+            match browser_teacher::evolve_foundry_operators(
+                &foundry_dir,
+                sync_chips_opt,
+                nn_infer_flag.as_deref().map(Path::new),
+                operator_flag.as_deref(),
+            ) {
+                Ok(report_raw) => {
+                    let mut out = serde_json::from_str::<Value>(&report_raw)
+                        .unwrap_or_else(|_| json!({"ok": true}));
+                    out["harvest"] = harvest_val;
+                    out["amplify"] = amplify_val;
+                    println!("{out}");
+                    if out.get("ok").and_then(Value::as_bool) == Some(true) {
+                        EXIT_OK
+                    } else {
+                        EXIT_VERIFICATION_FAILED
+                    }
+                }
+                Err(err) => {
+                    println!(
+                        "{{\"ok\":false,\"errorCode\":\"FOUNDRY_EVOLVE_FAILED\",\"message\":{}}}",
+                        escape_json_str(&err)
+                    );
+                    EXIT_VERIFICATION_FAILED
+                }
+            }
         }
-        Err(err) => {
+        _ => {
             println!(
-                "{{\"ok\":false,\"errorCode\":\"FOUNDRY_HARVEST_FAILED\",\"message\":{}}}",
-                escape_json_str(&err)
+                "{{\"ok\":false,\"errorCode\":\"UNKNOWN_FOUNDRY_SUBCOMMAND\",\"message\":{}}}",
+                escape_json_str(sub)
             );
-            EXIT_VERIFICATION_FAILED
+            EXIT_USAGE_OR_ERROR
         }
     }
 }
@@ -4898,7 +5053,7 @@ Usage:
   nn-browser search --engine <engine> --query <text> [--top <1..50>] [--follow-next-page|--load-more] [--read-top <1..5>] [--compact] [--db-path <p>]
   nn-browser read --url <http(s)://...> [--max-chars <n>] [--max-steps <n>] [--db-path <p>]
   nn-browser browse --url <http(s)://...> [--profile-id <id>] [--cards <1..50>] [--drill-top <0..10>] [--filter <kw>] [--max-slides <1..12>] [--comments-top <0..20>] [--max-steps <1..300>] [--resume-token <tok>] [--compact] [--db-path <p>]
-  nn-browser run --goal <json-or-file> [--inline-items] [--caller <app>] [--model <p>] [--driver <p>] [--chips-dir <p>] [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
+  nn-browser run --goal <json-or-file> [--inline-items] [--caller <app>] [--model <p>] [--driver <p>] [--chips-dir <p>] [--teacher-url <u|env>] [--teacher-cmd <p>] [--teacher-model <m>] [--teacher-tau <0..1>] [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
   nn-browser trace --run-id <id> [--db-path <p>] [--items]
   nn-browser memory --split <train|dev|verification> [--db-path <p>] [--rebuild]
   nn-browser doctor --profile-id <isolated-alias>
@@ -4908,7 +5063,7 @@ Usage:
   nn-browser table properties
   nn-browser table relations
   nn-browser chips <status|sync|permute-check> [--chips-dir <p>] [--foundry-dir <p>] [--rounds <n>]
-  nn-browser foundry harvest [--db-path <p>] [--foundry-dir <p>] [--run-id <id>] [--limit <n>]
+  nn-browser foundry <harvest|amplify|evolve> [--db-path <p>] [--foundry-dir <p>] [--chips-dir <p>] [--nn-infer-bin <p>] [--operator <op-id>] [--run-id <id>] [--limit <n>]
   nn-browser flywheel <bootstrap|label|tick|status|history|conflicts> [--promote-local] [--db-path <p>] [--model-path <p>]"
     );
 }
@@ -4920,7 +5075,10 @@ fn main() {
         std::process::exit(EXIT_USAGE_OR_ERROR);
     }
     if matches!(argv[1].as_str(), "run" | "search" | "read" | "browse" | "verify-features" | "flywheel" | "behavior-report" | "chips" | "foundry") {
-        if let Err(error) = browser_tables::validate_policies().and_then(|()| browser_modular_chips::validate_browser_chip_policies()) {
+        if let Err(error) = browser_tables::validate_policies()
+            .and_then(|()| browser_modular_chips::validate_browser_chip_policies())
+            .and_then(|()| browser_teacher::validate_browser_teacher_policies())
+        {
             eprintln!("{}", error);
             std::process::exit(EXIT_VERIFICATION_FAILED);
         }

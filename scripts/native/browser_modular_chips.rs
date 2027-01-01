@@ -414,6 +414,7 @@ pub struct LoadedBrowserChip {
     pub spec: &'static BrowserCartridgeSpec,
     pub path: PathBuf,
     pub bytes_len: usize,
+    pub temperature: f64,
     pub model: Model,
 }
 
@@ -456,12 +457,20 @@ impl BrowserChipBundle {
             let bytes =
                 fs::read(&path).map_err(|e| format!("CHIP_READ_FAILED ({}): {e}", path.display()))?;
             let model = validate_browser_cartridge_bytes(spec, &bytes)?;
+            let calib_path = chips_dir.join(format!("{}.calib.json", spec.wire));
+            let temperature = fs::read_to_string(&calib_path)
+                .ok()
+                .and_then(|txt| parse_json(&txt).ok())
+                .and_then(|v| v.field_f64("temperature"))
+                .filter(|t| t.is_finite() && *t > 1e-6)
+                .unwrap_or(1.0);
             chips.insert(
                 spec.id,
                 LoadedBrowserChip {
                     spec,
                     path,
                     bytes_len: bytes.len(),
+                    temperature,
                     model,
                 },
             );
@@ -1166,13 +1175,14 @@ pub fn inspect_browser_chips(chips_dir: &Path) -> Result<String, String> {
     for spec in BROWSER_CARTRIDGES {
         if let Some(loaded) = bundle.get(spec.id) {
             rows.push(format!(
-                "{{\"operatorId\":{},\"installed\":true,\"path\":{},\"bytes\":{},\"formatVersion\":{},\"condDim\":{},\"filmFlags\":{},\"encoderVersion\":{},\"digest\":{}}}",
+                "{{\"operatorId\":{},\"installed\":true,\"path\":{},\"bytes\":{},\"formatVersion\":{},\"condDim\":{},\"filmFlags\":{},\"temperature\":{:.4},\"encoderVersion\":{},\"digest\":{}}}",
                 escape_json_str(spec.wire),
                 escape_json_str(&loaded.path.to_string_lossy()),
                 loaded.bytes_len,
                 loaded.model.format_version,
                 loaded.model.cond_dim,
                 loaded.model.film_flags,
+                loaded.temperature,
                 escape_json_str(&loaded.model.encoder_version),
                 escape_json_str(&loaded.model.digest),
             ));
@@ -1253,6 +1263,33 @@ pub fn sync_foundry_blessed_browser_chips(
                 Err(ce) => format!("CHIP_ATOMIC_INSTALL_FAILED {}: {err}; cleanup: {ce}", dest.display()),
             };
             return Err(detail);
+        }
+        let cal_receipt_path = rel_dir.join("receipt_calibrator.json");
+        let sidecar_src = rel_dir.join(format!("{}.calib.json", spec.wire));
+        let calib_json_opt = if sidecar_src.is_file() {
+            fs::read_to_string(&sidecar_src).ok()
+        } else if cal_receipt_path.is_file() {
+            fs::read_to_string(&cal_receipt_path)
+                .ok()
+                .and_then(|t| parse_json(&t).ok())
+                .and_then(|cv| {
+                    let temp = cv.field_f64("temperature")?;
+                    let ece = cv.field_f64("ece_after").unwrap_or(0.0);
+                    Some(format!(
+                        "{{\"schema\":\"nnanything.nn-browser.chip-calibration.v1\",\"operatorId\":{},\"candidateDigest\":{},\"temperature\":{temp:.6},\"eceAfter\":{ece:.6}}}\n",
+                        escape_json_str(spec.wire),
+                        escape_json_str(&model.digest),
+                    ))
+                })
+        } else {
+            None
+        };
+        if let Some(calib_payload) = calib_json_opt {
+            let cal_dest = chips_dir.join(format!("{}.calib.json", spec.wire));
+            let cal_tmp = chips_dir.join(format!(".{}.{}.calib.tmp", spec.wire, std::process::id()));
+            fs::write(&cal_tmp, calib_payload.as_bytes())
+                .and_then(|_| fs::rename(&cal_tmp, &cal_dest))
+                .map_err(|e| format!("CHIP_CALIB_INSTALL_FAILED {}: {e}", cal_dest.display()))?;
         }
         synced.push(format!(
             "{{\"operatorId\":{},\"dest\":{},\"bytes\":{},\"encoderVersion\":{},\"digest\":{}}}",
@@ -1416,13 +1453,13 @@ pub fn harvest_browser_episodes_to_foundry(
 
     let ep_rows = if let Some(rid) = only_run_id {
         db.query(
-            "SELECT run_id, source_family, goal_kind, status, stop_reason, observation_complete, created_at_ms
+            "SELECT run_id, source_family, goal_kind, status, stop_reason, observation_complete, created_at_ms, max_steps
              FROM episodes WHERE run_id = ?1 AND goal_kind <> 'curriculum_anchor'",
             &[SqlParam::Text(rid.to_string())],
         )?
     } else {
         db.query(
-            "SELECT run_id, source_family, goal_kind, status, stop_reason, observation_complete, created_at_ms
+            "SELECT run_id, source_family, goal_kind, status, stop_reason, observation_complete, created_at_ms, max_steps
              FROM episodes WHERE goal_kind <> 'curriculum_anchor'
              ORDER BY created_at_ms DESC LIMIT ?1",
             &[SqlParam::Int(limit.max(1) as i64)],
@@ -1443,6 +1480,7 @@ pub fn harvest_browser_episodes_to_foundry(
         let stop_reason = ep[4].as_str().to_string();
         let ep_obs_complete = ep[5].as_i64() != 0;
         let created_ms = ep[6].as_i64().max(0) as u64;
+        let max_steps = ep[7].as_i64().max(1);
 
         let risk_frames = db.query_i64(
             "SELECT COUNT(*) FROM viewport_frames WHERE run_id = ?1 AND has_captcha_barrier = 1",
@@ -1470,7 +1508,8 @@ pub fn harvest_browser_episodes_to_foundry(
                     COALESCE(p.progressed, 0), COALESCE(p.sub_progress_reason, ''),
                     COALESCE(f.vw, 1280.0), COALESCE(f.vh, 800.0), COALESCE(f.stack_depth, 1),
                     COALESCE(f.surface_layer_kind, 'root_page'), COALESCE(f.has_blocking_modal, 0),
-                    COALESCE(r.focus_acquired, 0)
+                    COALESCE(r.focus_acquired, 0), COALESCE(f.scroll_y, 0.0), COALESCE(f.max_scroll_y, 0.0),
+                    COALESCE(f.visual_loading, 0), COALESCE(f.inflight_mutations, 0), COALESCE(f.unassessed_count, 0)
              FROM decision_steps d
              LEFT JOIN viewport_frames f ON f.frame_id = d.frame_id AND f.run_id = d.run_id
              LEFT JOIN decision_progress p ON p.decision_id = d.decision_id
@@ -1509,6 +1548,11 @@ pub fn harvest_browser_episodes_to_foundry(
             let layer_kind = sr[15].as_str();
             let has_modal = sr[16].as_i64() != 0;
             let focus_acquired = sr[17].as_i64() != 0;
+            let scroll_y = sr[18].as_f64();
+            let max_scroll_y = sr[19].as_f64();
+            let vis_load = sr[20].as_i64() != 0;
+            let inflight = sr[21].as_i64();
+            let unassessed_cnt = sr[22].as_i64();
 
             if BrowserOp::from_str(chosen_op_str).is_some_and(|op| op.is_terminal()) {
                 continue;
@@ -1556,7 +1600,7 @@ pub fn harvest_browser_episodes_to_foundry(
                 "SELECT elem_key, container_elem_key, container_match_state, tag, role, input_type,
                         surface_kind, exposure_state, enabled, editable, focused, in_modal,
                         clipped_x, clipped_y, clipped_w, clipped_h, aria_expanded, scrollable_axes,
-                        LENGTH(current_value) > 0, goal_match_score
+                        LENGTH(current_value) > 0, goal_match_score, visible_label
                  FROM viewport_elements WHERE frame_id = ?1 ORDER BY elem_row_id ASC",
                 &[SqlParam::Int(frame_id)],
             )?;
@@ -1571,7 +1615,12 @@ pub fn harvest_browser_episodes_to_foundry(
                 legal_ops.insert(op_s.as_str());
                 if op_s == "MOUSE_CLICK_AT" {
                     if let Some(er) = elem_rows.iter().find(|r| r[0].as_str() == ek) {
-                        if er[9].as_i64() != 0 {
+                        let is_slot_like = er[9].as_i64() != 0
+                            || matches!(
+                                er[4].as_str(),
+                                "textbox" | "searchbox" | "checkbox" | "switch" | "tab" | "option" | "menuitem"
+                            );
+                        if is_slot_like {
                             legal_editable += 1;
                         } else if !er[1].as_str().is_empty() {
                             legal_containers.insert(er[1].as_str().to_string());
@@ -1607,8 +1656,18 @@ pub fn harvest_browser_episodes_to_foundry(
                         SqlParam::Int(0) => "false",
                         _ => "null",
                     };
+                    let raw_lbl = er[20].as_str();
+                    let cue_up = er[5].as_str() == "file"
+                        || has_word_cue(raw_lbl, &["attach", "upload", "file", "csv"]);
+                    let cue_ex = has_word_cue(raw_lbl, &["export", "download", "save", "copy"]);
+                    let cue_cl = has_word_cue(
+                        raw_lbl,
+                        &["check-in", "checkin", "claim", "like", "follow", "collect"],
+                    );
+                    let cue_ca =
+                        has_word_cue(raw_lbl, &["cancel", "reset", "skip", "sponsor", "donate"]);
                     format!(
-                        "{{\"elemKey\":{},\"containerKey\":{},\"containerState\":{},\"tag\":{},\"role\":{},\"inputType\":{},\"surfaceKind\":{},\"exposure\":{},\"enabled\":{},\"editable\":{},\"focused\":{},\"inModal\":{},\"box\":[{:.2},{:.2},{:.2},{:.2}],\"ariaExpanded\":{aria_exp},\"scrollableAxes\":{},\"hasValue\":{},\"goalMatch\":{:.4}}}",
+                        "{{\"elemKey\":{},\"containerKey\":{},\"containerState\":{},\"tag\":{},\"role\":{},\"inputType\":{},\"surfaceKind\":{},\"exposure\":{},\"enabled\":{},\"editable\":{},\"focused\":{},\"inModal\":{},\"box\":[{:.2},{:.2},{:.2},{:.2}],\"ariaExpanded\":{aria_exp},\"scrollableAxes\":{},\"hasValue\":{},\"goalMatch\":{:.4},\"cueUpload\":{cue_up},\"cueExport\":{cue_ex},\"cueClaim\":{cue_cl},\"cueCancel\":{cue_ca}}}",
                         escape_json_str(er[0].as_str()),
                         escape_json_str(er[1].as_str()),
                         escape_json_str(er[2].as_str()),
@@ -1632,7 +1691,7 @@ pub fn harvest_browser_episodes_to_foundry(
                 })
                 .collect();
             let blob_json = format!(
-                "{{\"schema\":\"nnanything.nn-browser.sanitized-viewport-blob.v1\",\"vw\":{vw:.1},\"vh\":{vh:.1},\"stackDepth\":{stack_depth},\"surfaceLayerKind\":{},\"hasBlockingModal\":{has_modal},\"elements\":[{}]}}\n",
+                "{{\"schema\":\"nnanything.nn-browser.sanitized-viewport-blob.v1\",\"vw\":{vw:.1},\"vh\":{vh:.1},\"scrollY\":{scroll_y:.2},\"maxScrollY\":{max_scroll_y:.2},\"stackDepth\":{stack_depth},\"surfaceLayerKind\":{},\"hasBlockingModal\":{has_modal},\"visualLoading\":{vis_load},\"inflightMutations\":{inflight},\"unassessedCount\":{unassessed_cnt},\"unassessedBlockingGap\":{blocking_gap},\"elements\":[{}]}}\n",
                 escape_json_str(layer_kind),
                 sanitized_elems.join(","),
             );
@@ -1678,7 +1737,7 @@ pub fn harvest_browser_episodes_to_foundry(
                 "step_no_effect_hard_negative"
             };
             let line = format!(
-                "{{\"schema\":\"nnanything.nn-browser.live-daily-shard.v1\",\"id\":{},\"op_id\":{},\"run_id\":{},\"decision_id\":{decision_id},\"step_idx\":{step_idx},\"episode_status\":{},\"goal_kind\":{},\"partition_family\":{},\"evidence_anchor_sha\":{},\"supervision_kind\":{},\"chosen_op\":{},\"chosen_elem_key\":{},\"legal_count\":{legal_count},\"legal_candidates\":[{}]}}\n",
+                "{{\"schema\":\"nnanything.nn-browser.live-daily-shard.v1\",\"id\":{},\"op_id\":{},\"run_id\":{},\"decision_id\":{decision_id},\"step_idx\":{step_idx},\"max_steps\":{max_steps},\"episode_status\":{},\"goal_kind\":{},\"partition_family\":{},\"evidence_anchor_sha\":{},\"supervision_kind\":{},\"chosen_op\":{},\"chosen_elem_key\":{},\"legal_count\":{legal_count},\"legal_candidates\":[{}]}}\n",
                 escape_json_str(&shard_id),
                 escape_json_str(spec.wire),
                 escape_json_str(&run_id),
