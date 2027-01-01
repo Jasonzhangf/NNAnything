@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, copyFile, lstat, mkdir, realpath, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertNonAdhocSigned } from "../../scripts/lib/macos-codesign.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
@@ -138,14 +139,22 @@ async function main() {
 
   for (const name of bins) {
     const src = join(REPO_ROOT, "dist", "bin", name);
+    assertNonAdhocSigned(src, env);
     const dest = join(opts.binDir, name);
-    await chmod(src, 0o755);
-    await replaceSymlink(src, dest);
     const nnNodeDest = join(nnNodeBinDir, name);
-    if (resolve(nnNodeDest) !== resolve(dest)) {
-      await replaceSymlink(src, nnNodeDest);
+    const staging = `${nnNodeDest}.${process.pid}`;
+    try {
+      await copyFile(src, staging);
+      await chmod(staging, 0o755);
+      await rename(staging, nnNodeDest);
+    } finally {
+      await rm(staging, { force: true });
     }
-    installedBins[name] = { link: dest, target: src };
+    assertNonAdhocSigned(nnNodeDest, env);
+    if (resolve(nnNodeDest) !== resolve(dest)) {
+      await replaceSymlink(nnNodeDest, dest);
+    }
+    installedBins[name] = { canonical: nnNodeDest, link: dest, target: nnNodeDest };
   }
 
   const modelsDir = join(opts.nnNodeHome, "models");

@@ -9,6 +9,13 @@
 - 纯推理边界与冻结基线：主仓只训练基于结构化工具观测的目标绑定、对象关系与动作推理；原地冻结纯 GUI 像素识图线（26 个视觉 `.nnbin` 归档）、TS `stage2-13x38` 扩头、旧 `B-R` 重训与 `search-routes.mjs` 新站点硬编码。
 - `nn-code` 模块化微芯片与三盘隔离：确定性无歧义只读语义（`files`/`search`/`slice`/`git`/`struct`/`batch`/`trace`）走表驱动直通（`flywheel_queued=0`）；多候选消歧、选路成本权衡与 `L4 C-G1` 外部只读 CLI 参数角色绑定拆为独立 `NNBIN v2`（FiLM，`16+64` 分槽，`~102 KB`）微芯片，训练快照（`blobs/<sha40>`）与增量分片隔离存放于 `/Volumes/Intel/nn-code-foundry/`，主仓保持零样本与实验权重污染。未过五道证据门禁与单参数温度校准（`ECE <= 0.15`）前一律保持 `uncalibrated/not_applied`。
 
+### macOS 代码签名硬禁令（严禁产生 ad-hoc 签名产物，长期有效）
+
+- 严禁在本项目内产生、保留、分发或安装任何 ad-hoc 签名（`codesign -s -`、`Signature=adhoc`、`TeamIdentifier=not set`）或未经 Apple 有效证书签名的 macOS 原生二进制、`.app` 或辅助工具（覆盖 `nn-code`、`nn-infer`、`nn-browser`、`nn-gui`、`nn-computer`、`nn-code-swift-syntax`、`nn`、`nn-daemon` 及任何随仓构建/安装的 Mach-O 产物）。
+- 严禁在任何脚本、测试或手工命令中传入 `-`、`adhoc`、`ad-hoc` 作为签名身份，严禁回退到无 `TeamIdentifier` 的本地自签证书（如 `ZTerm Local Code Signing`），严禁将 `~/.local/bin/*` 直接软链指向临时 worktree 的 `dist/bin/*`。
+- 唯一签名与核验入口：`scripts/lib/macos-codesign.mjs`。所有原生构建脚本（`scripts/build-native-infer.mjs`、`scripts/build-swift-query-syntax.mjs`、`scripts/build-computer.sh`）与本机全局安装脚本（`application/cli-runner/install-global.mjs`、`application/browser-runner/install-global.mjs`）必须统一调用。macOS 本机默认 Fail-Closed：按 `Developer ID Application:` > `Apple Development:` > `Mac Developer:` > `Apple Distribution:` 优先级选择有效证书（拒收 `CSSMERR_`、`REVOKED` 与非 Apple 自签项），执行 `--force --options runtime --timestamp=none` 签名，并强制通过 `codesign --verify --strict` 与 `codesign -dv --verbose=2`（必须含 `Authority=` 与有效 `TeamIdentifier=` 且绝不含 `Signature=adhoc`）；无有效证书直接报错退出，严禁降级为 ad-hoc。
+- 唯一例外边界：仅限无钥匙串证书的远程无头 GitHub Actions CI（`GITHUB_ACTIONS=true` 且 `CI=true` 且钥匙串无可用 Apple 证书）执行构建与临时目录单测时允许跳过证书签名，且其产物严禁发布、分发或安装到用户本机；本机开发、构建、验收与全局部署一律禁止跳过。
+
 
 用户在 Codex 线程 `01a1ae9f-debd-7852-947b-d0b68b913fb0` 的 userMessage `01a1b48e-28bb-7e91-90c6-d49ebb38c21d` 直接指示：长程目标为 NNAnything 的 nn-code 与浏览器训练和交付；按目标拉满 peer 工作，按分拆任务维护 longhorizon 订阅，并按完成度修正细节。该指示取代 2026-11-05 “待用户裁定”停工范围，当前可验收 MVP 定义见 `docs/autonomous-capability-roadmap.md` 的「2026-11-07 当前 MVP」。
 
@@ -184,7 +191,7 @@ ignore的监督目标是“是否需要作为agent独立交互／读取目标”
 
 - 主仓库目录 `/Volumes/extension/code/NNAnything`，远端 `https://github.com/Jasonzhangf/NNAnything.git`。新任务直接在标准 Git 分支推进，dirty 或未交付保护资产按 `PROTECTED_HOLD` 保留。
 - 每次集成与全局部署前在实际候选上运行项目本地 CI：以 `npm run build` 和 `npm run typecheck` 为基础门槛；公开入口黑盒按 `.appsdk/project.json` 验证；`npm run test:full` 须带显式资产，已有基线失败保留原错并单独记录，不得伪造通过。
-- `nn-code` 全局部署通过 `node application/cli-runner/install-global.mjs`（或 `npm run deploy:global`）执行：将 `dist/bin/nn-code`、`dist/bin/nn-infer` 原子链接至 `~/.local/bin`，将默认策略模型同步至 `~/.nn-node/models/nn-code-policy.nnbin`，并将最新 `docs/skills/nn-code/SKILL.md` 同步至本机全局 Skill 目录。
+- `nn-code` 全局部署通过 `node application/cli-runner/install-global.mjs`（或 `npm run deploy:global`）执行：经 `scripts/lib/macos-codesign.mjs` 核验 `dist/bin/nn-code`、`dist/bin/nn-infer` 为非 ad-hoc 正式签名后原子复制到 `~/.nn-node/bin/` 并再次验签，再由 `~/.local/bin/` 软链指向 `~/.nn-node/bin/`（严禁直接软链指向 worktree `dist/bin/`）；同时将默认策略模型同步至 `~/.nn-node/models/nn-code-policy.nnbin`，并将最新 `docs/skills/nn-code/SKILL.md` 同步至本机全局 Skill 目录。
 
 ## 派发与并发分工（长期有效）
 

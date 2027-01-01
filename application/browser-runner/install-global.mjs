@@ -14,6 +14,7 @@ import {
   lstat,
   mkdir,
   rename,
+  rm,
   symlink,
   unlink,
   writeFile,
@@ -21,6 +22,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertNonAdhocSigned } from "../../scripts/lib/macos-codesign.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
@@ -143,10 +145,19 @@ async function main() {
 
   const ext = process.platform === "win32" ? ".exe" : "";
   const browserName = `nn-browser${ext}`;
+  const browserSrc = join(REPO_ROOT, "dist", "bin", browserName);
+  assertNonAdhocSigned(browserSrc, env);
   const canonicalNnBrowser = join(canonicalBinDir, browserName);
   const browserLink = join(opts.localBinDir, browserName);
-  await copyFile(join(REPO_ROOT, "dist", "bin", browserName), canonicalNnBrowser);
-  await chmod(canonicalNnBrowser, 0o755);
+  const staging = `${canonicalNnBrowser}.${process.pid}`;
+  try {
+    await copyFile(browserSrc, staging);
+    await chmod(staging, 0o755);
+    await rename(staging, canonicalNnBrowser);
+  } finally {
+    await rm(staging, { force: true });
+  }
+  assertNonAdhocSigned(canonicalNnBrowser, env);
   await replaceSymlink(canonicalNnBrowser, browserLink);
   const installedBins = { [browserName]: { canonical: canonicalNnBrowser, link: browserLink } };
 

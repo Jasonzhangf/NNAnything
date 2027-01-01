@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { signMachoBinary } from "./lib/macos-codesign.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
@@ -47,6 +48,7 @@ for (const name of ["nn-infer", "nn-code", "nn-browser", "nn-gui"]) {
   const staging = destination + "." + process.pid;
   try {
     copyFileSync(join(targetDir, "release", exe(name)), staging);
+    signMachoBinary(staging, `org.nnanything.${name}`, env);
     renameSync(staging, destination);
   } finally {
     rmSync(staging, { force: true });
