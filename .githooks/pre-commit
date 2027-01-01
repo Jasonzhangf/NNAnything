@@ -39,11 +39,11 @@ if CHIP_CHANGE_GATE="$(resolve_tool chip-change-gate)"; then
   "$CHIP_CHANGE_GATE" "${GATE_ARGS[@]}"
 fi
 
-# Gate 4: Ban ad-hoc macOS code signing on staged source/script/config files
+# Gate 4: Ban ad-hoc macOS code signing on staged source/script/config/test files
 ADHOC_HITS="$(
   git diff --cached --unified=0 -- \
     '*.sh' '*.mjs' '*.js' '*.ts' '*.py' '*.rs' '*.swift' '*.yml' '*.yaml' \
-    ':!tests/*' ':!docs/*' \
+    ':!docs/*' ':!.githooks/pre-commit' ':!tests/macos-codesign-gate.test.mjs' \
     | grep -E '^\+[^+]' \
     | grep -iE 'codesign.*(-s[[:space:]]+["'\'']?-["'\'']?([[:space:]]|$)|--sign[[:space:]=]+["'\'']?(-|ad-?hoc)["'\'']?([[:space:]]|$))' \
     || true
@@ -52,5 +52,20 @@ if [ -n "$ADHOC_HITS" ]; then
   echo "ERROR: ad-hoc macOS code signing is forbidden in NNAnything (see AGENTS.md)." >&2
   echo "Use scripts/lib/macos-codesign.mjs instead of codesign -s - / --sign ad-hoc." >&2
   echo "$ADHOC_HITS" >&2
+  exit 1
+fi
+
+# Gate 5: Ban Practice.app / permission-prompting dynamic .app bundle fixtures
+PRACTICE_APP_HITS="$(
+  git diff --cached --unified=0 -- \
+    '*.sh' '*.mjs' '*.js' '*.ts' '*.py' '*.rs' '*.swift' '*.yml' '*.yaml' \
+    ':!docs/*' ':!.githooks/pre-commit' ':!tests/macos-codesign-gate.test.mjs' \
+    | grep -E '^\+[^+]' \
+    | grep -iE 'Practice\.app|org\.nnanything\.practice|tests/fixtures/desktop\.swift|CFBundlePackageType.*APPL|CFBundleExecutable.*Practice' \
+    || true
+)"
+if [ -n "$PRACTICE_APP_HITS" ]; then
+  echo "ERROR: dynamic Practice.app / permission-prompting .app test fixtures are forbidden in NNAnything (see AGENTS.md)." >&2
+  echo "$PRACTICE_APP_HITS" >&2
   exit 1
 fi

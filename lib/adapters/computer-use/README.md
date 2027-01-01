@@ -30,6 +30,6 @@ stdin 接受单个 JSON 对象，stdout 输出一次 JSON 回执。下表中 app
 
 ## 真实验收
 
-`node --test tests/nn-computer.test.mjs` 在独立临时目录编译并打开[原生测试窗口](../../../tests/fixtures/desktop.swift)。测试短暂切换前台。先验证同名歧义和改表冲突不点击，再用指定标识填写中文、激活按钮并读取结果。仅操作自建应用，结束时回收。测试不使用私人应用数据。
+`node --test tests/nn-computer.test.mjs` 在独立临时目录构建并经 `scripts/lib/macos-codesign.mjs` 核验 Apple 正式签名的 `nn-computer`，验证单一操作表路由与冲突拒收（`TABLE_RULE_AMBIGUOUS` / `TABLE_NO_MATCH` / `UNKNOWN_FIELD`）、只读查询（`app.list` / `display.list`）以及 fail-closed 拒收（不存在 bundleId、缺失/悬空 `.app` 路径、过期应用引用）。测试严禁编译、打包或启动任何会触发 macOS 系统权限弹窗的 `.app` 夹具（原 `Practice.app` / `tests/fixtures/desktop.swift` 已移除），不切换前台、不修改系统权限，也不使用私人应用数据。
 
 [分类、训练候选和验收顺序](../../../docs/computer-use-foundation-plan.md) · [坐标与动作训练设计](../../../docs/computer-use-action-training.md)
