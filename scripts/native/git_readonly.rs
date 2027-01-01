@@ -136,6 +136,142 @@ fn hardened(repo: &Path, worktree: bool) -> Result<Vec<String>, String> {
     }
     Ok(argv)
 }
+pub const MAX_DIFF_HEADER_BYTES: usize = 4 * 1024 * 1024;
+
+fn effective_diff_header_cap() -> usize {
+    std::env::var("NN_CODE_MAX_DIFF_HEADER_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.clamp(128, MAX_DIFF_HEADER_BYTES))
+        .unwrap_or(MAX_DIFF_HEADER_BYTES)
+}
+
+/// Streams `git diff --unified=0` stdout in O(1) memory, keeping only structural header lines
+/// (`diff `, `--- `, `+++ `, `@@ `) so multi-megabyte lockfiles or text snapshots never starve
+/// downstream source-file hunks. Sets `truncated = true` if even pure headers exceed `max`.
+fn capture_diff_headers(mut r: impl Read, max: usize) -> Result<(Vec<u8>, bool), String> {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    let mut prefix = [0u8; 4];
+    let mut prefix_len = 0usize;
+    let mut decided = false;
+    let mut keep_line = false;
+
+    let is_header_prefix = |p: &[u8]| -> bool {
+        p.starts_with(b"diff")
+            || p.starts_with(b"+++ ")
+            || p.starts_with(b"--- ")
+            || p.starts_with(b"@@ ")
+    };
+
+    loop {
+        let n = r.read(&mut buf).map_err(err)?;
+        if n == 0 {
+            if !decided && prefix_len > 0 && is_header_prefix(&prefix[..prefix_len]) {
+                let take = prefix_len.min(max.saturating_sub(kept.len()));
+                kept.extend_from_slice(&prefix[..take]);
+                truncated |= take < prefix_len;
+            }
+            break;
+        }
+        for &b in &buf[..n] {
+            if !decided {
+                if b == b'\n' {
+                    if is_header_prefix(&prefix[..prefix_len]) {
+                        let need = prefix_len + 1;
+                        if kept.len() + need <= max {
+                            kept.extend_from_slice(&prefix[..prefix_len]);
+                            kept.push(b'\n');
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    prefix_len = 0;
+                    continue;
+                }
+                prefix[prefix_len] = b;
+                prefix_len += 1;
+                if prefix_len == 4 {
+                    decided = true;
+                    keep_line = is_header_prefix(&prefix);
+                    if keep_line {
+                        if kept.len() + 4 <= max {
+                            kept.extend_from_slice(&prefix);
+                        } else {
+                            let take = max.saturating_sub(kept.len());
+                            kept.extend_from_slice(&prefix[..take]);
+                            truncated = true;
+                        }
+                    }
+                }
+            } else {
+                if keep_line {
+                    if kept.len() < max {
+                        kept.push(b);
+                    } else {
+                        truncated = true;
+                    }
+                }
+                if b == b'\n' {
+                    prefix_len = 0;
+                    decided = false;
+                    keep_line = false;
+                }
+            }
+        }
+    }
+    Ok((kept, truncated))
+}
+
+fn run_with_cap(repo: &Path, argv: Vec<String>, stdout_cap: usize, headers_only: bool) -> Result<GitOutput, String> {
+    let mut child = command(repo).args(&argv).spawn().map_err(err)?;
+    let stdout = child.stdout.take().ok_or("missing stdout")?;
+    let stderr = child.stderr.take().ok_or("missing stderr")?;
+    let out = thread::spawn(move || {
+        if headers_only {
+            capture_diff_headers(stdout, stdout_cap)
+        } else {
+            capture(stdout, stdout_cap)
+        }
+    });
+    let errors = thread::spawn(move || capture(stderr, 4096));
+    let start = Instant::now();
+    let waited = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if start.elapsed() < Duration::from_secs(15) => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let killed = child.kill().map_err(err);
+                let reaped = child.wait().map_err(err);
+                break killed.and(reaped).and_then(|_| Err("GIT_TIMEOUT".into()));
+            }
+            Err(e) => break Err(err(e)),
+        }
+    };
+    let out = out.join().map_err(|_| "stdout reader failed")?;
+    let errors = errors.join().map_err(|_| "stderr reader failed")?;
+    let status = waited?;
+    let (stdout_raw, a) = out?;
+    let (stderr_raw, b) = errors?;
+    fn text(raw: &[u8], cap: usize) -> String {
+        let mut s = String::from_utf8_lossy(raw).into_owned();
+        let mut n = cap.min(s.len());
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        s.truncate(n);
+        s
+    }
+    Ok(GitOutput {
+        stdout: text(&stdout_raw, stdout_cap),
+        stderr: text(&stderr_raw, 4096),
+        truncated: a || b,
+        exit_code: status.code().unwrap_or(4),
+        argv,
+    })
+}
+
 /// Raw zero-context diff for S7. Empty head means base -> current working tree.
 /// No receipt/DB or fallback revision is created here.
 pub fn diff_ranges(repo: &Path, base: &str, head: &str, selected: &[String]) -> Result<GitOutput, String> {
@@ -149,15 +285,59 @@ pub fn diff_ranges(repo: &Path, base: &str, head: &str, selected: &[String]) -> 
     run(&repo,argv)
 }
 
-/// Hardened zero-context staged (`--cached`) diff for pre-commit `nn-code check --staged`.
-pub fn diff_staged_ranges(repo: &Path, selected: &[String]) -> Result<GitOutput, String> {
+/// Streaming header-only zero-context revision/working-tree diff for `nn-code check`.
+pub fn diff_headers_ranges(repo: &Path, base: &str, head: &str, selected: &[String]) -> Result<GitOutput, String> {
+    revision(base)?;
+    if !head.is_empty() {
+        revision(head)?;
+    }
+    let repo = fs::canonicalize(repo).map_err(err)?;
+    let selected = paths(&repo, selected)?;
+    let mut argv = hardened(&repo, head.is_empty())?;
+    argv.extend(
+        [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=0",
+            "--no-color",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    argv.push(base.into());
+    if !head.is_empty() {
+        argv.push(head.into());
+    }
+    argv.push("--".into());
+    argv.extend(selected);
+    run_with_cap(&repo, argv, effective_diff_header_cap(), true)
+}
+
+/// Streaming header-only zero-context staged (`--cached`) diff for `nn-code check --staged`.
+pub fn diff_staged_headers_ranges(repo: &Path, selected: &[String]) -> Result<GitOutput, String> {
     let repo = fs::canonicalize(repo).map_err(err)?;
     let selected = paths(&repo, selected)?;
     let mut argv = hardened(&repo, false)?;
-    argv.extend(["diff","--cached","--no-ext-diff","--no-textconv","--unified=0","--no-color","--no-renames","--ignore-submodules=all"].iter().map(|s|s.to_string()));
+    argv.extend(
+        [
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=0",
+            "--no-color",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
     argv.push("--".into());
     argv.extend(selected);
-    run(&repo, argv)
+    run_with_cap(&repo, argv, effective_diff_header_cap(), true)
 }
 
 /// Hardened untracked file discovery for pre-add `nn-code check` working-tree scans.
@@ -167,5 +347,5 @@ pub fn untracked_files(repo: &Path, selected: &[String]) -> Result<GitOutput, St
     let mut argv = hardened(&repo, false)?;
     argv.extend(["ls-files", "--others", "--exclude-standard", "--"].iter().map(|s| s.to_string()));
     argv.extend(selected);
-    run(&repo, argv)
+    run_with_cap(&repo, argv, 1024 * 1024, false)
 }

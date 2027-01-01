@@ -46,6 +46,7 @@ const UNUSED_OPTIONS: &[(&str, bool)] = &[
     ("--db-path", true),
     ("--caller", true),
     ("--ignore-tests", false),
+    ("--include-public-api", false),
     ("--compact", false),
     ("--with-trace", false),
 ];
@@ -90,6 +91,7 @@ struct UnusedRequest {
     anchor_file: Option<String>,
     anchor_line: Option<usize>,
     ignore_tests: bool,
+    include_public_api: bool,
     max_steps: usize,
     chips_dir: Option<String>,
     foundry_dir: Option<String>,
@@ -107,6 +109,7 @@ impl UnusedRequest {
         let mut anchor_file_raw: Option<String> = None;
         let mut anchor_line: Option<usize> = None;
         let mut ignore_tests = false;
+        let mut include_public_api = false;
         let mut max_steps = DEFAULT_UNUSED_MAX_STEPS;
         let mut chips_dir = None;
         let mut foundry_dir = None;
@@ -123,6 +126,7 @@ impl UnusedRequest {
             if !takes_val {
                 match flag {
                     "--ignore-tests" => ignore_tests = true,
+                    "--include-public-api" => include_public_api = true,
                     "--compact" => compact = true,
                     "--with-trace" => with_trace = true,
                     _ => {}
@@ -237,6 +241,7 @@ impl UnusedRequest {
             anchor_file,
             anchor_line,
             ignore_tests,
+            include_public_api,
             max_steps,
             chips_dir,
             foundry_dir,
@@ -614,6 +619,293 @@ fn is_rust_unqualified_ident_at(src: &str, symbol: &str, line: usize, col: usize
     )
 }
 
+fn rust_parent_exposes_child_publicly(parent_src: &str, child_stem: &str, symbol: &str) -> bool {
+    use crate::lexer::{tokenize, TokKind};
+    let tokens = tokenize(Lang::Rust.lexer_lang(), parent_src);
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if matches!(&tokens[i].kind, TokKind::Ident(k) if k == "pub")
+            && tokens.get(i + 1).map(|t| &t.kind) != Some(&TokKind::Punct('('))
+        {
+            if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokKind::Ident(m)) if m == "mod")
+                && matches!(tokens.get(i + 2).map(|t| &t.kind), Some(TokKind::Ident(c)) if c == child_stem)
+            {
+                return true;
+            }
+            if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokKind::Ident(u)) if u == "use") {
+                let mut k = i + 2;
+                let mut mentions_child = false;
+                let mut has_glob = false;
+                while k < tokens.len() && tokens[k].kind != TokKind::Punct(';') {
+                    if matches!(&tokens[k].kind, TokKind::Ident(s) if s == symbol) {
+                        return true;
+                    }
+                    if matches!(&tokens[k].kind, TokKind::Ident(s) if s == child_stem) {
+                        mentions_child = true;
+                        let next_kind = tokens.get(k + 1).map(|t| &t.kind);
+                        if next_kind != Some(&TokKind::DoubleColon) {
+                            return true;
+                        }
+                    }
+                    if tokens[k].kind == TokKind::Punct('*') {
+                        has_glob = true;
+                    }
+                    k += 1;
+                }
+                if mentions_child && has_glob {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_rust_decl_unrestricted_pub_or_abi(decl_src: &str, symbol: &str, decl_line: usize) -> (bool, bool) {
+    use crate::lexer::{tokenize, TokKind};
+    let tokens = tokenize(Lang::Rust.lexer_lang(), decl_src);
+    let mut item_start = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.line == decl_line
+            && matches!(&tok.kind, TokKind::Ident(s) if s == symbol)
+            && idx >= 1
+        {
+            if let TokKind::Ident(kw) = &tokens[idx - 1].kind {
+                if matches!(
+                    kw.as_str(),
+                    "fn" | "const" | "static" | "struct" | "enum" | "type" | "trait" | "mod"
+                ) {
+                    let header = &tokens[item_start..idx - 1];
+                    let abi_export = header.iter().any(|t| {
+                        matches!(&t.kind, TokKind::Ident(h) if matches!(h.as_str(), "no_mangle" | "export_name"))
+                    });
+                    let unrestricted_pub = header.iter().enumerate().any(|(h_i, t)| {
+                        matches!(&t.kind, TokKind::Ident(h) if h == "pub")
+                            && header.get(h_i + 1).map(|n| &n.kind) != Some(&TokKind::Punct('('))
+                    });
+                    return (unrestricted_pub, abi_export);
+                }
+            }
+        }
+        if matches!(tok.kind, TokKind::Punct(';' | '{' | '}')) {
+            item_start = idx + 1;
+        }
+    }
+    (false, false)
+}
+
+fn is_public_library_api_export(
+    repo_root: &Path,
+    decl_file: &str,
+    decl_src: &str,
+    decl_lang: Lang,
+    symbol: &str,
+    decl_line: usize,
+) -> bool {
+    let Ok(abs_decl) = verify_confined_rel_path(repo_root, decl_file) else {
+        return false;
+    };
+    match decl_lang {
+        Lang::Rust => {
+            let (unrestricted_pub, abi_export) =
+                is_rust_decl_unrestricted_pub_or_abi(decl_src, symbol, decl_line);
+            if abi_export {
+                return true;
+            }
+            if !unrestricted_pub {
+                return false;
+            }
+            let mut cur_dir = abs_decl.parent();
+            let mut crate_dir_opt: Option<&Path> = None;
+            while let Some(d) = cur_dir {
+                if !d.starts_with(repo_root) {
+                    break;
+                }
+                if d.join("Cargo.toml").is_file() {
+                    crate_dir_opt = Some(d);
+                    break;
+                }
+                if d == repo_root {
+                    break;
+                }
+                cur_dir = d.parent();
+            }
+            let Some(crate_dir) = crate_dir_opt else {
+                return false;
+            };
+            let cargo_raw = fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap_or_default();
+            let custom_lib_rel = toml::from_str::<toml::Value>(&cargo_raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("lib")
+                        .and_then(|l| l.get("path"))
+                        .and_then(|p| p.as_str())
+                        .map(str::to_string)
+                });
+            let lib_root = if let Some(rel) = custom_lib_rel {
+                crate_dir.join(rel)
+            } else {
+                crate_dir.join("src").join("lib.rs")
+            };
+            let Ok(abs_lib_root) = fs::canonicalize(&lib_root) else {
+                return false;
+            };
+            if abs_decl == abs_lib_root {
+                return true;
+            }
+            let lib_root_src = fs::read_to_string(&abs_lib_root).unwrap_or_default();
+            let mut cur_mod_file = abs_decl.clone();
+            for _ in 0..16 {
+                if cur_mod_file == abs_lib_root {
+                    return true;
+                }
+                let fname = cur_mod_file
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let (child_stem, base_dir) = if fname == "mod.rs" {
+                    let Some(mod_dir) = cur_mod_file.parent() else {
+                        return true;
+                    };
+                    let stem = mod_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let Some(parent_dir) = mod_dir.parent() else {
+                        return true;
+                    };
+                    (stem, parent_dir.to_path_buf())
+                } else {
+                    let stem = cur_mod_file
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let Some(parent_dir) = cur_mod_file.parent() else {
+                        return true;
+                    };
+                    (stem, parent_dir.to_path_buf())
+                };
+                let mut candidates = vec![
+                    base_dir.join("lib.rs"),
+                    base_dir.join("mod.rs"),
+                ];
+                if let Some(dir_name) = base_dir.file_name().and_then(|s| s.to_str()) {
+                    if let Some(grand) = base_dir.parent() {
+                        candidates.push(grand.join(format!("{dir_name}.rs")));
+                    }
+                }
+                let parent_found = candidates
+                    .into_iter()
+                    .filter_map(|p| fs::canonicalize(p).ok())
+                    .find(|p| p.starts_with(crate_dir) && p.is_file() && *p != cur_mod_file);
+                let Some(parent_path) = parent_found else {
+                    return true;
+                };
+                let Ok(parent_src) = fs::read_to_string(&parent_path) else {
+                    return true;
+                };
+                if !rust_parent_exposes_child_publicly(&parent_src, &child_stem, symbol)
+                    && !rust_parent_exposes_child_publicly(&lib_root_src, &child_stem, symbol)
+                {
+                    return false;
+                }
+                cur_mod_file = parent_path;
+            }
+            true
+        }
+        Lang::Ts | Lang::Js => {
+            let line_exported = decl_src
+                .lines()
+                .nth(decl_line.saturating_sub(1))
+                .is_some_and(|l| l.trim_start().starts_with("export "));
+            if !line_exported {
+                return false;
+            }
+            let mut cur_dir = abs_decl.parent();
+            let mut pkg_dir_opt: Option<&Path> = None;
+            while let Some(d) = cur_dir {
+                if !d.starts_with(repo_root) {
+                    break;
+                }
+                if d.join("package.json").is_file() {
+                    pkg_dir_opt = Some(d);
+                    break;
+                }
+                if d == repo_root {
+                    break;
+                }
+                cur_dir = d.parent();
+            }
+            let Some(pkg_dir) = pkg_dir_opt else {
+                return false;
+            };
+            let Ok(pkg_raw) = fs::read_to_string(pkg_dir.join("package.json")) else {
+                return false;
+            };
+            let Ok(pkg_val) = serde_json::from_str::<Value>(&pkg_raw) else {
+                return false;
+            };
+            if pkg_val.get("private").and_then(Value::as_bool) == Some(true) {
+                return false;
+            }
+            let has_lib_entry = ["exports", "main", "module", "types", "typings"]
+                .iter()
+                .any(|k| pkg_val.get(*k).is_some());
+            if !has_lib_entry {
+                return false;
+            }
+            let rel_to_pkg = abs_decl
+                .strip_prefix(pkg_dir)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let stem = Path::new(&rel_to_pkg)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            matches!(
+                rel_to_pkg.as_str(),
+                "index.ts" | "index.js" | "src/index.ts" | "src/index.js" | "lib/index.ts" | "lib/index.js"
+            ) || (!stem.is_empty() && pkg_raw.contains(stem))
+        }
+        Lang::Python => {
+            if symbol.starts_with('_') {
+                return false;
+            }
+            let mut cur_dir = abs_decl.parent();
+            let mut has_pkg_manifest = false;
+            while let Some(d) = cur_dir {
+                if !d.starts_with(repo_root) {
+                    break;
+                }
+                if d.join("pyproject.toml").is_file() || d.join("setup.py").is_file() {
+                    has_pkg_manifest = true;
+                    break;
+                }
+                if d == repo_root {
+                    break;
+                }
+                cur_dir = d.parent();
+            }
+            if !has_pkg_manifest {
+                return false;
+            }
+            if decl_file.ends_with("__init__.py") {
+                return true;
+            }
+            abs_decl
+                .parent()
+                .map(|p| p.join("__init__.py"))
+                .and_then(|init_p| fs::read_to_string(init_p).ok())
+                .is_some_and(|s| s.contains(symbol))
+        }
+        _ => false,
+    }
+}
+
 fn verify_cross_file_tsjs_match_against_anchor(
     repo_root: &Path,
     cand_file: &str,
@@ -885,9 +1177,25 @@ fn stage_verify_consumers(
             vec![decl_lang]
         };
 
+        let public_api_export = decl_src_opt.as_deref().is_some_and(|src| {
+            is_public_library_api_export(
+                &env.req.repo_root,
+                &decl_file,
+                src,
+                decl_lang,
+                &sym,
+                decl_line,
+            )
+        });
+        item["publicApiExport"] = object!(public_api_export);
+
+        // `--scope` narrows declaration lookup only; consumer & barrel proof MUST scan the
+        // entire `--repo` (".") so cross-directory / cross-crate consumers are never missed.
+        let repo_wide_scopes = [".".to_string()];
+
         // Guard barrel `export * from './decl'` wildcard re-exports for exported TS/JS symbols.
         if decl_is_exported_tsjs {
-            for sc in &env.req.scopes {
+            for sc in &repo_wide_scopes {
                 for &sl in &search_langs {
                     if let Ok((star_hits, _, _, _)) = run_rg_json(
                         &env.req.repo_root,
@@ -926,10 +1234,10 @@ fn stage_verify_consumers(
             }
         }
 
-        // Collect all exact-word candidate hits across authorized scopes.
+        // Collect all exact-word candidate hits across the entire repository.
         let mut by_file: BTreeMap<String, Vec<(usize, usize, String)>> = BTreeMap::new();
         let mut rg_truncated = false;
-        for sc in &env.req.scopes {
+        for sc in &repo_wide_scopes {
             for &sl in &search_langs {
                 let (hits, trunc, _, _) =
                     run_rg_json(&env.req.repo_root, sc, sl, RgMatchMode::LiteralWord, &sym)?;
@@ -1151,6 +1459,16 @@ fn stage_verify_consumers(
             }
         }
 
+        if live_consumers.is_empty() && public_api_export && !env.req.include_public_api {
+            gaps.push(object!({
+                "file": decl_file,
+                "line": decl_line,
+                "col": decl_col,
+                "symbol": sym,
+                "code": "PUBLIC_LIBRARY_API_EXPORT",
+            }));
+        }
+
         // Deduplicate gaps by (file, line, col, code).
         let mut seen_gaps = BTreeSet::new();
         gaps.retain(|g| {
@@ -1173,9 +1491,17 @@ fn stage_verify_consumers(
     Ok(state)
 }
 
+fn is_structured_config_extension(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|ext| matches!(ext.as_str(), "json" | "toml" | "yaml" | "yml"))
+}
+
 fn scan_config_references(
     repo_root: &Path,
-    scopes: &[String],
+    decl_file: Option<&str>,
     symbol: &str,
 ) -> Result<(Vec<Value>, bool), String> {
     let rg = resolve_rg_bin()?;
@@ -1183,7 +1509,7 @@ fn scan_config_references(
     let mut seen = BTreeSet::new();
     let mut truncated = false;
 
-    for sc in scopes {
+    for sc in ["."] {
         let out = Command::new(&rg)
             .current_dir(repo_root)
             .args([
@@ -1229,6 +1555,12 @@ fn scan_config_references(
             let Some(norm) = normalize_rel_path(repo_root, path_raw) else {
                 continue;
             };
+            if !is_structured_config_extension(&norm) {
+                continue;
+            }
+            if decl_file.is_some_and(|df| df == norm) {
+                continue;
+            }
             if verify_confined_rel_path(repo_root, &norm).is_err() {
                 continue;
             }
@@ -1288,8 +1620,13 @@ fn stage_probe_configs(
             continue;
         }
         let sym = item["symbol"].as_str().unwrap_or("").to_string();
+        let decl_file_opt = item["declarations"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|d| d["file"].as_str())
+            .map(str::to_string);
         let (cfg_refs, trunc) =
-            scan_config_references(&env.req.repo_root, &env.req.scopes, &sym)?;
+            scan_config_references(&env.req.repo_root, decl_file_opt.as_deref(), &sym)?;
         if trunc {
             if let Some(gaps) = item["gaps"].as_array_mut() {
                 gaps.push(object!({
@@ -1330,9 +1667,10 @@ fn stage_emit_report(
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let sym_gaps = item["gaps"].as_array().cloned().unwrap_or_default();
+        let mut sym_gaps = item["gaps"].as_array().cloned().unwrap_or_default();
         let self_rec = item["selfRecursiveCount"].as_u64().unwrap_or(0);
         let early_stop = item["earlyStoppedOnWitness"].as_bool().unwrap_or(false);
+        let pub_api = item["publicApiExport"].as_bool().unwrap_or(false);
 
         let key = (
             anchor_resolved,
@@ -1350,7 +1688,15 @@ fn stage_emit_report(
         match verdict {
             "proven_unused" => unused_count += 1,
             "in_use_code" | "in_use_config" => in_use_count += 1,
-            "declaration_not_found" => not_found_count += 1,
+            "declaration_not_found" => {
+                not_found_count += 1;
+                let nf_gap = object!({
+                    "symbol": sym,
+                    "code": "DECLARATION_NOT_FOUND",
+                });
+                sym_gaps.push(nf_gap.clone());
+                all_gaps.push(nf_gap);
+            }
             _ => incomplete_count += 1,
         }
 
@@ -1370,6 +1716,9 @@ fn stage_emit_report(
                 "consumerCount": live.len(),
                 "configRefCount": cfg_refs.len(),
             });
+            if pub_api {
+                row["publicApiExport"] = object!(true);
+            }
             if let Some(d0) = decls.first() {
                 row["decl"] = object!({ "f": d0["file"], "l": d0["line"], "c": d0["col"] });
             }
@@ -1387,7 +1736,7 @@ fn stage_emit_report(
                     "l": c0["line"],
                 });
             }
-            if !sym_gaps.is_empty() && verdict == "incomplete_gap" {
+            if !sym_gaps.is_empty() && matches!(verdict, "incomplete_gap" | "declaration_not_found") {
                 row["gaps"] = Value::Array(sym_gaps);
             }
             results.push(row);
@@ -1396,6 +1745,7 @@ fn stage_emit_report(
                 "symbol": sym,
                 "unused": is_unused,
                 "verdict": verdict,
+                "publicApiExport": pub_api,
                 "earlyStoppedOnWitness": early_stop,
                 "selfRecursiveCount": self_rec,
                 "declarations": decls,
@@ -1410,14 +1760,17 @@ fn stage_emit_report(
         }
     }
 
-    let status = if incomplete_count > 0 && in_use_count == 0 && not_found_count == 0 {
+    let status = if incomplete_count > 0 {
         "incomplete"
-    } else if incomplete_count > 0 {
+    } else if not_found_count > 0 && in_use_count == 0 && unused_count == 0 {
+        "not_found"
+    } else if not_found_count > 0 {
         "incomplete"
     } else {
         "achieved"
     };
-    let all_unused = results.len() == unused_count && incomplete_count == 0;
+    let all_unused =
+        !results.is_empty() && results.len() == unused_count && incomplete_count == 0 && not_found_count == 0;
 
     let mut report = object!({
         "schema": "nnanything.nn-code.unused.v1",
@@ -1426,6 +1779,7 @@ fn stage_emit_report(
         "queryKind": "unused",
         "verdictAuthority": "deterministic_symbolic_receipts",
         "ignoreTests": env.req.ignore_tests,
+        "includePublicApi": env.req.include_public_api,
         "microChipUsed": env.micro_chip_used,
         "allUnused": all_unused,
         "symbolCount": results.len(),
@@ -1657,10 +2011,10 @@ pub(crate) fn run_in(session: &mut CodeSession, argv: &[String]) -> ExitCode {
             let incomplete = report["incompleteCount"].as_u64().unwrap_or(0) > 0;
             let status = report["status"].as_str().unwrap_or("achieved").to_string();
 
-            // Precedence: confirmed consumer / missing declaration (RC=1) > unresolved gap (RC=2) > proven unused (RC=0).
-            let exit_u8 = if in_use > 0 || not_found > 0 {
+            // Precedence: confirmed consumer (RC=1) > unresolved gap or missing declaration (RC=2) > proven unused (RC=0).
+            let exit_u8 = if in_use > 0 {
                 1u8
-            } else if incomplete {
+            } else if incomplete || not_found > 0 {
                 2u8
             } else {
                 0u8

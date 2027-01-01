@@ -701,9 +701,36 @@
         "version": 1
       },
       "version": 26
+    },
+    {
+      "request": {
+        "authorization": {
+          "role": "user",
+          "source": "AppSDK 真实仓对抗压测缺口闭环与 Apple 签名构建纪律会话，2026-12-31（America/Los_Angeles）",
+          "original_text": "已完成 nn-code 2.0.0-single-table+5825f17 的真实仓内部试点（appsdk、routecodex、zterm）和 14 项边界对抗测试，共发现 2 个 P0 缺口、1 个 P1 缺口和 1 个 P2 细节；编译不要搞那个practice，每次权限开始项目"
+        },
+        "base_version": 0,
+        "operation": "create",
+        "project_id": "nnanything",
+        "request_id": "nnanything-adversarial-p0-p1-p2-closures-20261231",
+        "requirement_id": "req-nn-code-adversarial-diff-scope-public-api-closures",
+        "text": "FEAT-proj-cb4a27fd-0015：一次性闭环真实仓内部试点与 14 项对抗测试发现的全部 2 P0 + 1 P1 + 1 P2 缺口及 Rust RFC 2795 格式串捕获：(1) P0 #1：git_readonly 新增 O(1) 内存流式 diff_headers_ranges / diff_staged_headers_ranges（仅保留 diff/---/+++/@@ 结构头、上限 4 MiB），彻底消除 Cargo.lock/大快照截断尾部源码检查，且任何头截断必 fail-closed 输出 GIT_DIFF_TRUNCATED 返回 RC=2；(2) P0 #2A & #2B：nn-code unused 的 --scope 仅限定声明搜索，代码消费者、export * 桶重导出与结构化配置绑定（严格限定 json/toml/yaml/yml 并排除声明自身）一律扫全 --repo；(3) P1 #3：新增库包公开导出保护（Cargo lib.rs 可达 pub/#[no_mangle]、非 private package.json 入口 export、Python 包 __init__.py 公开符号默认返回 RC=2 PUBLIC_LIBRARY_API_EXPORT，显式传 --include-public-api 才允许单仓内证伪）；(4) P2 #4：declaration_not_found 统一输出 DECLARATION_NOT_FOUND 缺口并返回 RC=2（与 RC=1 in_use_* 解耦）；(5) ast_verify 支持确定性 Rust RFC 2795 格式宏 \"{err}\" 内联捕获值流核验。\nappsdk-feature: {\"feature_id\": \"FEAT-proj-cb4a27fd-0015\", \"files\": [\".appsdk/requirements.json\", \"docs/skills/nn-code/SKILL.md\", \"scripts/native/adaptive_check.rs\", \"scripts/native/ast_verify.rs\", \"scripts/native/git_readonly.rs\", \"scripts/native/nn_code.rs\", \"scripts/native/unused_verify.rs\", \"tests/nn-code-alpha-precision-and-unused.test.mjs\"], \"acceptance_cmd\": \"node scripts/build-native-infer.mjs && node --test tests/nn-code-alpha-precision-and-unused.test.mjs tests/nn-code-auto-harvest-and-ast-check.test.mjs tests/nncode-modular-foundry-governance.test.mjs tests/macos-codesign-gate.test.mjs\"}"
+      },
+      "result": {
+        "authorization": {
+          "role": "user",
+          "source": "AppSDK 真实仓对抗压测缺口闭环与 Apple 签名构建纪律会话，2026-12-31（America/Los_Angeles）",
+          "original_text": "已完成 nn-code 2.0.0-single-table+5825f17 的真实仓内部试点（appsdk、routecodex、zterm）和 14 项边界对抗测试，共发现 2 个 P0 缺口、1 个 P1 缺口和 1 个 P2 细节；编译不要搞那个practice，每次权限开始项目"
+        },
+        "requirement_id": "req-nn-code-adversarial-diff-scope-public-api-closures",
+        "status": "active",
+        "text": "FEAT-proj-cb4a27fd-0015：一次性闭环真实仓内部试点与 14 项对抗测试发现的全部 2 P0 + 1 P1 + 1 P2 缺口及 Rust RFC 2795 格式串捕获：(1) P0 #1：git_readonly 新增 O(1) 内存流式 diff_headers_ranges / diff_staged_headers_ranges（仅保留 diff/---/+++/@@ 结构头、上限 4 MiB），彻底消除 Cargo.lock/大快照截断尾部源码检查，且任何头截断必 fail-closed 输出 GIT_DIFF_TRUNCATED 返回 RC=2；(2) P0 #2A & #2B：nn-code unused 的 --scope 仅限定声明搜索，代码消费者、export * 桶重导出与结构化配置绑定（严格限定 json/toml/yaml/yml 并排除声明自身）一律扫全 --repo；(3) P1 #3：新增库包公开导出保护（Cargo lib.rs 可达 pub/#[no_mangle]、非 private package.json 入口 export、Python 包 __init__.py 公开符号默认返回 RC=2 PUBLIC_LIBRARY_API_EXPORT，显式传 --include-public-api 才允许单仓内证伪）；(4) P2 #4：declaration_not_found 统一输出 DECLARATION_NOT_FOUND 缺口并返回 RC=2（与 RC=1 in_use_* 解耦）；(5) ast_verify 支持确定性 Rust RFC 2795 格式宏 \"{err}\" 内联捕获值流核验。\nappsdk-feature: {\"feature_id\": \"FEAT-proj-cb4a27fd-0015\", \"files\": [\".appsdk/requirements.json\", \"docs/skills/nn-code/SKILL.md\", \"scripts/native/adaptive_check.rs\", \"scripts/native/ast_verify.rs\", \"scripts/native/git_readonly.rs\", \"scripts/native/nn_code.rs\", \"scripts/native/unused_verify.rs\", \"tests/nn-code-alpha-precision-and-unused.test.mjs\"], \"acceptance_cmd\": \"node scripts/build-native-infer.mjs && node --test tests/nn-code-alpha-precision-and-unused.test.mjs tests/nn-code-auto-harvest-and-ast-check.test.mjs tests/nncode-modular-foundry-governance.test.mjs tests/macos-codesign-gate.test.mjs\"}",
+        "version": 1
+      },
+      "version": 27
     }
   ],
   "project_id": "nnanything",
   "schema_version": 1,
-  "version": 26
+  "version": 27
 }

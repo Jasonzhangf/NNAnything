@@ -538,6 +538,82 @@ const RUST_TRANSPARENT_EXPR_MACROS: &[&str] = &[
     "ensure",
 ];
 
+// Closed static list of Rust format-string macros supporting RFC 2795 `{ident}` / `{ident:...}`
+// implicit lexical variable capture (not a protocol table).
+const RUST_FORMAT_CAPTURE_MACROS: &[&str] = &[
+    "format",
+    "format_args",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "write",
+    "writeln",
+    "panic",
+    "unreachable",
+    "todo",
+    "unimplemented",
+    "anyhow",
+    "bail",
+    "ensure",
+];
+
+fn is_char_inside_rust_string_literal(raw_line: &str, char_idx0: usize) -> bool {
+    let chars: Vec<char> = raw_line.chars().collect();
+    if char_idx0 >= chars.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < char_idx0 {
+        if !in_str {
+            if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
+                return false;
+            }
+            if chars[i] == '"' {
+                in_str = true;
+            }
+            i += 1;
+        } else {
+            if chars[i] == '\\' {
+                i += 2;
+                continue;
+            }
+            if chars[i] == '"' {
+                in_str = false;
+            }
+            i += 1;
+        }
+    }
+    in_str
+}
+
+fn is_rust_rfc2795_brace_capture(raw_line: &str, col_1based: usize, symbol: &str) -> bool {
+    let idx0 = col_1based.saturating_sub(1);
+    if idx0 == 0 || !is_char_inside_rust_string_literal(raw_line, idx0) {
+        return false;
+    }
+    let chars: Vec<char> = raw_line.chars().collect();
+    let sym_chars: Vec<char> = symbol.chars().collect();
+    if idx0 + sym_chars.len() >= chars.len() {
+        return false;
+    }
+    if chars[idx0..idx0 + sym_chars.len()] != sym_chars[..] {
+        return false;
+    }
+    if !matches!(chars[idx0 + sym_chars.len()], '}' | ':') {
+        return false;
+    }
+    let mut open_braces = 0usize;
+    let mut k = idx0;
+    while k > 0 && chars[k - 1] == '{' {
+        open_braces += 1;
+        k -= 1;
+    }
+    // Odd number of preceding `{` means an unescaped `{ident}` capture (`{{ident}}` has 2 -> escaped).
+    open_braces % 2 == 1
+}
+
 const HOST_CONSOLE_METHODS: &[&str] = &["log", "info", "warn", "error", "debug", "trace"];
 
 fn is_tsjs_catch_decl(tokens: &[Token], ident_idx: usize) -> Option<(usize, usize)> {
@@ -1158,10 +1234,12 @@ pub fn verify_prepared_site_ast(
     let raw_line = prepared.lines.get(line.saturating_sub(1)).copied().unwrap_or("");
     let mut unrelated_macros = Vec::new();
     let mut enclosing_macros: Vec<&str> = Vec::new();
+    let mut enclosing_macro_spans: Vec<(usize, usize, &str)> = Vec::new();
     for (start, end, name) in &prepared.macro_ranges {
         if (tokens[*start].line, tokens[*start].col) < (line, col)
             && (line, col) < (tokens[*end].line, tokens[*end].col) {
             enclosing_macros.push(name.as_str());
+            enclosing_macro_spans.push((*start, *end, name.as_str()));
         } else {
             unrelated_macros.push(tokens[*start].line);
         }
@@ -1185,6 +1263,89 @@ pub fn verify_prepared_site_ast(
     }
 
     let Some(t_idx) = hit_tok_idx else {
+        if lang == Lang::Rust
+            && !enclosing_macro_spans.is_empty()
+            && enclosing_macros.iter().all(|m| {
+                RUST_TRANSPARENT_EXPR_MACROS.contains(m)
+                    && !prepared.defined_or_aliased_macros.contains(*m)
+            })
+            && enclosing_macro_spans
+                .last()
+                .is_some_and(|(_, _, inner)| RUST_FORMAT_CAPTURE_MACROS.contains(inner))
+            && is_rust_rfc2795_brace_capture(raw_line, col, target_symbol)
+        {
+            let &(m_start, m_end, inner_mac) = enclosing_macro_spans.last().unwrap();
+            let has_named_override = (m_start..=m_end.min(tokens.len().saturating_sub(1))).any(|k| {
+                matches!(&tokens[k].kind, TokKind::Ident(s) if s == target_symbol)
+                    && tokens.get(k + 1).map(|t| &t.kind) == Some(&TokKind::Punct('='))
+            });
+            if has_named_override {
+                return SiteAnalysis {
+                    fact_state: "blocking_gap",
+                    entity_kind: "macro_interior_site".to_string(),
+                    end_line: line,
+                    end_col: col + target_symbol.chars().count(),
+                    caller_symbol: None,
+                    linked_symbol: Some(inner_mac.to_string()),
+                    resolved_dep_files: Vec::new(),
+                    gap_code: Some("RUST_SITE_INSIDE_UNEXPANDED_MACRO".to_string()),
+                    unrelated_macro_lines: unrelated_macros,
+                };
+            }
+            let enclosing_fn = blocks
+                .iter()
+                .filter(|b| b.kind == "fn" && line >= b.start_line && line <= b.end_line)
+                .min_by_key(|b| b.end_line.saturating_sub(b.start_line));
+            let cross_fn_shadow = if anchor_file == Some(rel_path) {
+                if let Some(al) = anchor_line {
+                    let anchor_fn = blocks
+                        .iter()
+                        .filter(|b| b.kind == "fn" && al >= b.start_line && al <= b.end_line)
+                        .min_by_key(|b| b.end_line.saturating_sub(b.start_line));
+                    anchor_fn.is_some()
+                        && anchor_fn.map(|f| (f.start_line, f.end_line))
+                            != enclosing_fn.map(|f| (f.start_line, f.end_line))
+                } else {
+                    enclosing_fn.is_some_and(|f| {
+                        f.name != target_symbol && f.params_and_locals.contains_key(target_symbol)
+                    })
+                }
+            } else {
+                enclosing_fn.is_some_and(|f| {
+                    f.name != target_symbol && f.params_and_locals.contains_key(target_symbol)
+                })
+            };
+            if cross_fn_shadow {
+                return SiteAnalysis {
+                    fact_state: "verified_non_match",
+                    entity_kind: "local_shadow".to_string(),
+                    end_line: line,
+                    end_col: col + target_symbol.chars().count(),
+                    caller_symbol: enclosing_fn.map(|f| f.name.clone()),
+                    linked_symbol: None,
+                    resolved_dep_files: Vec::new(),
+                    gap_code: None,
+                    unrelated_macro_lines: unrelated_macros,
+                };
+            }
+            let (f_state, e_kind) = match query_kind {
+                QueryKind::ValueFlowSink => ("verified_match", "flow_sink_read"),
+                QueryKind::Symbols => ("verified_match", "reference"),
+                QueryKind::ValueFlowOrigin => ("verified_non_match", "read_only_not_origin"),
+                QueryKind::Calls => ("verified_non_match", "non_call_reference"),
+            };
+            return SiteAnalysis {
+                fact_state: f_state,
+                entity_kind: e_kind.to_string(),
+                end_line: line,
+                end_col: col + target_symbol.chars().count(),
+                caller_symbol: enclosing_fn.map(|f| f.name.clone()),
+                linked_symbol: None,
+                resolved_dep_files: Vec::new(),
+                gap_code: None,
+                unrelated_macro_lines: unrelated_macros,
+            };
+        }
         return SiteAnalysis {
             fact_state: "verified_non_match",
             entity_kind: "comment_or_string_literal".to_string(),
@@ -1870,5 +2031,46 @@ def neighbor():
         let sites = extract_callees_in_fn(src, Lang::Python, "target", None);
         assert_eq!(sites.iter().map(|s| s.callee.as_str()).collect::<Vec<_>>(), vec!["check", "helper", "wrap"]);
         assert_eq!(sites[0].end_col, sites[0].col + "check".len());
+    }
+
+    #[test]
+    fn rust_rfc2795_format_brace_capture_verifies_sink_and_rejects_escaped_or_shadowed() {
+        let src = "\
+fn handle_a(res: Result<i32, String>) {
+    if let Err(err) = res {
+        eprintln!(\"failed: {err}\");
+        let _msg = format!(\"dbg={err:?}, lit={{err}}\");
+        let _plain = \"{err}\";
+    }
+}
+fn handle_b(res: Result<i32, String>) {
+    if let Err(err) = res {
+        eprintln!(\"other: {err}\");
+    }
+}
+";
+        let sink_at = |line, col| {
+            verify_site_ast(
+                std::path::Path::new("."),
+                "a.rs",
+                src,
+                Lang::Rust,
+                QueryKind::ValueFlowSink,
+                AtomicOp::VerifyRefAt,
+                "err",
+                line,
+                col,
+                Some("a.rs"),
+                Some(2),
+                None,
+                None,
+            )
+        };
+        assert_eq!(sink_at(3, 29).fact_state, "verified_match");
+        assert_eq!(sink_at(3, 29).entity_kind, "flow_sink_read");
+        assert_eq!(sink_at(4, 34).fact_state, "verified_match");
+        assert_eq!(sink_at(4, 48).fact_state, "verified_non_match"); // escaped {{err}}
+        assert_eq!(sink_at(5, 24).fact_state, "verified_non_match"); // plain string literal
+        assert_eq!(sink_at(10, 28).fact_state, "verified_non_match"); // different fn scope
     }
 }

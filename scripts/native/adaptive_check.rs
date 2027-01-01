@@ -861,11 +861,13 @@ fn stage_resolve_targets(env: &mut CheckRuntimeEnv<'_>, mut state: Value) -> Res
     match env.req.mode {
         TargetMode::AllFiles => {
             state["diffActive"] = object!(false);
+            state["diffTruncated"] = object!(false);
             state["targetScopes"] = object!(env.req.scopes);
             state["changedRanges"] = object!({});
         }
         TargetMode::StagedDiff => {
-            let out = git_readonly::diff_staged_ranges(&env.req.repo_root, &env.req.scopes)?;
+            let out =
+                git_readonly::diff_staged_headers_ranges(&env.req.repo_root, &env.req.scopes)?;
             if out.exit_code != 0 {
                 return Err(format!("GIT_STAGED_DIFF_FAILED: {}", out.stderr));
             }
@@ -876,6 +878,7 @@ fn stage_resolve_targets(env: &mut CheckRuntimeEnv<'_>, mut state: Value) -> Res
                 .cloned()
                 .collect();
             state["diffActive"] = object!(true);
+            state["diffTruncated"] = object!(out.truncated);
             state["targetScopes"] = object!(files);
             state["changedRanges"] = serde_json::to_value(&ranges).map_err(|e| e.to_string())?;
         }
@@ -885,13 +888,16 @@ fn stage_resolve_targets(env: &mut CheckRuntimeEnv<'_>, mut state: Value) -> Res
                 Some((b, h)) => (b, h.trim_start_matches('.')),
                 None => (raw_rev, ""),
             };
-            let out = git_readonly::diff_ranges(&env.req.repo_root, base, head, &env.req.scopes)?;
+            let out =
+                git_readonly::diff_headers_ranges(&env.req.repo_root, base, head, &env.req.scopes)?;
             if out.exit_code != 0 {
                 return Err(format!("GIT_DIFF_FAILED: {}", out.stderr));
             }
+            let mut diff_truncated = out.truncated;
             let mut ranges = parse_unified_zero_ranges(&out.stdout);
             if env.req.mode == TargetMode::WorkingTreeDiff {
                 if let Ok(untracked) = git_readonly::untracked_files(&env.req.repo_root, &env.req.scopes) {
+                    diff_truncated |= untracked.truncated;
                     if untracked.exit_code == 0 {
                         for line in untracked.stdout.lines() {
                             let trimmed = line.trim();
@@ -910,6 +916,7 @@ fn stage_resolve_targets(env: &mut CheckRuntimeEnv<'_>, mut state: Value) -> Res
                 .cloned()
                 .collect();
             state["diffActive"] = object!(true);
+            state["diffTruncated"] = object!(diff_truncated);
             state["targetScopes"] = object!(files);
             state["changedRanges"] = serde_json::to_value(&ranges).map_err(|e| e.to_string())?;
         }
@@ -1037,6 +1044,9 @@ fn stage_adaptive_verify(env: &mut CheckRuntimeEnv<'_>, mut state: Value) -> Res
     let mut gaps: Vec<Value> = Vec::new();
     let mut any_chip_used = false;
 
+    if state["diffTruncated"].as_bool() == Some(true) {
+        gaps.push(object!({"code": "GIT_DIFF_TRUNCATED"}));
+    }
     if state["astTruncated"].as_bool() == Some(true) {
         gaps.push(object!({"code": "CHECK_AST_CANDIDATE_LIMIT"}));
     }
@@ -1699,8 +1709,16 @@ pub(crate) fn run_in(session: &mut CodeSession, argv: &[String]) -> ExitCode {
             let status = report["status"].as_str().unwrap_or("achieved").to_string();
             let violation_count = report["violationCount"].as_u64().unwrap_or(0);
             let incomplete = status == "incomplete";
+            let first_gap_code = report["gaps"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|g| g["code"].as_str());
             let term_reason = if violation_count > 0 {
                 Some("VIOLATIONS_DETECTED")
+            } else if first_gap_code == Some("GIT_DIFF_TRUNCATED") {
+                Some("GIT_DIFF_TRUNCATED")
+            } else if first_gap_code == Some("CHECK_AST_CANDIDATE_LIMIT") {
+                Some("CHECK_AST_CANDIDATE_LIMIT")
             } else if incomplete {
                 Some("CHECK_STEP_BUDGET_EXHAUSTED")
             } else {

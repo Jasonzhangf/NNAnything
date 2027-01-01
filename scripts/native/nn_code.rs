@@ -130,7 +130,7 @@ const OUTPUT_MODE_SPECS: &[OutputSpec] = &[
         "terminalReason", "verifiedCount", "verifiedMatches", "gaps", "unverifiedCandidates",
         "diagnosticHint", "skippedExtensions", "executionTrace", "provenanceCommand", "looseMatches", "looseCount", "pattern", "matches", "matchCount", "matchTruncated", "regex", "resolvedAnchor", "candidateAnchors", "mode", "symbolCount", "symbols", "skippedFiles", "truncated",
         "violationCount", "violations", "dismissedCount", "dismissed", "candidateCount", "microChipUsed", "configSource", "verdictAuthority",
-        "allUnused", "unusedCount", "inUseCount", "notFoundCount", "incompleteCount", "ignoreTests", "results",
+        "allUnused", "unusedCount", "inUseCount", "notFoundCount", "incompleteCount", "ignoreTests", "includePublicApi", "results",
     ]) },
 ];
 
@@ -574,7 +574,7 @@ Usage:
   nn-code value-flow      --repo <dir> --scope <rel_path> [--language <lang>] --symbol <var> [--direction <origin|sink|both>]
   nn-code ast             --repo <dir> [--scope <rel_path[,...]>] --pattern <ast_pat> [--language <lang>] [--selector <kind>] [--strictness <mode>] [--max-results <1..500>] [--compact]
   nn-code check           --repo <dir> [--staged | --rev <spec> | --all-files] [--scope <rel_path[,...]>] [--config <rel_toml>] [--rule <id[,...]>] [--max-steps <1..512>] [--compact]
-  nn-code unused          --repo <dir> [--scope <rel_path[,...]>] --symbol <name[,name2]> [--language <lang>] [--anchor-file <rel_path>] [--anchor-line <n>] [--ignore-tests] [--max-steps <1..256>] [--compact]
+  nn-code unused          --repo <dir> [--scope <rel_path[,...]>] --symbol <name[,name2]> [--language <lang>] [--anchor-file <rel_path>] [--anchor-line <n>] [--ignore-tests] [--include-public-api] [--max-steps <1..256>] [--compact]
   nn-code search          --repo <dir> --scope <rel_path> --pattern <text> [--regex | --word] [--language <lang>]
   nn-code symbols         --scope <rel_path> --list [--max-results <n>]
   nn-code trace           <--run-id <run_id>|--last [--repo <dir>] [--caller <app>]> [--compact]

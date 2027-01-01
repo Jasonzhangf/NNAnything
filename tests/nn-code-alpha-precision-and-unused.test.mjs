@@ -14,7 +14,10 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
-const NN_CODE_BIN = join(REPO_ROOT, "dist", "bin", "nn-code");
+const NN_CODE_BIN =
+  process.env.NN_CODE_TEST_BIN ||
+  process.env.NN_CODE_BIN ||
+  join(REPO_ROOT, "dist", "bin", "nn-code");
 const INSTALLED_CHIPS_DIR = "/Users/fanzhang/.nn-node/models/chips";
 
 const TEST_ENV = {
@@ -625,6 +628,295 @@ test("Part B: nn-code unused proves zero-consumer ablation, 1-step witness early
     assert.equal(shadowRustRes.status, 0, `cross-file shadowed Rust fn must prove unused: ${shadowRustRes.stdout}`);
     assert.equal(shadowRustRes.json.results[0].unused, true);
     assert.equal(shadowRustRes.json.results[0].verdict, "proven_unused");
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("Part C: Adversarial P0/P1/P2 closures (large diff O(1) headers, repo-wide unused --scope, library public API guard, RC=2 not_found, RFC 2795 {err})", () => {
+  const work = mkdtempSync(join(tmpdir(), "nncode-adversarial-closures-"));
+  try {
+    const dbPath = join(work, "state.sqlite3");
+
+    // 1. P0 #1 + RFC 2795 {err}: 715 KiB leading file `src/aaa_big.txt` MUST NOT starve `src/zzz_bad.rs`
+    const diffRepo = join(work, "diff-repo");
+    mkdirSync(join(diffRepo, "src"), { recursive: true });
+    mkdirSync(join(diffRepo, ".nncode"), { recursive: true });
+    initGitRepo(diffRepo);
+    writeFileSync(
+      join(diffRepo, ".nncode", "checks.toml"),
+      [
+        "use_defaults = true",
+        "",
+        "[[rules]]",
+        'id = "unhandled-error-binding"',
+        'severity = "error"',
+        'message = "Error binding must be consumed"',
+        'verify_flow_capture = "ERR"',
+        "patterns = [",
+        '  { lang = "rust", ast = "if let Err($ERR) = $EXPR { $$$BODY }" },',
+        "]",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(join(diffRepo, "README.md"), "seed\n");
+    spawnSync("git", ["add", "README.md", ".nncode/checks.toml"], { cwd: diffRepo });
+    spawnSync("git", ["commit", "-q", "-m", "seed"], { cwd: diffRepo });
+
+    const bigLine = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    writeFileSync(join(diffRepo, "src", "aaa_big.txt"), bigLine.repeat(11000)); // ~715 KiB
+    writeFileSync(
+      join(diffRepo, "src", "mmm_handled.rs"),
+      [
+        "pub fn run_clean(op: Result<i32, String>) {",
+        "    if let Err(err) = op {",
+        '        eprintln!("failed: {err}");',
+        "    }",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(diffRepo, "src", "zzz_bad.rs"),
+      [
+        "pub fn crash_prod(x: Option<i32>) -> i32 {",
+        "    x.unwrap()",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    spawnSync("git", ["add", "src/aaa_big.txt", "src/mmm_handled.rs", "src/zzz_bad.rs"], {
+      cwd: diffRepo,
+    });
+
+    const bigStagedCheck = runNnCode([
+      "check",
+      "--repo",
+      diffRepo,
+      "--staged",
+      "--compact",
+      "--db-path",
+      dbPath,
+    ]);
+    assert.equal(
+      bigStagedCheck.status,
+      1,
+      `715 KiB leading file must NOT mask trailing zzz_bad.rs violation: ${bigStagedCheck.stdout}`,
+    );
+    assert.equal(bigStagedCheck.json.violationCount, 1);
+    assert.equal(bigStagedCheck.json.violations[0].f, "src/zzz_bad.rs");
+    assert.equal(bigStagedCheck.json.dismissedCount, 1, "RFC 2795 eprintln!(\"{err}\") must dismiss unhandled-error-binding");
+    assert.equal(bigStagedCheck.json.gaps.length, 0);
+
+    // Fix zzz_bad.rs, then force header cap truncation via NN_CODE_MAX_DIFF_HEADER_BYTES=128 -> fail-closed RC=2 GIT_DIFF_TRUNCATED
+    writeFileSync(
+      join(diffRepo, "src", "zzz_bad.rs"),
+      "pub fn safe_prod(x: Option<i32>) -> i32 { x.unwrap_or_default() }\n",
+    );
+    for (let idx = 0; idx < 8; idx += 1) {
+      writeFileSync(join(diffRepo, "src", `extra_${idx}.rs`), `pub fn f_${idx}() -> i32 { ${idx} }\n`);
+    }
+    spawnSync("git", ["add", "src"], { cwd: diffRepo });
+
+    const cleanBigCheck = runNnCode([
+      "check",
+      "--repo",
+      diffRepo,
+      "--staged",
+      "--compact",
+      "--db-path",
+      dbPath,
+    ]);
+    assert.equal(cleanBigCheck.status, 0, `clean big diff must pass RC=0: ${cleanBigCheck.stdout}`);
+
+    const truncHeaderCheck = runNnCode(
+      ["check", "--repo", diffRepo, "--staged", "--compact", "--db-path", dbPath],
+      { env: { NN_CODE_MAX_DIFF_HEADER_BYTES: "128" } },
+    );
+    assert.equal(
+      truncHeaderCheck.status,
+      2,
+      `header truncation with 0 violations must fail closed with RC=2: ${truncHeaderCheck.stdout}`,
+    );
+    assert.equal(truncHeaderCheck.json.status, "incomplete");
+    assert.ok(
+      truncHeaderCheck.json.gaps.some((g) => g.code === "GIT_DIFF_TRUNCATED"),
+      `expected GIT_DIFF_TRUNCATED gap, got ${truncHeaderCheck.stdout}`,
+    );
+
+    // 2. P0 #2A & #2B + P1 #3 + P2 #4: Workspace repo with library crate (`sublib`) + sibling consumer (`app/src/tables.rs`)
+    const wsRepo = join(work, "ws-repo");
+    mkdirSync(join(wsRepo, "sublib", "src", "ontology"), { recursive: true });
+    mkdirSync(join(wsRepo, "sublib", "src", "priv_mod"), { recursive: true });
+    mkdirSync(join(wsRepo, "app", "src"), { recursive: true });
+
+    writeFileSync(
+      join(wsRepo, "sublib", "Cargo.toml"),
+      ['[package]', 'name = "sublib"', 'version = "0.1.0"', 'edition = "2021"', ""].join("\n"),
+    );
+    writeFileSync(
+      join(wsRepo, "sublib", "src", "lib.rs"),
+      [
+        "pub mod ontology;",
+        "mod priv_mod;",
+        "pub use priv_mod::exported_only;",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(wsRepo, "sublib", "src", "ontology", "mod.rs"),
+      "pub mod operators;\n",
+    );
+    writeFileSync(
+      join(wsRepo, "sublib", "src", "ontology", "operators.rs"),
+      [
+        "pub fn pla_unique(x: i32) -> i32 { x + 1 }",
+        "pub fn lookup_unique(x: i32) -> i32 { x + 2 }",
+        "pub(crate) fn internal_dead(x: i32) -> i32 { x + 3 }",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(wsRepo, "sublib", "src", "priv_mod", "mod.rs"),
+      [
+        "pub fn exported_only() -> i32 { 1 }",
+        "pub fn unexported_in_priv_mod() -> i32 { 2 }",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(wsRepo, "app", "src", "tables.rs"),
+      [
+        "pub fn run_table() -> i32 {",
+        "    sublib::ontology::operators::pla_unique(41)",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    // P0 #2A: `--scope sublib/src` narrows declaration lookup ONLY; cross-dir consumer in `app/src/tables.rs` MUST return RC=1!
+    const scopedInUse = runNnCode([
+      "unused",
+      "--repo",
+      wsRepo,
+      "--scope",
+      "sublib/src",
+      "--symbol",
+      "pla_unique",
+      "--ignore-tests",
+      "--compact",
+      "--db-path",
+      dbPath,
+    ]);
+    assert.equal(
+      scopedInUse.status,
+      1,
+      `unused --scope sublib/src must still find consumer in app/src/tables.rs: ${scopedInUse.stdout}`,
+    );
+    assert.equal(scopedInUse.json.allUnused, false);
+    assert.equal(scopedInUse.json.results[0].verdict, "in_use_code");
+    assert.equal(scopedInUse.json.results[0].firstWitness.f, "app/src/tables.rs");
+
+    // P0 #2B: Single-file `--scope sublib/src/priv_mod/mod.rs` MUST NOT count `.rs` declaration file as `firstConfigRef`!
+    const singleFileScope = runNnCode([
+      "unused",
+      "--repo",
+      wsRepo,
+      "--scope",
+      "sublib/src/priv_mod/mod.rs",
+      "--symbol",
+      "unexported_in_priv_mod",
+      "--compact",
+      "--db-path",
+      dbPath,
+    ]);
+    assert.equal(
+      singleFileScope.status,
+      0,
+      `single-file --scope on unexported private-mod fn must return RC=0 without self config ref: ${singleFileScope.stdout}`,
+    );
+    assert.equal(singleFileScope.json.results[0].configRefCount, 0);
+    assert.equal(singleFileScope.json.results[0].verdict, "proven_unused");
+
+    // P1 #3: Library public API export `lookup_unique` -> RC=2 `PUBLIC_LIBRARY_API_EXPORT` by default, RC=0 with `--include-public-api`, while `pub(crate) fn internal_dead` -> RC=0 directly!
+    const libPubDefault = runNnCode([
+      "unused",
+      "--repo",
+      wsRepo,
+      "--symbol",
+      "lookup_unique",
+      "--compact",
+      "--db-path",
+      dbPath,
+    ]);
+    assert.equal(
+      libPubDefault.status,
+      2,
+      `library public API export must return RC=2 by default: ${libPubDefault.stdout}`,
+    );
+    assert.equal(libPubDefault.json.results[0].unused, false);
+    assert.equal(libPubDefault.json.results[0].publicApiExport, true);
+    assert.equal(libPubDefault.json.results[0].verdict, "incomplete_gap");
+    assert.ok(
+      libPubDefault.json.gaps.some((g) => g.code === "PUBLIC_LIBRARY_API_EXPORT"),
+    );
+
+    const libPubOptIn = runNnCode([
+      "unused",
+      "--repo",
+      wsRepo,
+      "--symbol",
+      "lookup_unique",
+      "--include-public-api",
+      "--compact",
+      "--db-path",
+      dbPath,
+    ]);
+    assert.equal(
+      libPubOptIn.status,
+      0,
+      `--include-public-api must allow proving 0 internal consumers: ${libPubOptIn.stdout}`,
+    );
+    assert.equal(libPubOptIn.json.results[0].unused, true);
+    assert.equal(libPubOptIn.json.results[0].publicApiExport, true);
+    assert.equal(libPubOptIn.json.results[0].verdict, "proven_unused");
+
+    const crateInternal = runNnCode([
+      "unused",
+      "--repo",
+      wsRepo,
+      "--symbol",
+      "internal_dead",
+      "--compact",
+      "--db-path",
+      dbPath,
+    ]);
+    assert.equal(crateInternal.status, 0, `pub(crate) fn must return RC=0 directly: ${crateInternal.stdout}`);
+    assert.equal(crateInternal.json.results[0].unused, true);
+
+    // P2 #4: `declaration_not_found` returns RC=2 (`DECLARATION_NOT_FOUND`), distinct from RC=1 (`in_use_*`)
+    const notFoundRes = runNnCode([
+      "unused",
+      "--repo",
+      wsRepo,
+      "--symbol",
+      "nonexistent_symbol_xyz",
+      "--compact",
+      "--db-path",
+      dbPath,
+    ]);
+    assert.equal(
+      notFoundRes.status,
+      2,
+      `declaration_not_found must return RC=2 instead of RC=1: ${notFoundRes.stdout}`,
+    );
+    assert.equal(notFoundRes.json.status, "not_found");
+    assert.equal(notFoundRes.json.allUnused, false);
+    assert.equal(notFoundRes.json.notFoundCount, 1);
+    assert.equal(notFoundRes.json.results[0].verdict, "declaration_not_found");
+    assert.ok(
+      notFoundRes.json.gaps.some((g) => g.code === "DECLARATION_NOT_FOUND"),
+    );
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
