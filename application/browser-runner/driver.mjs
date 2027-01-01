@@ -11,7 +11,7 @@ import { once } from "node:events";
 import { createServer, createConnection } from "node:net";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { appendFile, mkdir, readFile, mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdir, readFile, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
@@ -1402,6 +1402,32 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           el.surfaceKind="control";
         }
       }
+      const validationErrorCount = Array.from(
+        document.querySelectorAll("[aria-invalid='true'], [data-validation-error='true'], .field-error"),
+      ).filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width >= 4 && r.height >= 4 && effOpacity(el) > 0.05;
+      }).length;
+      const hasErrorAlert = Array.from(
+        document.querySelectorAll("[role='alert'], [data-error-toast='true']"),
+      ).some((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width >= 4 && r.height >= 4 && effOpacity(el) > 0.05;
+      });
+      const streamNodes = Array.from(
+        document.querySelectorAll("[data-stream-active], [data-stream='true'], progress, [role='progressbar']"),
+      ).filter((el) => effOpacity(el) > 0.05);
+      const streamActive = streamNodes.some(
+        (el) =>
+          el.getAttribute("data-stream-active") === "true" ||
+          (el.getAttribute("aria-busy") === "true" && el.getAttribute("data-stream") === "true"),
+      );
+      let streamProgress = 0;
+      for (const el of streamNodes) {
+        const valAttr = Number(el.getAttribute("aria-valuenow") ?? el.getAttribute("value") ?? 0);
+        if (Number.isFinite(valAttr) && valAttr > 0) streamProgress += Math.round(valAttr);
+        streamProgress += (el.innerText || el.textContent || "").trim().length;
+      }
       if(!media?.engine || !hasCaptchaBarrier) checkLocation();
       if(challenge) hasCaptchaBarrier=true;
       return {
@@ -1426,6 +1452,10 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         unassessedRegions,
         proofOwner:observedOwner,
         visibleTexts, modalTexts, hasForegroundText:foreground.some(parts=>parts.some(Boolean)),
+        validationErrorCount,
+        hasErrorAlert,
+        streamActive,
+        streamProgress,
         seenBeforeSubmit,
         elements,
       };
@@ -1755,15 +1785,34 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
             });
           }
           pendingChildPages.length = 0;
+          let chooserPromise = null;
+          if (cmd.attachmentPath && typeof page.waitForEvent === "function") {
+            chooserPromise = page.waitForEvent("filechooser", { timeout: 1200 }).catch(() => null);
+          }
           await page.mouse.down();
           await sleepMs(Math.max(2, Math.round(traj.holdMs * moveScale)));
           await page.mouse.up();
+          if (chooserPromise) {
+            const chooser = await chooserPromise;
+            if (chooser) await chooser.setFiles(cmd.attachmentPath);
+          }
           if(loadingMore){
             loadedThrough=extracted.size;
             batch++;
             awaitingResults=true;
           }
           if (submitting) submitted=true;
+        }
+        let uploadedBytes = 0;
+        if (op === "MOUSE_CLICK_AT" && cmd.attachmentPath) {
+          const fstat = await stat(cmd.attachmentPath).catch(() => null);
+          if (fstat?.isFile()) uploadedBytes = fstat.size;
+        }
+        let optimisticInitialFlip = false;
+        if (op === "MOUSE_CLICK_AT" && cmd.sustainedWitness) {
+          const midRev = await page.evaluate(() => window.__nnViewportState?.revision ?? 0).catch(() => 0);
+          optimisticInitialFlip = midRev > 0;
+          await sleepMs(Math.max(25, Math.round(680 * timeScale)));
         }
         if(!loadingMore && !trigger) {
           const visChars = (frameNow.elements || []).reduce(
@@ -1837,6 +1886,9 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           actuationStatus: "executed",
           refusalCode: "",
           domAddedCount: Math.max(0, afterDomCount - liveCheck.domCount),
+          uploadedBytes,
+          artifactBytes: 0,
+          ...(cmd.sustainedWitness ? { optimisticInitialFlip } : {}),
           latencyMs: Date.now() - t0,
           extractedItems: [],
           kinematics: {
@@ -2229,6 +2281,7 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
   let activeNodeObj = null;
   let visualLoadingSteps = Number(spec.visualLoadingSteps || 0);
   const navHistory = [url];
+  const waitEffectsQueue = Array.isArray(spec.waitEffects) ? [...spec.waitEffects] : [];
   const pendingPreActuationReplace = new Set(
     Array.isArray(spec.replaceBeforeFirstClickIds) ? spec.replaceBeforeFirstClickIds : [],
   );
@@ -2243,8 +2296,9 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
       id: String(raw.id || `n-${nextKeySeq}`),
       connected: true,
       tag: String(raw.tag || "button").toLowerCase(),
-      role: String(raw.role || (raw.tag === "input" ? "textbox" : "button")),
+      role: String(raw.role || (raw.tag === "input" || raw.contentEditable ? "textbox" : "button")),
       inputType: String(raw.inputType || ""),
+      contentEditable: Boolean(raw.contentEditable),
       surfaceKind: String(raw.surfaceKind || ""),
       visibleLabel: String(raw.label ?? raw.visibleLabel ?? ""),
       ariaExpanded: ({true:true,false:false})[raw.ariaExpanded] ?? null,
@@ -2267,6 +2321,12 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
       scrollParentId: String(raw.scrollParentId || ""),
       inModal: Boolean(raw.inModal),
       isModalBackdrop: Boolean(raw.isModalBackdrop),
+      isValidationError: Boolean(raw.isValidationError),
+      ariaInvalid: Boolean(raw.ariaInvalid),
+      isErrorAlert: Boolean(raw.isErrorAlert),
+      streamActive: Boolean(raw.streamActive),
+      streamRole: Boolean(raw.streamRole || raw.streamActive || raw.progressValue !== undefined),
+      progressValue: Number(raw.progressValue || 0),
       enabled: raw.enabled !== false,
       opacity: raw.opacity === undefined ? 1.0 : Number(raw.opacity),
       // Document-space coordinates (scrollY is subtracted to obtain viewport-space rect!)
@@ -2280,6 +2340,8 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
       onClickEffect: raw.onClickEffect || null,
       onHoverEffect: raw.onHoverEffect || null,
       onScrollEffect: raw.onScrollEffect || null,
+      onTypeEffect: raw.onTypeEffect || null,
+      onUploadEffect: raw.onUploadEffect || null,
     };
     const key = `el-${nextKeySeq++}`;
     nodeToKey.set(obj, key);
@@ -2381,6 +2443,10 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
     let hasAuthBarrier = false;
     let hasCaptchaBarrier = false;
     let hasPaymentBarrier = false;
+    let validationErrorCount = 0;
+    let hasErrorAlert = false;
+    let streamActive = false;
+    let streamProgress = 0;
 
     const containerKeyById = new Map();
     for (const n of liveNodes) {
@@ -2391,6 +2457,12 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
 
     for (const n of liveNodes) {
       if (!n.connected || n.opacity <= 0.05) continue;
+      if (n.streamRole || n.streamActive || n.progressValue > 0) {
+        if (n.streamActive) streamActive = true;
+        streamProgress +=
+          Math.max(0, Math.round(n.progressValue || 0)) +
+          String(n.visibleLabel || n.currentValue || "").trim().length;
+      }
       const vRect = viewportRectOf(n);
       // Strict Layer-1 viewport clipping: off-viewport nodes never enter current-frame elements!
       const clipped = computeClippedRect(vRect, vw, vh);
@@ -2420,8 +2492,9 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
       const exposureState = witness ? "exposed" : "occluded";
 
       const editable =
-        (n.tag === "input" && !["button", "submit", "hidden"].includes(n.inputType)) ||
-        n.tag === "textarea";
+        (n.tag === "input" && !["button", "submit", "checkbox", "radio", "hidden"].includes(n.inputType)) ||
+        n.tag === "textarea" ||
+        n.contentEditable;
       let surfaceKind = n.surfaceKind;
       if (!surfaceKind) {
         if (n.itemKey) surfaceKind = "item";
@@ -2448,6 +2521,8 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
         if (surfaceKind === "payment") hasPaymentBarrier = true;
         if (surfaceKind === "auth" || n.inputType === "password") hasAuthBarrier = true;
         if (riskPrompt.test(safeVisibleLabel.trim()) || /(captcha|验证码)/i.test(safeVisibleLabel)) hasCaptchaBarrier = true;
+        if (n.isValidationError || n.ariaInvalid) validationErrorCount += 1;
+        if (n.isErrorAlert || (n.role === "alert" && !n.isValidationError)) hasErrorAlert = true;
         if (safeVisibleLabel) visibleTexts.push(safeVisibleLabel);
         if (n.inModal && safeVisibleLabel) modalTexts.push(safeVisibleLabel);
       }
@@ -2557,8 +2632,9 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
       activeNodeObj &&
         activeNodeObj.connected &&
         ((activeNodeObj.tag === "input" &&
-          !["button", "submit", "hidden"].includes(activeNodeObj.inputType)) ||
-          activeNodeObj.tag === "textarea"),
+          !["button", "submit", "checkbox", "radio", "hidden"].includes(activeNodeObj.inputType)) ||
+          activeNodeObj.tag === "textarea" ||
+          activeNodeObj.contentEditable),
     );
 
     const stackDepth = parentStack.length + 1;
@@ -2601,6 +2677,10 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
       unassessedRegions,
       visibleTexts: filteredVisibleTexts,
       modalTexts: filteredModalTexts,
+      validationErrorCount,
+      hasErrorAlert,
+      streamActive,
+      streamProgress,
       elements,
     };
   };
@@ -2623,6 +2703,38 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
       for (const rid of eff.removeIds) {
         for (const n of liveNodes) {
           if (n.id === rid) n.connected = false;
+        }
+      }
+    }
+    if (Array.isArray(eff.removeTexts)) {
+      const drop = new Set(eff.removeTexts.map((t) => String(t)));
+      extraVisibleTexts = extraVisibleTexts.filter((t) => !drop.has(t));
+    }
+    if (Array.isArray(eff.updateNodes)) {
+      for (const patch of eff.updateNodes) {
+        for (const n of liveNodes) {
+          if (n.connected && n.id === patch.id) {
+            if (patch.enabled !== undefined) n.enabled = Boolean(patch.enabled);
+            if (patch.label !== undefined) n.visibleLabel = String(patch.label);
+            if (patch.visibleLabel !== undefined) n.visibleLabel = String(patch.visibleLabel);
+            if (patch.ariaExpanded !== undefined) {
+              n.ariaExpanded = patch.ariaExpanded === null ? null : Boolean(patch.ariaExpanded);
+            }
+            if (patch.ariaInvalid !== undefined) n.ariaInvalid = Boolean(patch.ariaInvalid);
+            if (patch.isValidationError !== undefined) n.isValidationError = Boolean(patch.isValidationError);
+            if (patch.isErrorAlert !== undefined) n.isErrorAlert = Boolean(patch.isErrorAlert);
+            if (patch.streamActive !== undefined) {
+              n.streamActive = Boolean(patch.streamActive);
+              if (n.streamActive) n.streamRole = true;
+            }
+            if (patch.progressValue !== undefined) {
+              n.progressValue = Number(patch.progressValue || 0);
+              n.streamRole = true;
+            }
+            if (patch.value !== undefined) n.currentValue = String(patch.value);
+            if (patch.onClickEffect !== undefined) n.onClickEffect = patch.onClickEffect;
+            added += 1;
+          }
         }
       }
     }
@@ -2803,13 +2915,17 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
         if (holdSleep > 0) await sleepMs(holdSleep);
 
         let domAddedCount = 0;
+        let uploadedBytes = 0;
+        let artifactBytes = 0;
+        let optimisticInitialFlip = false;
         if (op === "MOUSE_HOVER_AT") {
           domAddedCount += applyEffect(target.onHoverEffect);
         } else {
           if (
             (target.tag === "input" &&
-              !["button", "submit", "hidden"].includes(target.inputType)) ||
-            target.tag === "textarea"
+              !["button", "submit", "checkbox", "radio", "hidden"].includes(target.inputType)) ||
+            target.tag === "textarea" ||
+            target.contentEditable
           ) {
             activeNodeObj = target;
           } else {
@@ -2818,6 +2934,15 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
           if (target.inModal && /(close|dismiss|cancel|关闭|跳过|×)/i.test(target.visibleLabel)) {
             for (const n of liveNodes) {
               if (n.inModal || n.isModalBackdrop) n.connected = false;
+            }
+          }
+          if (cmd.attachmentPath) {
+            const fstat = await stat(cmd.attachmentPath).catch(() => null);
+            if (fstat?.isFile() && fstat.size > 0) {
+              uploadedBytes = fstat.size;
+              if (target.onUploadEffect) {
+                domAddedCount += applyEffect(target.onUploadEffect);
+              }
             }
           }
           const clickEff = target.onClickEffect;
@@ -2861,6 +2986,23 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
           } else {
             domAddedCount += applyEffect(clickEff);
           }
+          if (clickEff?.downloadArtifact) {
+            const contentStr = String(clickEff.downloadArtifact.content ?? "");
+            artifactBytes = Buffer.byteLength(contentStr, "utf8");
+            if (clickEff.downloadArtifact.savePath && artifactBytes > 0) {
+              await writeFile(clickEff.downloadArtifact.savePath, contentStr, "utf8");
+            }
+          } else if (typeof clickEff?.copyText === "string") {
+            artifactBytes = Buffer.byteLength(clickEff.copyText, "utf8");
+          }
+          if (cmd.sustainedWitness) {
+            optimisticInitialFlip = domAddedCount > 0 || Boolean(clickEff);
+            const settleWaitMs = Math.max(12, Math.round(680 * timeScale));
+            await sleepMs(settleWaitMs);
+            if (clickEff?.optimisticRollbackEffect) {
+              applyEffect(clickEff.optimisticRollbackEffect);
+            }
+          }
           const clickRecord = {
             op,
             profileId,
@@ -2876,6 +3018,8 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
             holdMs: traj.holdMs,
             peakToEndSpeedRatio: traj.peakToEndSpeedRatio,
             pacingProfile,
+            uploadedBytes,
+            artifactBytes,
           };
           if (spec.actionLogPath) {
             await appendFile(spec.actionLogPath, JSON.stringify(clickRecord) + "\n", "utf8");
@@ -2903,6 +3047,9 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
           actuationStatus: "executed",
           refusalCode: "",
           domAddedCount,
+          uploadedBytes,
+          artifactBytes,
+          ...(cmd.sustainedWitness ? { optimisticInitialFlip } : {}),
           latencyMs: Date.now() - t0,
           extractedItems: [],
           kinematics: {
@@ -2925,8 +3072,9 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
           activeNodeObj &&
             activeNodeObj.connected &&
             ((activeNodeObj.tag === "input" &&
-              !["button", "submit", "hidden"].includes(activeNodeObj.inputType)) ||
-              activeNodeObj.tag === "textarea"),
+              !["button", "submit", "checkbox", "radio", "hidden"].includes(activeNodeObj.inputType)) ||
+              activeNodeObj.tag === "textarea" ||
+              activeNodeObj.contentEditable),
         );
         if (!editable) {
           return {
@@ -2966,6 +3114,17 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
           const stSleep = Math.round(st.delayMs * timeScale);
           if (stSleep > 0) await sleepMs(stSleep);
         }
+        let typeEffectDelta = 0;
+        if (activeNodeObj.onTypeEffect) {
+          const teList = Array.isArray(activeNodeObj.onTypeEffect)
+            ? activeNodeObj.onTypeEffect
+            : [activeNodeObj.onTypeEffect];
+          for (const te of teList) {
+            if (te && (te.whenValue === undefined || String(te.whenValue) === activeNodeObj.currentValue)) {
+              typeEffectDelta += applyEffect(te);
+            }
+          }
+        }
         const redactKeystrokes =
           usingVault ||
           String(activeNodeObj.inputType || "").toLowerCase() === "password" ||
@@ -3002,7 +3161,7 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
           ok: true,
           actuationStatus: "executed",
           refusalCode: "",
-          domAddedCount: 0,
+          domAddedCount: typeEffectDelta,
           latencyMs: Date.now() - t0,
           extractedItems: [],
           kinematics: redactKeystrokes
@@ -3119,13 +3278,18 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
       }
 
       if (op === "WAIT_VISUAL_SETTLE") {
+        let domAddedCount = 0;
         if (visualLoadingSteps > 0) {
           visualLoadingSteps -= 1;
         }
         if (visualLoadingSteps === 0 && Array.isArray(spec.nodesAfterSettle)) {
           for (const raw of spec.nodesAfterSettle.splice(0)) {
             liveNodes.push(instantiateNode(raw));
+            domAddedCount += 1;
           }
+        }
+        if (waitEffectsQueue.length > 0) {
+          domAddedCount += applyEffect(waitEffectsQueue.shift());
         }
         await sleepMs(15);
         const frame = observeViewport();
@@ -3133,7 +3297,7 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
           ok: true,
           actuationStatus: "executed",
           refusalCode: "",
-          domAddedCount: 0,
+          domAddedCount,
           latencyMs: Date.now() - t0,
           extractedItems: [],
           frame,

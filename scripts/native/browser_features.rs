@@ -269,6 +269,19 @@ pub struct FeedCruiseContext {
     pub last_carousel_click_slides: Option<usize>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct LifecycleContext {
+    pub validation_error_count: i64,
+    pub require_zero_validation_errors: bool,
+    pub block_extract_until_prereqs: bool,
+    pub armed_edge_waiting: bool,
+    pub armed_wait_budget_open: bool,
+    pub monotonic_stream_active: bool,
+    pub stream_stall_cap_reached: bool,
+    pub cascade_click_missing: bool,
+    pub deferred_commit_targets: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DecisionContext {
     pub step_idx: i64,
@@ -285,6 +298,7 @@ pub struct DecisionContext {
     pub history_by_elem: HashMap<String, TargetAttemptHistory>,
     pub global_no_effect_ops: HashSet<String>,
     pub cruise: Option<FeedCruiseContext>,
+    pub lifecycle: Option<LifecycleContext>,
 }
 
 #[derive(Clone, Debug)]
@@ -430,7 +444,12 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         }
     }
 
-    let all_required_satisfied = total_required > 0 && satisfied_required == total_required;
+    let validation_blocked = ctx
+        .lifecycle
+        .as_ref()
+        .is_some_and(|lc| lc.require_zero_validation_errors && lc.validation_error_count > 0);
+    let all_required_satisfied =
+        total_required > 0 && satisfied_required == total_required && !validation_blocked;
     let pending_extract_needed = !all_required_satisfied && extract_target_total > extract_current_total;
 
     let named_target=|el:&ElementSnapshot,exact| el.in_modal && el.exposure_state=="exposed"
@@ -682,9 +701,15 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             && !pending_click_targets
                 .iter()
                 .any(|exp| click_matches(&el.visible_label, exp, false));
+        let commit_deferred = ctx.lifecycle.as_ref().is_some_and(|lc| {
+            lc.deferred_commit_targets
+                .iter()
+                .any(|exp| !exp.trim().is_empty() && click_matches(&el.visible_label, exp, el.in_modal))
+        });
         let matches_pending_click = pending_click_count > 0
             && el.goal_match_score >= 0.5
             && !click_already_satisfied
+            && !commit_deferred
             && !container_excluded
             && !container_unresolved;
         let is_uncollected_item = el.surface_kind == "item"
@@ -874,8 +899,21 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             } else {
                 (true, "open_focus_pending_input", 0.91)
             }
+        } else if commit_deferred {
+            (false, "awaiting_commit_prerequisites", 0.02)
         } else if needs_reveal && !prior_clicked && el.reveal_hint {
             (true, "reveal_trigger", el.goal_match_score)
+        } else if ctx.lifecycle.as_ref().is_some_and(|lc| {
+            lc.cascade_click_missing
+                && matches!(
+                    crate::browser_tables::decide_state_gate(false, false, true, false),
+                    Ok(crate::browser_tables::StateGateDecision::CascadePrerequisite)
+                )
+        }) && pending_fill_count == 0
+            && !prior_clicked
+            && (el.reveal_hint || el.aria_expanded == Some(false))
+        {
+            (true, "open_cascade_prerequisite", 0.90)
         } else if pending_fill_count == 0 && matches_pending_click && container_confirmed && !prior_clicked {
             (true, "open_confirmed_container_click", (0.82 + 0.15 * el.goal_match_score).clamp(0.0, 0.97))
         } else if pending_fill_count == 0 && matches_pending_click && container_unbound && !prior_clicked {
@@ -916,10 +954,15 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         let mut f = [0.0; BROWSER_FEATURE_DIM];
         f[BrowserOp::ExtractViewportBatch.index()] = 1.0;
         stamp_frame_slots(&mut f, breaker_by_refusal);
+        let filter_prereq_blocked = ctx
+            .lifecycle
+            .as_ref()
+            .is_some_and(|lc| lc.block_extract_until_prereqs);
         let gate_ok = !breaker_by_refusal
             && !all_required_satisfied
             && !has_human_barrier
             && !ctx.frame.has_blocking_modal
+            && !filter_prereq_blocked
             && pending_extract_needed
             && uncollected_exposed_items > 0;
         let utility = if gate_ok { 0.95 } else { 0.0 };
@@ -945,6 +988,8 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             gate_allowed: gate_ok,
             gate_reason: if gate_ok {
                 "open_batch_extract".to_string()
+            } else if filter_prereq_blocked {
+                "awaiting_filter_prerequisites".to_string()
             } else {
                 "no_uncollected_exposed_items".to_string()
             },
@@ -1055,17 +1100,50 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         });
     }
 
+    let settle_contract = ctx.lifecycle.as_ref().and_then(|lc| {
+        crate::browser_tables::decide_settle_and_authority(
+            has_human_barrier,
+            lc.armed_edge_waiting && lc.armed_wait_budget_open,
+            lc.monotonic_stream_active && !lc.stream_stall_cap_reached,
+            false,
+        )
+        .ok()
+    });
+    let special_wait_hold = matches!(
+        settle_contract,
+        Some(
+            crate::browser_tables::SettleContract::ArmedEdgeWatch
+                | crate::browser_tables::SettleContract::MonotonicStreamWait
+        )
+    ) && !any_non_terminal_open;
+
     // 5. Global candidate: WAIT_VISUAL_SETTLE
     {
         let mut f = [0.0; BROWSER_FEATURE_DIM];
         f[BrowserOp::WaitVisualSettle.index()] = 1.0;
         stamp_frame_slots(&mut f, breaker_by_refusal);
-        let gate_ok = !breaker_by_refusal
-            && !all_required_satisfied
-            && !has_human_barrier
-            && (visual_loading_or_mutation || armed)
-            && !wait_cap_reached;
-        let utility = if gate_ok { 0.88 } else { 0.0 };
+        let (gate_ok, wait_reason, utility) = if breaker_by_refusal
+            || all_required_satisfied
+            || has_human_barrier
+        {
+            (false, "visual_already_settled_or_capped", 0.0)
+        } else if special_wait_hold {
+            match settle_contract {
+                Some(crate::browser_tables::SettleContract::ArmedEdgeWatch) => {
+                    set_slot(&mut f, Slot::ConsecutiveWaitCapReached, 0.0);
+                    (true, "open_armed_edge_watch", 0.91)
+                }
+                Some(crate::browser_tables::SettleContract::MonotonicStreamWait) => {
+                    set_slot(&mut f, Slot::ConsecutiveWaitCapReached, 0.0);
+                    (true, "open_monotonic_stream_wait", 0.91)
+                }
+                _ => (false, "visual_already_settled_or_capped", 0.0),
+            }
+        } else if (visual_loading_or_mutation || armed) && !wait_cap_reached {
+            (true, "open_visual_settle", 0.88)
+        } else {
+            (false, "visual_already_settled_or_capped", 0.0)
+        };
         set_slot(&mut f, Slot::PhysicalSoundnessGateOpen, bool_f64(gate_ok));
         set_slot(&mut f, Slot::ActionCausalUtilityPrior, utility);
         if gate_ok {
@@ -1086,11 +1164,7 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             expected_role: String::new(),
             expected_label: String::new(),
             gate_allowed: gate_ok,
-            gate_reason: if gate_ok {
-                "open_visual_settle".to_string()
-            } else {
-                "visual_already_settled_or_capped".to_string()
-            },
+            gate_reason: wait_reason.to_string(),
             features: f,
         });
     }
@@ -1104,7 +1178,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             && !all_required_satisfied
             && !has_human_barrier
             && !visual_loading_or_mutation
-            && uncollected_exposed_items == 0;
+            && !special_wait_hold
+            && (uncollected_exposed_items == 0
+                || ctx.lifecycle.as_ref().is_some_and(|lc| lc.block_extract_until_prereqs));
         let page_scroll_ok = base_scroll_ready
             && !ctx.frame.has_blocking_modal
             && !scroll_at_bottom
@@ -1571,6 +1647,22 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
                 "circuit_breaker_or_budget_exhausted".to_string()
             } else if cruise_exhausted_unachievable {
                 "FEED_EXHAUSTED_QUOTA_UNMET".to_string()
+            } else if effective_breaker
+                && ctx
+                    .lifecycle
+                    .as_ref()
+                    .is_some_and(|lc| lc.monotonic_stream_active && lc.stream_stall_cap_reached)
+            {
+                "STREAM_STALLED".to_string()
+            } else if effective_breaker
+                && ctx
+                    .lifecycle
+                    .as_ref()
+                    .is_some_and(|lc| lc.armed_edge_waiting && !lc.armed_wait_budget_open)
+            {
+                "ARMED_EDGE_TIMEOUT".to_string()
+            } else if effective_breaker && validation_blocked {
+                "INLINE_VALIDATION_ERRORS_PRESENT".to_string()
             } else if effective_breaker {
                 "no_sound_action_remaining".to_string()
             } else {

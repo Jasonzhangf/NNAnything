@@ -292,6 +292,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: HashMap::new(),
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "modal", behavior: "dismiss",
@@ -348,6 +349,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: HashMap::new(),
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "cards", behavior: "click",
@@ -407,6 +409,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: HashMap::new(),
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "focus_input", behavior: "input",
@@ -469,6 +472,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: HashMap::new(),
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "type_text", behavior: "input",
@@ -512,6 +516,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: HashMap::new(),
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "batch_extract", behavior: "read",
@@ -557,6 +562,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: HashMap::new(),
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "wheel_scroll", behavior: "scroll",
@@ -599,6 +605,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: HashMap::new(),
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "hover", behavior: "hover",
@@ -642,6 +649,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: HashMap::new(),
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "key_combo", behavior: "dismiss",
@@ -684,6 +692,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: HashMap::new(),
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "wait_settle", behavior: "control",
@@ -726,6 +735,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: HashMap::new(),
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "reobserve", behavior: "control",
@@ -766,6 +776,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: HashMap::new(),
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "nav_back", behavior: "navigate",
@@ -806,6 +817,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: HashMap::new(),
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "achieved", behavior: "control",
@@ -848,6 +860,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: HashMap::new(),
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "pause_human", behavior: "control",
@@ -898,6 +911,7 @@ fn build_curriculum_specs() -> Vec<CurriculumSpec> {
                 history_by_elem: hist_map,
                 global_no_effect_ops: HashSet::new(),
                 cruise: None,
+                lifecycle: None,
             };
             specs.push(CurriculumSpec {
                 prefix, lesson: "unachievable", behavior: "control",

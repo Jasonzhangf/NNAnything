@@ -210,6 +210,26 @@ struct CruiseSpec {
 }
 
 #[derive(Clone, Debug)]
+struct AuthorizedAttachment {
+    id: String,
+    path: String,
+    size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ConditionLifecycleMeta {
+    slot_role: Option<browser_tables::SlotRole>,
+    already_satisfied_text: Option<String>,
+    repair_value: Option<String>,
+    sustained_witness: bool,
+    confirmed_text: Option<String>,
+    wait_for_enabled: bool,
+    max_armed_waits: i64,
+    attachment_id: Option<String>,
+    require_artifact_bytes: bool,
+}
+
+#[derive(Clone, Debug)]
 struct ParsedGoalSpec {
     max_chars: i64,
     recovery_ms: Option<u64>,
@@ -220,6 +240,11 @@ struct ParsedGoalSpec {
     resume_token: Option<String>,
     initial_scroll_y: f64,
     cruise_spec: Option<CruiseSpec>,
+    idempotent_anchor: Option<String>,
+    require_zero_validation_errors: bool,
+    require_fresh_results_after_filter: bool,
+    authorized_attachments: HashMap<String, AuthorizedAttachment>,
+    cond_meta: HashMap<String, ConditionLifecycleMeta>,
     profile_id: String,
     url: String,
     source_family: String,
@@ -513,8 +538,43 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
     let allow_nav_back = val.field_bool("allowNavBack").unwrap_or(is_cruise);
     let submit_on_enter = val.field_bool("submitOnEnter").unwrap_or(false);
 
+    let mut authorized_attachments: HashMap<String, AuthorizedAttachment> = HashMap::new();
+    if let Some(att_arr) = val.field("authorizedAttachments").and_then(|v| v.as_arr()) {
+        for a in att_arr {
+            let aid = a.field_str("id").map(str::trim).filter(|s| !s.is_empty())
+                .ok_or_else(|| "authorizedAttachments entry requires non-empty 'id'".to_string())?;
+            let raw_p = a.field_str("path").map(str::trim).filter(|s| !s.is_empty())
+                .ok_or_else(|| "authorizedAttachments entry requires non-empty 'path'".to_string())?;
+            if raw_p.contains("..") {
+                return Err("authorizedAttachments path must not contain '..' traversal".into());
+            }
+            let canon = fs::canonicalize(raw_p)
+                .map_err(|_| format!("ATTACHMENT_FILE_MISSING: '{}'", raw_p))?;
+            let canon_str = canon.to_string_lossy().to_string();
+            for forbidden_seg in ["/.ssh/", "/.gnupg/", "/.aws/", "/etc/", "vault.json"] {
+                if canon_str.contains(forbidden_seg) {
+                    return Err("UNAUTHORIZED_ATTACHMENT: sensitive host file is forbidden".into());
+                }
+            }
+            let meta = fs::metadata(&canon)
+                .map_err(|_| format!("ATTACHMENT_FILE_MISSING: '{}'", raw_p))?;
+            if !meta.is_file() {
+                return Err("UNAUTHORIZED_ATTACHMENT: path must be a regular file".into());
+            }
+            authorized_attachments.insert(
+                aid.to_string(),
+                AuthorizedAttachment {
+                    id: aid.to_string(),
+                    path: canon_str,
+                    size_bytes: meta.len(),
+                },
+            );
+        }
+    }
+
     let mut conditions = Vec::new();
     let mut condition_ids = HashSet::new();
+    let mut cond_meta: HashMap<String, ConditionLifecycleMeta> = HashMap::new();
     if let Some(arr) = val.field("conditions").and_then(|v| v.as_arr()) {
         for (idx, c) in arr.iter().enumerate() {
             let cond_id = c
@@ -531,6 +591,24 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
                 .to_string();
             let slot_name = c.field_str("slotName").unwrap_or("").to_string();
             let expected_value = c.field_str("expectedValue").unwrap_or("").to_string();
+            let slot_role = match c.field_str("slotRole") {
+                None => None,
+                Some(raw_role) => {
+                    let parsed_role = browser_tables::SlotRole::from_str(raw_role)
+                        .ok_or_else(|| format!("unknown slotRole '{}'", raw_role))?;
+                    let spec = browser_tables::lookup_slot_role_spec(parsed_role)?;
+                    if spec.requires_vault_mask && !browser_tables::is_vault_handle(&expected_value) {
+                        return Err(format!(
+                            "slotRole '{}' requires an opaque vault:// handle",
+                            spec.role_id
+                        ));
+                    }
+                    if spec.requires_attachment_whitelist && c.field_str("attachmentId").is_none() {
+                        return Err("slotRole 'attachment_trigger' requires an authorized attachmentId".into());
+                    }
+                    Some(parsed_role)
+                }
+            };
             if cond_kind == "fill_slot"
                 && browser_tables::is_secret_slot_name(&slot_name)
                 && !browser_tables::is_vault_handle(&expected_value)
@@ -540,7 +618,62 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
                     slot_name
                 ));
             }
-            let target_count = if read { c.field_i64("targetCount").unwrap_or(60) } else { c.field_i64("targetCount").unwrap_or(1).max(1) };
+            let attachment_id = c
+                .field_str("attachmentId")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref aid) = attachment_id {
+                if !authorized_attachments.contains_key(aid) {
+                    return Err(format!(
+                        "UNAUTHORIZED_ATTACHMENT: attachmentId '{}' is not in authorizedAttachments whitelist",
+                        aid
+                    ));
+                }
+            }
+            let repair_value = c
+                .field_str("repairValue")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref rv) = repair_value {
+                if browser_tables::is_secret_slot_name(&slot_name) && !browser_tables::is_vault_handle(rv) {
+                    return Err("secret slot repairValue requires an opaque vault:// handle".into());
+                }
+            }
+            let max_armed_waits = c
+                .field_i64("maxArmedWaits")
+                .unwrap_or(8)
+                .clamp(1, browser_tables::MAX_ARMED_EDGE_WAITS);
+            cond_meta.insert(
+                cond_id.clone(),
+                ConditionLifecycleMeta {
+                    slot_role,
+                    already_satisfied_text: c
+                        .field_str("alreadySatisfiedText")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    repair_value,
+                    sustained_witness: c.field_bool("sustained") == Some(true),
+                    confirmed_text: c
+                        .field_str("confirmedText")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    wait_for_enabled: c.field_bool("waitForEnabled") == Some(true),
+                    max_armed_waits,
+                    attachment_id,
+                    require_artifact_bytes: c.field_bool("requireArtifact") == Some(true),
+                },
+            );
+            let target_count = if read {
+                c.field_i64("targetCount").unwrap_or(60)
+            } else if cond_kind == "await_stream" {
+                c.field_i64("targetCount").unwrap_or(1).max(0)
+            } else {
+                c.field_i64("targetCount").unwrap_or(1).max(1)
+            };
             let required = c.field_bool("required").unwrap_or(true);
             conditions.push(LedgerCondition {
                 cond_id,
@@ -624,6 +757,13 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let initial_scroll_y = val.field_f64("initialScrollY").unwrap_or(0.0).max(0.0);
+    let idempotent_anchor = val
+        .field_str("idempotentAnchor")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let require_zero_validation_errors = val.field_bool("requireZeroValidationErrors") == Some(true);
+    let require_fresh_results_after_filter = val.field_bool("requireFreshResultsAfterFilter") == Some(true);
     Ok(ParsedGoalSpec {
         max_chars,
         recovery_ms,
@@ -634,6 +774,11 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         resume_token,
         initial_scroll_y,
         cruise_spec,
+        idempotent_anchor,
+        require_zero_validation_errors,
+        require_fresh_results_after_filter,
+        authorized_attachments,
+        cond_meta,
         profile_id,
         url,
         source_family,
@@ -675,6 +820,10 @@ struct ParsedDriverFrame {
     visible_texts: Vec<String>,
     modal_texts: Vec<String>,
     has_foreground_text: bool,
+    validation_error_count: i64,
+    has_error_alert: bool,
+    stream_active: bool,
+    stream_progress: i64,
 }
 
 struct EdgeObservation {
@@ -941,6 +1090,10 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
     Ok(ParsedDriverFrame {
         modal_texts,
         has_foreground_text:frame_val.field_bool("hasForegroundText")==Some(true),
+        validation_error_count: frame_val.field_i64("validationErrorCount").unwrap_or(0).max(0),
+        has_error_alert: frame_val.field_bool("hasErrorAlert") == Some(true),
+        stream_active: frame_val.field_bool("streamActive") == Some(true),
+        stream_progress: frame_val.field_i64("streamProgress").unwrap_or(0).max(0),
         navigation: frame_val.field_str("pageUrl").map(|url| {
             let next = frame_val.field("nextPage");
             (url.to_owned(), next.and_then(|v| v.field_str("key")).unwrap_or("").to_owned(),
@@ -1106,12 +1259,22 @@ fn persist_frame_and_elements(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ClickWitness<'a> {
+    elem_key: &'a str,
+    label: &'a str,
+    in_modal: bool,
+    optimistic_initial_flip: bool,
+    uploaded_bytes: i64,
+    artifact_bytes: i64,
+}
+
 fn refresh_goal_ledger_from_observation(
     db: &BrowserDb,
     run_id: &str,
     parsed: &ParsedDriverFrame,
     goal: &ParsedGoalSpec,
-    clicked_label_ok: Option<(&str, &str, bool)>,
+    clicked_witness: Option<ClickWitness<'_>>,
 ) -> Result<Vec<LedgerCondition>, String> {
     let extracted_total = db.query_i64(
         "SELECT COUNT(*) FROM extracted_items WHERE run_id = ?1",
@@ -1125,6 +1288,15 @@ fn refresh_goal_ledger_from_observation(
     } else {
         extracted_total
     };
+    let global_idempotent_hit = clicked_witness.is_none()
+        && goal.idempotent_anchor.as_ref().is_some_and(|anc| {
+            let needle = anc.to_ascii_lowercase();
+            parsed.visible_texts.iter().any(|t| t.to_ascii_lowercase().contains(&needle))
+                && matches!(
+                    browser_tables::decide_state_gate(true, false, false, false),
+                    Ok(browser_tables::StateGateDecision::PreSatisfiedShortCircuit)
+                )
+        });
     let rows = db.query(
         "SELECT cond_id, cond_kind, slot_name, expected_value, target_count, current_count, required, status, evidence
          FROM goal_ledger WHERE run_id = ?1 ORDER BY cond_row_id ASC",
@@ -1136,15 +1308,72 @@ fn refresh_goal_ledger_from_observation(
         let cond_id = r[0].as_str().to_string();
         let cond_kind = r[1].as_str().to_string();
         let slot_name = r[2].as_str().to_string();
-        let expected_value = r[3].as_str().to_string();
+        let mut expected_value = r[3].as_str().to_string();
         let target_count = r[4].as_i64();
         let mut current_count = r[5].as_i64();
         let required = r[6].as_i64() != 0;
         let mut status = r[7].as_str().to_string();
         let mut evidence = r[8].as_str().to_string();
+        let meta = goal.cond_meta.get(&cond_id);
+
+        if global_idempotent_hit
+            && status != "satisfied"
+            && evidence != "optimistic_rollback_or_error_rejected"
+            && !matches!(cond_kind.as_str(), "extract_items" | "await_stream" | "drill_cards")
+        {
+            current_count = target_count.max(1);
+            status = "satisfied".to_string();
+            evidence = format!(
+                "idempotent_anchor_present:{}",
+                goal.idempotent_anchor.as_deref().unwrap_or("")
+            );
+        }
+
+        if status != "satisfied"
+            && clicked_witness.is_none()
+            && evidence != "optimistic_rollback_or_error_rejected"
+        {
+            if let Some(already_txt) = meta.and_then(|m| m.already_satisfied_text.as_deref()) {
+                let needle = already_txt.to_ascii_lowercase();
+                if parsed.visible_texts.iter().any(|t| t.to_ascii_lowercase().contains(&needle))
+                    && matches!(
+                        browser_tables::decide_state_gate(true, false, false, false),
+                        Ok(browser_tables::StateGateDecision::PreSatisfiedShortCircuit)
+                    )
+                {
+                    current_count = target_count.max(1);
+                    status = "satisfied".to_string();
+                    evidence = format!("idempotent_state_present:{}", already_txt);
+                }
+            }
+        }
 
         match cond_kind.as_str() {
             "fill_slot" => {
+                let repair_needed = parsed.validation_error_count > 0
+                    && meta
+                        .and_then(|m| m.repair_value.as_ref())
+                        .is_some_and(|rv| *rv != expected_value)
+                    && matches!(
+                        browser_tables::decide_state_gate(false, false, false, true),
+                        Ok(browser_tables::StateGateDecision::InlineValidationRepair)
+                    );
+                if repair_needed {
+                    if let Some(rv) = meta.and_then(|m| m.repair_value.as_ref()) {
+                        expected_value = rv.clone();
+                        current_count = 0;
+                        status = "pending".to_string();
+                        evidence = "inline_validation_repair_armed".to_string();
+                        db.execute_one(
+                            "UPDATE goal_ledger SET expected_value = ?1 WHERE run_id = ?2 AND cond_id = ?3",
+                            &[
+                                SqlParam::Text(expected_value.clone()),
+                                SqlParam::Text(run_id.to_string()),
+                                SqlParam::Text(cond_id.clone()),
+                            ],
+                        )?;
+                    }
+                }
                 for el in &parsed.elements {
                     if el.target_slot_name == slot_name && el.current_value == expected_value {
                         current_count = 1;
@@ -1186,6 +1415,10 @@ fn refresh_goal_ledger_from_observation(
                     current_count = 1;
                     status = "satisfied".to_string();
                     evidence = "no_blocking_modal_in_viewport".to_string();
+                } else {
+                    current_count = 0;
+                    status = "pending".to_string();
+                    evidence.clear();
                 }
             }
             "reach_text" => {
@@ -1212,13 +1445,68 @@ fn refresh_goal_ledger_from_observation(
             }
             "click_target" => {
                 if status != "satisfied" {
-                    if let Some((clicked_elem, clicked_label, modal)) = clicked_label_ok {
-                        if browser_features::click_matches(clicked_label,&expected_value,modal) {
-                            current_count = 1;
-                            status = "satisfied".to_string();
-                            evidence = format!("clicked_live_target:{}", clicked_elem);
+                    if let Some(cw) = clicked_witness {
+                        if browser_features::click_matches(cw.label, &expected_value, cw.in_modal) {
+                            let upload_ok = meta
+                                .and_then(|m| m.attachment_id.as_ref())
+                                .is_none_or(|_| cw.uploaded_bytes > 0);
+                            let artifact_ok = !meta.is_some_and(|m| m.require_artifact_bytes)
+                                || cw.artifact_bytes > 0;
+                            let sustained_ok = if meta.is_some_and(|m| m.sustained_witness) {
+                                let post_active = match meta.and_then(|m| m.confirmed_text.as_deref()) {
+                                    Some(ctxt) => {
+                                        let needle = ctxt.to_ascii_lowercase();
+                                        parsed.visible_texts.iter().any(|t| t.to_ascii_lowercase().contains(&needle))
+                                    }
+                                    None => cw.optimistic_initial_flip && !parsed.has_error_alert,
+                                };
+                                matches!(
+                                    browser_tables::decide_optimistic_witness(
+                                        cw.optimistic_initial_flip,
+                                        post_active,
+                                        parsed.has_error_alert,
+                                    ),
+                                    Ok(browser_tables::OptimisticWitnessDecision::SustainedConfirmed)
+                                )
+                            } else {
+                                true
+                            };
+                            if upload_ok && artifact_ok && sustained_ok {
+                                current_count = 1;
+                                status = "satisfied".to_string();
+                                evidence = if meta.is_some_and(|m| m.sustained_witness) {
+                                    format!("sustained_witness_confirmed:{}", cw.elem_key)
+                                } else if cw.uploaded_bytes > 0 {
+                                    format!("uploaded_bytes:{}:{}", cw.uploaded_bytes, cw.elem_key)
+                                } else if cw.artifact_bytes > 0 {
+                                    format!("artifact_bytes:{}:{}", cw.artifact_bytes, cw.elem_key)
+                                } else {
+                                    format!("clicked_live_target:{}", cw.elem_key)
+                                };
+                            } else if meta.is_some_and(|m| m.sustained_witness) {
+                                evidence = "optimistic_rollback_or_error_rejected".to_string();
+                            }
                         }
                     }
+                }
+            }
+            "await_stream" => {
+                if parsed.stream_progress > current_count {
+                    current_count = if target_count > 0 {
+                        parsed.stream_progress.min(target_count)
+                    } else {
+                        parsed.stream_progress
+                    };
+                }
+                let text_ok = expected_value.trim().is_empty()
+                    || parsed
+                        .visible_texts
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().contains(&expected_value.to_ascii_lowercase()));
+                if !parsed.stream_active && parsed.stream_progress >= target_count && text_ok {
+                    current_count = target_count.max(current_count).max(1);
+                    status = "satisfied".to_string();
+                    evidence = format!("stream_converged:progress={}", parsed.stream_progress);
                 }
             }
             _ => {}
@@ -3132,6 +3420,9 @@ fn run_steps(
         .into_iter()
         .map(|r| r[0].as_str().to_string())
         .collect();
+    let mut pre_filter_stale_keys: HashSet<String> = HashSet::new();
+    let mut armed_wait_steps = 0i64;
+    let mut stream_stall_windows = 0i64;
 
     loop {
         let incomplete = |phase: &str, code: &str, step, refusals| {
@@ -3177,7 +3468,23 @@ fn run_steps(
             && !before_parsed.frame.has_captcha_barrier;
         let ledger = refresh_goal_ledger_from_observation(db, run_id, &before_parsed, goal, None)?;
         let (history_by_elem, global_no_effect_ops) = load_attempt_history(db, before_parsed.frame.doc_epoch, run_id)?;
-        let collected_item_keys = load_collected_keys(db, run_id)?;
+        let mut collected_item_keys = load_collected_keys(db, run_id)?;
+        let filter_prereqs_pending = goal.require_fresh_results_after_filter
+            && ledger.iter().any(|c| {
+                c.required
+                    && matches!(c.cond_kind.as_str(), "fill_slot" | "click_target")
+                    && c.status != "satisfied"
+            });
+        if filter_prereqs_pending {
+            for el in &before_parsed.elements {
+                if el.surface_kind == "item" && !el.item_key.is_empty() {
+                    pre_filter_stale_keys.insert(el.item_key.clone());
+                }
+            }
+        }
+        if goal.require_fresh_results_after_filter {
+            collected_item_keys.extend(pre_filter_stale_keys.iter().cloned());
+        }
 
         set_episode_status(
             db,
@@ -3200,6 +3507,84 @@ fn run_steps(
             active_post_comments: active_drill.as_ref().map_or(0, |d| d.comment_count),
             last_carousel_click_slides: active_drill.as_ref().and_then(|d| d.last_carousel_click_slides),
         });
+        let has_lifecycle_features = goal.require_zero_validation_errors
+            || goal.require_fresh_results_after_filter
+            || before_parsed.stream_active
+            || ledger.iter().any(|c| c.cond_kind == "await_stream")
+            || goal.cond_meta.values().any(|m| {
+                m.wait_for_enabled
+                    || m.sustained_witness
+                    || m.repair_value.is_some()
+                    || m.attachment_id.is_some()
+                    || m.require_artifact_bytes
+            });
+        let non_armed_prereqs_pending = ledger.iter().any(|c| {
+            c.required
+                && c.status != "satisfied"
+                && matches!(c.cond_kind.as_str(), "fill_slot" | "click_target")
+                && !goal.cond_meta.get(&c.cond_id).is_some_and(|m| m.wait_for_enabled)
+        });
+        let mut max_armed_budget = 0i64;
+        let mut armed_edge_waiting = false;
+        if !non_armed_prereqs_pending {
+            for c in &ledger {
+                if c.cond_kind == "click_target" && c.status != "satisfied" {
+                    if let Some(m) = goal.cond_meta.get(&c.cond_id).filter(|m| m.wait_for_enabled) {
+                        let disabled_visible = before_parsed.elements.iter().any(|el| {
+                            el.exposure_state == "exposed"
+                                && !el.enabled
+                                && browser_features::click_matches(&el.visible_label, &c.expected_value, el.in_modal)
+                        });
+                        if disabled_visible {
+                            armed_edge_waiting = true;
+                            max_armed_budget = max_armed_budget.max(m.max_armed_waits);
+                        }
+                    }
+                }
+            }
+        }
+        let cascade_click_missing = ledger.iter().any(|c| {
+            c.required
+                && c.cond_kind == "click_target"
+                && c.status != "satisfied"
+                && !c.expected_value.trim().is_empty()
+                && !before_parsed.elements.iter().any(|el| {
+                    el.exposure_state == "exposed"
+                        && browser_features::click_matches(&el.visible_label, &c.expected_value, el.in_modal)
+                })
+        });
+        let mut deferred_commit_targets: Vec<String> = Vec::new();
+        for (idx, c) in ledger.iter().enumerate() {
+            if c.cond_kind == "click_target"
+                && c.status != "satisfied"
+                && !c.expected_value.trim().is_empty()
+                && goal
+                    .cond_meta
+                    .get(&c.cond_id)
+                    .is_some_and(|m| m.slot_role == Some(browser_tables::SlotRole::CommitTrigger))
+                && ledger[..idx]
+                    .iter()
+                    .any(|prev| prev.required && prev.status != "satisfied")
+            {
+                deferred_commit_targets.push(c.expected_value.clone());
+            }
+        }
+        let monotonic_stream_active = before_parsed.stream_active
+            || ledger.iter().any(|c| c.cond_kind == "await_stream" && c.status != "satisfied");
+        let lifecycle_ctx = (has_lifecycle_features
+            || cascade_click_missing
+            || !deferred_commit_targets.is_empty())
+        .then(|| browser_features::LifecycleContext {
+            validation_error_count: before_parsed.validation_error_count,
+            require_zero_validation_errors: goal.require_zero_validation_errors,
+            block_extract_until_prereqs: filter_prereqs_pending,
+            armed_edge_waiting,
+            armed_wait_budget_open: armed_wait_steps < max_armed_budget,
+            monotonic_stream_active,
+            stream_stall_cap_reached: stream_stall_windows >= browser_tables::MAX_STREAM_STALL_WINDOWS,
+            cascade_click_missing,
+            deferred_commit_targets,
+        });
         let ctx = DecisionContext {
             step_idx,
             max_steps: goal.max_steps,
@@ -3218,6 +3603,7 @@ fn run_steps(
             history_by_elem,
             global_no_effect_ops,
             cruise: cruise_ctx,
+            lifecycle: lifecycle_ctx,
         };
         let restriction = if let Some(rule) = &goal.status_condition {
             let edge = before_parsed.edge.as_ref().filter(|e| {
@@ -3373,6 +3759,19 @@ fn run_steps(
         )?;
 
         // 4. Dispatch physical humanized operation with live frame_rev, L1.5 kinematics & origin pacing
+        let matched_click_meta = (chosen.op == BrowserOp::MouseClickAt).then(|| {
+            ctx.ledger
+                .iter()
+                .filter(|c| c.cond_kind == "click_target" && c.status != "satisfied")
+                .find(|c| browser_features::click_matches(&chosen.expected_label, &c.expected_value, before_parsed.frame.has_blocking_modal))
+                .and_then(|c| goal.cond_meta.get(&c.cond_id))
+        }).flatten();
+        let armed_edge_firing = chosen.gate_reason == "open_armed_edge_watch"
+            || matched_click_meta.is_some_and(|m| m.wait_for_enabled);
+        let sustained_witness_req = matched_click_meta.is_some_and(|m| m.sustained_witness);
+        let bound_attachment = matched_click_meta
+            .and_then(|m| m.attachment_id.as_ref())
+            .and_then(|aid| goal.authorized_attachments.get(aid));
         let is_deep_read_layer = goal.goal_kind == "page_read"
             || (goal.goal_kind == "feed_cruise"
                 && (before_parsed.frame.stack_depth > 1
@@ -3381,7 +3780,7 @@ fn run_steps(
         let active_pacing = match goal.pacing_override {
             Some(p) => p,
             None => browser_tables::decide_pacing_profile(
-                trigger,
+                trigger || armed_edge_firing,
                 is_deep_read_layer,
                 ctx.ledger.iter().any(|c| c.cond_kind == "fill_slot" && c.status != "satisfied"),
             )?,
@@ -3389,7 +3788,7 @@ fn run_steps(
         let step_origin = extract_url_origin(&goal.url);
         let pacing_gate = evaluate_origin_pacing_ledger(db, &goal.profile_id, &step_origin, active_pacing)?;
         let act_req = format!(
-            "{{\"cmd\":\"ACTUATE\",\"op\":{},\"docEpoch\":{},\"frameRev\":{},\"targetElemKey\":{},\"hitX\":{:.2},\"hitY\":{:.2},\"expectedTag\":{},\"expectedRole\":{},\"expectedLabel\":{},\"textPayload\":{},\"inputMode\":{},\"comboPayload\":{},\"scrollDx\":{:.2},\"scrollDy\":{:.2},\"navKind\":{},\"revealTrigger\":{},\"pacingProfile\":{},\"dwellMultiplier\":{:.2},\"kinematicsMode\":{}}}",
+            "{{\"cmd\":\"ACTUATE\",\"op\":{},\"docEpoch\":{},\"frameRev\":{},\"targetElemKey\":{},\"hitX\":{:.2},\"hitY\":{:.2},\"expectedTag\":{},\"expectedRole\":{},\"expectedLabel\":{},\"textPayload\":{},\"inputMode\":{},\"comboPayload\":{},\"scrollDx\":{:.2},\"scrollDy\":{:.2},\"navKind\":{},\"revealTrigger\":{},\"sustainedWitness\":{},\"attachmentPath\":{},\"attachmentSizeBytes\":{},\"pacingProfile\":{},\"dwellMultiplier\":{:.2},\"kinematicsMode\":{}}}",
             escape_json_str(chosen.op.as_str()),
             before_parsed.frame.doc_epoch,
             before_parsed.frame.frame_rev,
@@ -3406,6 +3805,9 @@ fn run_steps(
             chosen.scroll_dy,
             escape_json_str(&chosen.nav_kind),
             chosen.gate_reason == "reveal_trigger",
+            sustained_witness_req,
+            escape_json_str(bound_attachment.map_or("", |a| a.path.as_str())),
+            bound_attachment.map_or(0, |a| a.size_bytes),
             escape_json_str(active_pacing.as_str()),
             pacing_gate.dwell_multiplier(),
             escape_json_str(&goal.kinematics_mode),
@@ -3501,17 +3903,45 @@ fn run_steps(
         let doc_epoch_changed = after_parsed.frame.doc_epoch != before_parsed.frame.doc_epoch;
         let frame_rev_changed = after_parsed.frame.frame_rev != before_parsed.frame.frame_rev;
 
+        let uploaded_bytes = act_resp.field_i64("uploadedBytes").unwrap_or(0);
+        let artifact_bytes = act_resp.field_i64("artifactBytes").unwrap_or(0);
         let physical_effect = focus_acquired
             || echo_matched
             || popup_delta != 0
             || scroll_delta.abs() > 2.0
             || dom_added_count > 0
             || extracted_delta > 0
+            || uploaded_bytes > 0
+            || artifact_bytes > 0
             || doc_epoch_changed
             || (chosen.op == BrowserOp::WaitVisualSettle
                 && (!after_parsed.frame.visual_loading
-                    || after_parsed.frame.inflight_mutations == 0))
+                    || after_parsed.frame.inflight_mutations == 0
+                    || after_parsed.stream_progress > before_parsed.stream_progress))
             || (chosen.op == BrowserOp::MouseClickAt && frame_rev_changed);
+
+        let optimistic_initial_flip = act_resp
+            .field_bool("optimisticInitialFlip")
+            .unwrap_or(physical_effect);
+        let optimistic_rolled_back = sustained_witness_req && {
+            let post_active = match matched_click_meta.and_then(|m| m.confirmed_text.as_deref()) {
+                Some(ctxt) => {
+                    let needle = ctxt.to_ascii_lowercase();
+                    after_parsed.visible_texts.iter().any(|t| t.to_ascii_lowercase().contains(&needle))
+                }
+                None => optimistic_initial_flip && !after_parsed.has_error_alert,
+            };
+            !matches!(
+                browser_tables::decide_optimistic_witness(
+                    optimistic_initial_flip,
+                    post_active,
+                    after_parsed.has_error_alert,
+                ),
+                Ok(browser_tables::OptimisticWitnessDecision::SustainedConfirmed)
+            )
+        };
+        let upload_or_artifact_missing = (bound_attachment.is_some() && uploaded_bytes <= 0)
+            || (matched_click_meta.is_some_and(|m| m.require_artifact_bytes) && artifact_bytes <= 0);
 
         let reveal = (chosen.gate_reason == "reveal_trigger").then(|| {
             let missing = browser_features::missing_required_slots(&ctx.ledger, &before_parsed.elements);
@@ -3519,7 +3949,9 @@ fn run_steps(
             let opened = missing.difference(&still_missing).next().is_some();
             browser_tables::reveal_progress(act_status == "executed" && opened, doc_epoch_changed)
         }).transpose()?;
-        let no_effect = reveal.map_or(act_status != "executed" || !physical_effect, |r| r.no_effect);
+        let no_effect = optimistic_rolled_back
+            || upload_or_artifact_missing
+            || reveal.map_or(act_status != "executed" || !physical_effect, |r| r.no_effect);
         let risk_triggered = act_status == "refused_risk"
             || after_parsed.frame.has_captcha_barrier
             || refusal_code == "RISK_CONTROL_DETECTED";
@@ -3565,9 +3997,25 @@ fn run_steps(
         }
 
         if chosen.op == BrowserOp::WaitVisualSettle {
-            consecutive_waits += 1;
+            if chosen.gate_reason == "open_monotonic_stream_wait" {
+                let progressed_stream = after_parsed.stream_progress > before_parsed.stream_progress
+                    || (before_parsed.stream_active && !after_parsed.stream_active);
+                if progressed_stream {
+                    consecutive_waits = 0;
+                    stream_stall_windows = 0;
+                } else {
+                    stream_stall_windows += 1;
+                    consecutive_waits += 1;
+                }
+            } else if chosen.gate_reason == "open_armed_edge_watch" {
+                armed_wait_steps += 1;
+                consecutive_waits = 0;
+            } else {
+                consecutive_waits += 1;
+            }
         } else {
             consecutive_waits = 0;
+            stream_stall_windows = 0;
         }
 
         if goal.cruise_spec.is_some() && act_status == "executed" {
@@ -3688,18 +4136,23 @@ fn run_steps(
         }
 
         // A reveal or focus click is a prerequisite, not evidence of submission.
-        let clicked_ok = if chosen.op == BrowserOp::MouseClickAt && !no_effect
+        let clicked_witness = if chosen.op == BrowserOp::MouseClickAt
+            && act_status == "executed"
+            && (!no_effect || sustained_witness_req)
             && !browser_tables::FILL_PREREQUISITE_CLICKS.contains(&chosen.gate_reason.as_str())
         {
-            Some((
-                chosen.target_elem_key.as_str(),
-                chosen.expected_label.as_str(),
-                before_parsed.frame.has_blocking_modal,
-            ))
+            Some(ClickWitness {
+                elem_key: chosen.target_elem_key.as_str(),
+                label: chosen.expected_label.as_str(),
+                in_modal: before_parsed.frame.has_blocking_modal,
+                optimistic_initial_flip,
+                uploaded_bytes,
+                artifact_bytes,
+            })
         } else {
             None
         };
-        let post=refresh_goal_ledger_from_observation(db, run_id, &after_parsed, goal, clicked_ok)?;
+        let post=refresh_goal_ledger_from_observation(db, run_id, &after_parsed, goal, clicked_witness)?;
         let progress=post.iter().any(|c|c.required && ctx.ledger.iter().any(|old|
             old.cond_id==c.cond_id && old.status!="satisfied" && c.current_count>old.current_count)
             && browser_tables::PROGRESS_LINKS.contains(&(chosen.op,c.cond_kind.as_str())));

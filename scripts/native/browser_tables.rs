@@ -5,6 +5,8 @@
 // Shared with the physical WAIT_VISUAL_SETTLE gate.
 pub const MAX_CONSECUTIVE_WAITS: i64 = 2;
 pub const MAX_FEED_CRUISE_STEPS: i64 = 300;
+pub const MAX_STREAM_STALL_WINDOWS: i64 = 3;
+pub const MAX_ARMED_EDGE_WAITS: i64 = 12;
 
 // WHEN event -> required first observation. No implicit time budget.
 pub const TRIGGER_BASELINES: &[(&str,&str)] = &[
@@ -20,6 +22,7 @@ pub const DRIVER_ERROR_CODES: &[&str] = &[
     "INVALID_WEB_SEARCH", "INVALID_MEDIA_SEARCH", "EGO_RUNTIME_REQUIRED",
     "NO_ACTIVE_SESSION", "OBSERVATION_INCOMPLETE", "UNKNOWN_CMD",
     "VAULT_HANDLE_UNRESOLVED", "CONTEXT_STACK_OVERFLOW",
+    "UNAUTHORIZED_ATTACHMENT", "ATTACHMENT_FILE_MISSING",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1078,6 +1081,21 @@ pub fn validate_policies() -> Result<(), String> {
             quota_ok,
         )?;
     }
+    for role in SlotRole::ALL {
+        lookup_slot_role_spec(role)?;
+    }
+    for witness in PostWitnessKind::ALL {
+        lookup_post_witness_spec(witness)?;
+    }
+    for [pre_sat, armed_edge, cascade_req, validation_dirty] in boolean_inputs() {
+        decide_state_gate(pre_sat, armed_edge, cascade_req, validation_dirty)?;
+    }
+    for [handoff, armed_active, stream_active, deep_dwell] in boolean_inputs() {
+        decide_settle_and_authority(handoff, armed_active, stream_active, deep_dwell)?;
+    }
+    for [flip_seen, post_active, err_alert] in boolean_inputs() {
+        decide_optimistic_witness(flip_seen, post_active, err_alert)?;
+    }
     Ok(())
 }
 
@@ -1423,8 +1441,258 @@ pub fn decide_feed_cruise_phase(
     Ok(rows[0])
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotRole {
+    Query,
+    Principal,
+    SecretVaultRef,
+    OtpChannelRef,
+    ProfileAttr,
+    ConsentToggle,
+    CascadeOption,
+    RichContent,
+    AttachmentTrigger,
+    CommitTrigger,
+}
+
+impl SlotRole {
+    pub const ALL: [Self; 10] = [
+        Self::Query,
+        Self::Principal,
+        Self::SecretVaultRef,
+        Self::OtpChannelRef,
+        Self::ProfileAttr,
+        Self::ConsentToggle,
+        Self::CascadeOption,
+        Self::RichContent,
+        Self::AttachmentTrigger,
+        Self::CommitTrigger,
+    ];
+
+    pub fn from_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "query" => Some(Self::Query),
+            "principal" => Some(Self::Principal),
+            "secret_vault_ref" => Some(Self::SecretVaultRef),
+            "otp_channel_ref" => Some(Self::OtpChannelRef),
+            "profile_attr" => Some(Self::ProfileAttr),
+            "consent_toggle" => Some(Self::ConsentToggle),
+            "cascade_option" => Some(Self::CascadeOption),
+            "rich_content" => Some(Self::RichContent),
+            "attachment_trigger" => Some(Self::AttachmentTrigger),
+            "commit_trigger" => Some(Self::CommitTrigger),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SlotRoleSpec {
+    pub role: SlotRole,
+    pub role_id: &'static str,
+    pub requires_vault_mask: bool,
+    pub supports_clear_then_type: bool,
+    pub requires_attachment_whitelist: bool,
+}
+
+// @table:protocols
+pub const SLOT_ROLE_SPECS: &[SlotRoleSpec] = &[
+    SlotRoleSpec { role: SlotRole::Query, role_id: "query", requires_vault_mask: false, supports_clear_then_type: true, requires_attachment_whitelist: false },
+    SlotRoleSpec { role: SlotRole::Principal, role_id: "principal", requires_vault_mask: false, supports_clear_then_type: true, requires_attachment_whitelist: false },
+    SlotRoleSpec { role: SlotRole::SecretVaultRef, role_id: "secret_vault_ref", requires_vault_mask: true, supports_clear_then_type: true, requires_attachment_whitelist: false },
+    SlotRoleSpec { role: SlotRole::OtpChannelRef, role_id: "otp_channel_ref", requires_vault_mask: true, supports_clear_then_type: true, requires_attachment_whitelist: false },
+    SlotRoleSpec { role: SlotRole::ProfileAttr, role_id: "profile_attr", requires_vault_mask: false, supports_clear_then_type: true, requires_attachment_whitelist: false },
+    SlotRoleSpec { role: SlotRole::ConsentToggle, role_id: "consent_toggle", requires_vault_mask: false, supports_clear_then_type: false, requires_attachment_whitelist: false },
+    SlotRoleSpec { role: SlotRole::CascadeOption, role_id: "cascade_option", requires_vault_mask: false, supports_clear_then_type: false, requires_attachment_whitelist: false },
+    SlotRoleSpec { role: SlotRole::RichContent, role_id: "rich_content", requires_vault_mask: false, supports_clear_then_type: true, requires_attachment_whitelist: false },
+    SlotRoleSpec { role: SlotRole::AttachmentTrigger, role_id: "attachment_trigger", requires_vault_mask: false, supports_clear_then_type: false, requires_attachment_whitelist: true },
+    SlotRoleSpec { role: SlotRole::CommitTrigger, role_id: "commit_trigger", requires_vault_mask: false, supports_clear_then_type: false, requires_attachment_whitelist: false },
+];
+
+pub fn lookup_slot_role_spec(role: SlotRole) -> Result<SlotRoleSpec, String> {
+    let rows = appsdk_table_engine::decide(
+        SLOT_ROLE_SPECS,
+        appsdk_table_engine::Mode::Unique,
+        |row| row.role == role,
+        |row| Ok(*row),
+    )?;
+    Ok(rows[0])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateGateDecision {
+    PreSatisfiedShortCircuit,
+    ArmedEdgeWatch,
+    CascadePrerequisite,
+    InlineValidationRepair,
+    DirectActuate,
+}
+
+// @table:decisions object=BrowserDecision module=nn-browser
+const STATE_GATE_RULES: &[([Option<bool>; 4], StateGateDecision)] = &[
+    ([Some(true), None, None, None], StateGateDecision::PreSatisfiedShortCircuit),
+    ([Some(false), Some(true), None, None], StateGateDecision::ArmedEdgeWatch),
+    ([Some(false), Some(false), Some(true), None], StateGateDecision::CascadePrerequisite),
+    ([Some(false), Some(false), Some(false), Some(true)], StateGateDecision::InlineValidationRepair),
+    ([Some(false), Some(false), Some(false), Some(false)], StateGateDecision::DirectActuate),
+];
+
+pub fn decide_state_gate(
+    already_witnessed_in_dom: bool,
+    armed_edge_waiting: bool,
+    missing_prerequisite_reveal: bool,
+    inline_validation_dirty: bool,
+) -> Result<StateGateDecision, String> {
+    let facts = [
+        already_witnessed_in_dom,
+        armed_edge_waiting,
+        missing_prerequisite_reveal,
+        inline_validation_dirty,
+    ];
+    let rows = appsdk_table_engine::decide(
+        STATE_GATE_RULES,
+        appsdk_table_engine::Mode::Unique,
+        |row| {
+            row.0
+                .iter()
+                .zip(facts)
+                .all(|(need, val)| need.is_none_or(|v| v == val))
+        },
+        |row| Ok(row.1),
+    )?;
+    Ok(rows[0])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettleContract {
+    HumanHandoffPause,
+    ArmedEdgeWatch,
+    MonotonicStreamWait,
+    CognitiveReadDwell,
+    MicroDomSettle,
+}
+
+// @table:decisions object=BrowserDecision module=nn-browser
+const SETTLE_AND_AUTHORITY_RULES: &[([Option<bool>; 4], SettleContract)] = &[
+    ([Some(true), None, None, None], SettleContract::HumanHandoffPause),
+    ([Some(false), Some(true), None, None], SettleContract::ArmedEdgeWatch),
+    ([Some(false), Some(false), Some(true), None], SettleContract::MonotonicStreamWait),
+    ([Some(false), Some(false), Some(false), Some(true)], SettleContract::CognitiveReadDwell),
+    ([Some(false), Some(false), Some(false), Some(false)], SettleContract::MicroDomSettle),
+];
+
+pub fn decide_settle_and_authority(
+    requires_human_handoff: bool,
+    armed_edge_active: bool,
+    monotonic_stream_active: bool,
+    deep_or_cruise_dwell: bool,
+) -> Result<SettleContract, String> {
+    let facts = [
+        requires_human_handoff,
+        armed_edge_active,
+        monotonic_stream_active,
+        deep_or_cruise_dwell,
+    ];
+    let rows = appsdk_table_engine::decide(
+        SETTLE_AND_AUTHORITY_RULES,
+        appsdk_table_engine::Mode::Unique,
+        |row| {
+            row.0
+                .iter()
+                .zip(facts)
+                .all(|(need, val)| need.is_none_or(|v| v == val))
+        },
+        |row| Ok(row.1),
+    )?;
+    Ok(rows[0])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptimisticWitnessDecision {
+    NoFlip,
+    RolledBackOrError,
+    SustainedConfirmed,
+}
+
+// @table:decisions object=BrowserDecision module=nn-browser
+const OPTIMISTIC_ROLLBACK_RULES: &[([Option<bool>; 3], OptimisticWitnessDecision)] = &[
+    ([Some(false), None, None], OptimisticWitnessDecision::NoFlip),
+    ([Some(true), None, Some(true)], OptimisticWitnessDecision::RolledBackOrError),
+    ([Some(true), Some(false), Some(false)], OptimisticWitnessDecision::RolledBackOrError),
+    ([Some(true), Some(true), Some(false)], OptimisticWitnessDecision::SustainedConfirmed),
+];
+
+pub fn decide_optimistic_witness(
+    initial_flip_seen: bool,
+    post_window_still_active: bool,
+    error_alert_detected: bool,
+) -> Result<OptimisticWitnessDecision, String> {
+    let facts = [initial_flip_seen, post_window_still_active, error_alert_detected];
+    let rows = appsdk_table_engine::decide(
+        OPTIMISTIC_ROLLBACK_RULES,
+        appsdk_table_engine::Mode::Unique,
+        |row| {
+            row.0
+                .iter()
+                .zip(facts)
+                .all(|(need, val)| need.is_none_or(|v| v == val))
+        },
+        |row| Ok(row.1),
+    )?;
+    Ok(rows[0])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostWitnessKind {
+    IdempotentOrSessionAnchored,
+    ValidationErrorsCleared,
+    SustainedStateFlipNoRollback,
+    CascadeFilterRefreshedResults,
+    OrderDraftLockedBeforePay,
+    MonotonicArtifactOrStreamConverged,
+}
+
+impl PostWitnessKind {
+    pub const ALL: [Self; 6] = [
+        Self::IdempotentOrSessionAnchored,
+        Self::ValidationErrorsCleared,
+        Self::SustainedStateFlipNoRollback,
+        Self::CascadeFilterRefreshedResults,
+        Self::OrderDraftLockedBeforePay,
+        Self::MonotonicArtifactOrStreamConverged,
+    ];
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PostWitnessSpec {
+    pub kind: PostWitnessKind,
+    pub witness_id: &'static str,
+    pub requires_sustained_settle: bool,
+    pub fails_closed_on_alert: bool,
+}
+
+// @table:protocols
+pub const POST_WITNESS_SPECS: &[PostWitnessSpec] = &[
+    PostWitnessSpec { kind: PostWitnessKind::IdempotentOrSessionAnchored, witness_id: "idempotent_or_session_anchored", requires_sustained_settle: false, fails_closed_on_alert: false },
+    PostWitnessSpec { kind: PostWitnessKind::ValidationErrorsCleared, witness_id: "validation_errors_cleared", requires_sustained_settle: false, fails_closed_on_alert: true },
+    PostWitnessSpec { kind: PostWitnessKind::SustainedStateFlipNoRollback, witness_id: "sustained_state_flip_no_rollback", requires_sustained_settle: true, fails_closed_on_alert: true },
+    PostWitnessSpec { kind: PostWitnessKind::CascadeFilterRefreshedResults, witness_id: "cascade_filter_refreshed_results", requires_sustained_settle: false, fails_closed_on_alert: false },
+    PostWitnessSpec { kind: PostWitnessKind::OrderDraftLockedBeforePay, witness_id: "order_draft_locked_before_pay", requires_sustained_settle: false, fails_closed_on_alert: true },
+    PostWitnessSpec { kind: PostWitnessKind::MonotonicArtifactOrStreamConverged, witness_id: "monotonic_artifact_or_stream_converged", requires_sustained_settle: false, fails_closed_on_alert: true },
+];
+
+pub fn lookup_post_witness_spec(kind: PostWitnessKind) -> Result<PostWitnessSpec, String> {
+    let rows = appsdk_table_engine::decide(
+        POST_WITNESS_SPECS,
+        appsdk_table_engine::Mode::Unique,
+        |row| row.kind == kind,
+        |row| Ok(*row),
+    )?;
+    Ok(rows[0])
+}
+
 // Only the matching required condition can supervise a successful actuation.
-pub const FILL_PREREQUISITE_CLICKS: &[&str] = &["reveal_trigger", "open_focus_pending_input", "open_feed_card_drill", "open_detail_carousel_next"];
+pub const FILL_PREREQUISITE_CLICKS: &[&str] = &["reveal_trigger", "open_focus_pending_input", "open_feed_card_drill", "open_detail_carousel_next", "open_cascade_prerequisite"];
 
 pub const PROGRESS_LINKS:&[(BrowserOp,&str)]=&[
     (BrowserOp::MouseClickAt,"click_target"),
@@ -1435,6 +1703,7 @@ pub const PROGRESS_LINKS:&[(BrowserOp,&str)]=&[
     (BrowserOp::BrowserNavOp,"drill_cards"),
     (BrowserOp::KeyTypeText,"fill_slot"),
     (BrowserOp::ExtractViewportBatch,"extract_items"),
+    (BrowserOp::WaitVisualSettle,"await_stream"),
 ];
 
 // Only a complete causal witness admits automatic supervision.
