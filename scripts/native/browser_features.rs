@@ -194,6 +194,7 @@ pub struct ElementSnapshot {
     pub aria_expanded: Option<bool>,
     pub aria_controls: String,
     pub reveal_hint: bool,
+    pub scrollable_axes: String,
     pub current_value: String,
     pub target_slot_name: String,
     pub goal_match_score: f64,
@@ -278,7 +279,9 @@ pub struct ActionCandidate {
     pub hit_y: f64,
     pub text_payload: String,
     pub combo_payload: String,
+    pub scroll_dx: f64,
     pub scroll_dy: f64,
+    pub input_mode: String,
     pub nav_kind: String,
     pub expected_tag: String,
     pub expected_role: String,
@@ -417,7 +420,8 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             && c.status=="satisfied" && c.evidence.starts_with("modal_text_matched:")));
     let mut exposed_modal_dismiss = false;
     let mut uncollected_exposed_items = 0usize;
-    let mut active_focus_slot_payload: Option<(String, String)> = None;
+    let mut active_focus_slot_payload: Option<(String, String, &'static str)> = None;
+    let mut local_scrollable: Option<(String, f64, f64, f64, f64, bool)> = None;
 
     for el in &ctx.elements {
         let is_exposed = el.exposure_state == "exposed";
@@ -431,13 +435,33 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         {
             uncollected_exposed_items += 1;
         }
+        if is_exposed
+            && local_scrollable.is_none()
+            && matches!(el.scrollable_axes.as_str(), "x" | "y" | "xy")
+            && !ctx
+                .history_by_elem
+                .get(&el.elem_key)
+                .is_some_and(|h| h.last_op_no_effect.contains("WHEEL_SCROLL"))
+        {
+            let (sdx, sdy) = if el.scrollable_axes == "x" {
+                ((el.clipped_w * 0.72).clamp(160.0, 520.0), 0.0)
+            } else {
+                (0.0, (el.clipped_h * 0.72).clamp(160.0, 480.0))
+            };
+            local_scrollable = Some((el.elem_key.clone(), el.hit_x, el.hit_y, sdx, sdy, el.in_modal));
+        }
         if (el.focused || (!ctx.frame.active_elem_key.is_empty() && el.elem_key == ctx.frame.active_elem_key))
             && el.editable
         {
             if let Some(expected) = pending_fill_by_slot.get(&el.target_slot_name) {
                 if el.current_value != *expected {
+                    let mode = if el.current_value.is_empty() {
+                        "append_or_fill"
+                    } else {
+                        "clear_then_type"
+                    };
                     active_focus_slot_payload =
-                        Some((el.elem_key.clone(), expected.clone()));
+                        Some((el.elem_key.clone(), expected.clone(), mode));
                 }
             }
         }
@@ -712,7 +736,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
                 hit_y: el.hit_y,
                 text_payload: String::new(),
                 combo_payload: String::new(),
+                scroll_dx: 0.0,
                 scroll_dy: 0.0,
+                input_mode: String::new(),
                 nav_kind: String::new(),
                 expected_tag: el.tag.clone(),
                 expected_role: el.role.clone(),
@@ -787,7 +813,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             hit_y: el.hit_y,
             text_payload: String::new(),
             combo_payload: String::new(),
+            scroll_dx: 0.0,
             scroll_dy: 0.0,
+            input_mode: String::new(),
             nav_kind: String::new(),
             expected_tag: el.tag.clone(),
             expected_role: el.role.clone(),
@@ -822,7 +850,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             hit_y: 0.0,
             text_payload: String::new(),
             combo_payload: String::new(),
+            scroll_dx: 0.0,
             scroll_dy: 0.0,
+            input_mode: String::new(),
             nav_kind: String::new(),
             expected_tag: String::new(),
             expected_role: String::new(),
@@ -842,9 +872,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         let mut f = [0.0; BROWSER_FEATURE_DIM];
         f[BrowserOp::KeyTypeText.index()] = 1.0;
         stamp_frame_slots(&mut f, breaker_by_refusal);
-        let (focus_elem, payload) = active_focus_slot_payload
+        let (focus_elem, payload, input_mode) = active_focus_slot_payload
             .clone()
-            .unwrap_or_else(|| (String::new(), String::new()));
+            .unwrap_or_else(|| (String::new(), String::new(), "append_or_fill"));
         let gate_ok = !breaker_by_refusal
             && !all_required_satisfied
             && !has_human_barrier
@@ -864,7 +894,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             hit_y: 0.0,
             text_payload: payload,
             combo_payload: String::new(),
+            scroll_dx: 0.0,
             scroll_dy: 0.0,
+            input_mode: input_mode.to_string(),
             nav_kind: String::new(),
             expected_tag: String::new(),
             expected_role: String::new(),
@@ -884,7 +916,14 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         let mut f = [0.0; BROWSER_FEATURE_DIM];
         f[BrowserOp::KeyPressCombo.index()] = 1.0;
         stamp_frame_slots(&mut f, breaker_by_refusal);
-        let combo = if ctx.frame.has_blocking_modal && !exposed_modal_dismiss && !modal.reserve_target {
+        let modal_has_unscrolled_container = local_scrollable
+            .as_ref()
+            .is_some_and(|(_, _, _, _, _, in_modal)| *in_modal);
+        let combo = if ctx.frame.has_blocking_modal
+            && !exposed_modal_dismiss
+            && !modal.reserve_target
+            && !modal_has_unscrolled_container
+        {
             "Escape"
         } else if ctx.submit_on_enter && !modal.reserve_target
             && ctx.frame.active_editable
@@ -914,7 +953,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             hit_y: 0.0,
             text_payload: String::new(),
             combo_payload: combo.to_string(),
+            scroll_dx: 0.0,
             scroll_dy: 0.0,
+            input_mode: String::new(),
             nav_kind: String::new(),
             expected_tag: String::new(),
             expected_role: String::new(),
@@ -952,7 +993,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             hit_y: 0.0,
             text_payload: String::new(),
             combo_payload: String::new(),
+            scroll_dx: 0.0,
             scroll_dy: 0.0,
+            input_mode: String::new(),
             nav_kind: String::new(),
             expected_tag: String::new(),
             expected_role: String::new(),
@@ -967,20 +1010,39 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         });
     }
 
-    // 6. Global candidate: WHEEL_SCROLL (segmented downward wheel scroll when target/items remain off-screen)
+    // 6. Global candidate: WHEEL_SCROLL (2D / local container or page wheel scroll when target/items remain off-screen)
     {
         let mut f = [0.0; BROWSER_FEATURE_DIM];
         f[BrowserOp::WheelScroll.index()] = 1.0;
         stamp_frame_slots(&mut f, breaker_by_refusal);
-        let gate_ok = !breaker_by_refusal
+        let base_scroll_ready = !breaker_by_refusal
             && !all_required_satisfied
             && !has_human_barrier
-            && !ctx.frame.has_blocking_modal
             && !visual_loading_or_mutation
-            && uncollected_exposed_items == 0
+            && uncollected_exposed_items == 0;
+        let page_scroll_ok = base_scroll_ready
+            && !ctx.frame.has_blocking_modal
             && !scroll_at_bottom
             && scroll_remaining_down > 0.005;
+        let container_choice = if !page_scroll_ok && base_scroll_ready {
+            local_scrollable.filter(|(_, _, _, _, _, in_modal)| !ctx.frame.has_blocking_modal || *in_modal)
+        } else {
+            None
+        };
+        let gate_ok = page_scroll_ok || container_choice.is_some();
         let step_dy = (vh * 0.72).clamp(240.0, 680.0);
+        let (scroll_elem, hit_x, hit_y, scroll_dx, scroll_dy, reason) = if let Some((ek, hx, hy, sdx, sdy, _)) = container_choice {
+            (ek, hx, hy, sdx, sdy, "open_container_wheel_scroll")
+        } else {
+            (
+                String::new(),
+                (vw * 0.5).round(),
+                (vh * 0.5).round(),
+                0.0,
+                step_dy,
+                if gate_ok { "open_wheel_scroll_down" } else { "scroll_at_bottom_or_preempted" },
+            )
+        };
         let utility = if gate_ok {
             if any_non_terminal_open {
                 0.52
@@ -997,22 +1059,20 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         }
         candidates.push(ActionCandidate {
             op: BrowserOp::WheelScroll,
-            target_elem_key: String::new(),
-            hit_x: (vw * 0.5).round(),
-            hit_y: (vh * 0.5).round(),
+            target_elem_key: scroll_elem,
+            hit_x,
+            hit_y,
             text_payload: String::new(),
             combo_payload: String::new(),
-            scroll_dy: step_dy,
+            scroll_dx,
+            scroll_dy,
+            input_mode: String::new(),
             nav_kind: String::new(),
             expected_tag: String::new(),
             expected_role: String::new(),
             expected_label: String::new(),
             gate_allowed: gate_ok,
-            gate_reason: if gate_ok {
-                "open_wheel_scroll_down".to_string()
-            } else {
-                "scroll_at_bottom_or_preempted".to_string()
-            },
+            gate_reason: reason.to_string(),
             features: f,
         });
     }
@@ -1048,7 +1108,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             hit_y: 0.0,
             text_payload: String::new(),
             combo_payload: String::new(),
+            scroll_dx: 0.0,
             scroll_dy: 0.0,
+            input_mode: String::new(),
             nav_kind: if next.is_some() { "next" } else { "back" }.to_string(),
             expected_tag: String::new(),
             expected_role: String::new(),
@@ -1088,7 +1150,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             hit_y: 0.0,
             text_payload: String::new(),
             combo_payload: String::new(),
+            scroll_dx: 0.0,
             scroll_dy: 0.0,
+            input_mode: String::new(),
             nav_kind: String::new(),
             expected_tag: String::new(),
             expected_role: String::new(),
@@ -1122,7 +1186,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             hit_y: 0.0,
             text_payload: String::new(),
             combo_payload: String::new(),
+            scroll_dx: 0.0,
             scroll_dy: 0.0,
+            input_mode: String::new(),
             nav_kind: String::new(),
             expected_tag: String::new(),
             expected_role: String::new(),
@@ -1153,7 +1219,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             hit_y: 0.0,
             text_payload: String::new(),
             combo_payload: String::new(),
+            scroll_dx: 0.0,
             scroll_dy: 0.0,
+            input_mode: String::new(),
             nav_kind: String::new(),
             expected_tag: String::new(),
             expected_role: String::new(),
@@ -1194,7 +1262,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             hit_y: 0.0,
             text_payload: String::new(),
             combo_payload: String::new(),
+            scroll_dx: 0.0,
             scroll_dy: 0.0,
+            input_mode: String::new(),
             nav_kind: String::new(),
             expected_tag: String::new(),
             expected_role: String::new(),

@@ -17,12 +17,18 @@ pub fn driver(explicit: Option<&Path>) -> Result<PathBuf, String> {
 fn cached_driver() -> std::io::Result<PathBuf> {
     let cache = default_nn_home().join("cache");
     fs::create_dir_all(&cache)?;
-    // Static sibling import in driver.mjs; verify it even on driver hits.
+    // Static sibling imports in driver.mjs; verify both even on driver hits.
     let routes = include_bytes!("../../application/browser-runner/search-routes.mjs");
     materialize(
         cache.join("search-routes.mjs"),
         routes,
         sha256::sha256_hex(routes),
+    )?;
+    let kinematics = include_bytes!("../../application/browser-runner/kinematics.mjs");
+    materialize(
+        cache.join("kinematics.mjs"),
+        kinematics,
+        sha256::sha256_hex(kinematics),
     )?;
     let hash = sha256::sha256_hex(DRIVER.as_bytes());
     let path = cache.join(format!("driver-{}.mjs", &hash[..12]));

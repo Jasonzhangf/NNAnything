@@ -205,6 +205,8 @@ struct ParsedGoalSpec {
     max_chars: i64,
     recovery_ms: Option<u64>,
     status_condition: Option<StatusCondition>,
+    kinematics_mode: String,
+    pacing_override: Option<browser_tables::PacingProfile>,
     profile_id: String,
     url: String,
     source_family: String,
@@ -544,15 +546,24 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
             return Err("unsafe page_read URL blocked by SSRF guard".into());
         }
     }
-    if goal_kind == "page_read" && val.field_bool("ssrfGuard") == Some(true) {
-        if check_safe_read_url(&url, val.field_bool("allowLoopbackFixture") == Some(true)).is_err() {
-            return Err("unsafe page_read URL blocked by SSRF guard".into());
-        }
-    }
+    let kinematics_mode = match val.field_str("kinematicsMode") {
+        None | Some("auto") => "auto".to_string(),
+        Some(m @ ("human_realtime" | "fixture_fast")) => m.to_string(),
+        Some(_) => return Err("invalid kinematicsMode (expected auto, human_realtime, or fixture_fast)".into()),
+    };
+    let pacing_override = match val.field_str("pacingProfile") {
+        None => None,
+        Some(raw_p) => Some(
+            browser_tables::PacingProfile::from_str(raw_p)
+                .ok_or_else(|| "invalid pacingProfile".to_string())?,
+        ),
+    };
     Ok(ParsedGoalSpec {
         max_chars,
         recovery_ms,
         status_condition: StatusCondition::parse(&val, &conditions)?,
+        kinematics_mode,
+        pacing_override,
         profile_id,
         url,
         source_family,
@@ -839,6 +850,7 @@ fn parse_driver_frame(frame_val: &JsonVal) -> Result<ParsedDriverFrame, String> 
                 aria_expanded: ev.field_bool("ariaExpanded"),
                 aria_controls: ev.field_str("ariaControls").unwrap_or("").to_string(),
                 reveal_hint: false,
+                scrollable_axes: ev.field_str("scrollableAxes").unwrap_or("none").to_string(),
                 target_slot_name: ev.field_str("targetSlotName").unwrap_or("").to_string(),
                 goal_match_score: ev.field_f64("goalMatchScore").unwrap_or(0.0),
                 item_key: ev.field_str("itemKey").unwrap_or("").trim().to_string(),
@@ -954,14 +966,16 @@ fn persist_frame_and_elements(
                 enabled, editable, focused, in_modal,
                 clipped_x, clipped_y, clipped_w, clipped_h, hit_x, hit_y,
                 effective_opacity, visible_label, current_value, target_slot_name,
-                goal_match_score, item_key, item_fields_json, aria_expanded, aria_controls, reveal_hint
+                goal_match_score, item_key, item_fields_json, aria_expanded, aria_controls, reveal_hint,
+                scrollable_axes
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14,
                 ?15, ?16, ?17, ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27, ?28, ?29, ?30
+                ?25, ?26, ?27, ?28, ?29, ?30,
+                ?31
             )",
             &[
                 SqlParam::Int(frame_id),
@@ -993,6 +1007,7 @@ fn persist_frame_and_elements(
                 SqlParam::Text(el.item_fields_json.clone()),
                 el.aria_expanded.map_or(SqlParam::Null, |v| SqlParam::Int(v as i64)),
                 SqlParam::Text(el.aria_controls.clone()), SqlParam::Int(el.reveal_hint as i64),
+                SqlParam::Text(el.scrollable_axes.clone()),
             ],
         )?;
     }
@@ -1538,6 +1553,128 @@ fn extract_url_host(raw: &str) -> Option<String> {
     }
 }
 
+fn extract_url_origin(raw: &str) -> String {
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("local");
+        format!("{}://{}", scheme.to_ascii_lowercase(), authority.to_ascii_lowercase())
+    } else {
+        "file://local".to_string()
+    }
+}
+
+fn evaluate_origin_pacing_ledger(
+    db: &BrowserDb,
+    profile_id: &str,
+    origin: &str,
+    profile: browser_tables::PacingProfile,
+) -> Result<browser_tables::OriginPacingDecision, String> {
+    let now = now_ms();
+    let spec = browser_tables::kinematics_spec(profile);
+    let rows = db.query(
+        "SELECT window_1m_start_ms, window_1m_actions, window_15m_start_ms, window_15m_actions,
+                soft_risk_score, cooldown_until_ms
+         FROM origin_pacing_ledger WHERE profile_id = ?1 AND origin = ?2",
+        &[SqlParam::Text(profile_id.to_string()), SqlParam::Text(origin.to_string())],
+    )?;
+    let Some(r) = rows.first() else {
+        return browser_tables::decide_origin_pacing(false, false, false, false);
+    };
+    let actions_1m = if now.saturating_sub(r[0].as_i64()) < 60_000 { r[1].as_i64() } else { 0 };
+    let actions_15m = if now.saturating_sub(r[2].as_i64()) < 900_000 { r[3].as_i64() } else { 0 };
+    let soft_risk = r[4].as_i64();
+    let cooldown_until = r[5].as_i64();
+    browser_tables::decide_origin_pacing(
+        cooldown_until > now,
+        actions_1m >= spec.max_actions_1m,
+        actions_15m >= spec.max_actions_15m,
+        soft_risk > 0,
+    )
+}
+
+fn record_origin_pacing_step(
+    db: &BrowserDb,
+    profile_id: &str,
+    origin: &str,
+    is_nav: bool,
+    counted_action: bool,
+    risk_triggered: bool,
+) -> Result<(), String> {
+    let now = now_ms();
+    let rows = db.query(
+        "SELECT window_1m_start_ms, window_1m_actions, window_15m_start_ms, window_15m_actions,
+                window_1h_start_ms, window_1h_navs, soft_risk_score, cooldown_until_ms
+         FROM origin_pacing_ledger WHERE profile_id = ?1 AND origin = ?2",
+        &[SqlParam::Text(profile_id.to_string()), SqlParam::Text(origin.to_string())],
+    )?;
+    let inc_act = i64::from(counted_action);
+    let inc_nav = i64::from(is_nav);
+    let (w1_start, w1_act, w15_start, w15_act, w1h_start, w1h_nav, next_risk, next_cooldown) =
+        if let Some(r) = rows.first() {
+            let (s1, a1) = if now.saturating_sub(r[0].as_i64()) < 60_000 {
+                (r[0].as_i64(), r[1].as_i64() + inc_act)
+            } else {
+                (now, inc_act)
+            };
+            let (s15, a15) = if now.saturating_sub(r[2].as_i64()) < 900_000 {
+                (r[2].as_i64(), r[3].as_i64() + inc_act)
+            } else {
+                (now, inc_act)
+            };
+            let (sh, nh) = if now.saturating_sub(r[4].as_i64()) < 3_600_000 {
+                (r[4].as_i64(), r[5].as_i64() + inc_nav)
+            } else {
+                (now, inc_nav)
+            };
+            let prev_risk = r[6].as_i64().max(0);
+            let (nr, cd) = if risk_triggered {
+                let escalated = (prev_risk + 1).min(6);
+                let backoff_ms = (15_000i64.saturating_mul(1i64 << (escalated - 1))).min(300_000);
+                (escalated, now.saturating_add(backoff_ms))
+            } else {
+                (prev_risk, r[7].as_i64())
+            };
+            (s1, a1, s15, a15, sh, nh, nr, cd)
+        } else {
+            let (nr, cd) = if risk_triggered {
+                (1, now.saturating_add(15_000))
+            } else {
+                (0, 0)
+            };
+            (now, inc_act, now, inc_act, now, inc_nav, nr, cd)
+        };
+    db.execute(
+        "INSERT INTO origin_pacing_ledger (
+            profile_id, origin, window_1m_start_ms, window_1m_actions,
+            window_15m_start_ms, window_15m_actions, window_1h_start_ms, window_1h_navs,
+            soft_risk_score, cooldown_until_ms, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(profile_id, origin) DO UPDATE SET
+            window_1m_start_ms = excluded.window_1m_start_ms,
+            window_1m_actions = excluded.window_1m_actions,
+            window_15m_start_ms = excluded.window_15m_start_ms,
+            window_15m_actions = excluded.window_15m_actions,
+            window_1h_start_ms = excluded.window_1h_start_ms,
+            window_1h_navs = excluded.window_1h_navs,
+            soft_risk_score = excluded.soft_risk_score,
+            cooldown_until_ms = excluded.cooldown_until_ms,
+            updated_at_ms = excluded.updated_at_ms",
+        &[
+            SqlParam::Text(profile_id.to_string()),
+            SqlParam::Text(origin.to_string()),
+            SqlParam::Int(w1_start),
+            SqlParam::Int(w1_act),
+            SqlParam::Int(w15_start),
+            SqlParam::Int(w15_act),
+            SqlParam::Int(w1h_start),
+            SqlParam::Int(w1h_nav),
+            SqlParam::Int(next_risk),
+            SqlParam::Int(next_cooldown),
+            SqlParam::Int(now),
+        ],
+    )?;
+    Ok(())
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
     h == "127.0.0.1"
@@ -1940,6 +2077,50 @@ fn execute_episode(
             json!({"ok":false,"runId":run_id,"status":"Unachievable","errorCode":code,"message":message,"observationFailure":{"phase":phase,"errorCode":code}}),
         )
     };
+    let origin = extract_url_origin(&goal.url);
+    let is_local_or_mock_fixture = goal.url.starts_with("file://")
+        || extract_url_host(&goal.url).is_some_and(|h| is_loopback_host(&h))
+        || std::env::var_os("FIXTURE").is_some()
+        || std::env::var_os("NN_FIXTURE_URL").is_some();
+    let enforce_pacing_cooldown = goal.kinematics_mode == "human_realtime"
+        || (goal.kinematics_mode == "auto" && !is_local_or_mock_fixture);
+    let initial_profile = match goal.pacing_override {
+        Some(p) => p,
+        None => match browser_tables::decide_pacing_profile(
+            matches!(goal.status_condition, Some(StatusCondition::Trigger { .. })),
+            goal.goal_kind == "page_read",
+            goal.conditions.iter().any(|c| c.cond_kind == "fill_slot"),
+        ) {
+            Ok(p) => p,
+            Err(e) => return failure("POLICY_TABLE_ERROR", e),
+        },
+    };
+    if enforce_pacing_cooldown {
+        match evaluate_origin_pacing_ledger(db, verified_profile, &origin, initial_profile) {
+            Ok(browser_tables::OriginPacingDecision::RefuseCooldown) => {
+                if let Err(e) = set_episode_status(
+                    db,
+                    run_id,
+                    "PausedHuman",
+                    "ORIGIN_RATE_COOLDOWN_ACTIVE",
+                    0,
+                    0,
+                    0,
+                    true,
+                ) {
+                    return failure("EVIDENCE_WRITE_ERROR", e);
+                }
+                return match project_trace(db, run_id, output)
+                    .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+                {
+                    Ok(body) => (EXIT_UNACHIEVABLE_OR_PAUSED, body),
+                    Err(e) => failure("TRACE_ERROR", e),
+                };
+            }
+            Ok(_) => {}
+            Err(e) => return failure("EVIDENCE_WRITE_ERROR", e),
+        }
+    }
     let mut driver = match browser_release::driver(paths.driver_path.as_deref())
         .and_then(|p| BrowserDriverGuard::spawn(&p))
     {
@@ -2442,7 +2623,18 @@ fn run_steps(
                         Some(ms) => observe_risk_release(db,run_id,step_idx,driver,&before_parsed.recovery,ms)?,
                         None => RiskObservation::Active,
                     };
-                    ("PausedHuman",risk.reason())
+                    let reason = risk.reason();
+                    if reason != "RISK_CONTROL_CLEARED" {
+                        record_origin_pacing_step(
+                            db,
+                            &goal.profile_id,
+                            &extract_url_origin(&goal.url),
+                            step_idx == 0,
+                            true,
+                            true,
+                        )?;
+                    }
+                    ("PausedHuman", reason)
                 }
                 BrowserOp::PauseNeedsHuman
                     if goal.goal_kind == "page_read"
@@ -2480,9 +2672,19 @@ fn run_steps(
             obs_complete,
         )?;
 
-        // 4. Dispatch physical humanized operation with live frame_rev & target witness check
+        // 4. Dispatch physical humanized operation with live frame_rev, L1.5 kinematics & origin pacing
+        let active_pacing = match goal.pacing_override {
+            Some(p) => p,
+            None => browser_tables::decide_pacing_profile(
+                trigger,
+                goal.goal_kind == "page_read",
+                ctx.ledger.iter().any(|c| c.cond_kind == "fill_slot" && c.status != "satisfied"),
+            )?,
+        };
+        let step_origin = extract_url_origin(&goal.url);
+        let pacing_gate = evaluate_origin_pacing_ledger(db, &goal.profile_id, &step_origin, active_pacing)?;
         let act_req = format!(
-            "{{\"cmd\":\"ACTUATE\",\"op\":{},\"docEpoch\":{},\"frameRev\":{},\"targetElemKey\":{},\"hitX\":{:.2},\"hitY\":{:.2},\"expectedTag\":{},\"expectedRole\":{},\"expectedLabel\":{},\"textPayload\":{},\"comboPayload\":{},\"scrollDy\":{:.2},\"navKind\":{},\"revealTrigger\":{}}}",
+            "{{\"cmd\":\"ACTUATE\",\"op\":{},\"docEpoch\":{},\"frameRev\":{},\"targetElemKey\":{},\"hitX\":{:.2},\"hitY\":{:.2},\"expectedTag\":{},\"expectedRole\":{},\"expectedLabel\":{},\"textPayload\":{},\"inputMode\":{},\"comboPayload\":{},\"scrollDx\":{:.2},\"scrollDy\":{:.2},\"navKind\":{},\"revealTrigger\":{},\"pacingProfile\":{},\"dwellMultiplier\":{:.2},\"kinematicsMode\":{}}}",
             escape_json_str(chosen.op.as_str()),
             before_parsed.frame.doc_epoch,
             before_parsed.frame.frame_rev,
@@ -2493,10 +2695,15 @@ fn run_steps(
             escape_json_str(&chosen.expected_role),
             escape_json_str(&chosen.expected_label),
             escape_json_str(&chosen.text_payload),
+            escape_json_str(&chosen.input_mode),
             escape_json_str(&chosen.combo_payload),
+            chosen.scroll_dx,
             chosen.scroll_dy,
             escape_json_str(&chosen.nav_kind),
             chosen.gate_reason == "reveal_trigger",
+            escape_json_str(active_pacing.as_str()),
+            pacing_gate.dwell_multiplier(),
+            escape_json_str(&goal.kinematics_mode),
         );
 
         let act_resp = match driver.request(&act_req) {
@@ -2573,7 +2780,16 @@ fn run_steps(
 
         let popup_delta = (after_parsed.frame.has_blocking_modal as i64)
             - (before_parsed.frame.has_blocking_modal as i64);
-        let scroll_delta = after_parsed.frame.scroll_y - before_parsed.frame.scroll_y;
+        let win_dy = after_parsed.frame.scroll_y - before_parsed.frame.scroll_y;
+        let win_dx = after_parsed.frame.scroll_x - before_parsed.frame.scroll_x;
+        let container_scroll = act_resp.field_f64("containerScrollDelta").unwrap_or(0.0);
+        let scroll_delta = if win_dy.abs() >= win_dx.abs() && win_dy.abs() >= container_scroll.abs() {
+            win_dy
+        } else if win_dx.abs() >= container_scroll.abs() {
+            win_dx
+        } else {
+            container_scroll
+        };
         let doc_epoch_changed = after_parsed.frame.doc_epoch != before_parsed.frame.doc_epoch;
         let frame_rev_changed = after_parsed.frame.frame_rev != before_parsed.frame.frame_rev;
 
@@ -2596,6 +2812,17 @@ fn run_steps(
             browser_tables::reveal_progress(act_status == "executed" && opened, doc_epoch_changed)
         }).transpose()?;
         let no_effect = reveal.map_or(act_status != "executed" || !physical_effect, |r| r.no_effect);
+        let risk_triggered = act_status == "refused_risk"
+            || after_parsed.frame.has_captcha_barrier
+            || refusal_code == "RISK_CONTROL_DETECTED";
+        record_origin_pacing_step(
+            db,
+            &goal.profile_id,
+            &step_origin,
+            chosen.op == BrowserOp::BrowserNavOp || doc_epoch_changed,
+            act_status == "executed" || risk_triggered,
+            risk_triggered,
+        )?;
 
         let receipt_id=db.execute_one(
             "INSERT INTO receipts (

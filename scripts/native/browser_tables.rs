@@ -977,11 +977,186 @@ pub fn validate_policies() -> Result<(), String> {
     for [legal, achieved, progressed, executed] in boolean_inputs() {
         supervise(legal, achieved, progressed, executed)?;
     }
+    for [armed_edge, is_page_read, has_pending_fill] in boolean_inputs() {
+        decide_pacing_profile(armed_edge, is_page_read, has_pending_fill)?;
+    }
+    for [in_cooldown, over_1m, over_15m, risk_elevated] in boolean_inputs() {
+        decide_origin_pacing(in_cooldown, over_1m, over_15m, risk_elevated)?;
+    }
     Ok(())
 }
 
 fn boolean_inputs<const N: usize>() -> impl Iterator<Item = [bool; N]> {
     (0..1usize << N).map(|bits| std::array::from_fn(move |i| bits & (1 << i) != 0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacingProfile {
+    SkimCruise,
+    DeepRead,
+    CarefulForm,
+    FocusedEdge,
+}
+
+impl PacingProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SkimCruise => "SkimCruise",
+            Self::DeepRead => "DeepRead",
+            Self::CarefulForm => "CarefulForm",
+            Self::FocusedEdge => "FocusedEdge",
+        }
+    }
+
+    pub fn from_str(raw: &str) -> Option<Self> {
+        match raw {
+            "SkimCruise" => Some(Self::SkimCruise),
+            "DeepRead" => Some(Self::DeepRead),
+            "CarefulForm" => Some(Self::CarefulForm),
+            "FocusedEdge" => Some(Self::FocusedEdge),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct KinematicsProfileSpec {
+    pub profile: PacingProfile,
+    pub fitts_a_ms: i64,
+    pub fitts_b_ms: i64,
+    pub dwell_min_ms: i64,
+    pub dwell_max_ms: i64,
+    pub max_actions_1m: i64,
+    pub max_actions_15m: i64,
+    pub max_navs_1h: i64,
+}
+
+// @table:protocols
+pub const KINEMATICS_PROFILES: &[KinematicsProfileSpec] = &[
+    KinematicsProfileSpec {
+        profile: PacingProfile::SkimCruise,
+        fitts_a_ms: 110,
+        fitts_b_ms: 85,
+        dwell_min_ms: 650,
+        dwell_max_ms: 1800,
+        max_actions_1m: 28,
+        max_actions_15m: 220,
+        max_navs_1h: 180,
+    },
+    KinematicsProfileSpec {
+        profile: PacingProfile::DeepRead,
+        fitts_a_ms: 145,
+        fitts_b_ms: 105,
+        dwell_min_ms: 2200,
+        dwell_max_ms: 8500,
+        max_actions_1m: 18,
+        max_actions_15m: 150,
+        max_navs_1h: 120,
+    },
+    KinematicsProfileSpec {
+        profile: PacingProfile::CarefulForm,
+        fitts_a_ms: 160,
+        fitts_b_ms: 115,
+        dwell_min_ms: 450,
+        dwell_max_ms: 1500,
+        max_actions_1m: 24,
+        max_actions_15m: 180,
+        max_navs_1h: 90,
+    },
+    KinematicsProfileSpec {
+        profile: PacingProfile::FocusedEdge,
+        fitts_a_ms: 55,
+        fitts_b_ms: 42,
+        dwell_min_ms: 110,
+        dwell_max_ms: 175,
+        max_actions_1m: 36,
+        max_actions_15m: 240,
+        max_navs_1h: 120,
+    },
+];
+
+pub fn kinematics_spec(profile: PacingProfile) -> &'static KinematicsProfileSpec {
+    KINEMATICS_PROFILES
+        .iter()
+        .find(|row| row.profile == profile)
+        .unwrap_or(&KINEMATICS_PROFILES[0])
+}
+
+// @table:decisions object=BrowserDecision module=nn-browser
+const PACING_PROFILE_RULES: &[([Option<bool>; 3], PacingProfile)] = &[
+    ([Some(true), None, None], PacingProfile::FocusedEdge),
+    ([Some(false), Some(true), None], PacingProfile::DeepRead),
+    ([Some(false), Some(false), Some(true)], PacingProfile::CarefulForm),
+    ([Some(false), Some(false), Some(false)], PacingProfile::SkimCruise),
+];
+
+pub fn decide_pacing_profile(
+    armed_edge: bool,
+    is_page_read: bool,
+    has_pending_fill: bool,
+) -> Result<PacingProfile, String> {
+    let facts = [armed_edge, is_page_read, has_pending_fill];
+    let rows = appsdk_table_engine::decide(
+        PACING_PROFILE_RULES,
+        appsdk_table_engine::Mode::Unique,
+        |row| {
+            row.0
+                .iter()
+                .zip(facts)
+                .all(|(need, val)| need.is_none_or(|v| v == val))
+        },
+        |row| Ok(row.1),
+    )?;
+    Ok(rows[0])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OriginPacingDecision {
+    AllowNormal,
+    ThrottleDwell2x,
+    ThrottleDwell4x,
+    RefuseCooldown,
+}
+
+impl OriginPacingDecision {
+    pub fn dwell_multiplier(self) -> f64 {
+        match self {
+            Self::AllowNormal => 1.0,
+            Self::ThrottleDwell2x => 2.0,
+            Self::ThrottleDwell4x => 4.0,
+            Self::RefuseCooldown => 6.0,
+        }
+    }
+}
+
+// @table:decisions object=BrowserDecision module=nn-browser
+const ORIGIN_PACING_RULES: &[([Option<bool>; 4], OriginPacingDecision)] = &[
+    ([Some(true), None, None, None], OriginPacingDecision::RefuseCooldown),
+    ([Some(false), Some(true), None, None], OriginPacingDecision::ThrottleDwell4x),
+    ([Some(false), Some(false), Some(true), None], OriginPacingDecision::ThrottleDwell4x),
+    ([Some(false), Some(false), Some(false), Some(true)], OriginPacingDecision::ThrottleDwell2x),
+    ([Some(false), Some(false), Some(false), Some(false)], OriginPacingDecision::AllowNormal),
+];
+
+pub fn decide_origin_pacing(
+    in_cooldown: bool,
+    over_1m_budget: bool,
+    over_15m_budget: bool,
+    soft_risk_elevated: bool,
+) -> Result<OriginPacingDecision, String> {
+    let facts = [in_cooldown, over_1m_budget, over_15m_budget, soft_risk_elevated];
+    let rows = appsdk_table_engine::decide(
+        ORIGIN_PACING_RULES,
+        appsdk_table_engine::Mode::Unique,
+        |row| {
+            row.0
+                .iter()
+                .zip(facts)
+                .all(|(need, val)| need.is_none_or(|v| v == val))
+        },
+        |row| Ok(row.1),
+    )?;
+    Ok(rows[0])
 }
 
 #[derive(Clone, Copy)]

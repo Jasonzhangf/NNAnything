@@ -14,6 +14,26 @@ import { createRequire } from "node:module";
 import { appendFile, readFile, mkdtemp, rm } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import {
+  computeCognitiveDwellMs,
+  planDigraphKeystrokes,
+  planFittsTrajectory,
+  planInertialWheelPulses,
+  resolveTimeScale,
+  sampleOffCenterHitPoint,
+} from "./kinematics.mjs";
+
+function isLocalOrMockRuntime(rawUrl) {
+  if (process.env.FIXTURE || process.env.NN_FIXTURE_URL) return true;
+  try {
+    const u = new URL(String(rawUrl || ""));
+    if (u.protocol === "file:") return true;
+    const h = u.hostname.toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
+  } catch {
+    return true;
+  }
+}
 
 const revealWord = /\b(search|filter|menu|toggle)\b/i;
 const riskText = /(log ?in|sign ?in|sign ?up|register|登录|注册|checkout|purchase|buy|pay|下单|支付|购买|delete|remove|删除)/i;
@@ -64,40 +84,6 @@ function validateIsolatedProfile(raw) {
     };
   }
   return { ok: true, profileId: trimmed };
-}
-
-function sampleBezierTrajectory(from, to, steps = 8) {
-  const dx = to.x - from.x;
-  const dy = to.y - from.y;
-  const c1 = {
-    x: from.x + dx * 0.28 + (dy * 0.06),
-    y: from.y + dy * 0.22 - (dx * 0.04),
-  };
-  const c2 = {
-    x: from.x + dx * 0.74 - (dy * 0.04),
-    y: from.y + dy * 0.78 + (dx * 0.03),
-  };
-  const points = [];
-  for (let i = 1; i <= steps; i += 1) {
-    const t = i / steps;
-    const mt = 1 - t;
-    const bx =
-      mt * mt * mt * from.x +
-      3 * mt * mt * t * c1.x +
-      3 * mt * t * t * c2.x +
-      t * t * t * to.x;
-    const by =
-      mt * mt * mt * from.y +
-      3 * mt * mt * t * c1.y +
-      3 * mt * t * t * c2.y +
-      t * t * t * to.y;
-    const jitter = i < steps ? ((i % 2 === 0 ? 1 : -1) * 0.6) : 0;
-    points.push({
-      x: Number((bx + jitter).toFixed(2)),
-      y: Number((by - jitter).toFixed(2)),
-    });
-  }
-  return points;
 }
 
 // Physical cadence in ms. State transitions require a new observation.
@@ -464,11 +450,27 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       };
       const allNodes = Array.from(
         document.querySelectorAll(
-          "button, a[href], input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='menuitem'], [data-surface-kind], [data-item-key], article, h1, h2, h3, [role='status']" +
+          "button, a[href], input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='menuitem'], [data-surface-kind], [data-item-key], [data-scrollable-axes], article, h1, h2, h3, [role='status']" +
           (reading ? ", "+blockSelector : "") +
           (observeProperties ? ", [aria-label]" : ""),
         ),
       );
+      if (!media && !reading) {
+        const seenNodes = new Set(allNodes);
+        let addedScrollers = 0;
+        for (const sc of document.querySelectorAll("div, section, ul, main")) {
+          if (seenNodes.has(sc)) continue;
+          if (sc.scrollHeight <= sc.clientHeight + 8 && sc.scrollWidth <= sc.clientWidth + 8) continue;
+          const cs = getComputedStyle(sc);
+          const ox = (cs.overflowX === "auto" || cs.overflowX === "scroll") && sc.scrollWidth > sc.clientWidth + 8;
+          const oy = (cs.overflowY === "auto" || cs.overflowY === "scroll") && sc.scrollHeight > sc.clientHeight + 8;
+          if (ox || oy) {
+            allNodes.push(sc);
+            seenNodes.add(sc);
+            if (++addedScrollers >= 4) break;
+          }
+        }
+      }
 
       const elements = [];
       const cursor=goalSpec.followNextPage===true && media?.next;
@@ -954,6 +956,21 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           effectiveOpacity: Number(op.toFixed(3)),
           visibleLabel: label,
           ariaExpanded, ariaControls,
+          scrollableAxes: (() => {
+            const explicitAxes = (el.getAttribute("data-scrollable-axes") || "").toLowerCase();
+            if (explicitAxes === "x" || explicitAxes === "y" || explicitAxes === "xy") {
+              const remX = el.scrollWidth <= el.clientWidth + 2 || el.scrollLeft < el.scrollWidth - el.clientWidth - 2;
+              const remY = el.scrollHeight <= el.clientHeight + 2 || el.scrollTop < el.scrollHeight - el.clientHeight - 2;
+              const hasX = explicitAxes.includes("x") && remX;
+              const hasY = explicitAxes.includes("y") && remY;
+              return hasX && hasY ? "xy" : hasX ? "x" : hasY ? "y" : "none";
+            }
+            if (media || reading) return "none";
+            const cs = getComputedStyle(el);
+            const canX = (cs.overflowX === "auto" || cs.overflowX === "scroll") && el.scrollWidth > el.clientWidth + 4 && el.scrollLeft < el.scrollWidth - el.clientWidth - 2;
+            const canY = (cs.overflowY === "auto" || cs.overflowY === "scroll") && el.scrollHeight > el.clientHeight + 4 && el.scrollTop < el.scrollHeight - el.clientHeight - 2;
+            return canX && canY ? "xy" : canX ? "x" : canY ? "y" : "none";
+          })(),
           domObservation: true, revealWord: revealWord.test(label),
           riskText: riskText.test(`${label} ${el.getAttribute("aria-label") || ""} ${el.innerText || ""}`),
           allowRevealNav: goalSpec.allowRevealNav !== false,
@@ -1239,6 +1256,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
     text.toLowerCase().includes(goal.conditions[1].expectedValue.toLowerCase()));
   const interrupted=frame=>frame.hasAuthBarrier || frame.hasPaymentBarrier || frame.hasCaptchaBarrier ||
     frame.hasBlockingModal || frame.unassessedBlockingGap;
+  const isLocalOrMock = isLocalOrMockRuntime(url);
   return {
     mode: spaceFn===isolatedChrome ? "chrome" : "ego-browser",
     observe: observeInPage,
@@ -1246,6 +1264,9 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       const t0 = Date.now();
       const op = cmd.op;
       const timing=TIMING[op];
+      const pacingProfile = cmd.pacingProfile || "SkimCruise";
+      const dwellMult = Number(cmd.dwellMultiplier || 1.0);
+      const timeScale = resolveTimeScale(cmd.kinematicsMode || "auto", isLocalOrMock);
       const next=op==="BROWSER_NAV_OP" && cmd.navKind==="next";
       const loadingMore=more && op==="MOUSE_CLICK_AT";
       if (goal.goalKind==="page_read" && !SEARCH_READ_OPS.has(op)) throw new Error("PAGE_READ_ONLY");
@@ -1339,14 +1360,16 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           const top = Math.max(0, r.top);
           const right = Math.min(vw, r.right);
           const bottom = Math.min(vh, r.bottom);
-          if (right - left < 4 || bottom - top < 4) return { fresh: false };
-          const cx = left + (right - left) * 0.5;
-          const cy = top + (bottom - top) * 0.5;
+          const cw = right - left;
+          const ch = bottom - top;
+          if (cw < 4 || ch < 4) return { fresh: false };
+          const cx = left + cw * 0.5;
+          const cy = top + ch * 0.5;
           const topHit = document.elementsFromPoint(cx, cy)[0];
           if (!el.contains(topHit ?? null)) {
             return { fresh: false };
           }
-          return { fresh: true, hitX: cx, hitY: cy, domCount: document.getElementsByTagName("*").length };
+          return { fresh: true, left, top, cw, ch, hitX: cx, hitY: cy, domCount: document.getElementsByTagName("*").length };
         }, cmd);
 
         if (!liveCheck.fresh || (cmd.revealTrigger && !sameRevealTarget(priorElements, frameNow.elements, cmd.targetElemKey))) {
@@ -1362,12 +1385,31 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           };
         }
 
-        const targetPt = { x: liveCheck.hitX, y: liveCheck.hitY };
-        for (const pt of sampleBezierTrajectory(cursorPos, targetPt, 7)) {
+        const sampledPt = sampleOffCenterHitPoint({
+          x: liveCheck.left,
+          y: liveCheck.top,
+          w: liveCheck.cw,
+          h: liveCheck.ch,
+        });
+        const sampledOk = await page.evaluate(({ x, y, key }) => {
+          const node = window.__nnViewportState?.keyToWeak.get(key)?.deref();
+          return node?.contains(document.elementsFromPoint(x, y)[0] ?? null) === true;
+        }, { x: sampledPt.x, y: sampledPt.y, key: cmd.targetElemKey });
+        const targetPt = sampledOk
+          ? { x: sampledPt.x, y: sampledPt.y, normX: sampledPt.normX, normY: sampledPt.normY }
+          : { x: liveCheck.hitX, y: liveCheck.hitY, normX: 0.5, normY: 0.5 };
+        const moveScale = trigger ? 1.0 : timeScale;
+        const traj = planFittsTrajectory(
+          cursorPos,
+          targetPt,
+          Math.min(liveCheck.cw, liveCheck.ch),
+          trigger ? "FocusedEdge" : pacingProfile,
+        );
+        for (const pt of traj.points) {
           await page.mouse.move(pt.x, pt.y);
-          await sleepMs(timing.move);
+          await sleepMs(Math.max(1, Math.round(pt.dtMs * moveScale)));
         }
-        cursorPos = targetPt;
+        cursorPos = { x: targetPt.x, y: targetPt.y };
         if (op === "MOUSE_CLICK_AT" && cmd.revealTrigger) {
           const hit = await page.evaluate(({x,y,key}) => {
             const node = window.__nnViewportState?.keyToWeak.get(key)?.deref();
@@ -1413,7 +1455,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
             });
           }
           await page.mouse.down();
-          await sleepMs(timing.hold);
+          await sleepMs(Math.max(2, Math.round(traj.holdMs * moveScale)));
           await page.mouse.up();
           if(loadingMore){
             loadedThrough=extracted.size;
@@ -1422,7 +1464,14 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           }
           if (submitting) submitted=true;
         }
-        if(!loadingMore && !trigger) await sleepMs(timing.after);
+        if(!loadingMore && !trigger) {
+          const visChars = (frameNow.elements || []).reduce(
+            (acc, e) => acc + (e.exposureState === "exposed" ? (e.visibleLabel || "").length : 0),
+            0,
+          );
+          const dwellMs = computeCognitiveDwellMs(visChars, 0, pacingProfile, dwellMult);
+          await sleepMs(Math.max(4, Math.round(dwellMs * timeScale)));
+        }
         if (cmd.revealTrigger) {
           const navigation = await page.evaluate(() => ({newDocument: !window.__nnViewportState, origin: location.origin}));
           if (navigation.newDocument) {
@@ -1451,6 +1500,17 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           domAddedCount: Math.max(0, afterDomCount - liveCheck.domCount),
           latencyMs: Date.now() - t0,
           extractedItems: [],
+          kinematics: {
+            hitX: targetPt.x,
+            hitY: targetPt.y,
+            normX: targetPt.normX,
+            normY: targetPt.normY,
+            plannedMoveMs: traj.plannedMoveMs,
+            holdMs: traj.holdMs,
+            stepCount: traj.stepCount,
+            peakToEndSpeedRatio: traj.peakToEndSpeedRatio,
+            pacingProfile: trigger ? "FocusedEdge" : pacingProfile,
+          },
           frame,
         };
       }
@@ -1474,11 +1534,29 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
             frame,
           };
         }
-        for (const ch of String(cmd.textPayload || "")) {
-          await page.keyboard.type(ch);
-          await sleepMs(timing.character);
+        if (cmd.inputMode === "clear_then_type") {
+          await page.evaluate(() => {
+            const a = document.activeElement;
+            if (!a) return;
+            if (typeof a.select === "function") {
+              a.select();
+            } else if (a.isContentEditable) {
+              const sel = window.getSelection();
+              const range = document.createRange();
+              range.selectNodeContents(a);
+              sel?.removeAllRanges();
+              sel?.addRange(range);
+            }
+          });
+          await page.keyboard.press("Backspace");
+          await sleepMs(Math.max(2, Math.round(45 * timeScale)));
         }
-        await sleepMs(timing.after);
+        const strokes = planDigraphKeystrokes(String(cmd.textPayload || ""), pacingProfile);
+        for (const st of strokes) {
+          await page.keyboard.type(st.ch);
+          await sleepMs(Math.max(1, Math.round(st.delayMs * timeScale)));
+        }
+        await sleepMs(Math.max(4, Math.round(timing.after * Math.max(timeScale, 0.25))));
         const frame = await observeInPage();
         return {
           ok: true,
@@ -1487,6 +1565,11 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
           domAddedCount: 0,
           latencyMs: Date.now() - t0,
           extractedItems: [],
+          kinematics: {
+            inputMode: cmd.inputMode || "append_or_fill",
+            keystrokeCount: strokes.length,
+            pacingProfile,
+          },
           frame,
         };
       }
@@ -1507,22 +1590,97 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo) {
       }
 
       if (op === "WHEEL_SCROLL") {
-        const totalDy = Number(cmd.scrollDy || 480);
-        const pulses = 5;
-        const pulseDy = totalDy / pulses;
-        for (let p = 0; p < pulses; p += 1) {
-          await page.mouse.wheel(0, pulseDy);
-          await sleepMs(timing.pulse);
+        const totalDx = Number(cmd.scrollDx || 0);
+        const totalDy = Number(cmd.scrollDy ?? (totalDx === 0 ? 480 : 0));
+        let containerBefore = null;
+        if (cmd.targetElemKey) {
+          containerBefore = await page.evaluate((key) => {
+            const el = window.__nnViewportState?.keyToWeak.get(key)?.deref();
+            if (!el || !el.isConnected) return null;
+            const r = el.getBoundingClientRect();
+            const vw = window.innerWidth || 1280;
+            const vh = window.innerHeight || 800;
+            const left = Math.max(0, r.left);
+            const top = Math.max(0, r.top);
+            const cw = Math.min(vw, r.right) - left;
+            const ch = Math.min(vh, r.bottom) - top;
+            if (cw < 4 || ch < 4) return null;
+            return {
+              cx: left + cw * 0.5,
+              cy: top + ch * 0.5,
+              cw,
+              ch,
+              scrollLeft: el.scrollLeft,
+              scrollTop: el.scrollTop,
+            };
+          }, cmd.targetElemKey);
+          if (containerBefore) {
+            const hoverTraj = planFittsTrajectory(
+              cursorPos,
+              { x: containerBefore.cx, y: containerBefore.cy },
+              Math.min(containerBefore.cw, containerBefore.ch),
+              pacingProfile,
+            );
+            for (const pt of hoverTraj.points) {
+              await page.mouse.move(pt.x, pt.y);
+              await sleepMs(Math.max(1, Math.round(pt.dtMs * timeScale)));
+            }
+            cursorPos = { x: containerBefore.cx, y: containerBefore.cy };
+          }
         }
-        await sleepMs(timing.after);
+        const pulses = planInertialWheelPulses(totalDx, totalDy, pacingProfile);
+        for (const p of pulses) {
+          await page.mouse.wheel(p.dx, p.dy);
+          await sleepMs(Math.max(1, Math.round(p.dtMs * timeScale)));
+        }
+        let containerScrollDelta = 0;
+        if (cmd.targetElemKey && containerBefore) {
+          containerScrollDelta = await page.evaluate(({ key, beforeLeft, beforeTop, dx, dy }) => {
+            const el = window.__nnViewportState?.keyToWeak.get(key)?.deref();
+            if (!el || !el.isConnected) return 0;
+            let dLeft = el.scrollLeft - beforeLeft;
+            let dTop = el.scrollTop - beforeTop;
+            if (Math.abs(dLeft) < 0.5 && Math.abs(dTop) < 0.5) {
+              const cs = getComputedStyle(el);
+              if (Math.abs(dx) > 0.5 && (cs.overflowX === "auto" || cs.overflowX === "scroll")) {
+                el.scrollLeft = Math.max(0, Math.min(el.scrollWidth - el.clientWidth, beforeLeft + dx));
+              }
+              if (Math.abs(dy) > 0.5 && (cs.overflowY === "auto" || cs.overflowY === "scroll")) {
+                el.scrollTop = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, beforeTop + dy));
+              }
+              dLeft = el.scrollLeft - beforeLeft;
+              dTop = el.scrollTop - beforeTop;
+            }
+            return Math.abs(dTop) >= Math.abs(dLeft) ? dTop : dLeft;
+          }, {
+            key: cmd.targetElemKey,
+            beforeLeft: containerBefore.scrollLeft,
+            beforeTop: containerBefore.scrollTop,
+            dx: totalDx,
+            dy: totalDy,
+          });
+        }
+        const visChars = (frameNow.elements || []).reduce(
+          (acc, e) => acc + (e.exposureState === "exposed" ? (e.visibleLabel || "").length : 0),
+          0,
+        );
+        const dwellMs = computeCognitiveDwellMs(visChars, 0, pacingProfile, dwellMult);
+        await sleepMs(Math.max(4, Math.round(dwellMs * timeScale)));
         const frame = await observeInPage();
         return {
           ok: true,
           actuationStatus: "executed",
           refusalCode: "",
           domAddedCount: 0,
+          containerScrollDelta: Number(containerScrollDelta.toFixed(2)),
           latencyMs: Date.now() - t0,
           extractedItems: [],
+          kinematics: {
+            pulseCount: pulses.length,
+            scrollDx: totalDx,
+            scrollDy: totalDy,
+            pacingProfile,
+          },
           frame,
         };
       }
@@ -1644,6 +1802,8 @@ function parseViewportSpecFromHtml(html) {
       itemKey: attr("data-item-key") || "",
       containerId: attr("data-container-id") || "",
       containerText: attr("data-container-text") || "",
+      scrollableAxes: attr("data-scrollable-axes") || "none",
+      scrollParentId: attr("data-scroll-parent-id") || "",
       inModal: tag === "dialog" || attr("data-in-modal") === "true",
       isModalBackdrop: tag === "dialog" || attr("data-modal-backdrop") === "true",
       enabled: !/\bdisabled\b/i.test(attrsRaw),
@@ -1711,6 +1871,16 @@ async function openHttpViewportEngine(profileId, url, goal) {
       itemFields: raw.itemFields || null,
       containerId: String(raw.containerId || ""),
       containerText: String(raw.containerText || ""),
+      scrollableAxes: String(raw.scrollableAxes || "none").toLowerCase(),
+      innerScrollX: Number(raw.innerScrollX || 0),
+      innerScrollY: Number(raw.innerScrollY || 0),
+      maxInnerScrollX: Number(
+        raw.maxInnerScrollX ?? (String(raw.scrollableAxes || "").toLowerCase().includes("x") ? 640 : 0),
+      ),
+      maxInnerScrollY: Number(
+        raw.maxInnerScrollY ?? (String(raw.scrollableAxes || "").toLowerCase().includes("y") ? 640 : 0),
+      ),
+      scrollParentId: String(raw.scrollParentId || ""),
       inModal: Boolean(raw.inModal),
       isModalBackdrop: Boolean(raw.isModalBackdrop),
       enabled: raw.enabled !== false,
@@ -1721,10 +1891,11 @@ async function openHttpViewportEngine(profileId, url, goal) {
       y: Number(raw.y ?? 80),
       w: Number(raw.w ?? 180),
       h: Number(raw.h ?? 42),
-      z: Number(raw.z ?? (raw.inModal || raw.isModalBackdrop ? 50 : 1)),
+      z: Number(raw.z ?? (raw.inModal || raw.isModalBackdrop ? (raw.isModalBackdrop ? 50 : 58) : raw.scrollParentId ? 2 : 1)),
       crossOriginOpaque: Boolean(raw.crossOriginOpaque),
       onClickEffect: raw.onClickEffect || null,
       onHoverEffect: raw.onHoverEffect || null,
+      onScrollEffect: raw.onScrollEffect || null,
     };
     const key = `el-${nextKeySeq++}`;
     nodeToKey.set(obj, key);
@@ -1738,17 +1909,36 @@ async function openHttpViewportEngine(profileId, url, goal) {
 
   let extraVisibleTexts = Array.isArray(spec.visibleTexts) ? [...spec.visibleTexts] : [];
 
-  const viewportRectOf = (n) => ({
-    x: n.x - (n.fixed ? 0 : scrollX),
-    y: n.y - (n.fixed ? 0 : scrollY),
-    w: n.w,
-    h: n.h,
-  });
+  const viewportRectOf = (n) => {
+    let rx = n.x - (n.fixed ? 0 : scrollX);
+    let ry = n.y - (n.fixed ? 0 : scrollY);
+    let rw = n.w;
+    let rh = n.h;
+    if (n.scrollParentId) {
+      const parent = liveNodes.find((p) => p.connected && p.id === n.scrollParentId);
+      if (!parent) return { x: -9999, y: -9999, w: 0, h: 0 };
+      const pr = viewportRectOf(parent);
+      const cx = rx - parent.innerScrollX;
+      const cy = ry - parent.innerScrollY;
+      const left = Math.max(pr.x, cx);
+      const top = Math.max(pr.y, cy);
+      const right = Math.min(pr.x + pr.w, cx + rw);
+      const bottom = Math.min(pr.y + pr.h, cy + rh);
+      if (right - left < 4 || bottom - top < 4) {
+        return { x: -9999, y: -9999, w: 0, h: 0 };
+      }
+      rx = left;
+      ry = top;
+      rw = right - left;
+      rh = bottom - top;
+    }
+    return { x: rx, y: ry, w: rw, h: rh };
+  };
 
   const maxScrollYOf = () => {
     let maxBottom = vh;
     for (const n of liveNodes) {
-      if (!n.connected || n.fixed) continue;
+      if (!n.connected || n.fixed || n.scrollParentId) continue;
       maxBottom = Math.max(maxBottom, n.y + n.h + 40);
     }
     return Math.max(0, maxBottom - vh);
@@ -1889,6 +2079,12 @@ async function openHttpViewportEngine(profileId, url, goal) {
         effectiveOpacity: Number(n.opacity.toFixed(3)),
         visibleLabel: n.visibleLabel,
         ariaExpanded: n.ariaExpanded, ariaControls: n.ariaControls,
+        scrollableAxes: (() => {
+          const ax = n.scrollableAxes || "none";
+          const hasX = ax.includes("x") && n.innerScrollX < n.maxInnerScrollX - 2;
+          const hasY = ax.includes("y") && n.innerScrollY < n.maxInnerScrollY - 2;
+          return hasX && hasY ? "xy" : hasX ? "x" : hasY ? "y" : "none";
+        })(),
         domObservation: false, revealWord: revealWord.test(n.visibleLabel),
         riskText: riskText.test(`${n.visibleLabel} ${n.inner}`),
         allowRevealNav: goal.allowRevealNav !== false,
@@ -1971,12 +2167,16 @@ async function openHttpViewportEngine(profileId, url, goal) {
     return added;
   };
 
+  const isLocalOrMock = isLocalOrMockRuntime(url);
   return {
     mode: "http-viewport-engine",
     observe: async () => observeViewport(),
     async actuate(cmd) {
       const t0 = Date.now();
       const op = cmd.op;
+      const pacingProfile = cmd.pacingProfile || "SkimCruise";
+      const dwellMult = Number(cmd.dwellMultiplier || 1.0);
+      const timeScale = resolveTimeScale(cmd.kinematicsMode || "auto", isLocalOrMock);
 
       if (op === "EXTRACT_VIEWPORT_BATCH") {
         const frame = observeViewport();
@@ -2063,28 +2263,53 @@ async function openHttpViewportEngine(profileId, url, goal) {
             frame: observeViewport(),
           };
         }
-        const hitPt = {
-          x: clipped.x + clipped.w * 0.5,
-          y: clipped.y + clipped.h * 0.5,
-        };
+        const sampledPt = sampleOffCenterHitPoint(clipped);
+        let hitPt = sampledPt;
         if (topHitAtPoint(hitPt.x, hitPt.y) !== target) {
-          return {
-            ok: true,
-            actuationStatus: "refused_stale",
-            refusalCode: "TARGET_STALE_AT_ACTUATION",
-            domAddedCount: 0,
-            latencyMs: Date.now() - t0,
-            extractedItems: [],
-            frame: observeViewport(),
+          const centerPt = {
+            x: Number((clipped.x + clipped.w * 0.5).toFixed(2)),
+            y: Number((clipped.y + clipped.h * 0.5).toFixed(2)),
+            normX: 0.5,
+            normY: 0.5,
           };
+          if (topHitAtPoint(centerPt.x, centerPt.y) === target) {
+            hitPt = centerPt;
+          } else {
+            const fallback = fiveSamplePoints(clipped).find((pt) => topHitAtPoint(pt.x, pt.y) === target);
+            if (!fallback) {
+              return {
+                ok: true,
+                actuationStatus: "refused_stale",
+                refusalCode: "TARGET_STALE_AT_ACTUATION",
+                domAddedCount: 0,
+                latencyMs: Date.now() - t0,
+                extractedItems: [],
+                frame: observeViewport(),
+              };
+            }
+            hitPt = {
+              x: Number(fallback.x.toFixed(2)),
+              y: Number(fallback.y.toFixed(2)),
+              normX: Number(((fallback.x - clipped.x) / clipped.w).toFixed(4)),
+              normY: Number(((fallback.y - clipped.y) / clipped.h).toFixed(4)),
+            };
+          }
         }
 
-        // Humanized Bezier trajectory move
-        const path = sampleBezierTrajectory(cursorPos, hitPt, 6);
-        for (const pt of path) {
-          cursorPos = pt;
-          await sleepMs(2);
+        // Humanized Fitts's Law + Minimum-Jerk trajectory move
+        const traj = planFittsTrajectory(
+          cursorPos,
+          hitPt,
+          Math.min(clipped.w, clipped.h),
+          pacingProfile,
+        );
+        for (const pt of traj.points) {
+          cursorPos = { x: pt.x, y: pt.y };
+          const stepSleep = Math.round(pt.dtMs * timeScale);
+          if (stepSleep > 0) await sleepMs(stepSleep);
         }
+        const holdSleep = Math.round(traj.holdMs * timeScale);
+        if (holdSleep > 0) await sleepMs(holdSleep);
 
         let domAddedCount = 0;
         if (op === "MOUSE_HOVER_AT") {
@@ -2105,36 +2330,41 @@ async function openHttpViewportEngine(profileId, url, goal) {
             }
           }
           domAddedCount += applyEffect(target.onClickEffect);
-          // Notify HTTP server endpoint if action callback URL exists
+          const clickRecord = {
+            op,
+            profileId,
+            nodeId: target.id,
+            label: target.visibleLabel,
+            containerId: target.containerId,
+            hitX: hitPt.x,
+            hitY: hitPt.y,
+            normX: hitPt.normX,
+            normY: hitPt.normY,
+            trajectoryPoints: traj.points.length,
+            plannedMoveMs: traj.plannedMoveMs,
+            holdMs: traj.holdMs,
+            peakToEndSpeedRatio: traj.peakToEndSpeedRatio,
+            pacingProfile,
+          };
           if (spec.actionLogPath) {
-            await appendFile(
-              spec.actionLogPath,
-              JSON.stringify({
-                op,
-                profileId,
-                nodeId: target.id,
-                label: target.visibleLabel,
-                containerId: target.containerId,
-                trajectoryPoints: path.length,
-              }) + "\n",
-              "utf8",
-            );
+            await appendFile(spec.actionLogPath, JSON.stringify(clickRecord) + "\n", "utf8");
+          }
+          if (spec.kinematicsLogPath) {
+            await appendFile(spec.kinematicsLogPath, JSON.stringify(clickRecord) + "\n", "utf8");
           }
           if (spec.actionWebhookPath) {
             const cbUrl = new URL(spec.actionWebhookPath, url).toString();
             await fetch(cbUrl, {
               method: "POST",
               headers: { "content-type": "application/json" },
-              body: JSON.stringify({
-                op,
-                nodeId: target.id,
-                label: target.visibleLabel,
-                containerId: target.containerId,
-                trajectoryPoints: path.length,
-              }),
+              body: JSON.stringify(clickRecord),
             }).catch(() => {});
           }
         }
+
+        const dwellMs = computeCognitiveDwellMs(64, 0, pacingProfile, dwellMult);
+        const dwellSleep = Math.round(dwellMs * timeScale);
+        if (dwellSleep > 0) await sleepMs(dwellSleep);
 
         const frame = observeViewport();
         return {
@@ -2144,6 +2374,17 @@ async function openHttpViewportEngine(profileId, url, goal) {
           domAddedCount,
           latencyMs: Date.now() - t0,
           extractedItems: [],
+          kinematics: {
+            hitX: hitPt.x,
+            hitY: hitPt.y,
+            normX: hitPt.normX,
+            normY: hitPt.normY,
+            plannedMoveMs: traj.plannedMoveMs,
+            holdMs: traj.holdMs,
+            stepCount: traj.points.length,
+            peakToEndSpeedRatio: traj.peakToEndSpeedRatio,
+            pacingProfile,
+          },
           frame,
         };
       }
@@ -2167,11 +2408,30 @@ async function openHttpViewportEngine(profileId, url, goal) {
             frame: observeViewport(),
           };
         }
-        // Character-by-character humanized keystroke insertion (never bulk el.value = ...)
-        activeNodeObj.currentValue = "";
-        for (const ch of String(cmd.textPayload || "")) {
-          activeNodeObj.currentValue += ch;
-          await sleepMs(1);
+        // Respect explicit inputMode: clear dirty pre-filled text only on clear_then_type
+        if (cmd.inputMode === "clear_then_type") {
+          activeNodeObj.currentValue = "";
+        }
+        const strokes = planDigraphKeystrokes(String(cmd.textPayload || ""), pacingProfile);
+        for (const st of strokes) {
+          activeNodeObj.currentValue += st.ch;
+          const stSleep = Math.round(st.delayMs * timeScale);
+          if (stSleep > 0) await sleepMs(stSleep);
+        }
+        if (spec.kinematicsLogPath) {
+          await appendFile(
+            spec.kinematicsLogPath,
+            JSON.stringify({
+              op,
+              profileId,
+              nodeId: activeNodeObj.id,
+              inputMode: cmd.inputMode || "append_or_fill",
+              keystrokeCount: strokes.length,
+              delaysMs: strokes.map((s) => s.delayMs),
+              pacingProfile,
+            }) + "\n",
+            "utf8",
+          );
         }
         const frame = observeViewport();
         return {
@@ -2181,6 +2441,11 @@ async function openHttpViewportEngine(profileId, url, goal) {
           domAddedCount: 0,
           latencyMs: Date.now() - t0,
           extractedItems: [],
+          kinematics: {
+            inputMode: cmd.inputMode || "append_or_fill",
+            keystrokeCount: strokes.length,
+            pacingProfile,
+          },
           frame,
         };
       }
@@ -2204,22 +2469,76 @@ async function openHttpViewportEngine(profileId, url, goal) {
       }
 
       if (op === "WHEEL_SCROLL") {
-        const totalDy = Number(cmd.scrollDy || 480);
-        const pulses = 5;
-        const pulseDy = totalDy / pulses;
-        const maxS = maxScrollYOf();
-        for (let i = 0; i < pulses; i += 1) {
-          scrollY = Math.max(0, Math.min(maxS, scrollY + pulseDy));
-          await sleepMs(2);
+        const totalDx = Number(cmd.scrollDx || 0);
+        const totalDy = Number(cmd.scrollDy ?? (totalDx === 0 ? 480 : 0));
+        const pulses = planInertialWheelPulses(totalDx, totalDy, pacingProfile);
+        let containerScrollDelta = 0;
+        let domAddedCount = 0;
+        const scrollTarget = cmd.targetElemKey ? keyToWeak.get(cmd.targetElemKey)?.deref() : null;
+        if (scrollTarget && scrollTarget.connected) {
+          const beforeX = scrollTarget.innerScrollX;
+          const beforeY = scrollTarget.innerScrollY;
+          for (const p of pulses) {
+            if (scrollTarget.scrollableAxes.includes("x")) {
+              scrollTarget.innerScrollX = Math.max(
+                0,
+                Math.min(scrollTarget.maxInnerScrollX, scrollTarget.innerScrollX + p.dx),
+              );
+            }
+            if (scrollTarget.scrollableAxes.includes("y")) {
+              scrollTarget.innerScrollY = Math.max(
+                0,
+                Math.min(scrollTarget.maxInnerScrollY, scrollTarget.innerScrollY + p.dy),
+              );
+            }
+            const pSleep = Math.round(p.dtMs * timeScale);
+            if (pSleep > 0) await sleepMs(pSleep);
+          }
+          const dX = scrollTarget.innerScrollX - beforeX;
+          const dY = scrollTarget.innerScrollY - beforeY;
+          containerScrollDelta = Math.abs(dY) >= Math.abs(dX) ? dY : dX;
+          if (Math.abs(containerScrollDelta) > 2 && scrollTarget.onScrollEffect) {
+            domAddedCount += applyEffect(scrollTarget.onScrollEffect);
+            scrollTarget.onScrollEffect = null;
+          }
+        } else {
+          const maxS = maxScrollYOf();
+          for (const p of pulses) {
+            scrollY = Math.max(0, Math.min(maxS, scrollY + p.dy));
+            const pSleep = Math.round(p.dtMs * timeScale);
+            if (pSleep > 0) await sleepMs(pSleep);
+          }
+        }
+        if (spec.kinematicsLogPath) {
+          await appendFile(
+            spec.kinematicsLogPath,
+            JSON.stringify({
+              op,
+              profileId,
+              targetElemKey: cmd.targetElemKey || "",
+              pulseCount: pulses.length,
+              pulses,
+              containerScrollDelta: Number(containerScrollDelta.toFixed(2)),
+              pacingProfile,
+            }) + "\n",
+            "utf8",
+          );
         }
         const frame = observeViewport();
         return {
           ok: true,
           actuationStatus: "executed",
           refusalCode: "",
-          domAddedCount: 0,
+          domAddedCount,
+          containerScrollDelta: Number(containerScrollDelta.toFixed(2)),
           latencyMs: Date.now() - t0,
           extractedItems: [],
+          kinematics: {
+            pulseCount: pulses.length,
+            scrollDx: totalDx,
+            scrollDy: totalDy,
+            pacingProfile,
+          },
           frame,
         };
       }

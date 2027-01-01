@@ -157,6 +157,9 @@ impl BrowserDb {
                 ALTER TABLE viewport_elements ADD COLUMN reveal_hint INTEGER NOT NULL DEFAULT 0;
                 ALTER TABLE decision_progress ADD COLUMN sub_progress_reason TEXT;")?;
         }
+        if db.query_i64("SELECT count(*) FROM pragma_table_info('viewport_elements') WHERE name='scrollable_axes'", &[])? == 0 {
+            db.exec_batch("ALTER TABLE viewport_elements ADD COLUMN scrollable_axes TEXT NOT NULL DEFAULT 'none';")?;
+        }
         let columns=db.query("PRAGMA table_info(episodes)",&[])?;
         for (name,ty) in [
             ("caller_app","TEXT NOT NULL DEFAULT 'unknown'"),
@@ -495,6 +498,7 @@ CREATE TABLE IF NOT EXISTS viewport_elements (
     current_value TEXT NOT NULL DEFAULT '',
     target_slot_name TEXT NOT NULL DEFAULT '',
     aria_expanded INTEGER, aria_controls TEXT NOT NULL DEFAULT '', reveal_hint INTEGER NOT NULL DEFAULT 0,
+    scrollable_axes TEXT NOT NULL DEFAULT 'none',
     goal_match_score REAL NOT NULL DEFAULT 0.0,
     item_key TEXT NOT NULL DEFAULT '',
     item_fields_json TEXT NOT NULL DEFAULT '{}',
@@ -624,5 +628,20 @@ CREATE TABLE IF NOT EXISTS conflict_records (
     op_b TEXT NOT NULL,
     detail TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS origin_pacing_ledger (
+    profile_id TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    window_1m_start_ms INTEGER NOT NULL DEFAULT 0,
+    window_1m_actions INTEGER NOT NULL DEFAULT 0,
+    window_15m_start_ms INTEGER NOT NULL DEFAULT 0,
+    window_15m_actions INTEGER NOT NULL DEFAULT 0,
+    window_1h_start_ms INTEGER NOT NULL DEFAULT 0,
+    window_1h_navs INTEGER NOT NULL DEFAULT 0,
+    soft_risk_score INTEGER NOT NULL DEFAULT 0,
+    cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(profile_id, origin)
 );
 ";
