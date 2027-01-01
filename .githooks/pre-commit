@@ -38,3 +38,19 @@ if CHIP_CHANGE_GATE="$(resolve_tool chip-change-gate)"; then
   fi
   "$CHIP_CHANGE_GATE" "${GATE_ARGS[@]}"
 fi
+
+# Gate 4: Ban ad-hoc macOS code signing on staged source/script/config files
+ADHOC_HITS="$(
+  git diff --cached --unified=0 -- \
+    '*.sh' '*.mjs' '*.js' '*.ts' '*.py' '*.rs' '*.swift' '*.yml' '*.yaml' \
+    ':!tests/*' ':!docs/*' \
+    | grep -E '^\+[^+]' \
+    | grep -iE 'codesign.*(-s[[:space:]]+["'\'']?-["'\'']?([[:space:]]|$)|--sign[[:space:]=]+["'\'']?(-|ad-?hoc)["'\'']?([[:space:]]|$))' \
+    || true
+)"
+if [ -n "$ADHOC_HITS" ]; then
+  echo "ERROR: ad-hoc macOS code signing is forbidden in NNAnything (see AGENTS.md)." >&2
+  echo "Use scripts/lib/macos-codesign.mjs instead of codesign -s - / --sign ad-hoc." >&2
+  echo "$ADHOC_HITS" >&2
+  exit 1
+fi
