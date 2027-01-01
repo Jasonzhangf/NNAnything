@@ -1,9 +1,6 @@
 // Single authoritative chip registry (@table:chips) for native Rust circuits.
-// Every live circuit built through the native static-chip bind API is registered
-// here; do not add dead rows before the corresponding circuit is wired.
-// Keep this prose free of the bind-call token: the strict netlist scanner has a
-// known false positive that treats a prose mention as an unregistered circuit
-// (upstream fix: appsdk netlist comment/boundary masking).
+// Every live StaticChain::bind_chips circuit is registered here; do not add
+// dead rows before the corresponding circuit is wired.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChipRegistryRow {

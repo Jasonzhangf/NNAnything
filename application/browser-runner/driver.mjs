@@ -609,7 +609,54 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         p:"paragraph",blockquote:"paragraph",pre:"code",table:"table",li:"list_item"};
       const blockSelector = Object.keys(BLOCK_ROLE_SPECS).join(",");
       const exclude = 'nav,header,footer,aside,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[hidden],[aria-hidden="true"],[data-ad],[role="dialog"],[aria-modal="true"],.ad,.advertisement,[aria-label="advertisement" i]';
-      const bodyRoot = reading && (["article","main",'[role="main"]'].map(sel=>document.querySelector(sel)).find(Boolean) || document.body);
+      // Semantic scope is observed, never inferred from body prose.
+      const semanticRoot = reading
+        ? ["article", "main", '[role="main"]'].flatMap(sel => [...document.querySelectorAll(sel)])
+          .find(el => !el.closest(exclude)) ?? null
+        : null;
+      const bodyRoot = reading ? (semanticRoot ?? document.body) : null;
+      const publishedStamp = /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})|\d{4}[年/-]\d{1,2}[月/-]\d{1,2}[日 ]*\s*\d{1,2}:\d{2}(?::\d{2})?/;
+      const regionText = root => {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        const parts = [];
+        for (let t; (t = walker.nextNode());) {
+          const host = t.parentElement;
+          if (!host || host.closest(exclude) || host.closest("script,style,noscript")) continue;
+          if (!host.getClientRects().length || effOpacity(host) <= 0.05) continue;
+          parts.push(t.data);
+        }
+        return parts.join(" ");
+      };
+      const publishedEvidence = root => {
+        const metaValue = [...document.querySelectorAll('meta[property="article:published_time" i],meta[name="article:published_time" i]')]
+          .map(el => el.getAttribute("content")).find(value => value?.trim());
+        const timeEl = root && [...root.querySelectorAll('time[datetime][itemprop~="datePublished"], [itemprop~="datePublished"] time[datetime]')].find(el =>
+          el.getAttribute("datetime")?.trim() && !el.closest(exclude) &&
+          el.getClientRects().length > 0 && effOpacity(el) > 0.05);
+        const timeValue = timeEl?.getAttribute("datetime");
+        const visibleValue = root && publishedStamp.exec(regionText(root))?.[0];
+        const originalText = root && [...root.querySelectorAll('[itemprop~="datePublished"],time,p,span')]
+          .filter(el => !el.closest(exclude) && el.getClientRects().length && effOpacity(el) > 0.05)
+          .map(el => regionText(el))
+          .find(text => /(?:published|publication|发布时间|发表时间|發佈時間|發布時間)/i.test(text) &&
+            !/(?:updated|modified|更新|修改)/i.test(text));
+        const originalVisible = originalText && publishedStamp.exec(originalText)?.[0];
+        const candidates = [
+          [metaValue, "meta:article:published_time"],
+          [timeValue, "time[datetime]"],
+          [originalVisible, "visible_text"],
+        ];
+        const observed = candidates.find(([value]) => value);
+        return {
+          ...(observed ? {publishedAt:observed[0], publishedSource:observed[1]} : {}),
+          ...(metaValue ? {publishedMeta:metaValue, publishedMetaSource:"meta:article:published_time"} : {}),
+          ...(visibleValue ? {publishedVisible:visibleValue, publishedVisibleSource:"semantic_region:visible_text"} : {}),
+          publicationEvidence: {metadata:metaValue ? "observed" : "absent",
+            visibleTimestamp:visibleValue ? "observed" : "absent",
+            originalVisibleTimestamp:originalVisible ? "observed" : "absent"},
+        };
+      };
+      const published = reading ? publishedEvidence(semanticRoot) : null;
       const occurrences = new Map();
       const blockFor = el => {
         const blockKind = BLOCK_ROLE_SPECS[el.localName];
@@ -626,7 +673,9 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         const text = ["code","table"].includes(blockKind) ? raw : norm;
         return {key:"block:"+(hash>>>0).toString(16),blockKind,text,
           ...(blockKind==="heading" ? {level:Number(el.localName[1])} : {}),
-          ...(bodyRoot===document.body ? {contentFallback:"body"} : {})};
+          ...(bodyRoot===document.body ? {contentFallback:"body"} : {}),
+          ...(reading ? {contentRoot:semanticRoot?.localName === "article" ? "article" : semanticRoot?.localName === "main" ? "main" : semanticRoot ? '[role="main"]' : "body",
+            landedUrl:location.href, ...published} : {})};
       };
       const allNodes = Array.from(
         document.querySelectorAll(

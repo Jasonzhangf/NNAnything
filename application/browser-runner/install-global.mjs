@@ -7,27 +7,60 @@
 // 5. Syncs docs/skills/nn-browser/SKILL.md to ~/.agents/skills/nn-browser/SKILL.md
 
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
 import {
   chmod,
   copyFile,
   lstat,
   mkdir,
+  mkdtemp,
   rename,
   rm,
   symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { assertNonAdhocSigned } from "../../scripts/lib/macos-codesign.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
 const IN_GEMINI_SANDBOX = homedir().includes("/.gemini/");
 const DEFAULT_INTERVAL_SEC = 7200;
+
+// Recorded release input, committed with the source revision. Unknown or rebuilt
+// binaries require a new reviewed digest; never learn this value from the worktree.
+export const DIST_SHA256 = "2ea9df9eab66533e4cc658ed93b6c26e9777f6d27d71dacd54bfd275cb01cba1";
+const SOURCE_INPUTS = [
+  "application/browser-runner/driver.mjs",
+  "application/browser-runner/search-routes.mjs",
+  "application/browser-runner/kinematics.mjs",
+  "application/browser-runner/install-global.mjs",
+  "scripts/lib/macos-codesign.mjs",
+  "docs/skills/nn-browser/SKILL.md",
+];
+export function verifySourceRevision(root, revision = "HEAD") {
+  const git = args => execFileSync("git", args, {cwd:root});
+  const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
+  const sourceRevision = git(["rev-parse", "--verify", `${revision}^{commit}`]).toString().trim();
+  if (git(["status", "--porcelain", "--untracked-files=normal"]).length)
+    throw new Error("UNSEALED_SOURCE: dirty worktree");
+  const inputs = Object.fromEntries(SOURCE_INPUTS.map(path => {
+    const expected = sha256(git(["show", `${sourceRevision}:${path}`]));
+    if (sha256(readFileSync(join(root, path))) !== expected)
+      throw new Error(`UNSEALED_SOURCE: input mismatch: ${path}`);
+    return [path, expected];
+  }));
+  const recordedInstaller = git(["show", `${sourceRevision}:application/browser-runner/install-global.mjs`]).toString();
+  const digest = /export const DIST_SHA256 = "([a-f0-9]{64})";/.exec(recordedInstaller)?.[1];
+  const binaryPath = `dist/bin/nn-browser${process.platform === "win32" ? ".exe" : ""}`;
+  if (!digest || sha256(readFileSync(join(root, binaryPath))) !== digest)
+    throw new Error("UNSEALED_SOURCE: dist binary digest mismatch");
+  return {sourceRevision, inputs, binaryPath, binarySha256:digest};
+}
 
 function resolveRealUserHome() {
   if (process.env.NN_BROWSER_USER_HOME && existsSync(process.env.NN_BROWSER_USER_HOME)) {
@@ -52,14 +85,20 @@ function parseArgs(argv) {
     intervalSec:
       Number(process.env.NN_BROWSER_FLYWHEEL_INTERVAL_SEC || DEFAULT_INTERVAL_SEC) ||
       DEFAULT_INTERVAL_SEC,
+    sourceRevision: "HEAD",
+    verifySourceOnly: false,
     skipBuild: false,
     installTimer: true,
     installSkill: true,
+    foundryDir:
+      process.env.NN_BROWSER_FOUNDRY_DIR || "/Volumes/Intel/nn-browser-foundry",
     resetModel: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--skip-build") opts.skipBuild = true;
+    if (arg === "--from-commit" && argv[i + 1]) opts.sourceRevision = argv[++i];
+    else if (arg === "--verify-source-only") opts.verifySourceOnly = true;
+    else if (arg === "--skip-build") opts.skipBuild = true;
     else if (arg === "--no-timer") opts.installTimer = false;
     else if (arg === "--no-skill") opts.installSkill = false;
     else if (arg === "--reset-model") opts.resetModel = true;
@@ -119,6 +158,11 @@ function renderBrowserFlywheelPlist(nnBrowserBin, nnNodeHome, intervalSec) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const sourceIdentity = verifySourceRevision(REPO_ROOT, opts.sourceRevision);
+  if (opts.verifySourceOnly) {
+    console.log(JSON.stringify({ok:true, sourceIdentity, copied:false}));
+    return;
+  }
   const env = {
     ...process.env,
     PATH: `/opt/homebrew/bin:/usr/local/bin:${join(USER_HOME, ".cargo", "bin")}:${process.env.PATH || "/usr/bin:/bin"}`,
@@ -137,6 +181,23 @@ async function main() {
     execFileSync("npm", ["run", "build"], { cwd: REPO_ROOT, stdio: "inherit", env });
   }
 
+  // Re-check after a build and before creating any installation destination.
+  verifySourceRevision(REPO_ROOT, opts.sourceRevision);
+  // Validate the complete real foundry set into an owned disposable target before
+  // replacing any live binary, model, driver, chip or symlink. No bypass route.
+  const foundryProbe = await mkdtemp(join(tmpdir(), "nn-browser-install-chips-"));
+  try {
+    const binary = join(REPO_ROOT, sourceIdentity.binaryPath);
+    JSON.parse(execFileSync(binary, ["chips", "sync", "--foundry-dir", opts.foundryDir,
+      "--chips-dir", foundryProbe], {encoding:"utf8", env}));
+    for (const wire of ["op-slot-bind", "op-trigger-actuate", "op-card-disambig", "op-stack-and-phase"]) {
+      if (!existsSync(join(foundryProbe, `${wire}.nnbin`)))
+        throw new Error(`INCOMPLETE_BLESSED_SET: ${wire}`);
+    }
+    execFileSync(binary, ["chips", "permute-check", "--chips-dir", foundryProbe, "--rounds", "25"], {env});
+  } finally {
+    await rm(foundryProbe, {recursive:true, force:true});
+  }
   const canonicalBinDir = join(opts.nnNodeHome, "bin");
   const shareDriverDir = join(opts.nnNodeHome, "share", "nn-browser");
   const modelsDir = join(opts.nnNodeHome, "models");
@@ -184,12 +245,11 @@ async function main() {
   }).trim();
 
   // Sync 4 blessed NNBIN v2 FiLM cartridges + calibration sidecars from foundry (when present)
-  const foundryDir =
-    process.env.NN_BROWSER_FOUNDRY_DIR || "/Volumes/Intel/nn-browser-foundry";
+  const foundryDir = opts.foundryDir;
   const chipsDestDir = join(opts.nnNodeHome, "chips", "nn-browser");
   let modularChipsSync = null;
   let modularChipsPermute = null;
-  if (existsSync(join(foundryDir, "operators"))) {
+  if (foundryDir && existsSync(join(foundryDir, "operators"))) {
     await mkdir(chipsDestDir, { recursive: true });
     const syncRaw = execFileSync(
       canonicalNnBrowser,
@@ -242,6 +302,8 @@ async function main() {
     JSON.stringify(
       {
         ok: true,
+        sourceIdentity,
+        installedIdentity:Object.fromEntries([canonicalNnBrowser,driverDest,join(shareDriverDir,"search-routes.mjs"),join(shareDriverDir,"kinematics.mjs")].map(path => [path,createHash("sha256").update(readFileSync(path)).digest("hex")])),
         nnNodeHome: opts.nnNodeHome,
         installedBins,
         driverPath: driverDest,
@@ -262,4 +324,4 @@ async function main() {
   );
 }
 
-await main();
+if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) await main();
