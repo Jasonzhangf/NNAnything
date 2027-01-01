@@ -2938,8 +2938,20 @@ fn execute_episode(
     let listing = driver.listing.as_ref().map(|_| json!({
         "ops": browser_tables::LISTING_OPS, "blockers": browser_tables::LISTING_BLOCKERS,
     }));
+    // Declared article read scope is a pure table lookup on the exact landed origin and
+    // article path. The driver only applies the declaration and reports the observation.
+    let read_region = match goal.goal_kind.as_str() {
+        "page_read" => match browser_tables::read_region(&goal.url) {
+            Ok(region) => region,
+            Err(error) => return startup_failure("OPEN", "READ_REGION_POLICY_ERROR", &error),
+        },
+        _ => None,
+    };
+    let read_region_json = read_region.as_ref().map(|region| json!({
+        "region": region.region, "timestamp": region.timestamp,
+    }));
     let open_req = format!(
-        "{{\"cmd\":\"OPEN\",\"runId\":{},\"profileId\":{},\"profileTier\":{},\"initialScrollY\":{:.2},\"url\":{},\"statusTo\":{},\"listing\":{},\"goal\":{}}}",
+        "{{\"cmd\":\"OPEN\",\"runId\":{},\"profileId\":{},\"profileTier\":{},\"initialScrollY\":{:.2},\"url\":{},\"statusTo\":{},\"listing\":{},\"readRegion\":{},\"goal\":{}}}",
         escape_json_str(&run_id),
         escape_json_str(&verified_profile),
         escape_json_str(profile_tier.as_str()),
@@ -2949,6 +2961,7 @@ fn execute_episode(
             .as_ref()
             .map_or_else(|| "null".to_string(), StatusCondition::driver_target),
         listing.map_or(Value::Null, |v| v),
+        read_region_json.map_or(Value::Null, |v| v),
         goal.raw_json
     );
     match driver.request(&open_req) {

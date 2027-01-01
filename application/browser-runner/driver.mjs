@@ -338,7 +338,7 @@ function isPrivateOrUnsafeHost(hostname) {
 }
 
 async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionOpts = {}) {
-  const {listing} = sessionOpts;
+  const {listing, readRegion} = sessionOpts;
   const profileTier = sessionOpts.profileTier || "Tier0_Ephemeral";
   const initialScrollY = Math.max(0, Number(sessionOpts.initialScrollY || 0));
   const vaultCtx = await buildGoalVaultContext(goal);
@@ -469,7 +469,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
       }),{ms:watchMs,revision});
     }
-    const snapshot = await page.evaluate(async ({goalSpec, wordSource, textSource, pathSource, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber,batch,measureLinks}) => {
+    const snapshot = await page.evaluate(async ({goalSpec, wordSource, textSource, pathSource, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber,batch,measureLinks,readRegion}) => {
       const revealWord = new RegExp(wordSource, "i");
       const riskText = new RegExp(textSource, "i");
       const riskPath = new RegExp(pathSource, "i");
@@ -609,12 +609,19 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         p:"paragraph",blockquote:"paragraph",pre:"code",table:"table",li:"list_item"};
       const blockSelector = Object.keys(BLOCK_ROLE_SPECS).join(",");
       const exclude = 'nav,header,footer,aside,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[hidden],[aria-hidden="true"],[data-ad],[role="dialog"],[aria-modal="true"],.ad,.advertisement,[aria-label="advertisement" i]';
-      // Semantic scope is observed, never inferred from body prose.
+      // Semantic scope is observed, never inferred from body prose. A declared publisher
+      // region applies only when no native semantic element exists, and only on a unique match.
       const semanticRoot = reading
         ? ["article", "main", '[role="main"]'].flatMap(sel => [...document.querySelectorAll(sel)])
           .find(el => !el.closest(exclude)) ?? null
         : null;
-      const bodyRoot = reading ? (semanticRoot ?? document.body) : null;
+      const declaredRoot = reading && readRegion && !semanticRoot
+        ? [...document.querySelectorAll(readRegion.region)].filter(el => !el.closest(exclude)) : [];
+      const scopeRoot = semanticRoot ?? (declaredRoot.length === 1 ? declaredRoot[0] : null);
+      const bodyRoot = reading ? (scopeRoot ?? document.body) : null;
+      const scopeLabel = semanticRoot?.localName === "article" ? "article"
+        : semanticRoot?.localName === "main" ? "main"
+        : semanticRoot ? '[role="main"]' : scopeRoot ? "declared_region" : "body";
       const publishedStamp = /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})|\d{4}[年/-]\d{1,2}[月/-]\d{1,2}[日 ]*\s*\d{1,2}:\d{2}(?::\d{2})?/;
       const regionText = root => {
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -643,22 +650,33 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           .map(text => text.replace(publicationLabel, ""))
           .map(text => publishedStamp.exec(text))
           .find(match => match?.index === 0)?.[0];
+        // Declared publisher timestamp field: raw observed text, no label parsing, no timezone.
+        const declaredField = root && readRegion?.timestamp
+          ? [...root.querySelectorAll(readRegion.timestamp)]
+            .filter(el => !el.closest(exclude) && el.getClientRects().length && effOpacity(el) > 0.05)
+          : [];
+        const declaredStamp = declaredField.length === 1
+          ? publishedStamp.exec(regionText(declaredField[0]))?.[0] : undefined;
         const candidates = [
           [metaValue, "meta:article:published_time"],
           [timeValue, "time[datetime]"],
+          [declaredStamp, "declared_region:publication_field"],
           [originalVisible, "visible_text"],
         ];
         const observed = candidates.find(([value]) => value);
         return {
           ...(observed ? {publishedAt:observed[0], publishedSource:observed[1]} : {}),
           ...(metaValue ? {publishedMeta:metaValue, publishedMetaSource:"meta:article:published_time"} : {}),
+          ...(declaredStamp ? {publishedDeclared:declaredStamp,
+            publishedDeclaredSource:"declared_region:publication_field"} : {}),
           ...(visibleValue ? {publishedVisible:visibleValue, publishedVisibleSource:"semantic_region:visible_text"} : {}),
           publicationEvidence: {metadata:metaValue ? "observed" : "absent",
+            declaredField:declaredStamp ? "observed" : "absent",
             visibleTimestamp:visibleValue ? "observed" : "absent",
             originalVisibleTimestamp:originalVisible ? "observed" : "absent"},
         };
       };
-      const published = reading ? publishedEvidence(semanticRoot) : null;
+      const published = reading ? publishedEvidence(scopeRoot) : null;
       const occurrences = new Map();
       const blockFor = el => {
         const blockKind = BLOCK_ROLE_SPECS[el.localName];
@@ -676,7 +694,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         return {key:"block:"+(hash>>>0).toString(16),blockKind,text,
           ...(blockKind==="heading" ? {level:Number(el.localName[1])} : {}),
           ...(bodyRoot===document.body ? {contentFallback:"body"} : {}),
-          ...(reading ? {contentRoot:semanticRoot?.localName === "article" ? "article" : semanticRoot?.localName === "main" ? "main" : semanticRoot ? '[role="main"]' : "body",
+          ...(reading ? {contentRoot:scopeLabel,
             landedUrl:location.href, ...published} : {})};
       };
       const allNodes = Array.from(
@@ -1516,7 +1534,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
       };
     }, {goalSpec: goal, wordSource: revealWord.source, textSource: riskText.source,
       pathSource: riskPath.source, riskSource: riskPrompt.source, statusTo, startUrl:expectedUrl, submitted, query,pageNumber,
-        prior:[...priorLinks],media:space.media,batch,measureLinks:Boolean(listing),stackDepthArg:windowStack.length});
+        prior:[...priorLinks],media:space.media,batch,measureLinks:Boolean(listing),stackDepthArg:windowStack.length,
+        readRegion:readRegion ?? null});
     if(goal.goalKind==="page_read") {
       let available=remainingChars;
       let slots=(goal.conditions[0].targetCount ?? 60)-extracted.size;
@@ -3618,6 +3637,7 @@ async function runDriverLoop(input,output,pageHost) {
             profileTier: msg.profileTier || "Tier0_Ephemeral",
             initialScrollY: Number(msg.initialScrollY || 0),
             listing: msg.listing,
+            readRegion: msg.readRegion,
           };
           if (typeof pageHost === "function") {
             const statusTo = msg.statusTo ?? msg.goal?.whenAppears?.to?.trim();

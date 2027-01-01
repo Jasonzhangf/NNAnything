@@ -1780,6 +1780,80 @@ impl ListingRoute {
     }
 }
 
+// Exact publisher article read region. Selectors never leave this declarative table, and
+// only the exact landed origin plus article path grammar may select a row.
+pub struct ReadRegion {
+    pub region: String,
+    pub timestamp: Option<String>,
+}
+
+fn split_origin_path(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    if authority.is_empty() || authority.contains(['@', '\\']) || authority.contains(char::is_whitespace) {
+        return None;
+    }
+    // A query or fragment makes the landed address ambiguous; it never selects a region.
+    if tail.contains(['?', '#']) {
+        return None;
+    }
+    let origin_end = scheme.len() + 3 + authority_end;
+    Some((&url[..origin_end], if tail.is_empty() { "/" } else { tail }))
+}
+
+pub fn read_region(url: &str) -> Result<Option<ReadRegion>, String> {
+    let rows: Vec<(String, String, String, Option<String>)> =
+        serde_json::from_str(include_str!("publisher-read-regions.json")).map_err(|e| e.to_string())?;
+    let rows = rows
+        .into_iter()
+        .map(|(origin, path, region, timestamp)| {
+            Ok((origin, regex::Regex::new(&path).map_err(|_| "invalid publisher read path")?, region, timestamp))
+        })
+        .collect::<Result<Vec<_>, &'static str>>()?;
+    let Some((origin, path)) = split_origin_path(url) else { return Ok(None) };
+    appsdk_table_engine::decide(&rows, appsdk_table_engine::Mode::Unique,
+        |row| row.0 == origin && row.1.is_match(path),
+        |row| Ok(ReadRegion { region: row.2.clone(), timestamp: row.3.clone() }))
+        .map(|plans| plans.into_iter().next())
+        .or_else(|error| if error == "TABLE_NO_MATCH" { Ok(None) } else { Err(error.into()) })
+}
+
+#[cfg(test)]
+mod read_region_tests {
+    use super::read_region;
+
+    #[test]
+    fn declared_region_requires_exact_origin_and_article_path() {
+        let region = read_region("https://www.ithome.com/1/050/753.htm").unwrap().unwrap();
+        assert_eq!(region.region, "#dt > .content");
+        assert_eq!(region.timestamp.as_deref(), Some("#pubtime_baidu"));
+        for rejected in [
+            "https://www.ithome.com/1/050/753.htm?utm_source=x",
+            "https://www.ithome.com/1/050/753.htm#top",
+            "https://www.ithome.com/1/050/753",
+            "https://www.ithome.com/1/050/753.html",
+            "https://news.ithome.com/1/050/753.htm",
+            "https://www.ithome.com/1/05/753.htm",
+            "https://www.ithome.com/",
+            "https://user@www.ithome.com/1/050/753.htm",
+            "http://www.ithome.com/1/050/753.htm",
+        ] {
+            assert!(read_region(rejected).unwrap().is_none(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn undeclared_origin_has_no_region() {
+        for url in [
+            "https://www.theverge.com/tech/123456/alpha-beta",
+            "https://techcrunch.com/2027/01/01/alpha-beta/",
+        ] {
+            assert!(read_region(url).unwrap().is_none(), "{url}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod listing_tests {
     use super::listing_route;
