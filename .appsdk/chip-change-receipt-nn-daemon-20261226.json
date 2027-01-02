@@ -1,0 +1,65 @@
+{
+  "schema": "appsdk-chip-change-receipt/v1",
+  "kind": "bugfix",
+  "repo_root": "/Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226",
+  "phase": "verified_green",
+  "bug_id": "BUG-NN-DAEMON-001",
+  "root_cause_layer": "chip_operator",
+  "covered_files": [
+    "scripts/native/cua/candidate_ir.rs",
+    "scripts/native/cua/tables.rs",
+    "scripts/native/daemon/ai_apps.rs"
+  ],
+  "whitebox_repro": {
+    "cmd": "git cat-file -e HEAD:scripts/native/daemon/ai_apps.rs && git cat-file -e HEAD:scripts/native/cua/tables.rs && git cat-file -e HEAD:scripts/native/cua/candidate_ir.rs",
+    "exit_code": 128,
+    "stdout_tail": "",
+    "stderr_tail": "fatal: path 'scripts/native/daemon/ai_apps.rs' exists on disk, but not in 'HEAD'\n",
+    "ran_at": "2026-12-27T01:16:38Z"
+  },
+  "blackbox_repro": {
+    "cmd": "git show HEAD:scripts/native/Cargo.toml | grep -q 'name = \"nn-daemon\"'",
+    "exit_code": 1,
+    "stdout_tail": "",
+    "stderr_tail": "",
+    "ran_at": "2026-12-27T01:16:38Z"
+  },
+  "whitebox_green": {
+    "cmd": "CARGO_TARGET_DIR=/Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/scripts/native/target cargo test --manifest-path /Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/scripts/native/Cargo.toml --lib -- cua:: daemon:: nnbin::tests",
+    "exit_code": 0,
+    "stdout_tail": "in::tests::goal_flip_counterfactual_and_100x_permutation_invariance ... ok\ntest daemon::tests::daemon_runtime_enforces_stale_epoch_and_zero_passive_text ... ok\ntest cua::engine::tests::nn_goal_prefer_popup_window_exposes_static_text_and_preserves_main_window_id ... ok\ntest cua::engine::tests::select_target_falls_back_to_paste_when_set_value_errors ... ok\ntest cua::engine::tests::select_target_auto_paste_fallback_submit_and_verify_list_contains ... ok\ntest nnbin::tests::finite_difference_gradient_check_all_film_and_backbone_tensors ... ok\ntest daemon::ai_apps::tests::antigravity_new_topic_falls_back_to_cua_when_env_missing ... ok\ntest daemon::ai_apps::tests::ask_turn_escalates_needs_choice_without_auto_click_then_answer_choice_executes ... ok\ntest daemon::ai_apps::tests::new_topic_uses_cmd_n_fallback_when_button_missing ... ok\ntest daemon::ai_apps::tests::attach_folder_verifies_badge_and_rejects_unsupported_app ... ok\ntest daemon::ai_apps::tests::attach_folder_supports_nested_menu_trigger ... ok\ntest daemon::ai_apps::tests::new_topic_fails_closed_when_blank_session_not_confirmed ... ok\n\ntest result: ok. 63 passed; 0 failed; 0 ignored; 0 measured; 65 filtered out; finished in 1.17s\n\n",
+    "stderr_tail": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s\n     Running unittests lib.rs (scripts/native/target/debug/deps/nn_native-081c7eaba52d6db8)\n",
+    "ran_at": "2026-12-27T01:16:40Z"
+  },
+  "blackbox_green": {
+    "cmd": "CARGO_TARGET_DIR=/Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/scripts/native/target cargo build --release --manifest-path /Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/scripts/native/Cargo.toml --bin nn-daemon && /Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/scripts/native/target/release/nn-daemon --help >/dev/null && ( /Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/scripts/native/target/release/nn-daemon status --socket /tmp/nn-daemon-absent-gate-check.sock >/dev/null 2>&1; test $? -eq 2 )",
+    "exit_code": 0,
+    "stdout_tail": "",
+    "stderr_tail": "    Finished `release` profile [optimized] target(s) in 0.05s\nUsage:\n  nn-daemon serve [--socket <path>] [--http 127.0.0.1:<port>] [--data-dir <dir>] [--model <path>]\n  nn-daemon status [--socket <path>]\n  nn-daemon state [cua|code|browser] [--socket <path>]\n  nn-daemon watch <add|remove|list> [<json>] [--socket <path>]\n  nn-daemon events [--since <seq>] [--domain <domain>] [--socket <path>]\n  nn-daemon act <op> [<json>] [--expected-epoch <n>] [--socket <path>]\n  nn-daemon ai <new_topic|ask_turn|answer_choice|attach_folder> [<json>] [--socket <path>]\n  nn-daemon train [<json>] [--socket <path>]\n  nn-daemon mcp [--socket <path>]\n",
+    "ran_at": "2026-12-27T01:16:40Z"
+  },
+  "netlist_summary": {
+    "files_scanned": 666,
+    "circuits": 15,
+    "chips": 51,
+    "registered_chips": 23,
+    "circuit_pure_files": 0,
+    "objects": 20,
+    "relations": 19,
+    "transitions": 128,
+    "permissions": 42,
+    "sealed_refs": 4,
+    "indexed_files": 19,
+    "reused_step_fns": 0,
+    "single_chip_circuits": 0,
+    "empty_cold_circuits": 0,
+    "topology_errors": 0,
+    "registry_errors": 0,
+    "reuse_errors": 0,
+    "zero_branch_errors": 0,
+    "spec_warnings": 0
+  },
+  "updated_at": "2026-12-27T01:16:41Z",
+  "bug_bound_at": "2026-12-27T01:16:38Z",
+  "verified_at": "2026-12-27T01:16:41Z"
+}

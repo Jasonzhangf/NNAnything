@@ -1,0 +1,64 @@
+{
+  "schema": "appsdk-chip-change-receipt/v1",
+  "kind": "bugfix",
+  "repo_root": "/Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226",
+  "phase": "verified_green",
+  "bug_id": "BUG-NN-CALLBACK-001",
+  "root_cause_layer": "chip_operator",
+  "covered_files": [
+    "scripts/native/daemon/ai_apps.rs",
+    "scripts/native/daemon/router.rs"
+  ],
+  "whitebox_repro": {
+    "cmd": "git show HEAD:scripts/native/daemon/ai_apps.rs | grep -q resolve_registration_payload",
+    "exit_code": 1,
+    "stdout_tail": "",
+    "stderr_tail": "",
+    "ran_at": "2026-12-27T02:05:12Z"
+  },
+  "blackbox_repro": {
+    "cmd": "git show HEAD:scripts/native/daemon/router.rs | grep -q '\"reply\" =>'",
+    "exit_code": 1,
+    "stdout_tail": "",
+    "stderr_tail": "",
+    "ran_at": "2026-12-27T02:05:13Z"
+  },
+  "whitebox_green": {
+    "cmd": "CARGO_TARGET_DIR=/Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/scripts/native/target cargo test --manifest-path /Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226/scripts/native/Cargo.toml --lib -- router:: daemon::",
+    "exit_code": 0,
+    "stdout_tail": "e::tests::session_routes_crud_persists_across_reopen ... ok\ntest daemon::store::tests::store_roundtrip_wal_and_no_passive_text ... ok\ntest daemon::flywheel::tests::flywheel_uncalibrated_abstains_and_5_gate_promotes ... ok\ntest daemon::tests::daemon_runtime_enforces_stale_epoch_and_zero_passive_text ... ok\ntest daemon::ai_apps::tests::antigravity_new_topic_falls_back_to_cua_when_env_missing ... ok\ntest daemon::ai_apps::tests::ask_turn_escalates_needs_choice_without_auto_click_then_answer_choice_executes ... ok\ntest daemon::ai_apps::tests::new_topic_uses_cmd_n_fallback_when_button_missing ... ok\ntest daemon::ai_apps::tests::attach_folder_verifies_badge_and_rejects_unsupported_app ... ok\ntest daemon::ai_apps::tests::attach_folder_supports_nested_menu_trigger ... ok\ntest daemon::ai_apps::tests::new_topic_fails_closed_when_blank_session_not_confirmed ... ok\ntest daemon::ai_apps::tests::register_capture_active_and_deliver_via_active_and_sidebar_click ... ok\ntest daemon::ai_apps::tests::deliver_via_sidebar_search_succeeds ... ok\ntest daemon::ai_apps::tests::deliver_fail_closed_guards ... ok\n\ntest result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 102 filtered out; finished in 1.43s\n\n",
+    "stderr_tail": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s\n     Running unittests lib.rs (scripts/native/target/debug/deps/nn_native-081c7eaba52d6db8)\n",
+    "ran_at": "2026-12-27T02:05:14Z"
+  },
+  "blackbox_green": {
+    "cmd": "/Users/fanzhang/.local/bin/nn --help 2>&1 | grep -q 'nn reply <sessionId> <message>' && /Users/fanzhang/.local/bin/nn code symbols '{\"repo\":\"/Volumes/extension/playground/nnanything/nn-daemon-slice1-20261226\",\"scope\":\"scripts/native/daemon/router.rs\",\"list\":true,\"compact\":true}' >/dev/null",
+    "exit_code": 0,
+    "stdout_tail": "",
+    "stderr_tail": "",
+    "ran_at": "2026-12-27T02:05:14Z"
+  },
+  "netlist_summary": {
+    "files_scanned": 669,
+    "circuits": 15,
+    "chips": 51,
+    "registered_chips": 23,
+    "circuit_pure_files": 0,
+    "objects": 20,
+    "relations": 19,
+    "transitions": 128,
+    "permissions": 42,
+    "sealed_refs": 4,
+    "indexed_files": 20,
+    "reused_step_fns": 0,
+    "single_chip_circuits": 0,
+    "empty_cold_circuits": 0,
+    "topology_errors": 0,
+    "registry_errors": 0,
+    "reuse_errors": 0,
+    "zero_branch_errors": 0,
+    "spec_warnings": 0
+  },
+  "updated_at": "2026-12-27T02:05:15Z",
+  "bug_bound_at": "2026-12-27T02:05:13Z",
+  "verified_at": "2026-12-27T02:05:15Z"
+}
