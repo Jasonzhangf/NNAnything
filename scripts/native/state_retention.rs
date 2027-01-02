@@ -318,8 +318,24 @@ pub fn compact_code_state(
 
         let mut labeled_kept = 0usize;
         let mut unlabeled_kept = 0usize;
-        let mut prune_unlabeled: Vec<(String, i64)> = Vec::new();
-        let mut prune_labeled: Vec<(String, i64)> = Vec::new();
+
+        db.exec(
+            "DROP TABLE IF EXISTS temp.keep_steps;
+             DROP TABLE IF EXISTS temp.keep_eps;
+             CREATE TEMP TABLE keep_steps (
+               run_id   TEXT NOT NULL,
+               step_idx INTEGER NOT NULL,
+               PRIMARY KEY (run_id, step_idx)
+             );
+             CREATE TEMP TABLE keep_eps (
+               run_id TEXT PRIMARY KEY
+             );",
+        )?;
+
+        let steps_before_total = count_sql(
+            db,
+            "SELECT COUNT(*) FROM (SELECT 1 FROM decision_steps GROUP BY run_id, step_idx)",
+        ) as usize;
 
         for (rid, s_idx, is_anchor, is_labeled) in step_groups {
             let within = if is_labeled {
@@ -330,6 +346,10 @@ pub fn compact_code_state(
             let action = decide_step_retention(is_anchor, is_labeled, within)?;
             match action {
                 StepRetentionAction::RetainAnchor => {
+                    db.prepare("INSERT OR IGNORE INTO temp.keep_steps (run_id, step_idx) VALUES (?1, ?2)")?
+                        .bind_text(1, &rid)?
+                        .bind_i64(2, s_idx)?
+                        .exec_done()?;
                     if is_labeled {
                         report.retained_labeled_steps += 1;
                     } else {
@@ -337,32 +357,44 @@ pub fn compact_code_state(
                     }
                 }
                 StepRetentionAction::RetainLabeled => {
+                    db.prepare("INSERT OR IGNORE INTO temp.keep_steps (run_id, step_idx) VALUES (?1, ?2)")?
+                        .bind_text(1, &rid)?
+                        .bind_i64(2, s_idx)?
+                        .exec_done()?;
                     labeled_kept += 1;
                     report.retained_labeled_steps += 1;
                 }
                 StepRetentionAction::RetainUnlabeledRecent => {
+                    db.prepare("INSERT OR IGNORE INTO temp.keep_steps (run_id, step_idx) VALUES (?1, ?2)")?
+                        .bind_text(1, &rid)?
+                        .bind_i64(2, s_idx)?
+                        .exec_done()?;
                     unlabeled_kept += 1;
                     report.retained_unlabeled_steps += 1;
                 }
-                StepRetentionAction::PruneExcessLabeled => prune_labeled.push((rid, s_idx)),
-                StepRetentionAction::PruneStaleUnlabeled => prune_unlabeled.push((rid, s_idx)),
+                StepRetentionAction::PruneExcessLabeled => {
+                    report.excess_labeled_steps_pruned += 1;
+                }
+                StepRetentionAction::PruneStaleUnlabeled => {
+                    report.unlabeled_steps_pruned += 1;
+                }
             }
         }
 
-        for (rid, s_idx) in &prune_unlabeled {
-            db.prepare("DELETE FROM decision_steps WHERE run_id = ?1 AND step_idx = ?2")?
-                .bind_text(1, rid)?
-                .bind_i64(2, *s_idx)?
-                .exec_done()?;
-            report.unlabeled_steps_pruned += 1;
-        }
-
-        for (rid, s_idx) in &prune_labeled {
-            db.prepare("DELETE FROM decision_steps WHERE run_id = ?1 AND step_idx = ?2")?
-                .bind_text(1, rid)?
-                .bind_i64(2, *s_idx)?
-                .exec_done()?;
-            report.excess_labeled_steps_pruned += 1;
+        // Single-pass bulk set-based delete (eliminates O(N^2) per-row loops and FK-cascade stalls).
+        if report.unlabeled_steps_pruned > 0 || report.excess_labeled_steps_pruned > 0 {
+            let total_pruned_groups = report.unlabeled_steps_pruned + report.excess_labeled_steps_pruned;
+            if total_pruned_groups == steps_before_total {
+                db.exec("DELETE FROM decision_steps;")?;
+            } else {
+                db.exec(
+                    "DELETE FROM decision_steps
+                     WHERE NOT EXISTS (
+                       SELECT 1 FROM temp.keep_steps k
+                       WHERE k.run_id = decision_steps.run_id AND k.step_idx = decision_steps.step_idx
+                     );",
+                )?;
+            }
         }
 
         // 2. Eliminate O(N^2) duplicate `candidates_json` and `candidate_costs_json` on non-anchor candidate rows.
@@ -387,7 +419,7 @@ pub fn compact_code_state(
             }
         }
 
-        // 3. Enforce bounded receipt retention via EPISODE_RECEIPT_RETENTION in FK-safe order.
+        // 3. Enforce bounded receipt retention via EPISODE_RECEIPT_RETENTION using bulk temp-table deletes.
         let mut ep_rows: Vec<(String, i64, bool, bool, bool)> = Vec::new();
         {
             let sql = format!(
@@ -412,48 +444,47 @@ pub fn compact_code_state(
         }
 
         let mut kept_recent_episodes = 0usize;
-        let mut prune_episodes: Vec<String> = Vec::new();
         for (rid, started_ms, is_anchor, has_labeled, is_queued) in ep_rows {
             let is_protected = is_anchor || has_labeled || is_queued;
             let within_age_and_cap =
                 started_ms >= cutoff_ms && kept_recent_episodes < opts.max_receipt_episodes;
             let action = decide_episode_receipt_retention(is_protected, within_age_and_cap)?;
             match action {
-                EpisodeReceiptAction::RetainProtected => {}
+                EpisodeReceiptAction::RetainProtected => {
+                    db.prepare("INSERT OR IGNORE INTO temp.keep_eps (run_id) VALUES (?1)")?
+                        .bind_text(1, &rid)?
+                        .exec_done()?;
+                }
                 EpisodeReceiptAction::RetainRecent => {
+                    db.prepare("INSERT OR IGNORE INTO temp.keep_eps (run_id) VALUES (?1)")?
+                        .bind_text(1, &rid)?
+                        .exec_done()?;
                     kept_recent_episodes += 1;
                 }
                 EpisodeReceiptAction::PruneExpired => {
-                    prune_episodes.push(rid);
+                    report.episodes_pruned += 1;
                 }
             }
         }
 
-        for rid in &prune_episodes {
-            let rec_cnt = db
-                .prepare("SELECT COUNT(*) FROM receipts WHERE run_id = ?1")
-                .ok()
-                .and_then(|s| {
-                    s.bind_text(1, rid).ok()?;
-                    (s.step().ok() == Some(SQLITE_ROW)).then(|| s.col_i64(0))
-                })
-                .unwrap_or(0)
-                .max(0) as usize;
-            db.prepare("DELETE FROM site_facts WHERE run_id = ?1")?
-                .bind_text(1, rid)?
-                .exec_done()?;
-            db.prepare("DELETE FROM policy_states WHERE run_id = ?1")?
-                .bind_text(1, rid)?
-                .exec_done()?;
-            db.prepare("DELETE FROM receipts WHERE run_id = ?1")?
-                .bind_text(1, rid)?
-                .exec_done()?;
-            db.prepare("DELETE FROM episodes WHERE run_id = ?1")?
-                .bind_text(1, rid)?
-                .exec_done()?;
-            report.receipts_pruned += rec_cnt;
-            report.episodes_pruned += 1;
+        if report.episodes_pruned > 0 {
+            report.receipts_pruned = count_sql(
+                db,
+                "SELECT COUNT(*) FROM receipts WHERE run_id NOT IN (SELECT run_id FROM temp.keep_eps)",
+            ) as usize;
+            db.exec(
+                "DELETE FROM site_facts WHERE run_id NOT IN (SELECT run_id FROM temp.keep_eps);
+                 DELETE FROM policy_states WHERE run_id NOT IN (SELECT run_id FROM temp.keep_eps);
+                 DELETE FROM receipts WHERE run_id NOT IN (SELECT run_id FROM temp.keep_eps);
+                 DELETE FROM blob_snapshots WHERE run_id NOT IN (SELECT run_id FROM temp.keep_eps);
+                 DELETE FROM flywheel_sources WHERE run_id NOT IN (SELECT run_id FROM temp.keep_eps);
+                 DELETE FROM flywheel_worktrees WHERE run_id NOT IN (SELECT run_id FROM temp.keep_eps);
+                 DELETE FROM flywheel_replay_failures WHERE run_id NOT IN (SELECT run_id FROM temp.keep_eps);
+                 DELETE FROM episodes WHERE run_id NOT IN (SELECT run_id FROM temp.keep_eps);",
+            )?;
         }
+
+        db.exec("DROP TABLE IF EXISTS temp.keep_steps; DROP TABLE IF EXISTS temp.keep_eps;")?;
 
         increment_counter(
             db,
