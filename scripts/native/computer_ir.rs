@@ -32,6 +32,23 @@ pub const STATUS_VERIFIED_BY_OBSERVATION: &str = "verified_by_observation";
 pub const STATUS_DISPATCHED_VERIFIED: &str = "dispatched_verified";
 pub const STATUS_DISPATCHED_UNCONFIRMED: &str = "dispatched_unconfirmed";
 pub const DEFAULT_DB_FILE: &str = "nn_computer_state.sqlite3";
+pub const DEFAULT_STATE_DB_ENV: &str = "NN_COMPUTER_STATE_DB";
+
+/// Default state store path (`~/.nn-node/nn_computer_state.sqlite3`), overridable via
+/// `NN_COMPUTER_STATE_DB` for isolated test runs.
+pub fn default_state_db_path() -> std::path::PathBuf {
+    if let Ok(override_path) = std::env::var(DEFAULT_STATE_DB_ENV) {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed);
+        }
+    }
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".nn-node")
+        .join(DEFAULT_DB_FILE)
+}
 
 // ---------------------------------------------------------------------------
 // Blind-spot classes: explicit enum + static rule table (no pixel thresholds).
@@ -265,9 +282,15 @@ const OP_TABLE: &[OpRule] = &[
 
 struct MaskFacts {
     gapped: bool,
+    gap_unknown: bool,
     enabled: Option<bool>,
     secure: Option<bool>,
 }
+
+const GAPPED_SAFE_OPS: &[(bool, &[&str])] = &[
+    (true, &["DEFER", "unknown"]),
+    (false, &["DEFER", "capability_gap"]),
+];
 
 struct MaskRule {
     op: &'static str,
@@ -297,9 +320,17 @@ const MASK_RULES: &[MaskRule] = &[
     MaskRule { op: "NOOP", blocked: block_gap_only },
 ];
 
-/// Symbolic Invalid Action Masking: a blocked fact removes every actuator op and,
-/// for a gapped observation, leaves no dispatchable candidate op at all.
+/// Symbolic Invalid Action Masking: a blocked fact removes every actuator/read/NOOP op
+/// and, for a gapped observation, retains only symbolic safe ops (`DEFER` plus
+/// `capability_gap` or `unknown`).
 fn legal_ops_for(role: &str, facts: &MaskFacts) -> Vec<String> {
+    if facts.gapped {
+        return GAPPED_SAFE_OPS
+            .iter()
+            .find(|(is_unknown, _)| *is_unknown == facts.gap_unknown)
+            .map(|(_, ops)| ops.iter().map(|op| (*op).to_string()).collect())
+            .unwrap_or_default();
+    }
     let base: &[&str] = OP_TABLE
         .iter()
         .find(|rule| rule.role == role)
@@ -532,6 +563,20 @@ pub fn evidence_anchor_sha(window_id: &str, ax_epoch: i64) -> String {
     sha256::sha256_hex(material.as_bytes())
 }
 
+/// Full receipt-identity anchor (U3): sha256 over `(pid, bundleId, started, windowTitleHash, axEpoch)`.
+pub fn evidence_anchor_sha_full(
+    pid: i64,
+    bundle_id: &str,
+    started: i64,
+    window_title_hash: &str,
+    ax_epoch: i64,
+) -> String {
+    let material = format!(
+        "computer-use/pid={pid}\u{1f}bundleId={bundle_id}\u{1f}started={started}\u{1f}windowTitleHash={window_title_hash}\u{1f}axEpoch={ax_epoch}"
+    );
+    sha256::sha256_hex(material.as_bytes())
+}
+
 /// The single box predicate: four fields present, finite and strictly positive.
 fn usable_box(bbox: &JsonVal) -> Option<[f64; 4]> {
     let (Some(x), Some(y), Some(w), Some(h)) = (
@@ -558,6 +603,7 @@ fn project_element(
     window: &WindowFacts,
     expected: Option<&str>,
     gapped: bool,
+    gap_unknown: bool,
 ) -> Result<ProjectionOutcome, String> {
     // Identity is the first branch: a caller that reaches here has already blocked the
     // snapshot on a missing identity, so its absence is a contract violation, not a record.
@@ -598,7 +644,7 @@ fn project_element(
     push_attr(&mut attr_vec, &mut missing_mask, Some(rw * rh));
     push_attr(&mut attr_vec, &mut missing_mask, Some(rw / (rw + rh)));
 
-    let mask_facts = MaskFacts { gapped, enabled, secure };
+    let mask_facts = MaskFacts { gapped, gap_unknown, enabled, secure };
     let legal_ops = legal_ops_for(role, &mask_facts);
     CandidateIR::new(
         &cand_id,
@@ -676,6 +722,17 @@ pub fn project_snapshot(snapshot_json: &str) -> Result<Projection, String> {
         gaps.push(GapClass::Unknown);
     }
     let gapped = !gaps.is_empty();
+    let gap_unknown = gaps.contains(&GapClass::Unknown);
+    let pid = root.field_i64("pid");
+    let bundle_id = root
+        .field_str("bundleId")
+        .or_else(|| root.field_str("app"))
+        .unwrap_or("");
+    let started = root.field_i64("started");
+    let window_title_hash = root
+        .field_str("windowTitleHash")
+        .map(|s| s.to_string())
+        .or_else(|| root.field_str("windowTitle").map(|t| sha256::sha256_hex(t.as_bytes())));
     let goal_spec = parse_goal(goal_field)?;
     let goal = GoalCond::new(goal_spec.goal_vec, goal_spec.schema_bits)
         .map_err(|e| format!("GOAL_COND_INVALID: {e:?}"))?;
@@ -700,7 +757,7 @@ pub fn project_snapshot(snapshot_json: &str) -> Result<Projection, String> {
             });
             continue;
         }
-        match project_element(el, &window, expected.as_deref(), gapped)? {
+        match project_element(el, &window, expected.as_deref(), gapped, gap_unknown)? {
             ProjectionOutcome::Numeric(candidate) => {
                 candidates.push(candidate);
                 candidate_costs.push(el.field_i64("axReadNs"));
@@ -754,7 +811,14 @@ pub fn project_snapshot(snapshot_json: &str) -> Result<Projection, String> {
     };
 
     let gap_codes: Vec<&'static str> = gaps.iter().map(|c| gap_class_code(*c)).collect();
-    let anchor_sha = evidence_anchor_sha(&window_id, ax_epoch);
+    let anchor_sha = match (pid, started, window_title_hash.as_deref()) {
+        (Some(p), Some(s), Some(wth))
+            if p > 0 && s > 0 && !bundle_id.is_empty() && !wth.is_empty() && ax_epoch > 0 =>
+        {
+            evidence_anchor_sha_full(p, bundle_id, s, wth, ax_epoch)
+        }
+        _ => evidence_anchor_sha(&window_id, ax_epoch),
+    };
     let goal_json = goal_json_for(&goal_spec);
 
     Ok(Projection {
