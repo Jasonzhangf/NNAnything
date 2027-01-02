@@ -386,6 +386,74 @@ pub fn validate_browser_cartridge_bytes(
     first.map(|()| model)
 }
 
+// @table:decisions object=BrowserDecision module=nn-browser
+// (chip_loaded, explicit_chips_dir) -> observability source string
+const CHIP_SOURCE_RULES: &[((bool, bool), &'static str)] = &[
+    ((true, true), "explicit_chips"),
+    ((true, false), "local_chips"),
+    ((false, true), "missing_explicit"),
+    ((false, false), "embedded_fallback"),
+];
+
+pub fn chip_source_kind(loaded: bool, explicit_dir: bool) -> Result<&'static str, String> {
+    let rows = appsdk_table_engine::decide(
+        CHIP_SOURCE_RULES,
+        appsdk_table_engine::Mode::Unique,
+        |r| r.0 == (loaded, explicit_dir),
+        |r| Ok(r.1),
+    )?;
+    Ok(rows[0])
+}
+
+// @table:protocols object=BrowserDecision module=nn-browser
+// Canonical calibration sidecar field aliases across chip-calibration.v1 and browser-operator-cartridge.calib.v1
+const CALIB_DIGEST_FIELD_ALIASES: &[&str] = &["candidateDigest", "digest"];
+const CALIB_ECE_FIELD_ALIASES: &[&str] = &["eceAfter", "ece_after"];
+
+#[derive(Clone, Debug, Default)]
+pub struct ParsedChipCalibration {
+    pub loaded: bool,
+    pub temperature: f64,
+    pub calib_sha256: Option<String>,
+    pub ece_after: Option<f64>,
+    pub digest_matches: Option<bool>,
+}
+
+fn lookup_first_str<'a>(val: &'a nn_native::json::JsonVal, aliases: &[&str]) -> Option<&'a str> {
+    aliases.iter().find_map(|k| val.field_str(k))
+}
+
+fn lookup_first_f64(val: &nn_native::json::JsonVal, aliases: &[&str]) -> Option<f64> {
+    aliases.iter().find_map(|k| val.field_f64(k))
+}
+
+pub fn parse_chip_calibration(txt: &str, expected_digest: &str) -> ParsedChipCalibration {
+    let calib_sha256 = Some(sha256_hex(txt.as_bytes()));
+    let Ok(val) = parse_json(txt) else {
+        return ParsedChipCalibration {
+            loaded: false,
+            temperature: 1.0,
+            calib_sha256,
+            ece_after: None,
+            digest_matches: Some(false),
+        };
+    };
+    let temperature = val
+        .field_f64("temperature")
+        .filter(|t| t.is_finite() && *t > 1e-6)
+        .unwrap_or(1.0);
+    let ece_after = lookup_first_f64(&val, CALIB_ECE_FIELD_ALIASES).filter(|v| v.is_finite());
+    let digest_matches = lookup_first_str(&val, CALIB_DIGEST_FIELD_ALIASES)
+        .map(|d| d.trim().eq_ignore_ascii_case(expected_digest.trim()));
+    ParsedChipCalibration {
+        loaded: true,
+        temperature,
+        calib_sha256,
+        ece_after,
+        digest_matches,
+    }
+}
+
 pub fn validate_browser_chip_policies() -> Result<(), String> {
     for id in BrowserChipId::ALL {
         lookup_cartridge_spec(id)?;
@@ -393,6 +461,7 @@ pub fn validate_browser_chip_policies() -> Result<(), String> {
     for bits in 0..4usize {
         should_enable_browser_chips(bits & 1 != 0, bits & 2 != 0)?;
         decide_scoring_backend(bits & 1 != 0, bits & 2 != 0)?;
+        chip_source_kind(bits & 1 != 0, bits & 2 != 0)?;
     }
     for bits in 0..8usize {
         decide_browser_chip_route(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0)?;
@@ -414,6 +483,12 @@ pub struct LoadedBrowserChip {
     pub spec: &'static BrowserCartridgeSpec,
     pub path: PathBuf,
     pub bytes_len: usize,
+    pub source: &'static str,
+    pub sha256: String,
+    pub calib_loaded: bool,
+    pub calib_sha256: Option<String>,
+    pub calib_ece_after: Option<f64>,
+    pub calib_digest_matches: Option<bool>,
     pub temperature: f64,
     pub model: Model,
 }
@@ -441,6 +516,7 @@ impl BrowserChipBundle {
             return Err(format!("CHIPS_DIR_NOT_A_DIRECTORY: {}", chips_dir.display()));
         }
         let mut chips = BTreeMap::new();
+        let source = chip_source_kind(true, explicit_dir)?;
         for spec in BROWSER_CARTRIDGES {
             let primary = chips_dir.join(format!("{}.nnbin", spec.wire));
             let blessed_alt = chips_dir.join(format!("{}.blessed.nnbin", spec.wire));
@@ -456,21 +532,31 @@ impl BrowserChipBundle {
             };
             let bytes =
                 fs::read(&path).map_err(|e| format!("CHIP_READ_FAILED ({}): {e}", path.display()))?;
+            let sha256 = sha256_hex(&bytes);
             let model = validate_browser_cartridge_bytes(spec, &bytes)?;
             let calib_path = chips_dir.join(format!("{}.calib.json", spec.wire));
-            let temperature = fs::read_to_string(&calib_path)
-                .ok()
-                .and_then(|txt| parse_json(&txt).ok())
-                .and_then(|v| v.field_f64("temperature"))
-                .filter(|t| t.is_finite() && *t > 1e-6)
-                .unwrap_or(1.0);
+            let calib = fs::read_to_string(&calib_path)
+                .map(|txt| parse_chip_calibration(&txt, &sha256))
+                .unwrap_or(ParsedChipCalibration {
+                    loaded: false,
+                    temperature: 1.0,
+                    calib_sha256: None,
+                    ece_after: None,
+                    digest_matches: None,
+                });
             chips.insert(
                 spec.id,
                 LoadedBrowserChip {
                     spec,
                     path,
                     bytes_len: bytes.len(),
-                    temperature,
+                    source,
+                    sha256,
+                    calib_loaded: calib.loaded,
+                    calib_sha256: calib.calib_sha256,
+                    calib_ece_after: calib.ece_after,
+                    calib_digest_matches: calib.digest_matches,
+                    temperature: calib.temperature,
                     model,
                 },
             );
@@ -493,6 +579,71 @@ impl BrowserChipBundle {
     pub fn is_empty(&self) -> bool {
         self.chips.is_empty()
     }
+
+    pub fn digest_map(&self) -> BTreeMap<String, Option<String>> {
+        let mut out = BTreeMap::new();
+        for spec in BROWSER_CARTRIDGES {
+            out.insert(
+                spec.wire.to_string(),
+                self.chips.get(&spec.id).map(|c| c.sha256.clone()),
+            );
+        }
+        out
+    }
+}
+
+pub fn chip_sources_summary(
+    bundle: Option<&BrowserChipBundle>,
+    chips_dir: &Path,
+    chips_enabled: bool,
+) -> serde_json::Value {
+    let mut sources = serde_json::Map::new();
+    let mut digests = serde_json::Map::new();
+    let mut installed = 0usize;
+    for spec in BROWSER_CARTRIDGES {
+        if let Some(loaded) = bundle.and_then(|b| b.get(spec.id)) {
+            installed += 1;
+            sources.insert(
+                spec.wire.to_string(),
+                serde_json::json!({
+                    "source": loaded.source,
+                    "sha256": loaded.sha256,
+                    "path": loaded.path,
+                    "bytes": loaded.bytes_len,
+                    "temperature": loaded.temperature,
+                    "calibLoaded": loaded.calib_loaded,
+                    "calibSha256": loaded.calib_sha256,
+                    "calibEceAfter": loaded.calib_ece_after,
+                    "calibDigestMatches": loaded.calib_digest_matches,
+                    "formatVersion": loaded.model.format_version,
+                }),
+            );
+            digests.insert(spec.wire.to_string(), serde_json::json!(loaded.sha256));
+        } else {
+            let src = if !chips_enabled {
+                "disabled"
+            } else {
+                chip_source_kind(false, bundle.is_some_and(|b| b.explicit_dir))
+                    .unwrap_or("embedded_fallback")
+            };
+            sources.insert(
+                spec.wire.to_string(),
+                serde_json::json!({
+                    "source": src,
+                    "sha256": serde_json::Value::Null,
+                    "calibLoaded": false,
+                }),
+            );
+            digests.insert(spec.wire.to_string(), serde_json::Value::Null);
+        }
+    }
+    serde_json::json!({
+        "chipsDir": chips_dir,
+        "chipsEnabled": chips_enabled,
+        "installedCount": installed,
+        "chipSources": serde_json::Value::Object(sources),
+        "chipDigests": serde_json::Value::Object(digests),
+    })
 }
 
 #[inline]
@@ -932,7 +1083,7 @@ pub fn project_browser_boundary(
                     x[27] = b01(matches!(rl.as_str(), "tab" | "menuitem" | "option"));
                     x[28] = b01(el.current_value.is_empty());
                     x[29] = b01(!el.current_value.is_empty() && cand.features[36] < 0.5);
-                    x[30] = b01((0.06..=0.76).contains(&norm_y));
+                    x[30] = b01((0.06..=0.82).contains(&norm_y));
                     x[31] = b01(norm_y > 0.82);
                     x[32] = b01(ord == Some(0));
                     x[33] = b01(ord == Some(1));
@@ -1174,17 +1325,30 @@ pub fn inspect_browser_chips(chips_dir: &Path) -> Result<String, String> {
     let mut rows = Vec::new();
     for spec in BROWSER_CARTRIDGES {
         if let Some(loaded) = bundle.get(spec.id) {
+            let calib_sha = loaded
+                .calib_sha256
+                .as_deref()
+                .map_or_else(|| "null".to_string(), escape_json_str);
+            let calib_ece = loaded
+                .calib_ece_after
+                .map_or_else(|| "null".to_string(), |v| format!("{v:.6}"));
+            let calib_match = loaded
+                .calib_digest_matches
+                .map_or_else(|| "null".to_string(), |b| b.to_string());
             rows.push(format!(
-                "{{\"operatorId\":{},\"installed\":true,\"path\":{},\"bytes\":{},\"formatVersion\":{},\"condDim\":{},\"filmFlags\":{},\"temperature\":{:.4},\"encoderVersion\":{},\"digest\":{}}}",
+                "{{\"operatorId\":{},\"installed\":true,\"source\":{},\"path\":{},\"bytes\":{},\"formatVersion\":{},\"condDim\":{},\"filmFlags\":{},\"temperature\":{:.4},\"calibLoaded\":{},\"calibSha256\":{calib_sha},\"calibEceAfter\":{calib_ece},\"calibDigestMatches\":{calib_match},\"encoderVersion\":{},\"digest\":{},\"sha256\":{}}}",
                 escape_json_str(spec.wire),
+                escape_json_str(loaded.source),
                 escape_json_str(&loaded.path.to_string_lossy()),
                 loaded.bytes_len,
                 loaded.model.format_version,
                 loaded.model.cond_dim,
                 loaded.model.film_flags,
                 loaded.temperature,
+                loaded.calib_loaded,
                 escape_json_str(&loaded.model.encoder_version),
                 escape_json_str(&loaded.model.digest),
+                escape_json_str(&loaded.sha256),
             ));
         } else {
             rows.push(format!(
@@ -1206,6 +1370,14 @@ pub fn inspect_browser_chips(chips_dir: &Path) -> Result<String, String> {
 pub fn sync_foundry_blessed_browser_chips(
     foundry_dir: &Path,
     chips_dir: &Path,
+) -> Result<String, String> {
+    sync_foundry_blessed_browser_chips_cas(foundry_dir, chips_dir, None)
+}
+
+pub fn sync_foundry_blessed_browser_chips_cas(
+    foundry_dir: &Path,
+    chips_dir: &Path,
+    expected_prior_digests: Option<&BTreeMap<String, Option<String>>>,
 ) -> Result<String, String> {
     let ops_root = foundry_dir.join("operators");
     if !ops_root.is_dir() {
@@ -1248,6 +1420,17 @@ pub fn sync_foundry_blessed_browser_chips(
         let model = validate_browser_cartridge_bytes(spec, &bytes)?;
 
         let dest = chips_dir.join(format!("{}.nnbin", spec.wire));
+        if let Some(expected_map) = expected_prior_digests {
+            if let Some(expected_opt) = expected_map.get(spec.wire) {
+                let actual_opt = fs::read(&dest).ok().map(|b| sha256_hex(&b));
+                if &actual_opt != expected_opt {
+                    return Err(format!(
+                        "CHIP_CAS_MISMATCH ({}): expected {:?}, found {:?}",
+                        spec.wire, expected_opt, actual_opt
+                    ));
+                }
+            }
+        }
         let tmp = chips_dir.join(format!(".{}.{}.nnbin.tmp", spec.wire, std::process::id()));
         let mut f = OpenOptions::new()
             .write(true)
@@ -1255,7 +1438,7 @@ pub fn sync_foundry_blessed_browser_chips(
             .truncate(true)
             .open(&tmp)
             .map_err(|e| format!("CHIP_STAGE_WRITE_FAILED {}: {e}", tmp.display()))?;
-        let write_res = f.write_all(&bytes);
+        let write_res = f.write_all(&bytes).and_then(|_| f.sync_all());
         drop(f);
         if let Err(err) = write_res.and_then(|_| fs::rename(&tmp, &dest)) {
             let detail = match fs::remove_file(&tmp) {
@@ -1402,6 +1585,8 @@ pub struct BrowserHarvestSummary {
     pub episodes_scanned: usize,
     pub positive_steps_written: usize,
     pub hard_negatives_written: usize,
+    pub recovery_witness_steps_written: usize,
+    pub teacher_escalated_steps_written: usize,
     pub risk_tainted_rejected: usize,
     pub non_competing_or_neutral_skipped: usize,
     pub duplicates_skipped: usize,
@@ -1418,11 +1603,13 @@ impl BrowserHarvestSummary {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"schema\":\"nnanything.nn-browser.foundry-harvest.v1\",\"ok\":true,\"foundryDir\":{},\"episodesScanned\":{},\"positiveStepsWritten\":{},\"hardNegativesWritten\":{},\"riskTaintedRejected\":{},\"nonCompetingOrNeutralSkipped\":{},\"duplicatesSkipped\":{},\"newBlobsFrozen\":{},\"byOperator\":{{{by_op}}}}}",
+            "{{\"schema\":\"nnanything.nn-browser.foundry-harvest.v1\",\"ok\":true,\"foundryDir\":{},\"episodesScanned\":{},\"positiveStepsWritten\":{},\"hardNegativesWritten\":{},\"recoveryWitnessStepsWritten\":{},\"teacherEscalatedStepsWritten\":{},\"riskTaintedRejected\":{},\"nonCompetingOrNeutralSkipped\":{},\"duplicatesSkipped\":{},\"newBlobsFrozen\":{},\"byOperator\":{{{by_op}}}}}",
             escape_json_str(&foundry_dir.to_string_lossy()),
             self.episodes_scanned,
             self.positive_steps_written,
             self.hard_negatives_written,
+            self.recovery_witness_steps_written,
+            self.teacher_escalated_steps_written,
             self.risk_tainted_rejected,
             self.non_competing_or_neutral_skipped,
             self.duplicates_skipped,
@@ -1509,11 +1696,14 @@ pub fn harvest_browser_episodes_to_foundry(
                     COALESCE(f.vw, 1280.0), COALESCE(f.vh, 800.0), COALESCE(f.stack_depth, 1),
                     COALESCE(f.surface_layer_kind, 'root_page'), COALESCE(f.has_blocking_modal, 0),
                     COALESCE(r.focus_acquired, 0), COALESCE(f.scroll_y, 0.0), COALESCE(f.max_scroll_y, 0.0),
-                    COALESCE(f.visual_loading, 0), COALESCE(f.inflight_mutations, 0), COALESCE(f.unassessed_count, 0)
+                    COALESCE(f.visual_loading, 0), COALESCE(f.inflight_mutations, 0), COALESCE(f.unassessed_count, 0),
+                    COALESCE(d.bound_model_digest, ''),
+                    CASE WHEN rw.frame_id IS NOT NULL THEN 1 ELSE 0 END
              FROM decision_steps d
              LEFT JOIN viewport_frames f ON f.frame_id = d.frame_id AND f.run_id = d.run_id
              LEFT JOIN decision_progress p ON p.decision_id = d.decision_id
              LEFT JOIN receipts r ON r.receipt_id = p.receipt_id AND r.run_id = d.run_id
+             LEFT JOIN recovery_witnesses rw ON rw.frame_id = d.frame_id
              WHERE d.run_id = ?1 AND d.is_anchor = 0
              ORDER BY d.step_idx ASC, d.decision_id ASC",
             &[SqlParam::Text(run_id.clone())],
@@ -1553,6 +1743,10 @@ pub fn harvest_browser_episodes_to_foundry(
             let vis_load = sr[20].as_i64() != 0;
             let inflight = sr[21].as_i64();
             let unassessed_cnt = sr[22].as_i64();
+            let bound_digest = sr[23].as_str();
+            let has_recovery_witness = sr[24].as_i64() != 0;
+            let teacher_accepted = bound_digest.starts_with("teacher_ok:");
+            let teacher_escalated = teacher_accepted || bound_digest.starts_with("teacher_fb:");
 
             if BrowserOp::from_str(chosen_op_str).is_some_and(|op| op.is_terminal()) {
                 continue;
@@ -1737,7 +1931,7 @@ pub fn harvest_browser_episodes_to_foundry(
                 "step_no_effect_hard_negative"
             };
             let line = format!(
-                "{{\"schema\":\"nnanything.nn-browser.live-daily-shard.v1\",\"id\":{},\"op_id\":{},\"run_id\":{},\"decision_id\":{decision_id},\"step_idx\":{step_idx},\"max_steps\":{max_steps},\"episode_status\":{},\"goal_kind\":{},\"partition_family\":{},\"evidence_anchor_sha\":{},\"supervision_kind\":{},\"chosen_op\":{},\"chosen_elem_key\":{},\"legal_count\":{legal_count},\"legal_candidates\":[{}]}}\n",
+                "{{\"schema\":\"nnanything.nn-browser.live-daily-shard.v1\",\"id\":{},\"op_id\":{},\"run_id\":{},\"decision_id\":{decision_id},\"step_idx\":{step_idx},\"max_steps\":{max_steps},\"episode_status\":{},\"goal_kind\":{},\"partition_family\":{},\"evidence_anchor_sha\":{},\"supervision_kind\":{},\"has_recovery_witness\":{has_recovery_witness},\"teacher_escalated\":{teacher_escalated},\"teacher_accepted\":{teacher_accepted},\"chosen_op\":{},\"chosen_elem_key\":{},\"legal_count\":{legal_count},\"legal_candidates\":[{}]}}\n",
                 escape_json_str(&shard_id),
                 escape_json_str(spec.wire),
                 escape_json_str(&run_id),
@@ -1763,6 +1957,12 @@ pub fn harvest_browser_episodes_to_foundry(
                 summary.positive_steps_written += 1;
             } else {
                 summary.hard_negatives_written += 1;
+            }
+            if has_recovery_witness {
+                summary.recovery_witness_steps_written += 1;
+            }
+            if teacher_escalated {
+                summary.teacher_escalated_steps_written += 1;
             }
             *summary.by_operator.entry(spec.wire).or_insert(0) += 1;
         }
@@ -2228,5 +2428,210 @@ mod tests {
         assert_eq!(validate_browser_chip_policies(), Ok(()));
         assert_eq!(BROWSER_CARTRIDGES.len(), 4);
         assert_eq!(BROWSER_CHIP_PERMISSIONS.len(), 4);
+        assert_eq!(chip_source_kind(true, true).unwrap(), "explicit_chips");
+        assert_eq!(chip_source_kind(true, false).unwrap(), "local_chips");
+        assert_eq!(chip_source_kind(false, true).unwrap(), "missing_explicit");
+        assert_eq!(chip_source_kind(false, false).unwrap(), "embedded_fallback");
+    }
+
+    #[test]
+    fn parse_chip_calibration_supports_both_schemas() {
+        let digest = "a4f45499b10808254eff09cf6ae42c4d8a0f600fa02ffcd259975ac2aab27cf8";
+        let v1_camel = format!(
+            r#"{{"schema":"nnanything.nn-browser.chip-calibration.v1","operatorId":"op-slot-bind","candidateDigest":"{digest}","temperature":0.041,"eceAfter":0.033}}"#
+        );
+        let p1 = parse_chip_calibration(&v1_camel, digest);
+        assert!(p1.loaded);
+        assert!((p1.temperature - 0.041).abs() < 1e-9);
+        assert!((p1.ece_after.unwrap() - 0.033).abs() < 1e-9);
+        assert_eq!(p1.digest_matches, Some(true));
+
+        let v1_snake = format!(
+            r#"{{"schema":"nnanything.browser-operator-cartridge.calib.v1","operator_id":"op-stack-and-phase","format_version":2,"temperature":0.008,"ece_after":0.0,"digest":"{digest}"}}"#
+        );
+        let p2 = parse_chip_calibration(&v1_snake, digest);
+        assert!(p2.loaded);
+        assert!((p2.temperature - 0.008).abs() < 1e-9);
+        assert!((p2.ece_after.unwrap() - 0.0).abs() < 1e-9);
+        assert_eq!(p2.digest_matches, Some(true));
+
+        let p3 = parse_chip_calibration(&v1_snake, "deadbeef");
+        assert_eq!(p3.digest_matches, Some(false));
+    }
+
+    #[test]
+    fn cas_sync_refuses_stale_expected_digest_without_overwrite() {
+        let base = std::env::temp_dir().join(format!(
+            "nnbrowser-cas-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let foundry = base.join("foundry");
+        let chips = base.join("chips");
+        let rel = foundry.join("operators/op-slot-bind/releases");
+        fs::create_dir_all(&rel).unwrap();
+        fs::create_dir_all(&chips).unwrap();
+
+        let mut model = nnbin::create_xavier_model(7, "op-slot-bind", "0.1.0");
+        model.format_version = FORMAT_VERSION_V2;
+        model.cond_dim = COND_DIM;
+        model.head_kind = HEAD_KIND_POLICY;
+        model.film_flags = FILM_FLAG_L1 | FILM_FLAG_L2;
+        model.encoder_version = BROWSER_MODULAR_FILM_ENCODER_V2.to_string();
+        let bytes = nnbin::serialize_nnbin(&model).unwrap();
+        fs::write(rel.join("op-slot-bind.blessed.nnbin"), &bytes).unwrap();
+        fs::write(rel.join("receipt_evaluator.json"), r#"{"allowed":true}"#).unwrap();
+
+        let stale_expected = BTreeMap::from([("op-slot-bind".to_string(), Some("00".repeat(32)))]);
+        let err = sync_foundry_blessed_browser_chips_cas(&foundry, &chips, Some(&stale_expected))
+            .unwrap_err();
+        assert!(err.contains("CHIP_CAS_MISMATCH"), "unexpected err: {err}");
+        assert!(!chips.join("op-slot-bind.nnbin").exists());
+
+        let none_expected = BTreeMap::from([("op-slot-bind".to_string(), None)]);
+        sync_foundry_blessed_browser_chips_cas(&foundry, &chips, Some(&none_expected)).unwrap();
+        assert!(chips.join("op-slot-bind.nnbin").is_file());
+        let expected_sha = sha256_hex(&bytes);
+        let bundle = BrowserChipBundle::load_from_dir(chips.clone(), false).unwrap();
+        let loaded = bundle.get(BrowserChipId::SlotBind).unwrap();
+        assert_eq!(loaded.source, "local_chips");
+        assert_eq!(loaded.sha256, expected_sha);
+
+        let summary = chip_sources_summary(Some(&bundle), &chips, true);
+        assert_eq!(summary["installedCount"], 1);
+        assert_eq!(
+            summary["chipSources"]["op-slot-bind"]["source"],
+            "local_chips"
+        );
+        assert_eq!(
+            summary["chipDigests"]["op-slot-bind"],
+            expected_sha.as_str()
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn harvest_exports_recovery_witness_and_teacher_escalated_metadata() {
+        let base = std::env::temp_dir().join(format!(
+            "nnbrowser-harvest-meta-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = base.join("state.sqlite3");
+        let foundry = base.join("foundry");
+        fs::create_dir_all(&base).unwrap();
+        let db = BrowserDb::open(&db_path).unwrap();
+
+        db.execute_one(
+            "INSERT INTO episodes (run_id, profile_id, source_family, layout_family_hash, split_bucket, goal_kind, goal_json, status, stop_reason, bound_model_digest, max_steps, step_count, observation_complete, created_at_ms, updated_at_ms)
+             VALUES ('run-meta-1', 'iso-meta', 'layout:1122334455667788', '1122334455667788', 'train', 'browser_goal', '{}', 'PausedHuman', 'HUMAN_HANDOFF_REQUIRED', 'd1', 10, 1, 1, 1700000000000, 1700000001000)",
+            &[],
+        ).unwrap();
+        let frame_id = db.execute_one(
+            "INSERT INTO viewport_frames (run_id, step_idx, doc_epoch, frame_rev, vw, vh, scroll_x, scroll_y, max_scroll_y, has_blocking_modal, created_at_ms)
+             VALUES ('run-meta-1', 0, 1, 1, 1280, 800, 0, 0, 1000, 1, 1700000000000)",
+            &[],
+        ).unwrap();
+        db.execute_one(
+            "INSERT INTO recovery_witnesses (frame_id, witness_json) VALUES (?1, '{\"kind\":\"modal_dismissed\"}')",
+            &[SqlParam::Int(frame_id)],
+        ).unwrap();
+        db.execute_one(
+            "INSERT INTO viewport_elements (frame_id, run_id, elem_key, container_elem_key, tag, role, surface_kind, exposure_state, enabled, editable, clipped_x, clipped_y, clipped_w, clipped_h, hit_x, hit_y, effective_opacity, visible_label)
+             VALUES (?1, 'run-meta-1', 'btn_a', 'card_1', 'button', 'button', 'control', 'exposed', 1, 0, 100, 100, 120, 40, 160, 120, 1.0, 'Open')",
+            &[SqlParam::Int(frame_id)],
+        ).unwrap();
+        db.execute_one(
+            "INSERT INTO viewport_elements (frame_id, run_id, elem_key, container_elem_key, tag, role, surface_kind, exposure_state, enabled, editable, clipped_x, clipped_y, clipped_w, clipped_h, hit_x, hit_y, effective_opacity, visible_label)
+             VALUES (?1, 'run-meta-1', 'btn_b', 'card_2', 'button', 'button', 'control', 'exposed', 1, 0, 100, 200, 120, 40, 160, 220, 1.0, 'Open')",
+            &[SqlParam::Int(frame_id)],
+        ).unwrap();
+        let cands = format!(
+            r#"[{{"op":"MOUSE_CLICK_AT","elem":"btn_a","gate":true,"features":[{}]}},{{"op":"MOUSE_CLICK_AT","elem":"btn_b","gate":true,"features":[{}]}}]"#,
+            vec!["0"; 64].join(","),
+            vec!["0"; 64].join(",")
+        );
+        let dec_id = db.execute_one(
+            "INSERT INTO decision_steps (run_id, step_idx, frame_id, source_family, layout_family_hash, split_bucket, is_anchor, bound_model_digest, chosen_idx, chosen_op, chosen_elem_key, candidates_json, gold_idx, label_status, label_reason)
+             VALUES ('run-meta-1', 0, ?1, 'layout:1122334455667788', '1122334455667788', 'train', 0, 'teacher_ok:op-card-disambig:deadbeef', 0, 'MOUSE_CLICK_AT', 'btn_a', ?2, 0, 'labeled', 'required_progress_verified')",
+            &[SqlParam::Int(frame_id), SqlParam::Text(cands)],
+        ).unwrap();
+        let rec_id = db.execute_one(
+            "INSERT INTO receipts (run_id, step_idx, before_frame_id, after_frame_id, chosen_op, target_elem_key, actuation_status, no_effect)
+             VALUES ('run-meta-1', 0, ?1, ?1, 'MOUSE_CLICK_AT', 'btn_a', 'executed', 0)",
+            &[SqlParam::Int(frame_id)],
+        ).unwrap();
+        db.execute_one(
+            "INSERT INTO decision_progress (decision_id, receipt_id, progressed, sub_progress_reason)
+             VALUES (?1, ?2, 1, 'modal_closed')",
+            &[SqlParam::Int(dec_id), SqlParam::Int(rec_id)],
+        ).unwrap();
+
+        let sum = harvest_browser_episodes_to_foundry(&db, &foundry, None, 20).unwrap();
+        assert_eq!(sum.positive_steps_written, 1);
+        assert_eq!(sum.recovery_witness_steps_written, 1);
+        assert_eq!(sum.teacher_escalated_steps_written, 1);
+        let daily_dir = foundry.join("operators/op-card-disambig/02_daily_shards");
+        let shard_file = fs::read_dir(&daily_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+            .unwrap();
+        let txt = fs::read_to_string(&shard_file).unwrap();
+        assert!(txt.contains(r#""has_recovery_witness":true"#));
+        assert!(txt.contains(r#""teacher_escalated":true"#));
+        assert!(txt.contains(r#""teacher_accepted":true"#));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slot_bind_1280x720_keeps_lower_form_controls_in_primary_zone() {
+        let mut frame = synthetic_frame();
+        frame.vw = 1280.0;
+        frame.vh = 720.0;
+        let email = synthetic_elem("custemail", "input", "textbox", "email", "input", true, 24.0, 260.0, 240.0, 32.0, "Email", 0.30);
+        // Matches real Chrome 1280x720 httpbin textarea hit_y = 556.19 (norm_y = 0.7725)
+        let textarea = synthetic_elem("comments", "textarea", "textbox", "", "input", true, 24.0, 520.0, 320.0, 72.38, "Comments", 0.30);
+        let ctx_rich = DecisionContext {
+            step_idx: 0,
+            max_steps: 24,
+            refusal_count: 0,
+            consecutive_waits: 0,
+            stop_before_pay: true,
+            allow_nav_back: false,
+            submit_on_enter: false,
+            frame,
+            elements: vec![email, textarea],
+            ledger: vec![crate::browser_features::LedgerCondition {
+                cond_id: "c_rich".to_string(),
+                cond_kind: "fill_slot".to_string(),
+                slot_name: "comments".to_string(),
+                expected_value: "hello".to_string(),
+                target_count: 1,
+                current_count: 0,
+                required: true,
+                status: "pending".to_string(),
+                evidence: String::new(),
+            }],
+            collected_item_keys: std::collections::HashSet::new(),
+            history_by_elem: std::collections::HashMap::new(),
+            global_no_effect_ops: std::collections::HashSet::new(),
+            cruise: None,
+            lifecycle: Some(crate::browser_features::LifecycleContext {
+                active_slot_role: Some(SlotRole::RichContent),
+                ..Default::default()
+            }),
+        };
+        let cands = crate::browser_features::enumerate_candidates(&ctx_rich);
+        let (goal_rich, vecs_rich) = project_browser_boundary(BrowserChipId::SlotBind, &ctx_rich, &cands);
+        assert_eq!(goal_rich[7], 1.0);
+        let ta_pos = cands.iter().position(|c| c.target_elem_key == "comments").unwrap();
+        assert_eq!(vecs_rich[ta_pos][30], 1.0, "vh=720 textarea must stay in x[30] primary zone");
+        assert_eq!(vecs_rich[ta_pos][31], 0.0, "vh=720 textarea must not flip into footer zone");
     }
 }

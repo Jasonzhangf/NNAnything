@@ -5,6 +5,7 @@
 // Shared with the physical WAIT_VISUAL_SETTLE gate.
 pub const MAX_CONSECUTIVE_WAITS: i64 = 2;
 pub const MAX_FEED_CRUISE_STEPS: i64 = 300;
+pub const MAX_FEED_DETAIL_SCROLLS: usize = 3;
 pub const MAX_STREAM_STALL_WINDOWS: i64 = 3;
 pub const MAX_ARMED_EDGE_WAITS: i64 = 12;
 

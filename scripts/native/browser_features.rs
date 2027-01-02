@@ -266,6 +266,7 @@ pub struct FeedCruiseContext {
     pub in_same_tab_detail: bool,
     pub active_post_slides: usize,
     pub active_post_comments: usize,
+    pub detail_scroll_count: usize,
     pub last_carousel_click_slides: Option<usize>,
 }
 
@@ -1471,7 +1472,8 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
                 && !ctx.frame.has_blocking_modal
                 && !scroll_at_bottom
                 && scroll_remaining_down > 0.005
-                && cr.active_post_comments < cr.comments_top;
+                && cr.active_post_comments < cr.comments_top
+                && cr.detail_scroll_count < crate::browser_tables::MAX_FEED_DETAIL_SCROLLS;
             let root_page_scroll_ok = !cruise_in_detail
                 && !ctx.frame.has_blocking_modal
                 && !scroll_at_bottom

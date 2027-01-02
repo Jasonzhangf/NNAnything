@@ -26,7 +26,7 @@ use crate::browser_features::{
 };
 use crate::browser_modular_chips::{
     classify_decision_chip, lookup_cartridge_spec, project_browser_boundary,
-    run_all_chips_permutation_check, sync_foundry_blessed_browser_chips, BrowserChipBundle,
+    run_all_chips_permutation_check, sync_foundry_blessed_browser_chips_cas, BrowserChipBundle,
     BrowserChipId, BROWSER_CARTRIDGES, BROWSER_MODULAR_FILM_ENCODER_V2,
 };
 use crate::browser_tables::{is_secret_slot_name, is_vault_handle, BrowserOp, PacingProfile, SlotRole};
@@ -245,6 +245,38 @@ pub fn decide_teacher_proposal_verdict(
     Ok(rows[0])
 }
 
+// @table:decisions object=BrowserDecision module=nn-browser
+// 5-Gate CAS promotion truth table:
+// [allowed_5_gates, ece_within_limit, zero_forgetting, replay_ok] -> bool
+const FIVE_GATE_PROMOTION_RULES: &[([Option<bool>; 4], bool)] = &[
+    ([Some(true), Some(true), Some(true), Some(true)], true),
+    ([Some(false), None, None, None], false),
+    ([Some(true), Some(false), None, None], false),
+    ([Some(true), Some(true), Some(false), None], false),
+    ([Some(true), Some(true), Some(true), Some(false)], false),
+];
+
+pub fn decide_five_gate_promotion(
+    allowed_5_gates: bool,
+    ece_within_limit: bool,
+    zero_forgetting: bool,
+    replay_ok: bool,
+) -> Result<bool, String> {
+    let facts = [allowed_5_gates, ece_within_limit, zero_forgetting, replay_ok];
+    let rows = appsdk_table_engine::decide(
+        FIVE_GATE_PROMOTION_RULES,
+        appsdk_table_engine::Mode::Unique,
+        |row| {
+            row.0
+                .iter()
+                .zip(facts)
+                .all(|(need, val)| need.is_none_or(|v| v == val))
+        },
+        |row| Ok(row.1),
+    )?;
+    Ok(rows[0])
+}
+
 pub fn validate_browser_teacher_policies() -> Result<(), String> {
     for bits in 0..32usize {
         decide_teacher_escalation(
@@ -257,6 +289,14 @@ pub fn validate_browser_teacher_policies() -> Result<(), String> {
     }
     for bits in 0..8usize {
         decide_teacher_proposal_verdict(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0)?;
+    }
+    for bits in 0..16usize {
+        decide_five_gate_promotion(
+            bits & 1 != 0,
+            bits & 2 != 0,
+            bits & 4 != 0,
+            bits & 8 != 0,
+        )?;
     }
     Ok(())
 }
@@ -1520,26 +1560,78 @@ pub fn amplify_foundry_counterfactual_shards(foundry_dir: &Path) -> Result<Ampli
                                 }
                             }
                         }
-                    } else if let Some(win_i) = cands
-                        .iter()
-                        .position(|c| c.op.as_str() == chosen_op && c.target_elem_key == chosen_ek)
-                    {
-                        let (g, vecs) = project_browser_boundary(spec.id, &base_ctx, &cands);
-                        let allowed: Vec<bool> = (0..cands.len()).map(|i| i == win_i).collect();
-                        let gid = format!("{shard_id}-wit");
-                        if seen_group_ids.insert(gid.clone()) {
-                            if let Some(val) = serialize_projected_group(
-                                &gid,
-                                part_fam,
-                                blob_sha,
-                                &g,
-                                &cands,
-                                &vecs,
-                                &allowed,
-                                &hard_neg_mask,
-                            ) {
-                                written_for_op.push(val.to_string());
-                                emitted_this_shard += 1;
+                    } else {
+                        // Homogeneous sibling alt-card counterfactual pairs: bind each container owner in turn.
+                        let mut by_container: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+                        for (ci, c) in cands.iter().enumerate() {
+                            if hard_neg_mask[ci] || c.op != BrowserOp::MouseClickAt {
+                                continue;
+                            }
+                            if let Some(el) = elem_map.get(c.target_elem_key.as_str()) {
+                                if !el.container_elem_key.is_empty() {
+                                    by_container
+                                        .entry(el.container_elem_key.clone())
+                                        .or_default()
+                                        .push(ci);
+                                }
+                            }
+                        }
+                        if by_container.len() >= 2 {
+                            for (card_ord, (target_cont, gold_indices)) in
+                                by_container.iter().enumerate()
+                            {
+                                let mut ctx_c = base_ctx.clone();
+                                for el in &mut ctx_c.elements {
+                                    if el.container_elem_key == *target_cont {
+                                        el.container_match_state = "confirmed".to_string();
+                                        el.goal_match_score = 0.92;
+                                    } else if !el.container_elem_key.is_empty() {
+                                        el.container_match_state = "excluded".to_string();
+                                        el.goal_match_score = 0.25;
+                                    }
+                                }
+                                let (g, vecs) = project_browser_boundary(spec.id, &ctx_c, &cands);
+                                let allowed: Vec<bool> = (0..cands.len())
+                                    .map(|i| gold_indices.contains(&i) && !hard_neg_mask[i])
+                                    .collect();
+                                let gid = format!("{shard_id}-cf-altcard{card_ord}");
+                                if seen_group_ids.insert(gid.clone()) {
+                                    if let Some(val) = serialize_projected_group(
+                                        &gid,
+                                        part_fam,
+                                        blob_sha,
+                                        &g,
+                                        &cands,
+                                        &vecs,
+                                        &allowed,
+                                        &hard_neg_mask,
+                                    ) {
+                                        written_for_op.push(val.to_string());
+                                        emitted_this_shard += 1;
+                                    }
+                                }
+                            }
+                        } else if let Some(win_i) = cands
+                            .iter()
+                            .position(|c| c.op.as_str() == chosen_op && c.target_elem_key == chosen_ek)
+                        {
+                            let (g, vecs) = project_browser_boundary(spec.id, &base_ctx, &cands);
+                            let allowed: Vec<bool> = (0..cands.len()).map(|i| i == win_i).collect();
+                            let gid = format!("{shard_id}-wit");
+                            if seen_group_ids.insert(gid.clone()) {
+                                if let Some(val) = serialize_projected_group(
+                                    &gid,
+                                    part_fam,
+                                    blob_sha,
+                                    &g,
+                                    &cands,
+                                    &vecs,
+                                    &allowed,
+                                    &hard_neg_mask,
+                                ) {
+                                    written_for_op.push(val.to_string());
+                                    emitted_this_shard += 1;
+                                }
                             }
                         }
                     }
@@ -2039,9 +2131,35 @@ pub fn evolve_foundry_operators(
                     .sum()
             })
             .unwrap_or(0);
+        let anchor_regressions: u64 = ev_rec["partitions"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|p| p["partition"].as_str() == Some("anchor"))
+                    .filter_map(|p| p["regressions"].as_u64())
+                    .sum()
+            })
+            .unwrap_or(0);
+        let golden_holdout_groups: usize = merged_groups
+            .iter()
+            .filter(|g| g.get("partition").and_then(Value::as_str) == Some("verification"))
+            .count();
+        let ece_within_limit = ece_after.is_finite() && ece_after <= 0.15;
+        let zero_forgetting = regressions == 0 && anchor_regressions == 0;
+        let replay_ok = tr_rec["export_forward"].is_null()
+            || tr_rec["export_forward"]
+                .get("max_abs_diff")
+                .and_then(Value::as_f64)
+                .is_none_or(|d| d.is_finite() && d <= 1e-12);
+        let can_promote = decide_five_gate_promotion(
+            allowed_5_gates,
+            ece_within_limit,
+            zero_forgetting,
+            replay_ok,
+        )?;
 
         let mut promoted = false;
-        if allowed_5_gates && ece_after <= 0.15 && regressions == 0 {
+        if can_promote {
             let blessed_path = rel_dir.join(format!("{}.blessed.nnbin", spec.wire));
             atomic_write_bytes(&blessed_path, &cand_bytes)?;
             let calib_sidecar = json!({
@@ -2065,6 +2183,11 @@ pub fn evolve_foundry_operators(
             "operatorId": spec.wire,
             "promoted": promoted,
             "allowed5Gates": allowed_5_gates,
+            "top1NonRegression": allowed_5_gates && regressions == 0,
+            "eceWithinLimit": ece_within_limit,
+            "zeroCatastrophicForgetting": zero_forgetting,
+            "deterministicReplayOk": replay_ok,
+            "goldenHoldoutGroups": golden_holdout_groups,
             "liveAmplifiedGroupsMerged": live_added,
             "leakedFamiliesFiltered": leaked_filtered,
             "totalGroupsEvaluated": merged_groups.len(),
@@ -2080,13 +2203,45 @@ pub fn evolve_foundry_operators(
     let mut permute_ok = Value::Null;
     if let Some(cdir) = chips_dir {
         if promoted_count > 0 {
-            let sync_str = sync_foundry_blessed_browser_chips(foundry_dir, cdir)?;
-            synced_report = serde_json::from_str(&sync_str).unwrap_or(Value::Null);
-            let bundle = BrowserChipBundle::load_from_dir(cdir.to_path_buf(), false)?;
-            if bundle.len() == BROWSER_CARTRIDGES.len() {
-                let perm_str = run_all_chips_permutation_check(cdir, 100)?;
+            struct StageGuard(PathBuf);
+            impl Drop for StageGuard {
+                fn drop(&mut self) {
+                    if self.0.exists() {
+                        if let Err(e) = fs::remove_dir_all(&self.0) {
+                            eprintln!("STAGE_CLEANUP_WARN {}: {e}", self.0.display());
+                        }
+                    }
+                }
+            }
+            let expected_prior = BrowserChipBundle::load_from_dir(cdir.to_path_buf(), false)?
+                .digest_map();
+            let stage_dir = foundry_dir.join(format!(".staging-cas-{}", std::process::id()));
+            let _guard = StageGuard(stage_dir.clone());
+            fs::create_dir_all(&stage_dir)
+                .map_err(|e| format!("STAGE_MKDIR_FAILED {}: {e}", stage_dir.display()))?;
+            for spec in BROWSER_CARTRIDGES {
+                for ext in ["nnbin", "calib.json"] {
+                    let existing = cdir.join(format!("{}.{ext}", spec.wire));
+                    if existing.is_file() {
+                        fs::copy(&existing, stage_dir.join(format!("{}.{ext}", spec.wire)))
+                            .map_err(|e| format!("STAGE_COPY_FAILED {}: {e}", existing.display()))?;
+                    }
+                }
+            }
+            let stage_sync = sync_foundry_blessed_browser_chips_cas(foundry_dir, &stage_dir, None)?;
+            debug_assert!(stage_sync.contains("\"ok\":true"));
+            let staged_bundle = BrowserChipBundle::load_from_dir(stage_dir.clone(), false)?;
+            if staged_bundle.len() == BROWSER_CARTRIDGES.len() {
+                let perm_str = run_all_chips_permutation_check(&stage_dir, 100)?;
                 permute_ok = serde_json::from_str(&perm_str).unwrap_or(Value::Null);
             }
+            // Only after staging Goal-Flip + replay verification succeeds do we CAS-promote into live chips_dir.
+            let sync_str = sync_foundry_blessed_browser_chips_cas(
+                foundry_dir,
+                cdir,
+                Some(&expected_prior),
+            )?;
+            synced_report = serde_json::from_str(&sync_str).unwrap_or(Value::Null);
         }
     }
 
@@ -2109,6 +2264,40 @@ mod tests {
     #[test]
     fn teacher_policy_tables_are_exhaustive_and_unique() {
         assert_eq!(validate_browser_teacher_policies(), Ok(()));
+        assert!(decide_five_gate_promotion(true, true, true, true).unwrap());
+        assert!(!decide_five_gate_promotion(false, true, true, true).unwrap());
+        assert!(!decide_five_gate_promotion(true, false, true, true).unwrap());
+        assert!(!decide_five_gate_promotion(true, true, false, true).unwrap());
+        assert!(!decide_five_gate_promotion(true, true, true, false).unwrap());
+    }
+
+    #[test]
+    fn amplify_synthesizes_homogeneous_alt_card_counterfactual_pairs() {
+        let base = std::env::temp_dir().join(format!(
+            "nnbrowser-amp-altcard-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let blobs = base.join("blobs");
+        let daily = base.join("operators/op-card-disambig/02_daily_shards");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&daily).unwrap();
+        let blob_json = r#"{"schema":"nnanything.nn-browser.sanitized-viewport-blob.v1","vw":1280,"vh":800,"scrollY":0,"maxScrollY":1200,"stackDepth":1,"surfaceLayerKind":"root_page","hasBlockingModal":false,"visualLoading":false,"inflightMutations":0,"unassessedCount":0,"unassessedBlockingGap":false,"elements":[{"elemKey":"b1","containerKey":"card_a","containerState":"none","tag":"button","role":"button","inputType":"","surfaceKind":"control","exposure":"exposed","enabled":true,"editable":false,"focused":false,"inModal":false,"box":[100,120,140,40],"ariaExpanded":null,"scrollableAxes":"none","hasValue":false,"goalMatch":0.7,"cueUpload":false,"cueExport":false,"cueClaim":false,"cueCancel":false},{"elemKey":"b2","containerKey":"card_b","containerState":"none","tag":"button","role":"button","inputType":"","surfaceKind":"control","exposure":"exposed","enabled":true,"editable":false,"focused":false,"inModal":false,"box":[100,260,140,40],"ariaExpanded":null,"scrollableAxes":"none","hasValue":false,"goalMatch":0.7,"cueUpload":false,"cueExport":false,"cueClaim":false,"cueCancel":false}]}"#;
+        let sha = sha256_hex(blob_json.as_bytes());
+        fs::write(blobs.join(format!("{sha}.json")), blob_json).unwrap();
+        let shard = format!(
+            r#"{{"schema":"nnanything.nn-browser.live-daily-shard.v1","id":"op-card-disambig-live-r1-d1","op_id":"op-card-disambig","run_id":"r1","decision_id":1,"step_idx":0,"max_steps":24,"episode_status":"Achieved","goal_kind":"browser_goal","partition_family":"layout:abcd1234","evidence_anchor_sha":"{sha}","supervision_kind":"step_causal_positive","chosen_op":"MOUSE_CLICK_AT","chosen_elem_key":"b1","legal_count":2,"legal_candidates":[{{"idx":0,"op":"MOUSE_CLICK_AT","elemKey":"b1","supervision":"witnessed_positive"}},{{"idx":1,"op":"MOUSE_CLICK_AT","elemKey":"b2","supervision":"competing_legal"}}]}}"#
+        );
+        fs::write(daily.join("2027-01-02-live.jsonl"), format!("{shard}\n")).unwrap();
+        let sum = amplify_foundry_counterfactual_shards(&base).unwrap();
+        assert_eq!(sum.amplified_groups_written, 2);
+        assert_eq!(sum.counterfactual_flips_synthesized, 1);
+        let out = fs::read_to_string(daily.join("amplified_counterfactual.jsonl")).unwrap();
+        assert!(out.contains("cf-altcard0"));
+        assert!(out.contains("cf-altcard1"));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

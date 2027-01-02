@@ -181,10 +181,15 @@ impl BrowserDb {
             ("parent_run_id","TEXT NOT NULL DEFAULT ''"),
             ("profile_tier","TEXT NOT NULL DEFAULT 'Tier0_Ephemeral'"),
             ("resumed_from_token","TEXT NOT NULL DEFAULT ''"),
+            ("layout_family_hash","TEXT NOT NULL DEFAULT ''"),
         ] {
             if !columns.iter().any(|r|r[1].as_str()==name) {
                 db.exec_batch(&format!("ALTER TABLE episodes ADD COLUMN {name} {ty}"))?;
             }
+        }
+        let step_columns = db.query("PRAGMA table_info(decision_steps)", &[])?;
+        if !step_columns.iter().any(|r| r[1].as_str() == "layout_family_hash") {
+            db.exec_batch("ALTER TABLE decision_steps ADD COLUMN layout_family_hash TEXT NOT NULL DEFAULT ''")?;
         }
         db.exec_batch("COMMIT")?;
         Ok(db)
@@ -422,6 +427,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     profile_tier TEXT NOT NULL DEFAULT 'Tier0_Ephemeral',
     resumed_from_token TEXT NOT NULL DEFAULT '',
     source_family TEXT NOT NULL,
+    layout_family_hash TEXT NOT NULL DEFAULT '',
     split_bucket TEXT NOT NULL DEFAULT 'train',
     goal_kind TEXT NOT NULL,
     goal_json TEXT NOT NULL,
@@ -572,6 +578,7 @@ CREATE TABLE IF NOT EXISTS decision_steps (
     step_idx INTEGER NOT NULL,
     frame_id INTEGER NOT NULL,
     source_family TEXT NOT NULL,
+    layout_family_hash TEXT NOT NULL DEFAULT '',
     split_bucket TEXT NOT NULL,
     is_anchor INTEGER NOT NULL DEFAULT 0,
     bound_model_digest TEXT NOT NULL,

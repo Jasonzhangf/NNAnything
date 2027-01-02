@@ -33,8 +33,9 @@ use browser_features::{
     BROWSER_FEATURE_SLOT_NAMES, NN_BROWSER_POLICY_ENCODER_VERSION,
 };
 use browser_flywheel::{
-    bootstrap_browser_model, label_unlabeled_decisions, load_labeled_groups,
-    now_ms, run_flywheel_tick, serialize_candidates_json, split_bucket_for_family,
+    bootstrap_browser_model, classify_goal_layout_bucket, label_unlabeled_decisions,
+    load_labeled_groups, now_ms, rebucket_episodes_by_layout_family, run_flywheel_tick,
+    serialize_candidates_json, validate_split_bucket_tables,
 };
 use browser_schema::{BrowserDb, SqlParam};
 use browser_tables::{
@@ -321,6 +322,7 @@ struct ParsedGoalSpec {
     profile_id: String,
     url: String,
     source_family: String,
+    layout_family_hash: String,
     split_bucket: String,
     goal_kind: String,
     max_steps: i64,
@@ -562,18 +564,13 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
     if url.is_empty() {
         return Err("BrowserGoalSpec requires a non-empty 'url' field".to_string());
     }
-    let source_family = val
-        .field_str("sourceFamily")
-        .or_else(|| val.field_str("source_family"))
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("browser:default_family")
-        .to_string();
-    let split_bucket = val
-        .field_str("splitBucket")
-        .or_else(|| val.field_str("split_bucket"))
-        .filter(|s| matches!(*s, "train" | "dev" | "verification"))
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| split_bucket_for_family(&source_family).to_string());
+    let (source_family, layout_family_hash, split_bucket) = classify_goal_layout_bucket(
+        &url,
+        val.field_str("sourceFamily")
+            .or_else(|| val.field_str("source_family")),
+        val.field_str("splitBucket")
+            .or_else(|| val.field_str("split_bucket")),
+    );
     let goal_kind = val
         .field_str("goalKind")
         .or_else(|| val.field_str("goal_kind"))
@@ -860,6 +857,7 @@ fn parse_goal_spec(raw: &str) -> Result<ParsedGoalSpec, String> {
         profile_id,
         url,
         source_family,
+        layout_family_hash,
         split_bucket,
         goal_kind,
         max_steps,
@@ -2514,13 +2512,34 @@ fn run_episode_internal(
     let paths = resolve_paths_with_chips(get("--db-path"), get("--model"), get("--driver"), get("--chips-dir"));
     let release = Release::resolve(&paths);
     let caller = browser_telemetry::Caller::new(get("--caller").map(String::from));
-    let finish = |run_id: Option<String>, mut body: Value, exit: i32, written: Result<(), String>| -> (i32, Option<String>, Option<String>) {
+    let chips_enabled = browser_modular_chips::should_enable_browser_chips(
+        paths.explicit_chips,
+        paths.explicit_model,
+    )
+    .unwrap_or(false);
+    let version_chips_res = if version && chips_enabled {
+        browser_modular_chips::BrowserChipBundle::load_from_dir(
+            paths.chips_dir.clone(),
+            paths.explicit_chips,
+        )
+        .map(Some)
+    } else {
+        Ok(None)
+    };
+    let finish = |run_id: Option<String>, mut body: Value, exit: i32, written: Result<(), String>, chips: Option<&browser_modular_chips::BrowserChipBundle>| -> (i32, Option<String>, Option<String>) {
         if capture {
             release.stamp(&mut body);
-            body["telemetry"] = browser_telemetry::receipt(&paths, &caller.app, release.source, written);
+            body["telemetry"] = browser_telemetry::receipt_with_chips(
+                &paths,
+                &caller.app,
+                release.source,
+                chips,
+                chips_enabled,
+                written,
+            );
             (exit, run_id, Some(body.to_string()))
         } else {
-            let code = caller.emit(&paths, &release, body, exit, written);
+            let code = caller.emit(&paths, &release, chips, body, exit, written);
             (code, run_id, None)
         }
     };
@@ -2530,20 +2549,33 @@ fn run_episode_internal(
             json!({"ok":false,"status":"Rejected","errorCode":code,"message":message}),
             exit,
             Err("preflight rejected before episode creation".into()),
+            None,
         )
     };
     if let Some(k) = invalid {
         return reject("INVALID_FLAG", k, 1);
     }
     if version {
-        let mut body = match &release.model {
-            Err(e) => json!({"ok":false,"errorCode":"POLICY_MODEL_INVALID","message":e}),
-            Ok(_) => match browser_release::driver(paths.driver_path.as_deref()) {
+        let mut body = match (&release.model, &version_chips_res) {
+            (Err(e), _) => json!({"ok":false,"errorCode":"POLICY_MODEL_INVALID","message":e}),
+            (Ok(_), Err(e)) => json!({"ok":false,"errorCode":"CHIP_BUNDLE_INVALID","message":e}),
+            (Ok(_), Ok(_)) => match browser_release::driver(paths.driver_path.as_deref()) {
                 Ok(_) => json!({"ok":true}),
                 Err(e) => json!({"ok":false,"errorCode":"DRIVER_UNAVAILABLE","message":e}),
             },
         };
         release.stamp(&mut body);
+        let loaded_ref = version_chips_res.as_ref().ok().and_then(|o| o.as_ref());
+        let chip_info = browser_modular_chips::chip_sources_summary(
+            loaded_ref,
+            &paths.chips_dir,
+            chips_enabled,
+        );
+        body["chipsDir"] = chip_info["chipsDir"].clone();
+        body["chipsEnabled"] = chip_info["chipsEnabled"].clone();
+        body["chipsLoadedCount"] = chip_info["installedCount"].clone();
+        body["chipSources"] = chip_info["chipSources"].clone();
+        body["chipDigests"] = chip_info["chipDigests"].clone();
         let text = body.to_string();
         if !capture {
             println!("{text}");
@@ -2606,6 +2638,7 @@ fn run_episode_internal(
                     json!({"ok":false,"errorCode":"DB_OPEN_ERROR","message":e}),
                     1,
                     Err(error),
+                    None,
                 )
             }
         },
@@ -2695,17 +2728,18 @@ fn run_episode_internal(
         }
         db.execute_one(
             "INSERT INTO episodes (
-                run_id, profile_id, profile_tier, resumed_from_token, source_family, split_bucket, goal_kind, goal_json,
+                run_id, profile_id, profile_tier, resumed_from_token, source_family, layout_family_hash, split_bucket, goal_kind, goal_json,
                 parent_run_id, status, stop_reason, bound_model_digest, max_steps, step_count,
                 refusal_count, consecutive_waits, observation_complete, created_at_ms, updated_at_ms,
                 caller_app, caller_task_id, binary_version, model_source, driver_source
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'Created', '', ?10, ?11, 0, 0, 0, 1, ?12, ?12, ?13, ?14, ?15, ?16, ?17)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'Created', '', ?11, ?12, 0, 0, 0, 1, ?13, ?13, ?14, ?15, ?16, ?17, ?18)",
             &[
                 SqlParam::Text(run_id.clone()),
                 SqlParam::Text(verified_profile.clone()),
                 SqlParam::Text(profile_tier.as_str().to_string()),
                 SqlParam::Text(active_resume_token.clone().unwrap_or_default()),
                 SqlParam::Text(goal.source_family.clone()),
+                SqlParam::Text(goal.layout_family_hash.clone()),
                 SqlParam::Text(goal.split_bucket.clone()),
                 SqlParam::Text(goal.goal_kind.clone()),
                 SqlParam::Text(goal.raw_json.clone()),
@@ -2809,6 +2843,7 @@ fn run_episode_internal(
             json!({"ok":false,"errorCode":"EPISODE_INSERT_ERROR","message":e}),
             1,
             Err(e),
+            None,
         );
     }
     let output = match search {
@@ -2816,7 +2851,7 @@ fn run_episode_internal(
         None if inline => ItemOutput::Inline { limit: 200, compact: false, db_path: None },
         None => ItemOutput::None,
     };
-    let (exit, mut body) = match &release.model {
+    let (exit, mut body, run_chips) = match &release.model {
         Err(e) => {
             let code = "POLICY_MODEL_INVALID";
             let result = set_episode_status(&db, &run_id, "Rejected", code, 0, 0, 0, false);
@@ -2826,6 +2861,7 @@ fn run_episode_internal(
                 json!({"ok":false,"runId":run_id,"errorCode":code,"message":e}),
                 1,
                 write.and(status),
+                None,
             );
         }
         Ok(model) => execute_episode(&db, &paths, &goal, model, &teacher_cfg, &run_id, &verified_profile, profile_tier, output),
@@ -2865,7 +2901,7 @@ fn run_episode_internal(
             );
         }
     }
-    finish(Some(run_id), body, exit, saved)
+    finish(Some(run_id), body, exit, saved, run_chips.as_ref())
 }
 fn record_error(db: &BrowserDb, id: &str, code: &str) -> Result<(), String> {
     db.execute_one(
@@ -2884,11 +2920,12 @@ fn execute_episode(
     verified_profile: &str,
     profile_tier: browser_tables::ProfileTier,
     output: ItemOutput<'_>,
-) -> (i32, Value) {
+) -> (i32, Value, Option<browser_modular_chips::BrowserChipBundle>) {
     let failure = |code: &str, message: String| {
         (
             EXIT_USAGE_OR_ERROR,
             json!({"ok":false,"runId":run_id,"errorCode":code,"message":message}),
+            None,
         )
     };
     let startup_failure = |phase: &str, code: &str, message: &str| {
@@ -2900,6 +2937,7 @@ fn execute_episode(
         (
             EXIT_UNACHIEVABLE_OR_PAUSED,
             json!({"ok":false,"runId":run_id,"status":"Unachievable","errorCode":code,"message":message,"observationFailure":{"phase":phase,"errorCode":code}}),
+            None,
         )
     };
     let origin = extract_url_origin(&goal.url);
@@ -2951,7 +2989,7 @@ fn execute_episode(
                 return match project_trace(db, run_id, output)
                     .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
                 {
-                    Ok(body) => (EXIT_UNACHIEVABLE_OR_PAUSED, body),
+                    Ok(body) => (EXIT_UNACHIEVABLE_OR_PAUSED, body, None),
                     Err(e) => failure("TRACE_ERROR", e),
                 };
             }
@@ -3021,6 +3059,7 @@ fn execute_episode(
                 return (
                     EXIT_PROFILE_GATE_REFUSED,
                     json!({"ok":false,"runId":run_id,"status":"Rejected","errorCode":err_code,"message":msg}),
+                    None,
                 );
             }
             return startup_failure("OPEN", open_error(&resp), msg);
@@ -3065,6 +3104,7 @@ fn execute_episode(
                 EXIT_UNACHIEVABLE_OR_PAUSED
             },
             body,
+            chip_bundle,
         ),
         Err(e) => failure("TRACE_ERROR", e),
     }
@@ -3611,6 +3651,7 @@ fn run_steps(
         detail_doc_epoch: i64,
         slide_count: usize,
         comment_count: usize,
+        detail_scroll_count: usize,
         detail_keys: Vec<String>,
         last_carousel_click_slides: Option<usize>,
     }
@@ -3714,6 +3755,7 @@ fn run_steps(
             in_same_tab_detail: active_drill.as_ref().is_some_and(|d| d.in_same_tab_detail),
             active_post_slides: active_drill.as_ref().map_or(0, |d| d.slide_count),
             active_post_comments: active_drill.as_ref().map_or(0, |d| d.comment_count),
+            detail_scroll_count: active_drill.as_ref().map_or(0, |d| d.detail_scroll_count),
             last_carousel_click_slides: active_drill.as_ref().and_then(|d| d.last_carousel_click_slides),
         });
         let has_lifecycle_features = goal.require_zero_validation_errors
@@ -3923,15 +3965,16 @@ fn run_steps(
 
         let decision_id=db.execute_one(
             "INSERT INTO decision_steps (
-                run_id, step_idx, frame_id, source_family, split_bucket, is_anchor,
+                run_id, step_idx, frame_id, source_family, layout_family_hash, split_bucket, is_anchor,
                 bound_model_digest, chosen_idx, chosen_op, chosen_elem_key,
                 candidates_json, gold_idx, label_status, label_reason
-            ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, -1, ?11, '')",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, -1, ?12, '')",
             &[
                 SqlParam::Text(run_id.to_string()),
                 SqlParam::Int(step_idx),
                 SqlParam::Int(before_frame_id),
                 SqlParam::Text(goal.source_family.clone()),
+                SqlParam::Text(goal.layout_family_hash.clone()),
                 SqlParam::Text(goal.split_bucket.clone()),
                 SqlParam::Text(step_model_digest),
                 SqlParam::Int(chosen_idx as i64),
@@ -4311,6 +4354,7 @@ fn run_steps(
                             detail_doc_epoch: after_parsed.frame.doc_epoch,
                             slide_count: 0,
                             comment_count: 0,
+                            detail_scroll_count: 0,
                             detail_keys: Vec::new(),
                             last_carousel_click_slides: None,
                         });
@@ -4323,6 +4367,7 @@ fn run_steps(
                             detail_doc_epoch: after_parsed.frame.doc_epoch,
                             slide_count: 0,
                             comment_count: 0,
+                            detail_scroll_count: 0,
                             detail_keys: Vec::new(),
                             last_carousel_click_slides: None,
                         });
@@ -4335,6 +4380,7 @@ fn run_steps(
                             detail_doc_epoch: after_parsed.frame.doc_epoch,
                             slide_count: 0,
                             comment_count: 0,
+                            detail_scroll_count: 0,
                             detail_keys: Vec::new(),
                             last_carousel_click_slides: None,
                         });
@@ -4347,6 +4393,10 @@ fn run_steps(
             {
                 if let Some(ref mut ad) = active_drill {
                     ad.last_carousel_click_slides = Some(ad.slide_count);
+                }
+            } else if chosen.op == BrowserOp::WheelScroll {
+                if let Some(ref mut ad) = active_drill {
+                    ad.detail_scroll_count = ad.detail_scroll_count.saturating_add(1);
                 }
             }
 
@@ -4370,42 +4420,45 @@ fn run_steps(
                     && (!ad.in_same_tab_detail || after_parsed.frame.doc_epoch != ad.detail_doc_epoch)
             });
             if let Some(ad) = returned_to_root.then(|| active_drill.take()).flatten() {
-                drilled_card_keys.insert(ad.card_key.clone());
-                drill_seq += 1;
+                let newly_drilled = drilled_card_keys.insert(ad.card_key.clone());
                 let exit_scroll_y = after_parsed.frame.scroll_y;
                 let anchor_delta = (exit_scroll_y - ad.entry_scroll_y).abs();
-                let anchor_restored = anchor_delta <= 4.0 && !ad.detail_keys.is_empty();
-                let detail_keys_json =
-                    serde_json::to_string(&ad.detail_keys).unwrap_or_else(|_| "[]".to_string());
-                db.execute_one(
-                    "INSERT INTO feed_cruise_drills (
-                        run_id, drill_seq, card_key, layer_kind, entry_anchor_scroll_y,
-                        exit_scroll_y, anchor_restored, slide_count, comment_count, detail_keys_json, created_at_ms
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    &[
-                        SqlParam::Text(run_id.to_string()),
-                        SqlParam::Int(drill_seq),
-                        SqlParam::Text(ad.card_key.clone()),
-                        SqlParam::Text(ad.layer_kind.clone()),
-                        SqlParam::Float(ad.entry_scroll_y),
-                        SqlParam::Float(exit_scroll_y),
-                        SqlParam::Int(if anchor_restored { 1 } else { 0 }),
-                        SqlParam::Int(ad.slide_count as i64),
-                        SqlParam::Int(ad.comment_count as i64),
-                        SqlParam::Text(detail_keys_json),
-                        SqlParam::Int(now_ms()),
-                    ],
-                )?;
-                if anchor_restored {
-                    let ev = format!("drilled_and_restored:{}:dy={:.1}", ad.card_key, anchor_delta);
-                    db.execute(
-                        "UPDATE goal_ledger
-                         SET current_count = MIN(target_count, current_count + 1),
-                             status = CASE WHEN current_count + 1 >= target_count THEN 'satisfied' ELSE 'pending' END,
-                             evidence = ?1
-                         WHERE run_id = ?2 AND cond_kind = 'drill_cards'",
-                        &[SqlParam::Text(ev), SqlParam::Text(run_id.to_string())],
+                let has_detail_evidence = !ad.detail_keys.is_empty();
+                let anchor_restored = anchor_delta <= 4.0 && has_detail_evidence;
+                if has_detail_evidence {
+                    drill_seq += 1;
+                    let detail_keys_json =
+                        serde_json::to_string(&ad.detail_keys).unwrap_or_else(|_| "[]".to_string());
+                    db.execute_one(
+                        "INSERT INTO feed_cruise_drills (
+                            run_id, drill_seq, card_key, layer_kind, entry_anchor_scroll_y,
+                            exit_scroll_y, anchor_restored, slide_count, comment_count, detail_keys_json, created_at_ms
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        &[
+                            SqlParam::Text(run_id.to_string()),
+                            SqlParam::Int(drill_seq),
+                            SqlParam::Text(ad.card_key.clone()),
+                            SqlParam::Text(ad.layer_kind.clone()),
+                            SqlParam::Float(ad.entry_scroll_y),
+                            SqlParam::Float(exit_scroll_y),
+                            SqlParam::Int(if anchor_restored { 1 } else { 0 }),
+                            SqlParam::Int(ad.slide_count as i64),
+                            SqlParam::Int(ad.comment_count as i64),
+                            SqlParam::Text(detail_keys_json),
+                            SqlParam::Int(now_ms()),
+                        ],
                     )?;
+                    if anchor_restored && newly_drilled {
+                        let ev = format!("drilled_and_restored:{}:dy={:.1}", ad.card_key, anchor_delta);
+                        db.execute(
+                            "UPDATE goal_ledger
+                             SET current_count = MIN(target_count, current_count + 1),
+                                 status = CASE WHEN current_count + 1 >= target_count THEN 'satisfied' ELSE 'pending' END,
+                                 evidence = ?1
+                             WHERE run_id = ?2 AND cond_kind = 'drill_cards'",
+                            &[SqlParam::Text(ev), SqlParam::Text(run_id.to_string())],
+                        )?;
+                    }
                 }
             }
         }
@@ -4716,6 +4769,7 @@ fn cmd_flywheel(args: &[String]) -> i32 {
     let mut pkg_flag: Option<String> = None;
     let mut promote_local = false;
     let mut no_seed = false;
+    let mut dry_run = false;
     let mut max_incomplete_flag: Option<usize> = None;
     let mut max_failed_flag: Option<usize> = None;
     let mut vacuum = false;
@@ -4762,6 +4816,10 @@ fn cmd_flywheel(args: &[String]) -> i32 {
             }
             "--no-seed" => {
                 no_seed = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
                 i += 1;
             }
             other => {
@@ -4829,6 +4887,19 @@ fn cmd_flywheel(args: &[String]) -> i32 {
             }
             Err(e) => {
                 eprintln!("{}", e);
+                EXIT_USAGE_OR_ERROR
+            }
+        },
+        "rebucket" => match rebucket_episodes_by_layout_family(&db, dry_run) {
+            Ok(summary) => {
+                println!("{}", summary.to_json());
+                EXIT_OK
+            }
+            Err(e) => {
+                println!(
+                    "{{\"ok\":false,\"errorCode\":\"FLYWHEEL_REBUCKET_FAILED\",\"message\":{}}}",
+                    escape_json_str(&e)
+                );
                 EXIT_USAGE_OR_ERROR
             }
         },
@@ -5058,6 +5129,11 @@ fn cmd_chips(args: &[String]) -> i32 {
 }
 
 fn cmd_foundry(args: &[String]) -> i32 {
+    // @table:protocols object=BrowserDecision module=nn-browser
+    const FOUNDRY_FLAG_ALIASES: &[(&str, &str)] = &[
+        ("--db", "--db-path"),
+        ("--foundry", "--foundry-dir"),
+    ];
     let sub = args.first().map(String::as_str).unwrap_or("harvest");
     let mut db_flag: Option<String> = None;
     let mut foundry_flag: Option<String> = None;
@@ -5065,10 +5141,23 @@ fn cmd_foundry(args: &[String]) -> i32 {
     let mut nn_infer_flag: Option<String> = None;
     let mut operator_flag: Option<String> = None;
     let mut run_id_flag: Option<String> = None;
+    let mut run_counterfactual = false;
+    let mut run_evolve = false;
+    let mut run_promote = false;
     let mut limit: usize = 200;
     let mut i = 1;
     while i < args.len() {
-        match args[i].as_str() {
+        let raw_flag = args[i].as_str();
+        let flag = appsdk_table_engine::decide(
+            FOUNDRY_FLAG_ALIASES,
+            appsdk_table_engine::Mode::Ordered,
+            |r| r.0 == raw_flag,
+            |r| Ok(r.1),
+        )
+        .ok()
+        .and_then(|rows| rows.into_iter().next())
+        .unwrap_or(raw_flag);
+        match flag {
             "--db-path" if i + 1 < args.len() => {
                 db_flag = Some(args[i + 1].clone());
                 i += 2;
@@ -5096,6 +5185,21 @@ fn cmd_foundry(args: &[String]) -> i32 {
             "--limit" if i + 1 < args.len() => {
                 limit = args[i + 1].parse::<usize>().unwrap_or(200).clamp(1, 10_000);
                 i += 2;
+            }
+            "--counterfactual" => {
+                run_counterfactual = true;
+                i += 1;
+            }
+            "--evolve" => {
+                run_evolve = true;
+                run_counterfactual = true;
+                i += 1;
+            }
+            "--promote" => {
+                run_promote = true;
+                run_evolve = true;
+                run_counterfactual = true;
+                i += 1;
             }
             other => {
                 println!(
@@ -5135,7 +5239,52 @@ fn cmd_foundry(args: &[String]) -> i32 {
                 limit,
             ) {
                 Ok(summary) => {
-                    println!("{}", summary.to_json(&foundry_dir));
+                    if !run_counterfactual && !run_evolve {
+                        println!("{}", summary.to_json(&foundry_dir));
+                        return EXIT_OK;
+                    }
+                    let mut out = serde_json::from_str::<Value>(&summary.to_json(&foundry_dir))
+                        .unwrap_or_else(|_| json!({"ok": true}));
+                    match browser_teacher::amplify_foundry_counterfactual_shards(&foundry_dir) {
+                        Ok(amp) => {
+                            out["amplify"] =
+                                serde_json::from_str::<Value>(&amp.to_json(&foundry_dir))
+                                    .unwrap_or(Value::Null);
+                        }
+                        Err(err) => {
+                            println!(
+                                "{{\"ok\":false,\"errorCode\":\"FOUNDRY_AMPLIFY_FAILED\",\"message\":{}}}",
+                                escape_json_str(&err)
+                            );
+                            return EXIT_VERIFICATION_FAILED;
+                        }
+                    }
+                    if run_evolve {
+                        let sync_chips_opt = if run_promote || chips_flag.is_some() {
+                            Some(paths.chips_dir.as_path())
+                        } else {
+                            None
+                        };
+                        match browser_teacher::evolve_foundry_operators(
+                            &foundry_dir,
+                            sync_chips_opt,
+                            nn_infer_flag.as_deref().map(Path::new),
+                            operator_flag.as_deref(),
+                        ) {
+                            Ok(report_raw) => {
+                                out["evolve"] = serde_json::from_str::<Value>(&report_raw)
+                                    .unwrap_or(Value::Null);
+                            }
+                            Err(err) => {
+                                println!(
+                                    "{{\"ok\":false,\"errorCode\":\"FOUNDRY_EVOLVE_FAILED\",\"message\":{}}}",
+                                    escape_json_str(&err)
+                                );
+                                return EXIT_VERIFICATION_FAILED;
+                            }
+                        }
+                    }
+                    println!("{out}");
                     EXIT_OK
                 }
                 Err(err) => {
@@ -5246,7 +5395,7 @@ fn print_help() {
     println!(
         "nn-browser (single-table pure-viewport browser engine)
 Usage:
-  nn-browser --version [--model <p>] [--driver <p>]
+  nn-browser --version [--model <p>] [--driver <p>] [--chips-dir <p>]
   nn-browser telemetry summary [--since-hours 24] [--caller <app>]
   nn-browser search --engine <engine> --query <text> [--top <1..50>] [--follow-next-page|--load-more] [--read-top <1..5>] [--compact] [--db-path <p>]
   nn-browser read --url <http(s)://...> [--profile-id <id>] [--max-chars <n>] [--max-steps <n>] [--db-path <p>]
@@ -5261,8 +5410,8 @@ Usage:
   nn-browser table properties
   nn-browser table relations
   nn-browser chips <status|sync|permute-check> [--chips-dir <p>] [--foundry-dir <p>] [--rounds <n>]
-  nn-browser foundry <harvest|amplify|evolve> [--db-path <p>] [--foundry-dir <p>] [--chips-dir <p>] [--nn-infer-bin <p>] [--operator <op-id>] [--run-id <id>] [--limit <n>]
-  nn-browser flywheel <bootstrap|label|tick|compact|status|history|conflicts> [--promote-local] [--max-incomplete <n>] [--max-failed-episodes <n>] [--vacuum] [--db-path <p>] [--model-path <p>]"
+  nn-browser foundry <harvest|amplify|evolve> [--db|--db-path <p>] [--foundry|--foundry-dir <p>] [--chips-dir <p>] [--nn-infer-bin <p>] [--operator <op-id>] [--run-id <id>] [--limit <n>] [--counterfactual] [--evolve] [--promote]
+  nn-browser flywheel <bootstrap|label|tick|compact|rebucket|status|history|conflicts> [--promote-local] [--dry-run] [--max-incomplete <n>] [--max-failed-episodes <n>] [--vacuum] [--db-path <p>] [--model-path <p>]"
     );
 }
 
@@ -5278,6 +5427,7 @@ fn main() {
     }
     if matches!(argv[1].as_str(), "run" | "search" | "read" | "browse" | "verify-features" | "flywheel" | "behavior-report" | "chips" | "foundry") {
         if let Err(error) = browser_tables::validate_policies()
+            .and_then(|()| validate_split_bucket_tables())
             .and_then(|()| browser_modular_chips::validate_browser_chip_policies())
             .and_then(|()| browser_teacher::validate_browser_teacher_policies())
         {

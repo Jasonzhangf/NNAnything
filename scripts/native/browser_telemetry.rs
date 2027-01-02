@@ -23,12 +23,18 @@ impl Caller {
         &self,
         paths: &ResolvedPaths,
         r: &Release,
+        chips: Option<&browser_modular_chips::BrowserChipBundle>,
         mut body: Value,
         exit: i32,
         written: Result<(), String>,
     ) -> i32 {
         r.stamp(&mut body);
-        body["telemetry"] = receipt(paths, &self.app, r.source, written);
+        let chips_enabled = browser_modular_chips::should_enable_browser_chips(
+            paths.explicit_chips,
+            paths.explicit_model,
+        )
+        .unwrap_or(false);
+        body["telemetry"] = receipt_with_chips(paths, &self.app, r.source, chips, chips_enabled, written);
         if exit == EXIT_USAGE_OR_ERROR && body["errorCode"] != "INVALID_GOAL_SPEC" {
             eprintln!("{body}");
         } else {
@@ -44,7 +50,33 @@ pub fn receipt(
     source: &str,
     written: Result<(), String>,
 ) -> Value {
-    let mut info = json!({"dbPath":paths.db_path,"callerApp":app,"modelSource":source,"status":"persisted"});
+    let chips_enabled = browser_modular_chips::should_enable_browser_chips(
+        paths.explicit_chips,
+        paths.explicit_model,
+    )
+    .unwrap_or(false);
+    receipt_with_chips(paths, app, source, None, chips_enabled, written)
+}
+
+pub fn receipt_with_chips(
+    paths: &ResolvedPaths,
+    app: &str,
+    source: &str,
+    chips: Option<&browser_modular_chips::BrowserChipBundle>,
+    chips_enabled: bool,
+    written: Result<(), String>,
+) -> Value {
+    let chip_summary =
+        browser_modular_chips::chip_sources_summary(chips, &paths.chips_dir, chips_enabled);
+    let mut info = json!({
+        "dbPath": paths.db_path,
+        "callerApp": app,
+        "modelSource": source,
+        "chipsDir": paths.chips_dir,
+        "chipSources": chip_summary["chipSources"],
+        "chipDigests": chip_summary["chipDigests"],
+        "status": "persisted"
+    });
     if let Err(error) = written {
         info["status"] = json!("write_failed");
         info["error"] = json!(error);

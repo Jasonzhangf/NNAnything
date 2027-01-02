@@ -30,23 +30,453 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+// @table:protocols object=BrowserDecision module=nn-browser
+const SPLIT_BUCKET_AFFINITY_RULES: &[(&str, bool, &'static str)] = &[
+    ("verif:", true, "verification"),
+    ("verification:", true, "verification"),
+    (":verification", false, "verification"),
+    ("dev:", true, "dev"),
+    (":dev", false, "dev"),
+    ("train:", true, "train"),
+    (":train", false, "train"),
+];
+
+// @table:decisions object=BrowserDecision module=nn-browser
+// Deterministic 70 / 15 / 15 stratified bucketing over bucket_slot = hash_u16 % 100.
+const SPLIT_BUCKET_RANGE_RULES: &[(u16, u16, &'static str)] = &[
+    (0, 69, "train"),
+    (70, 84, "dev"),
+    (85, 99, "verification"),
+];
+
+pub fn split_bucket_from_slot(slot: u16) -> Result<&'static str, String> {
+    let bounded = slot % 100;
+    let rows = appsdk_table_engine::decide(
+        SPLIT_BUCKET_RANGE_RULES,
+        appsdk_table_engine::Mode::Unique,
+        |r| bounded >= r.0 && bounded <= r.1,
+        |r| Ok(r.2),
+    )?;
+    Ok(rows[0])
+}
+
+pub fn explicit_split_bucket_for_family(source_family: &str) -> Option<&'static str> {
+    let trimmed = source_family.trim();
+    appsdk_table_engine::decide(
+        SPLIT_BUCKET_AFFINITY_RULES,
+        appsdk_table_engine::Mode::Ordered,
+        |r| {
+            if r.1 {
+                trimmed.starts_with(r.0)
+            } else {
+                trimmed.ends_with(r.0)
+            }
+        },
+        |r| Ok(r.2),
+    )
+    .ok()
+    .and_then(|rows| rows.into_iter().next())
+}
+
+fn normalize_url_layout_key(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let (scheme, rest) = match without_query.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => ("http".to_string(), without_query),
+    };
+    let (authority, path_raw) = match rest.split_once('/') {
+        Some((a, p)) => (a, p),
+        None => (rest, ""),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, h)| h)
+        .to_ascii_lowercase();
+    let mut norm_segs: Vec<String> = Vec::new();
+    for seg in path_raw.split('/').filter(|s| !s.is_empty()).take(4) {
+        let lower = seg.to_ascii_lowercase();
+        let is_digits = lower.bytes().all(|b| b.is_ascii_digit());
+        let is_hex_id = lower.len() >= 8
+            && lower
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-');
+        if is_digits || is_hex_id {
+            norm_segs.push(":id".to_string());
+        } else {
+            norm_segs.push(lower);
+        }
+    }
+    if norm_segs.is_empty() {
+        format!("{scheme}://{host}/")
+    } else {
+        format!("{scheme}://{host}/{}", norm_segs.join("/"))
+    }
+}
+
+/// Computes a privacy-preserving 16-hex layout family hash from a URL's structural shape
+/// (scheme + host + normalized path template, zero query/fragment/credentials/numeric IDs).
+pub fn layout_family_hash_from_url(url: &str) -> String {
+    let canonical = normalize_url_layout_key(url);
+    let digest = crate::sha256::sha256_hex(canonical.as_bytes());
+    digest[..16].to_string()
+}
+
+/// Computes a deterministic 16-hex layout family hash for a goal given its URL and optional
+/// explicit `sourceFamily`. Returns `(source_family, layout_family_hash, split_bucket)`.
+pub fn classify_goal_layout_bucket(
+    url: &str,
+    explicit_source_family: Option<&str>,
+    explicit_split_bucket: Option<&str>,
+) -> (String, String, String) {
+    let clean_explicit = explicit_source_family
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && *s != "browser:default_family"
+                && !s.starts_with("layout:")
+        });
+    let (source_family, layout_hash) = match clean_explicit {
+        Some(fam) => {
+            let full = crate::sha256::sha256_hex(fam.as_bytes());
+            (fam.to_string(), full[..16].to_string())
+        }
+        None => {
+            let lh = if !url.trim().is_empty() {
+                layout_family_hash_from_url(url)
+            } else if let Some(rest) = explicit_source_family
+                .map(str::trim)
+                .and_then(|s| s.strip_prefix("layout:"))
+                .filter(|s| !s.is_empty())
+            {
+                rest.to_string()
+            } else {
+                layout_family_hash_from_url(url)
+            };
+            (format!("layout:{lh}"), lh)
+        }
+    };
+    let bucket = explicit_split_bucket
+        .map(str::trim)
+        .filter(|s| matches!(*s, "train" | "dev" | "verification"))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            explicit_split_bucket_for_family(&source_family)
+                .unwrap_or_else(|| split_bucket_for_layout_hash(&layout_hash))
+                .to_string()
+        });
+    (source_family, layout_hash, bucket)
+}
+
+pub fn split_bucket_for_layout_hash(layout_family_hash: &str) -> &'static str {
+    let trimmed = layout_family_hash.trim();
+    let hex = if trimmed.len() >= 4 && trimmed.bytes().take(4).all(|b| b.is_ascii_hexdigit()) {
+        &trimmed[..4]
+    } else {
+        let h = crate::sha256::sha256_hex(trimmed.as_bytes());
+        return split_bucket_from_slot(u16::from_str_radix(&h[0..4], 16).unwrap_or(0) % 100)
+            .unwrap_or("train");
+    };
+    let slot = u16::from_str_radix(hex, 16).unwrap_or(0) % 100;
+    split_bucket_from_slot(slot).unwrap_or("train")
+}
+
 pub fn split_bucket_for_family(source_family: &str) -> &'static str {
     let trimmed = source_family.trim();
-    if trimmed.starts_with("verif:") || trimmed.ends_with(":verification") {
-        return "verification";
+    if let Some(bucket) = explicit_split_bucket_for_family(trimmed) {
+        return bucket;
     }
-    if trimmed.starts_with("dev:") || trimmed.ends_with(":dev") {
-        return "dev";
+    let h = if let Some(rest) = trimmed.strip_prefix("layout:") {
+        rest.to_string()
+    } else {
+        crate::sha256::sha256_hex(trimmed.as_bytes())[..16].to_string()
+    };
+    split_bucket_for_layout_hash(&h)
+}
+
+pub fn validate_split_bucket_tables() -> Result<(), String> {
+    for slot in 0..100u16 {
+        split_bucket_from_slot(slot)?;
     }
-    if trimmed.starts_with("train:") || trimmed.ends_with(":train") {
-        return "train";
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RebucketSummary {
+    pub dry_run: bool,
+    pub episodes_scanned: usize,
+    pub episodes_updated: usize,
+    pub steps_updated: usize,
+    pub before_buckets: std::collections::BTreeMap<String, i64>,
+    pub after_buckets: std::collections::BTreeMap<String, i64>,
+    pub non_anchor_verification_steps: i64,
+    pub non_anchor_dev_steps: i64,
+    pub non_anchor_train_steps: i64,
+}
+
+impl RebucketSummary {
+    pub fn to_json(&self) -> String {
+        let fmt_map = |m: &std::collections::BTreeMap<String, i64>| -> String {
+            m.iter()
+                .map(|(k, v)| format!("{}:{v}", escape_json_str(k)))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        format!(
+            "{{\"schema\":\"nnanything.nn-browser.rebucket.v1\",\"ok\":true,\"dryRun\":{},\"episodesScanned\":{},\"episodesUpdated\":{},\"stepsUpdated\":{},\"beforeBuckets\":{{{}}},\"afterBuckets\":{{{}}},\"nonAnchorSteps\":{{\"train\":{},\"dev\":{},\"verification\":{}}}}}",
+            self.dry_run,
+            self.episodes_scanned,
+            self.episodes_updated,
+            self.steps_updated,
+            fmt_map(&self.before_buckets),
+            fmt_map(&self.after_buckets),
+            self.non_anchor_train_steps,
+            self.non_anchor_dev_steps,
+            self.non_anchor_verification_steps,
+        )
     }
-    let h = short_id_hex(trimmed.as_bytes());
-    let byte = u8::from_str_radix(&h[0..2], 16).unwrap_or(0);
-    match byte % 5 {
-        0 | 1 | 2 => "train",
-        3 => "dev",
-        _ => "verification",
+}
+
+/// Safely and idempotently re-buckets non-anchor episodes and their decision_steps
+/// deterministically by `layout_family_hash` (70/15/15). Curriculum anchors are never modified.
+pub fn rebucket_episodes_by_layout_family(
+    db: &BrowserDb,
+    dry_run: bool,
+) -> Result<RebucketSummary, String> {
+    let mut summary = RebucketSummary {
+        dry_run,
+        ..Default::default()
+    };
+    let before_rows = db.query(
+        "SELECT split_bucket, COUNT(*) FROM decision_steps WHERE is_anchor = 0 GROUP BY split_bucket",
+        &[],
+    )?;
+    for r in before_rows {
+        summary
+            .before_buckets
+            .insert(r[0].as_str().to_string(), r[1].as_i64());
+    }
+    let ep_rows = db.query(
+        "SELECT run_id, source_family, split_bucket, layout_family_hash, goal_json
+         FROM episodes WHERE goal_kind <> 'curriculum_anchor'
+         ORDER BY created_at_ms ASC, run_id ASC",
+        &[],
+    )?;
+    summary.episodes_scanned = ep_rows.len();
+
+    let mut updates: Vec<(String, String, String, String, bool)> = Vec::new();
+    for r in ep_rows {
+        let run_id = r[0].as_str().to_string();
+        let old_fam = r[1].as_str();
+        let old_bucket = r[2].as_str();
+        let old_lh = r[3].as_str();
+        let goal_json = r[4].as_str();
+        let url = parse_json(goal_json)
+            .ok()
+            .and_then(|v| v.field_str("url").map(str::to_string))
+            .unwrap_or_default();
+        let (new_fam, new_lh, new_bucket) = classify_goal_layout_bucket(&url, Some(old_fam), None);
+        let changed = old_fam != new_fam || old_bucket != new_bucket || old_lh != new_lh;
+        if changed {
+            updates.push((run_id, new_fam, new_lh, new_bucket, true));
+        } else {
+            updates.push((run_id, new_fam, new_lh, new_bucket, false));
+        }
+    }
+
+    if !dry_run {
+        db.exec_batch("BEGIN IMMEDIATE;")?;
+        for (run_id, new_fam, new_lh, new_bucket, changed) in &updates {
+            if !changed {
+                continue;
+            }
+            let res_ep = db.execute(
+                "UPDATE episodes SET source_family = ?1, layout_family_hash = ?2, split_bucket = ?3
+                 WHERE run_id = ?4 AND goal_kind <> 'curriculum_anchor'",
+                &[
+                    SqlParam::Text(new_fam.clone()),
+                    SqlParam::Text(new_lh.clone()),
+                    SqlParam::Text(new_bucket.clone()),
+                    SqlParam::Text(run_id.clone()),
+                ],
+            );
+            let res_steps = db.execute(
+                "UPDATE decision_steps SET source_family = ?1, layout_family_hash = ?2, split_bucket = ?3
+                 WHERE run_id = ?4 AND is_anchor = 0",
+                &[
+                    SqlParam::Text(new_fam.clone()),
+                    SqlParam::Text(new_lh.clone()),
+                    SqlParam::Text(new_bucket.clone()),
+                    SqlParam::Text(run_id.clone()),
+                ],
+            );
+            if let Err(err) = res_ep.and(res_steps) {
+                return Err(match db.exec_batch("ROLLBACK;") {
+                    Ok(()) => err,
+                    Err(rb_err) => format!("{err}; rollback failed: {rb_err}"),
+                });
+            }
+            summary.episodes_updated += 1;
+            let affected = db.query_i64(
+                "SELECT COUNT(*) FROM decision_steps WHERE run_id = ?1 AND is_anchor = 0",
+                &[SqlParam::Text(run_id.clone())],
+            )?;
+            summary.steps_updated += affected.max(0) as usize;
+        }
+        db.exec_batch("COMMIT;")?;
+    } else {
+        for (run_id, _, _, _, changed) in &updates {
+            if *changed {
+                summary.episodes_updated += 1;
+                let affected = db.query_i64(
+                    "SELECT COUNT(*) FROM decision_steps WHERE run_id = ?1 AND is_anchor = 0",
+                    &[SqlParam::Text(run_id.clone())],
+                )?;
+                summary.steps_updated += affected.max(0) as usize;
+            }
+        }
+    }
+
+    // Recompute projected after-buckets accurately for both dry_run and applied runs.
+    let mut after_map: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for (run_id, _, _, new_bucket, _) in &updates {
+        let cnt = db.query_i64(
+            "SELECT COUNT(*) FROM decision_steps WHERE run_id = ?1 AND is_anchor = 0",
+            &[SqlParam::Text(run_id.clone())],
+        )?;
+        *after_map.entry(new_bucket.clone()).or_insert(0) += cnt;
+    }
+    summary.non_anchor_train_steps = after_map.get("train").copied().unwrap_or(0);
+    summary.non_anchor_dev_steps = after_map.get("dev").copied().unwrap_or(0);
+    summary.non_anchor_verification_steps = after_map.get("verification").copied().unwrap_or(0);
+    summary.after_buckets = after_map;
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod bucketing_tests {
+    use super::*;
+
+    #[test]
+    fn split_bucket_70_15_15_stratification_is_deterministic_and_balanced() {
+        assert_eq!(validate_split_bucket_tables(), Ok(()));
+        let mut train = 0usize;
+        let mut dev = 0usize;
+        let mut verif = 0usize;
+        for i in 0..10_000usize {
+            let lh = layout_family_hash_from_url(&format!("https://site-{i}.example/items/{i}"));
+            let b1 = split_bucket_for_layout_hash(&lh);
+            let b2 = split_bucket_for_layout_hash(&lh);
+            assert_eq!(b1, b2);
+            match b1 {
+                "train" => train += 1,
+                "dev" => dev += 1,
+                "verification" => verif += 1,
+                other => panic!("unexpected bucket: {other}"),
+            }
+        }
+        assert!((6750..=7250).contains(&train), "train={train}");
+        assert!((1250..=1750).contains(&dev), "dev={dev}");
+        assert!((1250..=1750).contains(&verif), "verif={verif}");
+    }
+
+    #[test]
+    fn classify_goal_layout_bucket_normalizes_urls_and_preserves_explicit_families() {
+        let (f1, lh1, b1) = classify_goal_layout_bucket(
+            "https://news.example/item/12345?utm=foo#comments",
+            None,
+            None,
+        );
+        let (f2, lh2, b2) = classify_goal_layout_bucket(
+            "https://news.example/item/99999?utm=bar",
+            Some("browser:default_family"),
+            None,
+        );
+        assert_eq!(f1, f2);
+        assert_eq!(lh1, lh2);
+        assert_eq!(b1, b2);
+        assert!(f1.starts_with("layout:"));
+        assert!(!f1.contains("news.example"));
+
+        let (fe, _, be) =
+            classify_goal_layout_bucket("https://a.example/", Some("verif:golden"), None);
+        assert_eq!(fe, "verif:golden");
+        assert_eq!(be, "verification");
+    }
+
+    #[test]
+    fn rebucket_fixes_default_family_deadlock_and_is_idempotent() {
+        let base = std::env::temp_dir().join(format!(
+            "nnbrowser-rebucket-{}",
+            now_ms()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let db = BrowserDb::open(&base.join("state.sqlite3")).unwrap();
+
+        // Insert 1 anchor row (must remain untouched)
+        db.execute_one(
+            "INSERT INTO episodes (run_id, profile_id, source_family, split_bucket, goal_kind, goal_json, status, stop_reason, bound_model_digest, max_steps, step_count, created_at_ms, updated_at_ms)
+             VALUES ('anchor-1', 'anchor', 'train:curriculum_a', 'train', 'curriculum_anchor', '{}', 'Achieved', 'CURRICULUM_ANCHOR', 'seed', 10, 1, 1, 1)",
+            &[],
+        ).unwrap();
+        let af = db.execute_one(
+            "INSERT INTO viewport_frames (run_id, step_idx, doc_epoch, frame_rev, vw, vh, scroll_x, scroll_y, max_scroll_y, created_at_ms)
+             VALUES ('anchor-1', 0, 1, 1, 1280, 800, 0, 0, 0, 1)",
+            &[],
+        ).unwrap();
+        db.execute_one(
+            "INSERT INTO decision_steps (run_id, step_idx, frame_id, source_family, split_bucket, is_anchor, bound_model_digest, chosen_idx, chosen_op, chosen_elem_key, candidates_json, gold_idx, label_status, label_reason)
+             VALUES ('anchor-1', 0, ?1, 'train:curriculum_a', 'train', 1, 'seed', 0, 'STOP_ACHIEVED', '', '[]', 0, 'labeled', 'curriculum_anchor')",
+            &[SqlParam::Int(af)],
+        ).unwrap();
+
+        // Insert 40 non-anchor rows all stuck in browser:default_family / train
+        for i in 0..40usize {
+            let rid = format!("ep-{i}");
+            let goal = format!(r#"{{"url":"https://layout-{i}.example/page"}}"#);
+            db.execute_one(
+                "INSERT INTO episodes (run_id, profile_id, source_family, split_bucket, goal_kind, goal_json, status, stop_reason, bound_model_digest, max_steps, step_count, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'iso', 'browser:default_family', 'train', 'page_read', ?2, 'Achieved', 'GOAL_ACHIEVED', 'seed', 10, 1, ?3, ?3)",
+                &[SqlParam::Text(rid.clone()), SqlParam::Text(goal), SqlParam::Int(100 + i as i64)],
+            ).unwrap();
+            let fid = db.execute_one(
+                "INSERT INTO viewport_frames (run_id, step_idx, doc_epoch, frame_rev, vw, vh, scroll_x, scroll_y, max_scroll_y, created_at_ms)
+                 VALUES (?1, 0, 1, 1, 1280, 800, 0, 0, 0, 100)",
+                &[SqlParam::Text(rid.clone())],
+            ).unwrap();
+            db.execute_one(
+                "INSERT INTO decision_steps (run_id, step_idx, frame_id, source_family, split_bucket, is_anchor, bound_model_digest, chosen_idx, chosen_op, chosen_elem_key, candidates_json, gold_idx, label_status, label_reason)
+                 VALUES (?1, 0, ?2, 'browser:default_family', 'train', 0, 'seed', 0, 'EXTRACT_VIEWPORT_BATCH', '', '[]', 0, 'labeled', 'required_progress_verified')",
+                &[SqlParam::Text(rid), SqlParam::Int(fid)],
+            ).unwrap();
+        }
+
+        let dry = rebucket_episodes_by_layout_family(&db, true).unwrap();
+        assert_eq!(dry.episodes_updated, 40);
+        assert!(dry.non_anchor_verification_steps > 0);
+        assert_eq!(
+            db.query_i64("SELECT COUNT(*) FROM decision_steps WHERE is_anchor = 0 AND split_bucket = 'verification'", &[]).unwrap(),
+            0
+        );
+
+        let applied = rebucket_episodes_by_layout_family(&db, false).unwrap();
+        assert_eq!(applied.episodes_updated, 40);
+        assert!(applied.non_anchor_train_steps > 0);
+        assert!(applied.non_anchor_dev_steps > 0);
+        assert!(applied.non_anchor_verification_steps > 0);
+
+        // Anchor row untouched
+        let anchor_b = db.query("SELECT split_bucket, source_family FROM decision_steps WHERE is_anchor = 1", &[]).unwrap();
+        assert_eq!(anchor_b[0][0].as_str(), "train");
+        assert_eq!(anchor_b[0][1].as_str(), "train:curriculum_a");
+
+        // Second run is strictly idempotent
+        let second = rebucket_episodes_by_layout_family(&db, false).unwrap();
+        assert_eq!(second.episodes_updated, 0);
+        assert_eq!(second.steps_updated, 0);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
 
