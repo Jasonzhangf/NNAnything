@@ -142,6 +142,100 @@ pub fn git_blob_sha1_hex(raw: &[u8]) -> String {
     hex
 }
 
+pub fn read_git_blob_bytes(blobs_dir: &Path, sha40: &str) -> Result<Vec<u8>, String> {
+    if sha40.len() != 40 || !sha40.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("INVALID_GIT_BLOB_SHA: {sha40}"));
+    }
+    let flat = blobs_dir.join(sha40);
+    let sharded = blobs_dir.join(&sha40[..2]).join(sha40);
+    let candidates = [flat, sharded];
+    let found = candidates.iter().find(|p| p.is_file());
+    let Some(path) = found else {
+        return Err(format!("FOUNDRY_BLOB_NOT_FOUND: {sha40}"));
+    };
+    fs::read(path).map_err(|e| format!("FOUNDRY_BLOB_READ_FAILED {}: {e}", path.display()))
+}
+
+pub fn snapshot_episode_blobs(
+    db: &Db,
+    foundry_dir: &Path,
+    run_id: &str,
+    repo_root: &Path,
+    extra_rel_paths: &[String],
+) -> Result<Option<String>, String> {
+    let blobs_dir = foundry_dir.join("blobs");
+    if !foundry_dir.exists() && !foundry_dir.parent().is_some_and(Path::is_dir) {
+        return Ok(None);
+    }
+    let mut rel_paths: BTreeSet<String> = BTreeSet::new();
+    for rel in extra_rel_paths {
+        if !rel.is_empty() && rel != "*" {
+            rel_paths.insert(rel.clone());
+        }
+    }
+    if let Ok(st) = db.prepare("SELECT anchor_file FROM episodes WHERE run_id = ?1 AND anchor_file IS NOT NULL") {
+        if st.bind_text(1, run_id).is_ok() && st.step().ok() == Some(SQLITE_ROW) {
+            let af = st.col_text(0);
+            if !af.is_empty() {
+                rel_paths.insert(af);
+            }
+        }
+    }
+    if let Ok(st) = db.prepare("SELECT target_arg, raw_payload FROM receipts WHERE run_id = ?1 ORDER BY step_idx ASC") {
+        if st.bind_text(1, run_id).is_ok() {
+            while st.step().ok() == Some(SQLITE_ROW) {
+                let targ = st.col_text(0);
+                if let Ok(arg_v) = parse_json(&targ) {
+                    if let Some(f) = arg_v.field_str("file") {
+                        rel_paths.insert(f.to_string());
+                    }
+                }
+                let payload = st.col_text(1);
+                if let Ok(pv) = parse_json(&payload) {
+                    if let Some(arr) = pv.field("fileVersions").and_then(|v| v.as_arr()) {
+                        for item in arr {
+                            if let Some(f) = item.field_str("file") {
+                                rel_paths.insert(f.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut primary_sha40: Option<String> = None;
+    for rel in rel_paths {
+        let Ok(abs) = verify_confined_rel_path(repo_root, &rel) else {
+            continue;
+        };
+        if !abs.is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&abs) else {
+            continue;
+        };
+        let digest256 = sha256_hex(&bytes);
+        let (sha40, _) = write_git_blob_immutable(&blobs_dir, &bytes)?;
+        db.prepare(
+            "INSERT INTO blob_snapshots (run_id, rel_path, sha256_hex, git_blob_sha1)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(run_id, rel_path) DO UPDATE SET
+               sha256_hex = excluded.sha256_hex,
+               git_blob_sha1 = excluded.git_blob_sha1",
+        )?
+        .bind_text(1, run_id)?
+        .bind_text(2, &rel)?
+        .bind_text(3, &digest256)?
+        .bind_text(4, &sha40)?
+        .exec_done()?;
+        if primary_sha40.is_none() {
+            primary_sha40 = Some(sha40);
+        }
+    }
+    Ok(primary_sha40)
+}
+
 pub fn write_git_blob_immutable(blobs_dir: &Path, raw: &[u8]) -> Result<(String, bool), String> {
     fs::create_dir_all(blobs_dir)
         .map_err(|e| format!("FOUNDRY_BLOBS_MKDIR_FAILED {}: {e}", blobs_dir.display()))?;
@@ -254,6 +348,119 @@ pub fn inspect_installed_chips(chips_dir: &Path) -> Result<String, String> {
     ))
 }
 
+fn validate_and_read_calib_eval(
+    spec: &'static OperatorCartridgeSpec,
+    rel_dir: &Path,
+    blessed_bytes: &[u8],
+) -> Result<(f64, f64, f64, usize, String), String> {
+    let eval_receipt_path = rel_dir.join("receipt_evaluator.json");
+    let eval_txt = fs::read_to_string(&eval_receipt_path).map_err(|e| {
+        format!(
+            "EVALUATOR_RECEIPT_READ_FAILED {}: {e}",
+            eval_receipt_path.display()
+        )
+    })?;
+    let eval_val = parse_json(&eval_txt)
+        .map_err(|_| format!("EVALUATOR_RECEIPT_INVALID: {}", eval_receipt_path.display()))?;
+
+    let calib_receipt_path = rel_dir.join("receipt_calibrator.json");
+    let calib_txt = fs::read_to_string(&calib_receipt_path).map_err(|e| {
+        format!(
+            "CALIBRATOR_RECEIPT_READ_FAILED {}: {e}",
+            calib_receipt_path.display()
+        )
+    })?;
+    let calib_val = parse_json(&calib_txt)
+        .map_err(|_| format!("CALIBRATOR_RECEIPT_INVALID: {}", calib_receipt_path.display()))?;
+
+    let actual_digest = sha256_hex(blessed_bytes);
+    let eval_digest = eval_val.field_str("candidate_digest").unwrap_or("");
+    let contract = eval_val.field_str("contract").unwrap_or("");
+    let allowed = eval_val.field_bool("allowed").unwrap_or(false);
+    let holdout_groups = eval_val
+        .field("groups")
+        .and_then(|v| v.as_arr())
+        .map(|arr| {
+            arr.iter()
+                .filter(|g| g.field_str("partition") == Some("verification"))
+                .count()
+        })
+        .unwrap_or(0);
+
+    let calib_indep = calib_val.field_bool("independent").unwrap_or(false);
+    let temperature = calib_val.field_f64("temperature").unwrap_or(f64::NAN);
+    let ece_before = calib_val.field_f64("ece_before").unwrap_or(f64::NAN);
+    let ece_after = calib_val.field_f64("ece_after").unwrap_or(f64::NAN);
+    let argmax_preserved = calib_val.field_i64("argmax_preserved").unwrap_or(-1);
+    let calib_total = calib_val.field_i64("total").unwrap_or(0);
+
+    let facts = ChipPromotionFacts {
+        contract_matches: contract == "s1-train-entry-v1",
+        evaluator_allowed: allowed,
+        digest_matches: eval_digest == actual_digest,
+        calib_independent: calib_indep,
+        calib_temperature_valid: temperature.is_finite() && temperature > 0.0,
+        calib_ece_within_limit: ece_after.is_finite() && ece_after <= CALIBRATION_ECE_LIMIT,
+        calib_argmax_preserved: calib_total > 0 && argmax_preserved == calib_total,
+        holdout_groups_sufficient: holdout_groups >= MIN_HOLDOUT_GROUPS_PER_OPERATOR,
+    };
+    validate_chip_promotion_facts(spec, &facts)?;
+    Ok((temperature, ece_before, ece_after, holdout_groups, actual_digest))
+}
+
+#[cfg(unix)]
+fn acquire_cas_lock(chips_dir: &Path) -> Result<fs::File, String> {
+    extern "C" {
+        fn flock(fd: std::os::raw::c_int, operation: std::os::raw::c_int) -> std::os::raw::c_int;
+    }
+    use std::os::unix::io::AsRawFd;
+    let lock_path = chips_dir.join(".cas.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("CHIP_CAS_LOCK_OPEN_FAILED {}: {e}", lock_path.display()))?;
+    let rc = unsafe { flock(file.as_raw_fd(), 2) }; // LOCK_EX
+    if rc != 0 {
+        return Err(format!(
+            "CHIP_CAS_LOCK_FAILED {}: {}",
+            lock_path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(file)
+}
+
+fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("chip");
+    let tmp = parent.join(format!(".{fname}.{}.{}.tmp", std::process::id(), now_epoch_secs()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| format!("CHIP_STAGE_WRITE_FAILED {}: {e}", tmp.display()))?;
+    let res = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(err) = res.and_then(|_| fs::rename(&tmp, dest)) {
+        let rm_note = fs::remove_file(&tmp)
+            .err()
+            .map(|re| format!("; cleanup={re}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "CHIP_ATOMIC_INSTALL_FAILED {}: {err}{rm_note}",
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn sync_foundry_blessed_chips(foundry_dir: &Path, chips_dir: &Path) -> Result<String, String> {
     let ops_root = foundry_dir.join("operators");
     if !ops_root.is_dir() {
@@ -264,9 +471,13 @@ pub fn sync_foundry_blessed_chips(foundry_dir: &Path, chips_dir: &Path) -> Resul
     }
     fs::create_dir_all(chips_dir)
         .map_err(|e| format!("CHIPS_DIR_MKDIR_FAILED {}: {e}", chips_dir.display()))?;
+    #[cfg(unix)]
+    let _cas_guard = acquire_cas_lock(chips_dir)?;
 
     let mut synced = Vec::new();
     let mut skipped = Vec::new();
+    let mut total_holdout_groups = 0usize;
+
     for spec in OPERATOR_CARTRIDGES {
         let rel_dir = ops_root.join(spec.wire).join("releases");
         let blessed_path = rel_dir.join(format!("{}.blessed.nnbin", spec.wire));
@@ -274,59 +485,123 @@ pub fn sync_foundry_blessed_chips(foundry_dir: &Path, chips_dir: &Path) -> Resul
             skipped.push(escape_json_str(spec.wire));
             continue;
         }
-        let eval_receipt_path = rel_dir.join("receipt_evaluator.json");
-        if eval_receipt_path.is_file() {
-            let txt = fs::read_to_string(&eval_receipt_path).map_err(|e| {
-                format!(
-                    "EVALUATOR_RECEIPT_READ_FAILED {}: {e}",
-                    eval_receipt_path.display()
-                )
-            })?;
-            let val = parse_json(&txt).map_err(|_| {
-                format!("EVALUATOR_RECEIPT_INVALID: {}", eval_receipt_path.display())
-            })?;
-            authorize_evaluator_receipt(spec, val.field_bool("allowed"))?;
-        }
-
         let bytes = fs::read(&blessed_path)
             .map_err(|e| format!("BLESSED_CHIP_READ_FAILED {}: {e}", blessed_path.display()))?;
         let model = validate_operator_cartridge_bytes(spec, &bytes)?;
+        let (temperature, ece_before, ece_after, holdout_groups, new_digest) =
+            validate_and_read_calib_eval(spec, &rel_dir, &bytes)?;
+        total_holdout_groups += holdout_groups;
 
         let dest = chips_dir.join(format!("{}.nnbin", spec.wire));
-        let tmp = chips_dir.join(format!(".{}.{}.nnbin.tmp", spec.wire, std::process::id()));
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|e| format!("CHIP_STAGE_WRITE_FAILED {}: {e}", tmp.display()))?;
-        let write_res = f.write_all(&bytes);
-        drop(f);
-        if let Err(err) = write_res.and_then(|_| fs::rename(&tmp, &dest)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "CHIP_ATOMIC_INSTALL_FAILED {}: {err}",
-                dest.display()
-            ));
+        let prev_digest = fs::read(&dest).ok().map(|b| sha256_hex(&b));
+        let changed = prev_digest.as_deref() != Some(new_digest.as_str());
+        if changed {
+            // Re-verify previous installed digest under the CAS lock before atomic swap.
+            let live_digest = fs::read(&dest).ok().map(|b| sha256_hex(&b));
+            if live_digest != prev_digest {
+                return Err(format!("CHIP_CAS_CONFLICT ({})", spec.wire));
+            }
+            atomic_write_file(&dest, &bytes)?;
         }
+        let calib_sidecar = format!(
+            "{{\"schema\":\"nnanything.nn-code.chip-calib.v1\",\"operatorId\":{},\"candidateDigest\":{},\"temperature\":{temperature},\"eceBefore\":{ece_before},\"eceAfter\":{ece_after},\"holdoutGroups\":{holdout_groups},\"independent\":true,\"argmaxPreserved\":true}}\n",
+            escape_json_str(spec.wire),
+            escape_json_str(&new_digest),
+        );
+        atomic_write_file(
+            &chips_dir.join(format!("{}.calib.json", spec.wire)),
+            calib_sidecar.as_bytes(),
+        )?;
+
         synced.push(format!(
-            "{{\"operatorId\":{},\"dest\":{},\"bytes\":{},\"encoderVersion\":{},\"digest\":{}}}",
+            "{{\"operatorId\":{},\"dest\":{},\"bytes\":{},\"encoderVersion\":{},\"previousDigest\":{},\"digest\":{},\"casUpdated\":{changed},\"temperature\":{temperature},\"eceAfter\":{ece_after},\"holdoutGroups\":{holdout_groups}}}",
             escape_json_str(spec.wire),
             escape_json_str(&dest.to_string_lossy()),
             bytes.len(),
             escape_json_str(&model.encoder_version),
-            escape_json_str(&model.digest),
+            prev_digest
+                .as_deref()
+                .map(escape_json_str)
+                .unwrap_or_else(|| "null".to_string()),
+            escape_json_str(&new_digest),
         ));
     }
 
+    let holdout_gate_passed =
+        skipped.is_empty() && total_holdout_groups >= EXPECTED_GOLDEN_HOLDOUT_TOTAL;
     Ok(format!(
-        "{{\"schema\":\"nnanything.nn-code.foundry-sync-chips.v1\",\"status\":\"ok\",\"foundryDir\":{},\"chipsDir\":{},\"syncedCount\":{},\"synced\":[{}],\"missingBlessed\":[{}]}}",
+        "{{\"schema\":\"nnanything.nn-code.foundry-sync-chips.v1\",\"status\":\"ok\",\"casSwap\":true,\"foundryDir\":{},\"chipsDir\":{},\"syncedCount\":{},\"totalHoldoutGroups\":{total_holdout_groups},\"goldenHoldoutGatePassed\":{holdout_gate_passed},\"synced\":[{}],\"missingBlessed\":[{}]}}",
         escape_json_str(&foundry_dir.to_string_lossy()),
         escape_json_str(&chips_dir.to_string_lossy()),
         synced.len(),
         synced.join(","),
         skipped.join(","),
     ))
+}
+
+fn resolve_nn_infer_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("NN_INFER_BIN").filter(|v| !v.is_empty()) {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join("nn-infer");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let installed = PathBuf::from(home).join(".nn-node").join("bin").join("nn-infer");
+        if installed.is_file() {
+            return Some(installed);
+        }
+    }
+    None
+}
+
+/// Runs native `nn-infer train-entry` (`trainer` -> `calibrator` -> `evaluator`) for every
+/// operator that has staged request files under `<foundry_dir>/operators/<op>/releases/`.
+pub fn run_foundry_train_calib_eval(foundry_dir: &Path) -> Result<(usize, usize), String> {
+    let Some(nn_infer) = resolve_nn_infer_bin() else {
+        return Ok((0, 0));
+    };
+    let ops_root = foundry_dir.join("operators");
+    let mut trained = 0usize;
+    let mut passed = 0usize;
+    for spec in OPERATOR_CARTRIDGES {
+        let rel_dir = ops_root.join(spec.wire).join("releases");
+        let req_tr = rel_dir.join("request_trainer.json");
+        let req_cal = rel_dir.join("request_calibrator.json");
+        let req_ev = rel_dir.join("request_evaluator.json");
+        if !(req_tr.is_file() && req_cal.is_file() && req_ev.is_file()) {
+            continue;
+        }
+        let mut ok_pipeline = true;
+        for (req, mode, out_name) in [
+            (&req_tr, "trainer", "receipt_trainer.json"),
+            (&req_cal, "calibrator", "receipt_calibrator.json"),
+            (&req_ev, "evaluator", "receipt_evaluator.json"),
+        ] {
+            let out = Command::new(&nn_infer)
+                .args(["train-entry", &req.to_string_lossy(), "--mode", mode])
+                .output()
+                .map_err(|e| format!("FOUNDRY_TRAIN_ENTRY_SPAWN_FAILED ({} {mode}): {e}", spec.wire))?;
+            if !out.status.success() {
+                ok_pipeline = false;
+                break;
+            }
+            atomic_write_file(&rel_dir.join(out_name), &out.stdout)?;
+        }
+        trained += 1;
+        if ok_pipeline {
+            passed += 1;
+        }
+    }
+    Ok((trained, passed))
 }
 
 // ---------------- Foundry Daily Shard & Git Blob Harvester ----------------
@@ -379,27 +654,31 @@ pub fn harvest_episodes_to_foundry(
     let mut episodes = Vec::new();
     {
         let sql = if only_run_id.is_some() {
-            "SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter,
-                    result_mode, anchor_file, max_depth, max_steps, steps_executed,
-                    status, COALESCE(terminal_reason, ''), COALESCE(declarations_only, 0), started_at_ms
-             FROM episodes
-             WHERE run_id = ?1
-               AND query_kind IN ('symbols', 'calls', 'value_flow_origin', 'value_flow_sink', 'check', 'unused')"
+            format!(
+                "SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter,
+                        result_mode, anchor_file, max_depth, max_steps, steps_executed,
+                        status, COALESCE(terminal_reason, ''), COALESCE(declarations_only, 0), started_at_ms
+                 FROM episodes
+                 WHERE run_id = ?1
+                   AND query_kind IN ({HARVEST_SQL_QUERY_KINDS})"
+            )
         } else {
-            "SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter,
-                    result_mode, anchor_file, max_depth, max_steps, steps_executed,
-                    status, COALESCE(terminal_reason, ''), COALESCE(declarations_only, 0), started_at_ms
-             FROM episodes e
-             WHERE e.query_kind IN ('symbols', 'calls', 'value_flow_origin', 'value_flow_sink', 'check', 'unused')
-               AND (e.flywheel_queued = 1
-                    OR e.status = 'incomplete'
-                    OR e.steps_executed >= 4
-                    OR (e.query_kind IN ('check', 'unused') AND e.steps_executed >= 2)
-                    OR EXISTS (SELECT 1 FROM decision_steps d WHERE d.run_id = e.run_id AND d.gate_refused IS NOT NULL))
-             ORDER BY e.started_at_ms DESC
-             LIMIT ?1"
+            format!(
+                "SELECT run_id, repo_id, repo_root, query_kind, target_symbol, language_filter,
+                        result_mode, anchor_file, max_depth, max_steps, steps_executed,
+                        status, COALESCE(terminal_reason, ''), COALESCE(declarations_only, 0), started_at_ms
+                 FROM episodes e
+                 WHERE e.query_kind IN ({HARVEST_SQL_QUERY_KINDS})
+                   AND (e.flywheel_queued = 1
+                        OR e.status = 'incomplete'
+                        OR e.steps_executed >= 4
+                        OR (e.query_kind IN ('check', 'unused', 'diff-impact', 'struct', 'git', 'locate-read', 'ast', 'files') AND e.steps_executed >= 1)
+                        OR EXISTS (SELECT 1 FROM decision_steps d WHERE d.run_id = e.run_id AND d.gate_refused IS NOT NULL))
+                 ORDER BY e.started_at_ms DESC
+                 LIMIT ?1"
+            )
         };
-        let st = db.prepare(sql)?;
+        let st = db.prepare(&sql)?;
         if let Some(rid) = only_run_id {
             st.bind_text(1, rid)?;
         } else {
@@ -455,20 +734,23 @@ pub fn harvest_episodes_to_foundry(
         started_at_ms,
     ) in episodes
     {
-        let decoded_qk = if qk_str == "unused" {
-            Some(QueryKind::Symbols)
-        } else {
-            QueryKind::from_str(&qk_str)
-        };
-        let Some((op_id, qk)) = harvest_operator_route(
-            qk_str == "check",
-            decoded_qk,
-        )? else {
+        let Some((op_id, qk)) = harvest_operator_route_by_kind(&qk_str)? else {
             continue;
         };
         let op_wire = op_id.as_str();
         let repo_root = PathBuf::from(&repo_root_str);
-        if !repo_root.is_dir() {
+        // Load any pre-frozen content-addressed blobs for this run so deleted worktrees stay harvestable.
+        let mut recorded_blobs: BTreeMap<String, (String, String)> = BTreeMap::new();
+        if let Ok(st) = db.prepare(
+            "SELECT rel_path, sha256_hex, git_blob_sha1 FROM blob_snapshots WHERE run_id = ?1",
+        ) {
+            if st.bind_text(1, &run_id).is_ok() {
+                while st.step().ok() == Some(SQLITE_ROW) {
+                    recorded_blobs.insert(st.col_text(0), (st.col_text(1), st.col_text(2)));
+                }
+            }
+        }
+        if !repo_root.is_dir() && recorded_blobs.is_empty() {
             summary.stale_or_missing_skipped += 1;
             continue;
         }
@@ -539,27 +821,38 @@ pub fn harvest_episodes_to_foundry(
 
         let mut frozen_file_blobs: Vec<(String, String)> = Vec::new();
         let mut version_mismatch = false;
-        for rel in &relevant_files {
-            let Ok(abs) = verify_confined_rel_path(&repo_root, rel) else {
-                continue;
-            };
-            if !abs.is_file() {
-                continue;
+        if relevant_files.is_empty() {
+            for k in recorded_blobs.keys().take(4) {
+                relevant_files.insert(k.clone());
             }
-            let Ok(bytes) = fs::read(&abs) else {
-                continue;
-            };
-            if let Some(exp_sha256) = expected_versions.get(rel) {
-                if &sha256_hex(&bytes) != exp_sha256 {
-                    version_mismatch = true;
-                    break;
+        }
+        for rel in &relevant_files {
+            if let Ok(abs) = verify_confined_rel_path(&repo_root, rel) {
+                if abs.is_file() {
+                    if let Ok(bytes) = fs::read(&abs) {
+                        if let Some(exp_sha256) = expected_versions.get(rel) {
+                            if &sha256_hex(&bytes) != exp_sha256 {
+                                version_mismatch = true;
+                                break;
+                            }
+                        }
+                        let (blob_sha40, created) = write_git_blob_immutable(&blobs_dir, &bytes)?;
+                        if created {
+                            summary.new_blobs_frozen += 1;
+                        }
+                        frozen_file_blobs.push((rel.clone(), blob_sha40));
+                        continue;
+                    }
                 }
             }
-            let (blob_sha40, created) = write_git_blob_immutable(&blobs_dir, &bytes)?;
-            if created {
-                summary.new_blobs_frozen += 1;
+            if let Some((exp_sha256, blob_sha40)) = recorded_blobs.get(rel) {
+                if let Ok(bytes) = read_git_blob_bytes(&blobs_dir, blob_sha40) {
+                    if &sha256_hex(&bytes) == exp_sha256 {
+                        frozen_file_blobs.push((rel.clone(), blob_sha40.clone()));
+                        continue;
+                    }
+                }
             }
-            frozen_file_blobs.push((rel.clone(), blob_sha40));
         }
         if version_mismatch || frozen_file_blobs.is_empty() {
             summary.stale_or_missing_skipped += 1;
@@ -778,6 +1071,9 @@ fn foundry_has_pending_blessed_updates(foundry_dir: &Path, chips_dir: &Path) -> 
         if validate_operator_cartridge_bytes(spec, &blessed_bytes).is_err() {
             continue;
         }
+        if validate_and_read_calib_eval(spec, &rel_dir, &blessed_bytes).is_err() {
+            continue;
+        }
         let installed_path = chips_dir.join(format!("{}.nnbin", spec.wire));
         let same_bytes = fs::read(&installed_path)
             .map(|cur| cur == blessed_bytes)
@@ -815,25 +1111,40 @@ pub fn run_unattended_foundry_cycle(
     }
 
     let harvest = harvest_episodes_to_foundry(db, foundry_dir, only_run_id, limit)?;
+    let (trained_ops, passed_ops) = if only_run_id.is_none() && harvest.shards_written > 0 {
+        run_foundry_train_calib_eval(foundry_dir).unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
     let mut chips_synced = false;
+    let mut sync_error: Option<String> = None;
     if only_run_id.is_none() && foundry_has_pending_blessed_updates(foundry_dir, chips_dir) {
-        sync_foundry_blessed_chips(foundry_dir, chips_dir)?;
-        chips_synced = true;
+        match sync_foundry_blessed_chips(foundry_dir, chips_dir) {
+            Ok(_) => chips_synced = true,
+            Err(err) => sync_error = Some(err),
+        }
     }
-    let by_op = harvest
-        .by_operator
+    let by_op = OPERATOR_CARTRIDGES
         .iter()
-        .map(|(k, v)| format!("{}:{v}", escape_json_str(k)))
+        .map(|spec| {
+            let v = harvest.by_operator.get(spec.wire).copied().unwrap_or(0);
+            format!("{}:{v}", escape_json_str(spec.wire))
+        })
         .collect::<Vec<_>>()
         .join(",");
+    let sync_err_field = sync_error
+        .as_ref()
+        .map(|e| format!(",\"syncError\":{}", escape_json_str(e)))
+        .unwrap_or_default();
     Ok(format!(
-        "{{\"status\":\"ok\",\"foundryDir\":{},\"episodesScanned\":{},\"shardsWritten\":{},\"duplicatesSkipped\":{},\"staleOrMissingSkipped\":{},\"newBlobsFrozen\":{},\"chipsAutoSynced\":{chips_synced},\"byOperator\":{{{by_op}}}}}",
+        "{{\"status\":\"ok\",\"foundryDir\":{},\"episodesScanned\":{},\"shardsWritten\":{},\"duplicatesSkipped\":{},\"staleOrMissingSkipped\":{},\"newBlobsFrozen\":{},\"foundryTrainedOperators\":{trained_ops},\"foundryPassedOperators\":{passed_ops},\"chipsAutoSynced\":{chips_synced},\"registeredOperators\":{}{sync_err_field},\"byOperator\":{{{by_op}}}}}",
         escape_json_str(&foundry_dir.to_string_lossy()),
         harvest.episodes_scanned,
         harvest.shards_written,
         harvest.duplicates_skipped,
         harvest.stale_or_missing_skipped,
         harvest.new_blobs_frozen,
+        OPERATOR_CARTRIDGES.len(),
     ))
 }
 

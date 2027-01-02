@@ -23,9 +23,9 @@ pub const SQLITE_ROW: c_int = 100;
 pub const SQLITE_DONE: c_int = 101;
 const SQLITE_NULL: c_int = 5;
 
-// v7 rebuilds episodes so its query_kind CHECK also accepts the read modes added
-// after v6 (git, diff-impact, locate-read); v5 created flywheel_worktrees but could keep the v4 CHECK.
-pub const NN_CODE_SCHEMA_VERSION: i64 = 7;
+// v8 adds decision_counters (deterministic single-candidate aggregation) and blob_snapshots
+// (content-addressed Git blob manifest enabling offline flywheel replay after repo deletion).
+pub const NN_CODE_SCHEMA_VERSION: i64 = 8;
 
 // Episode query kinds shared by schema generation and migration checks.
 // Every value an episodes row may record. Append-only: kinds written by an older
@@ -259,6 +259,20 @@ CREATE TABLE IF NOT EXISTS flywheel_replay_failures (
   error              TEXT NOT NULL,
   recovery_condition TEXT NOT NULL,
   status             TEXT NOT NULL CHECK (status = 'pending_evidence')
+);
+
+CREATE TABLE IF NOT EXISTS decision_counters (
+  counter_key   TEXT PRIMARY KEY,
+  count         INTEGER NOT NULL DEFAULT 0,
+  updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS blob_snapshots (
+  run_id        TEXT NOT NULL REFERENCES episodes(run_id) ON DELETE CASCADE,
+  rel_path      TEXT NOT NULL,
+  sha256_hex    TEXT NOT NULL,
+  git_blob_sha1 TEXT NOT NULL,
+  PRIMARY KEY (run_id, rel_path)
 );
 
 CREATE INDEX IF NOT EXISTS idx_receipts_run ON receipts(run_id, step_idx);

@@ -13,6 +13,7 @@ pub struct Query<'a> {
     pub db: &'a Db,
     pub model: &'a Model,
     pub chips: Option<&'a crate::modular_chips::OperatorChipBundle>,
+    pub foundry_dir: Option<&'a std::path::Path>,
     pub declarations_only: bool,
     pub ep: EpisodeMeta,
 }
@@ -34,8 +35,8 @@ enum Stage {
     Observed(TableGlobalStats),
     Enabled(Options),
     Ranked(Options, Vec<([f64; 64], f64)>, usize),
-    Selected(CandidateAction),
-    Executed(String),
+    Selected(CandidateAction, bool),
+    Executed(String, bool),
 }
 
 type Step = Result<ControlFlow<Outcome, Stage>, String>;
@@ -257,18 +258,63 @@ fn record(q: &Query, stage: Stage) -> Step {
     };
     let ep = &q.ep;
     let step = ep.steps_executed;
-    let snapshot = candidates_snapshot(&options.candidates, &scores)?;
+    let ts_ms = now_ms();
+    let persistence = crate::state_retention::decide_step_persistence(options.candidates.len())?;
+    let is_competitive = persistence == crate::state_retention::StepPersistence::PersistCompetitive;
+    let snapshot = is_competitive
+        .then(|| candidates_snapshot(&options.candidates, &scores))
+        .transpose()?;
+    let anchor_sha: Option<String> = if is_competitive {
+        if let Some(fdir) = q.foundry_dir {
+            let mut extra_files: Vec<String> = options
+                .candidates
+                .iter()
+                .filter_map(|c| {
+                    crate::json::parse_json(&c.target_arg)
+                        .ok()
+                        .and_then(|v| v.field_str("file").map(str::to_string))
+                })
+                .collect();
+            if let Some(ref af) = ep.anchor_file {
+                extra_files.push(af.clone());
+            }
+            crate::modular_chips::snapshot_episode_blobs(
+                q.db,
+                fdir,
+                &ep.run_id,
+                &ep.repo_root,
+                &extra_files,
+            )
+            .unwrap_or(None)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let recorded = q.db.with_tx(|| {
         (step == 0)
             .then(|| save_policy_state(q.db, &ep.run_id, step, &options.facts))
             .transpose()?;
+        if !is_competitive {
+            crate::state_retention::increment_counter(
+                q.db,
+                crate::state_retention::COUNTER_DETERMINISTIC_SINGLE,
+                1,
+                ts_ms,
+            )?;
+            return Ok(());
+        }
+        let snap_ref = snapshot.as_deref().unwrap_or("[]");
         for (i, cand) in options.candidates.iter().enumerate() {
             let (features, score) = &scores[i];
             q.db.prepare(
                 "INSERT INTO decision_steps (
                    run_id, step_idx, cand_idx, candidate_ref, op, target_arg,
-                   features_blob, model_score, is_selected, gate_refused, candidates_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
+                   features_blob, model_score, is_selected, gate_refused,
+                   candidates_json, label_status, evidence_anchor_sha
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, 'unlabeled', ?11)",
             )?
             .bind_text(1, &ep.run_id)?
             .bind_i64(2, step as i64)?
@@ -279,9 +325,16 @@ fn record(q: &Query, stage: Stage) -> Step {
             .bind_blob(7, &features_to_blob(features))?
             .bind_f64(8, *score)?
             .bind_i64(9, i64::from(i == best))?
-            .bind_text(10, &snapshot)?
+            .bind_opt_text(10, (i == 0).then_some(snap_ref))?
+            .bind_opt_text(11, anchor_sha.as_deref())?
             .exec_done()?;
         }
+        crate::state_retention::increment_counter(
+            q.db,
+            crate::state_retention::COUNTER_COMPETITIVE_PERSISTED,
+            1,
+            ts_ms,
+        )?;
         Ok(())
     });
     Ok(recorded.map_or_else(
@@ -302,13 +355,13 @@ fn record(q: &Query, stage: Stage) -> Step {
                         options.abstention.filter(|_| explain),
                     ))
                 })
-                .unwrap_or_else(|| Continue(Stage::Selected(selected)))
+                .unwrap_or_else(|| Continue(Stage::Selected(selected, is_competitive)))
         },
     ))
 }
 
 fn dispatch(q: &Query, stage: Stage) -> Step {
-    let Stage::Selected(action) = stage else {
+    let Stage::Selected(action, persisted) = stage else {
         return Err("EXPECTED_SELECTION".into());
     };
     let id = execute_atomic_operator(
@@ -319,7 +372,7 @@ fn dispatch(q: &Query, stage: Stage) -> Step {
         &action.target_arg,
         now_ms(),
     )?;
-    Ok(Continue(Stage::Executed(id)))
+    Ok(Continue(Stage::Executed(id, persisted)))
 }
 
 /// One decision row joined with the execution receipt at the same boundary.
@@ -374,46 +427,61 @@ fn attribute_costs(rows: &[CostRow]) -> Result<String, String> {
 }
 
 fn post(q: &Query, stage: Stage) -> Step {
-    let Stage::Executed(id) = stage else {
+    let Stage::Executed(id, persisted) = stage else {
         return Err("EXPECTED_RECEIPT".into());
     };
     let ep = &q.ep;
     let boundary = ep.steps_executed + 1;
     let capture = || -> Result<TableGlobalStats, String> {
-        let costs = {
-            let st = q.db.prepare(
-                "SELECT d.candidate_ref, d.op, d.target_arg, d.is_selected,
-                        r.op, r.target_arg, r.raw_payload
-                 FROM decision_steps d LEFT JOIN receipts r
-                   ON r.run_id=d.run_id AND r.step_idx=d.step_idx AND d.is_selected=1
-                 WHERE d.run_id=?1 AND d.step_idx=?2 ORDER BY d.cand_idx",
-            )?;
-            st.bind_text(1, &ep.run_id)?
-                .bind_i64(2, ep.steps_executed as i64)?;
-            let mut rows = Vec::new();
-            while st.step()? == crate::sqlite::SQLITE_ROW {
-                rows.push(CostRow {
-                    candidate_ref: st.col_text(0),
-                    op: st.col_text(1),
-                    target_arg: st.col_text(2),
-                    is_selected: st.col_i64(3) == 1,
-                    receipt: st
-                        .col_opt_text(4)
-                        .map(|op| (op, st.col_text(5), st.col_text(6).as_bytes().len())),
-                });
+        if persisted {
+            let costs = {
+                let st = q.db.prepare(
+                    "SELECT d.candidate_ref, d.op, d.target_arg, d.is_selected,
+                            r.op, r.target_arg, r.raw_payload
+                     FROM decision_steps d LEFT JOIN receipts r
+                       ON r.run_id=d.run_id AND r.step_idx=d.step_idx AND d.is_selected=1
+                     WHERE d.run_id=?1 AND d.step_idx=?2 ORDER BY d.cand_idx",
+                )?;
+                st.bind_text(1, &ep.run_id)?
+                    .bind_i64(2, ep.steps_executed as i64)?;
+                let mut rows = Vec::new();
+                while st.step()? == crate::sqlite::SQLITE_ROW {
+                    rows.push(CostRow {
+                        candidate_ref: st.col_text(0),
+                        op: st.col_text(1),
+                        target_arg: st.col_text(2),
+                        is_selected: st.col_i64(3) == 1,
+                        receipt: st
+                            .col_opt_text(4)
+                            .map(|op| (op, st.col_text(5), st.col_text(6).as_bytes().len())),
+                    });
+                }
+                attribute_costs(&rows)
+                    .map_err(|e| format!("{e} run={} step={}", ep.run_id, ep.steps_executed))?
+            };
+            q.db.with_tx(|| {
+                q.db.prepare("UPDATE decision_steps SET receipt_id = ?1 WHERE run_id = ?2 AND step_idx = ?3")?
+                    .bind_text(1, &id)?
+                    .bind_text(2, &ep.run_id)?
+                    .bind_i64(3, ep.steps_executed as i64)?
+                    .exec_done()?;
+                q.db.prepare("UPDATE decision_steps SET candidate_costs_json = ?1 WHERE run_id = ?2 AND step_idx = ?3 AND cand_idx = 0")?
+                    .bind_text(1, &costs)?
+                    .bind_text(2, &ep.run_id)?
+                    .bind_i64(3, ep.steps_executed as i64)?
+                    .exec_done()?;
+                Ok(())
+            })?;
+            if let Some(fdir) = q.foundry_dir {
+                crate::modular_chips::snapshot_episode_blobs(
+                    q.db,
+                    fdir,
+                    &ep.run_id,
+                    &ep.repo_root,
+                    &[],
+                )?;
             }
-            attribute_costs(&rows)
-                .map_err(|e| format!("{e} run={} step={}", ep.run_id, ep.steps_executed))?
-        };
-        q.db.with_tx(|| {
-            q.db.prepare("UPDATE decision_steps SET receipt_id = ?1, candidate_costs_json = ?2 WHERE run_id = ?3 AND step_idx = ?4")?
-                .bind_text(1, &id)?
-                .bind_text(2, &costs)?
-                .bind_text(3, &ep.run_id)?
-                .bind_i64(4, ep.steps_executed as i64)?
-                .exec_done()?;
-            Ok(())
-        })?;
+        }
         let facts = query_table_global_stats(q.db, ep, boundary)?;
         save_policy_state(q.db, &ep.run_id, boundary, &facts)?;
         Ok(facts)

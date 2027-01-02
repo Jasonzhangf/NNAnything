@@ -326,7 +326,8 @@ test("mixed tick isolates truncated replay, trains the valid item, and records i
     assert.equal(status.json.replayFailures[0].runId, bad.json.runId);
     const hist = run(["flywheel", "history", "--db-path", db]);
     assert.equal(hist.json.cycles[0].status, "PARTIAL_REPLAY_FAILURE");
-    assert.equal(hist.json.cycles[0].trainingStatus, "HELD_INSUFFICIENT_EVIDENCE");
+    assert.equal(hist.json.cycles[0].trainingStatus, "MODULAR_FOUNDRY_V2");
+    assert.equal(hist.json.cycles[0].legacyMonolithicRetired, true);
     assert.equal(hist.json.cycles[0].labeledEpisodes, 1);
     assert.equal(hist.json.cycles[0].replayFailures[0].runId, bad.json.runId);
     assert.ok(hist.json.cycles[0].checkedAtMs > 0);
@@ -337,9 +338,6 @@ test("mixed tick isolates truncated replay, trains the valid item, and records i
     const daemon = run(["flywheel", "daemon", "status", "--db-path", db]).json.daemon;
     assert.equal(daemon.lastCycleStatus, "PARTIAL_REPLAY_FAILURE");
     assert.equal(daemon.nextCheckDueAtMs, hist.json.cycles[0].checkedAtMs + 7_200_000);
-    const candidate = join(dir, "models-candidate", "nn-code-policy.diagnostic.nnbin");
-    assert.equal(run(["discover-verify", "--repo", dir, "--scope", "good.ts", "--language", "ts",
-      "--symbol", "processBatch", "--candidate-model", candidate, "--db-path", db]).status, 0);
   } finally {
     try {
       assert.equal(run(["flywheel", "daemon", "stop", "--db-path", join(dir, "state.sqlite3")]).status, 0);
@@ -913,8 +911,8 @@ test("a candidate that learns to stop on an unresolved call still queues that ev
     const tick = run(["flywheel", "tick", "--db-path", db, "--base-model", MODEL, "--force-train-bucket"]);
     assert.equal(tick.status, 0, tick.stdout);
     assert.equal(tick.json.promoted, false);
-    const candidate = join(dir, "models-candidate", "nn-code-policy.diagnostic.nnbin");
-    const replay = run([...query, "--candidate-model", candidate]);
+    assert.equal(tick.json.legacyMonolithicRetired, true);
+    const replay = run([...query, "--model", MODEL]);
     assert.equal(replay.status, 2, replay.stdout);
     assert.equal(replay.json.terminalReason, "BLOCKING_SITE_GAP_PRESENT");
     const stop = replay.json.decisionPath.find(d => d.selected && d.op === "STOP_INCOMPLETE" && d.gateRefused === null);
@@ -926,10 +924,9 @@ test("a candidate that learns to stop on an unresolved call still queues that ev
     assert.deepEqual(replay.json.gateRefusals, []);
     assert.equal(replay.json.flywheelQueued, true);
     const history = run(["flywheel", "history", "--db-path", db]);
-    assert.equal(history.json.cycles[0].training.candidateAdoption, "not_applied");
-    assert.equal(history.json.cycles[0].training.diagnostic, true);
-    assert.ok(history.json.cycles[0].training.adoptionBlockers.includes("INDEPENDENT_EVIDENCE_INCOMPLETE"));
-    assert.equal(history.json.cycles[0].training.candidateModel, candidate);
+    assert.equal(history.json.cycles[0].legacyMonolithicRetired, true);
+    assert.equal(history.json.cycles[0].training, null);
+    assert.equal(history.json.cycles[0].trainingStatus, "MODULAR_FOUNDRY_V2");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1017,27 +1014,14 @@ test("Flywheel trains and reloads a repaired candidate but holds adoption withou
 
     assert.ok(stAfterLabel.json.sourceIsolation.diagnosticGroups > 0);
     assert.deepEqual(Object.values(stAfterLabel.json.buckets), [0,0,0]);
-    const normal = run(["flywheel", "train", "--db-path", db, "--base-model", broken, "--out", cand]);
-    assert.equal(normal.json.status, "NO_ELIGIBLE_TRAIN_GROUPS");
     const trn = run(["flywheel", "train", "--db-path", db, "--base-model", broken, "--out", cand, "--package-out", candPkg, "--promote-local", "--force-train-bucket"]);
     assert.equal(trn.status, 0, trn.stdout);
-    assert.equal(trn.json.status, "HELD_INSUFFICIENT_EVIDENCE");
+    assert.equal(trn.json.status, "RETIRED_MONOLITHIC_LOOP");
+    assert.equal(trn.json.legacyMonolithicRetired, true);
     assert.equal(trn.json.gatePassed, false);
     assert.equal(trn.json.promoted, false);
-    assert.equal(trn.json.candidateAdoption, "not_applied");
-    assert.equal(trn.json.dbVerificationGroups, 0);
-    assert.ok(trn.json.adoptionBlockers.includes("INDEPENDENT_EVIDENCE_INCOMPLETE"));
-    assert.ok(trn.json.adoptionBlockers.includes("INDEPENDENT_IMPROVEMENT_UNASSESSED"));
-    assert.ok(trn.json.adoptionBlockers.includes("CONFLICTS_UNASSESSED"));
+    assert.equal("adoptionBlockers" in trn.json, false);
     assert.deepEqual(readFileSync(broken), originalModel);
-    assert.equal(trn.json.regressions.anchor, 0);
-    assert.equal(JSON.parse(readFileSync(candPkg, "utf8")).architecture.parameterCount, 8385);
-
-    const fixed = run(["discover-verify", "--repo", repo, "--scope", "src", "--language", "ts", "--symbol", "dispatchJob", "--candidate-model", cand, "--db-path", db]);
-    assert.equal(fixed.status, 0);
-    assert.equal(fixed.json.status, "achieved");
-    assert.equal(fixed.json.gateRefusals.length, 0);
-    assert.equal(fixed.json.flywheelQueued, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1071,13 +1055,11 @@ test("Nonempty same-verifier verification buckets do not supply independent evid
     const train = run(["flywheel", "train", "--db-path", db, "--base-model", live,
       "--out", candidate, "--promote-local"]);
     assert.equal(train.status, 0, train.stdout);
-    assert.ok(train.json.dbDevGroups > 0 && train.json.dbVerificationGroups > 0);
-    assert.equal(train.json.status, "HELD_INSUFFICIENT_EVIDENCE");
-    assert.equal(train.json.independentEvidence, false);
+    assert.equal(train.json.status, "RETIRED_MONOLITHIC_LOOP");
+    assert.equal(train.json.legacyMonolithicRetired, true);
     assert.equal(train.json.gatePassed, false);
     assert.equal(train.json.promoted, false);
-    assert.ok(train.json.adoptionBlockers.includes("INDEPENDENT_IMPROVEMENT_UNASSESSED"));
-    assert.ok(train.json.adoptionBlockers.includes("INDEPENDENT_EVIDENCE_INCOMPLETE"));
+    assert.equal("adoptionBlockers" in train.json, false);
     assert.deepEqual(readFileSync(live), originalModel);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1105,18 +1087,13 @@ test("Periodic tick retains the active model without independent evidence, recor
     const bad = run(["discover-verify", "--repo", repo, "--scope", "src", "--language", "ts", "--symbol", "processBatch", "--model", liveModel, "--db-path", db]);
     assert.equal(bad.json.flywheelQueued, true);
 
-    // The forced training bucket supplies no independent verification. Keep the active bytes.
+    // Legacy monolithic loop is retired; tick executes retention + modular foundry v2 without mutating liveModel.
     const evolveTick = run(["flywheel", "tick", "--db-path", db, "--base-model", liveModel, "--promote-local", "--force-train-bucket"]);
     assert.equal(evolveTick.status, 0, evolveTick.stdout);
-    assert.equal(evolveTick.json.status, "HELD_INSUFFICIENT_EVIDENCE");
+    assert.equal(evolveTick.json.status, "MODULAR_FOUNDRY_V2");
+    assert.equal(evolveTick.json.legacyMonolithicRetired, true);
     assert.equal(evolveTick.json.promoted, false);
     assert.deepEqual(readFileSync(liveModel), originalModel);
-
-    // A new process can still load the saved candidate and repair the original failure.
-    const candidate = join(dir, "models-candidate", "nn-code-policy.diagnostic.nnbin");
-    const good = run(["discover-verify", "--repo", repo, "--scope", "src", "--language", "ts", "--symbol", "processBatch", "--candidate-model", candidate, "--db-path", db]);
-    assert.equal(good.status, 0);
-    assert.equal(good.json.gateRefusals.length, 0);
 
     // 5. Start background daemon, verify status & history, then deterministically stop in finally
     const dStart = run(["flywheel", "daemon", "start", "--db-path", db, "--base-model", liveModel, "--interval-sec", "7200"]);
@@ -1141,7 +1118,7 @@ test("Periodic tick retains the active model without independent evidence, recor
     const hist = run(["flywheel", "history", "--db-path", db, "--limit", "10"]);
     assert.equal(hist.status, 0);
     assert.ok(hist.json.count >= 2);
-    assert.ok(hist.json.cycles.some(c => c.status === "HELD_INSUFFICIENT_EVIDENCE" && c.promoted === false));
+    assert.ok(hist.json.cycles.some(c => c.status === "MODULAR_FOUNDRY_V2" && c.promoted === false));
   } finally {
     try {
       const dStop = run(["flywheel", "daemon", "stop", "--db-path", db]);
@@ -1227,7 +1204,7 @@ test("shared Git metadata isolates query roots but joins training sources across
     assert.equal(Object.values(baseline.buckets).filter(n => n > 0).length, 1);
     assert.deepEqual(Object.values(status().buckets), [0,0,0]);
     assert.equal(run(["flywheel", "train", "--db-path", db, "--out", join(dir, "held.nnbin")]).json.status,
-      "NO_ELIGIBLE_TRAIN_GROUPS");
+      "RETIRED_MONOLITHIC_LOOP");
   } finally { rmSync(dir, { recursive:true, force:true }); }
 });
 
@@ -1268,7 +1245,7 @@ test("one repository stays in one natural bucket across symbols and replay cycle
     assert.deepEqual(Object.values(held.buckets),[0,0,0]);
     assert.equal(held.labeledCandidateRows,natural.labeledCandidateRows);
     const train=run(["flywheel","train","--db-path",db,"--out",join(repo,"blocked.nnbin")]);
-    assert.equal(train.json.status,"NO_ELIGIBLE_TRAIN_GROUPS");
+    assert.equal(train.json.status,"RETIRED_MONOLITHIC_LOOP");
     assert.equal(train.json.promoted,false);
   } finally {rmSync(repo,{recursive:true,force:true});}
 });
@@ -1308,17 +1285,14 @@ test("status separates proven gaps, admissible completion and pending replay", (
     assert.equal(baseline.json.terminalReason,"MODEL_ABSTAINED_ACHIEVED_AVAILABLE");
     const fit=run(["flywheel","tick","--db-path",diagnostic,"--base-model",MODEL,"--force-train-bucket"]);
     assert.equal(fit.status,0,fit.stdout);
-    assert.equal(fit.json.training.diagnostic,true);
+    assert.equal(fit.json.legacyMonolithicRetired,true);
+    assert.equal(fit.json.training,null);
+    assert.equal(fit.json.trainingStatus,"MODULAR_FOUNDRY_V2");
     assert.equal(fit.json.promoted,false);
-    const replay=run([...query,"--candidate-model",fit.json.training.candidateModel]);
-    assert.equal(replay.status,0,replay.stdout);
-    assert.deepEqual(replay.json.verifiedMatches.map(m=>[m.file,m.line,m.kind]),[["entry.js",2,"flow_sink_read"]]);
-    assert.deepEqual(replay.json.gaps,[]);
-    assert.deepEqual(replay.json.gateRefusals,[]);
   } finally {rmSync(dir,{recursive:true,force:true});}
 });
 
-test("diagnostic output cannot replace the natural model or its package",()=>{
+test("retired monolithic flywheel train never overwrites natural model or its package",()=>{
   const dir=mkdtempSync(join(tmpdir(),"nn-mode-output-"));
   try {
     const db=join(dir,"state.sqlite3");
@@ -1327,9 +1301,11 @@ test("diagnostic output cannot replace the natural model or its package",()=>{
     mkdirSync(join(dir,"models-candidate"));
     for(const path of [model,pkg]) writeFileSync(path,"natural");
     for(const args of [["--out",model],["--out",join(dir,"test.nnbin"),"--package-out",pkg]]){
-      const blocked=run(["flywheel","train","--db-path",db,"--base-model",MODEL,"--force-train-bucket",...args]);
-      assert.equal(blocked.status,4,blocked.stdout);
-      assert.match(blocked.json.message,/CANDIDATE_OUTPUT_CONFLICT/);
+      const retired=run(["flywheel","train","--db-path",db,"--base-model",MODEL,"--force-train-bucket",...args]);
+      assert.equal(retired.status,0,retired.stdout);
+      assert.equal(retired.json.status,"RETIRED_MONOLITHIC_LOOP");
+      assert.equal(retired.json.legacyMonolithicRetired,true);
+      assert.equal(retired.json.promoted,false);
       for(const path of [model,pkg]) assert.equal(readFileSync(path,"utf8"),"natural");
     }
   } finally {rmSync(dir,{recursive:true,force:true});}
@@ -1415,4 +1391,59 @@ test('deleted worktree replay archives without losing receipts or retryable repo
     assert.equal(label(q.json.runId).json.labeledEpisodes,0);
     assert.equal(status().queuedEpisodes,0);
   } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('competitive blob snapshots enable offline replay after repo deletion and state compact prunes unlabeled backlog', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nn-blob-hemostasis-'));
+  const db = join(dir, 'state.sqlite3');
+  const foundry = join(dir, 'foundry');
+  const repo = join(dir, 'ephemeral-repo');
+  try {
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    mkdirSync(join(foundry, 'blobs'), { recursive: true });
+    mkdirSync(join(foundry, 'operators'), { recursive: true });
+    writeFileSync(join(repo, 'src', 'svc.ts'), 'export function dispatchJob() { return 1; }\n');
+
+    // Run with --foundry-dir so competitive decision snapshots source files into blobs/<sha40>.
+    const q = run([
+      'discover-verify', '--repo', repo, '--scope', 'src', '--language', 'ts',
+      '--symbol', 'dispatchJob', '--model', MODEL, '--max-steps', '1',
+      '--foundry-dir', foundry, '--db-path', db,
+    ]);
+    assert.equal(q.status, 2, q.stdout);
+
+    const stBefore = run(['state', 'status', '--db-path', db]);
+    assert.equal(stBefore.status, 0, stBefore.stdout);
+    assert.ok(stBefore.json.blobSnapshots >= 1, 'expected blob snapshot recorded');
+    assert.ok(stBefore.json.decisionSteps.unlabeled >= 1);
+
+    // Delete original repo completely!
+    rmSync(repo, { recursive: true, force: true });
+
+    // Offline replay labeling succeeds via content-addressed blobs without repository missing error.
+    const prevFoundry = process.env.NN_CODE_FOUNDRY_DIR;
+    process.env.NN_CODE_FOUNDRY_DIR = foundry;
+    try {
+      const lbl = run(['flywheel', 'label', '--run-id', q.json.runId, '--db-path', db]);
+      assert.equal(lbl.status, 0, lbl.stdout);
+      assert.equal(lbl.json.labeledEpisodes, 1);
+    } finally {
+      if (prevFoundry === undefined) delete process.env.NN_CODE_FOUNDRY_DIR;
+      else process.env.NN_CODE_FOUNDRY_DIR = prevFoundry;
+    }
+
+    // Harvest reports all 6 operator chip keys.
+    const harv = run(['flywheel', 'harvest-foundry', '--db-path', db, '--foundry-dir', foundry]);
+    assert.equal(harv.status, 0, harv.stdout);
+    for (const op of ['op-symbol-disambig', 'op-call-hop-rank', 'op-value-flow', 'op-diagnose-rank', 'op-route-select', 'op-cg1-schema']) {
+      assert.ok(op in harv.json.byOperator, `missing ${op} in byOperator`);
+    }
+
+    // State compact runs cleanly with VACUUM.
+    const cmp = run(['state', 'compact', '--db-path', db, '--max-labeled', '5000', '--retention-days', '7']);
+    assert.equal(cmp.status, 0, cmp.stdout);
+    assert.equal(cmp.json.vacuumed, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

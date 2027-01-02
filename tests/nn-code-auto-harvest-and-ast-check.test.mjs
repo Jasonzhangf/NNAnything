@@ -88,20 +88,33 @@ function writeBlessedFoundryRelease(foundryDir, operatorId, bytes) {
   mkdirSync(relDir, { recursive: true });
   writeFileSync(join(relDir, `${operatorId}.blessed.nnbin`), bytes);
   writeFileSync(
-    join(relDir, `${operatorId}.blessed.eval.json`),
+    join(relDir, "receipt_calibrator.json"),
     JSON.stringify(
       {
-        schema: "nnanything.nn-code.foundry-eval.v1",
-        operatorId,
-        candidateDigest: digest,
-        gates: {
-          non_empty_dev_holdout: true,
-          zero_feature_collisions: true,
-          zero_anchor_regressions: true,
-          positive_or_equal_top1: true,
-          reload_cas_parity: true,
-        },
-        allGatesPassed: true,
+        contract: "s1-train-entry-v1",
+        candidate_digest: digest,
+        independent: true,
+        temperature: 0.05,
+        ece_before: 0.35,
+        ece_after: 0.08,
+        argmax_preserved: 20,
+        total: 20,
+      },
+      null,
+      2,
+    ),
+  );
+  writeFileSync(
+    join(relDir, "receipt_evaluator.json"),
+    JSON.stringify(
+      {
+        contract: "s1-train-entry-v1",
+        allowed: true,
+        candidate_digest: digest,
+        groups: Array.from({ length: 24 }, (_, idx) => ({
+          id: `${operatorId}-verify-${idx}`,
+          partition: "verification",
+        })),
       },
       null,
       2,

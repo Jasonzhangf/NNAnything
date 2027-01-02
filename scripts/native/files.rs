@@ -392,6 +392,11 @@ pub(super) fn batch(argv: &[String]) -> ExitCode {
         };
 
         let mut pairs = Vec::<String>::new();
+        for positional_key in ["subcommand", "action"] {
+            if let Some(sub) = args.get(positional_key).and_then(Value::as_str) {
+                pairs.push(sub.into());
+            }
+        }
         let mut add = |flag: &str, value: &Value| {
             if let Some(text) = value.as_str() {
                 pairs.push(flag.into());
@@ -413,6 +418,9 @@ pub(super) fn batch(argv: &[String]) -> ExitCode {
             }
         };
         for (key, value) in args {
+            if matches!(key.as_str(), "subcommand" | "action") {
+                continue;
+            }
             let flag = format!("--{}", key.replace('_', "-"));
             add(&flag, value);
         }
