@@ -381,3 +381,128 @@ test('geometry projection is window-relative and unusable boxes are accounted wi
     rmSync(dir, {recursive: true, force: true});
   }
 });
+
+test('U2/U3/U4: gapped action masking retains safe ops only, full anchor hashes 5 identity fields, DB env override, and FiLM Goal-Flip', () => {
+  const {dir, out} = buildProbe(`#![allow(dead_code)]
+${MODULES}
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let fixtures = std::path::Path::new(&args[1]);
+    // U2: symbolic Invalid Action Masking retains only DEFER + capability_gap/unknown on gapped snapshots
+    for (file, expected_safe) in [
+        ("modal-occlusion.json", vec!["DEFER", "capability_gap"]),
+        ("unfocused-preempted.json", vec!["DEFER", "capability_gap"]),
+        ("truncated-tree.json", vec!["DEFER", "capability_gap"]),
+        ("unknown-field-missing.json", vec!["DEFER", "unknown"]),
+    ] {
+        let text = std::fs::read_to_string(fixtures.join(file)).unwrap();
+        let proj = computer_ir::project_snapshot(&text).expect("project gapped");
+        assert!(!proj.gaps.is_empty(), "{file} must report gaps");
+        assert_eq!(proj.attempted_dispatch, 0, "{file} must not dispatch");
+        for cand in &proj.candidates {
+            assert_eq!(cand.legal_ops, expected_safe, "{file} {} safe ops mismatch", cand.cand_id);
+            for forbidden in ["element.press", "text.set", "element.read", "NOOP"] {
+                assert!(!cand.legal_ops.iter().any(|op| op == forbidden), "{file} leaked {forbidden}");
+            }
+        }
+    }
+
+    // U3: default_state_db_path honors NN_COMPUTER_STATE_DB override & falls back to ~/.nn-node/nn_computer_state.sqlite3
+    std::env::remove_var(computer_ir::DEFAULT_STATE_DB_ENV);
+    let default_db = computer_ir::default_state_db_path();
+    assert!(default_db.ends_with(".nn-node/nn_computer_state.sqlite3"), "default={}", default_db.display());
+    std::env::set_var(computer_ir::DEFAULT_STATE_DB_ENV, &args[2]);
+    assert_eq!(computer_ir::default_state_db_path(), std::path::PathBuf::from(&args[2]));
+
+    // U3: full 5-field evidence anchor sensitivity
+    let base_anchor = computer_ir::evidence_anchor_sha_full(1234, "com.apple.calculator", 1000, "wth-a", 7);
+    assert_eq!(base_anchor.len(), 64);
+    assert_ne!(base_anchor, computer_ir::evidence_anchor_sha_full(1235, "com.apple.calculator", 1000, "wth-a", 7));
+    assert_ne!(base_anchor, computer_ir::evidence_anchor_sha_full(1234, "com.apple.systempreferences", 1000, "wth-a", 7));
+    assert_ne!(base_anchor, computer_ir::evidence_anchor_sha_full(1234, "com.apple.calculator", 1001, "wth-a", 7));
+    assert_ne!(base_anchor, computer_ir::evidence_anchor_sha_full(1234, "com.apple.calculator", 1000, "wth-b", 7));
+    assert_ne!(base_anchor, computer_ir::evidence_anchor_sha_full(1234, "com.apple.calculator", 1000, "wth-a", 8));
+
+    let calc_raw = std::fs::read_to_string(fixtures.join("app-calculator.json")).unwrap();
+    let full_json = calc_raw.replacen("{", r#"{"pid":1234,"bundleId":"com.apple.calculator","started":1000,"windowTitleHash":"wth-a","#, 1);
+    let full_proj = computer_ir::project_snapshot(&full_json).expect("project full anchor");
+    assert_eq!(full_proj.anchor_sha, base_anchor, "snapshot with 5 identity fields must use full anchor");
+
+    // U4: Goal-Flip on identical window/elements via shared NNBIN v2 FiLM engine (train -> serialize -> reload)
+    let mc_raw = std::fs::read_to_string(fixtures.join("multi-container.json")).unwrap();
+    let goal_a_raw = mc_raw.clone();
+    let goal_b_raw = mc_raw
+        .replace(r#""AXButton""#, r#""AXTextField""#)
+        .replace(r#""element.press","#, r#""text.set","#);
+    let proj_a = computer_ir::project_snapshot(&goal_a_raw).expect("proj A");
+    let proj_b = computer_ir::project_snapshot(&goal_b_raw).expect("proj B");
+    assert!(proj_a.gaps.is_empty() && proj_b.gaps.is_empty());
+
+    let cands_a: Vec<nnbin::TrainCandidate> = proj_a.candidates.iter().map(|c| nnbin::TrainCandidate {
+        candidate_ref: c.cand_id.clone(),
+        features: computer_ir::encode_candidate(c, &proj_a.candidates, &proj_a.goal).unwrap(),
+        allowed: c.cand_id == "e-left-confirm",
+    }).collect();
+    let cands_b: Vec<nnbin::TrainCandidate> = proj_b.candidates.iter().map(|c| nnbin::TrainCandidate {
+        candidate_ref: c.cand_id.clone(),
+        features: computer_ir::encode_candidate(c, &proj_b.candidates, &proj_b.goal).unwrap(),
+        allowed: c.cand_id == "e-left-account",
+    }).collect();
+
+    let groups = vec![
+        film::FilmGroup { group_ref: "cu-flip-btn".into(), goal: proj_a.goal.goal_vec.to_vec(), candidates: cands_a, weight: 1.0 },
+        film::FilmGroup { group_ref: "cu-flip-txt".into(), goal: proj_b.goal.goal_vec.to_vec(), candidates: cands_b, weight: 1.0 },
+    ];
+    let base = nnbin::create_xavier_model(0x00c0_ffee, "cu-goal-flip", "s1a");
+    let v2 = nnbin::migrate_v1_to_v2(&base);
+    let cfg = film::FilmTrainConfig { epochs: 120, lr: 0.05, anchor: None, stop_loss: 0.01 };
+    let outcome = film::train_film(&v2, &groups, &cfg).expect("train film");
+    assert!(outcome.final_loss < outcome.initial_loss, "FiLM loss must decrease");
+    let bytes = nnbin::serialize_nnbin(&outcome.model).expect("serialize");
+    let reloaded = nnbin::parse_nnbin_bytes(&bytes).expect("reload");
+
+    let ids_a: Vec<String> = proj_a.candidates.iter().map(|c| c.cand_id.clone()).collect();
+    let scores_a = computer_ir::score_pool(&reloaded, &proj_a.candidates, &proj_a.goal).unwrap();
+    let top_a = &ids_a[computer_ir::rank_indices(&scores_a, &ids_a)[0]];
+
+    let ids_b: Vec<String> = proj_b.candidates.iter().map(|c| c.cand_id.clone()).collect();
+    let scores_b = computer_ir::score_pool(&reloaded, &proj_b.candidates, &proj_b.goal).unwrap();
+    let top_b = &ids_b[computer_ir::rank_indices(&scores_b, &ids_b)[0]];
+
+    assert_eq!(top_a, "e-left-confirm", "Goal A must pick button");
+    assert_eq!(top_b, "e-left-account", "Goal B must flip to account field");
+
+    // Reversed element order must yield identical top-1
+    let mut rev_a = proj_a.candidates.clone();
+    rev_a.reverse();
+    let rev_ids_a: Vec<String> = rev_a.iter().map(|c| c.cand_id.clone()).collect();
+    let rev_scores_a = computer_ir::score_pool(&reloaded, &rev_a, &proj_a.goal).unwrap();
+    let rev_top_a = &rev_ids_a[computer_ir::rank_indices(&rev_scores_a, &rev_ids_a)[0]];
+    assert_eq!(rev_top_a, top_a, "reversed pool must preserve top-1");
+
+    // Satisfied observations -> NOOP with zero dispatch
+    for file in ["satisfied-text.json", "app-calculator.json", "app-system-settings.json"] {
+        let text = std::fs::read_to_string(fixtures.join(file)).unwrap();
+        let proj = computer_ir::project_snapshot(&text).unwrap();
+        assert_eq!(proj.status, computer_ir::STATUS_VERIFIED_BY_OBSERVATION, "{file}");
+        assert_eq!(proj.attempted_dispatch, 0, "{file}");
+        assert_eq!(proj.claimed_achieved, 0, "{file}");
+    }
+
+    println!("{{\\"ok\\":true,\\"topA\\":\\"{top_a}\\",\\"topB\\":\\"{top_b}\\"}}");
+}`);
+  const dbDir = mkdtempSync(join(root, 'dist/cu-u2u4-'));
+  try {
+    const db = join(dbDir, 'override.sqlite3');
+    const res = spawnSync(out, [fixtures, db], {encoding: 'utf8', timeout: 120_000});
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    const summary = JSON.parse(res.stdout.trim().split('\n').pop());
+    assert.equal(summary.ok, true);
+    assert.equal(summary.topA, 'e-left-confirm');
+    assert.equal(summary.topB, 'e-left-account');
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+    rmSync(dbDir, {recursive: true, force: true});
+  }
+});

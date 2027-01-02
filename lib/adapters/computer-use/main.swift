@@ -28,14 +28,79 @@ func unique<T>(_ list: [T]) throws -> T {
     return first
 }
 
-func plan(_ request: Request) throws -> String {
+let usagePayload: Object = [
+    "ok": true,
+    "usage": "nn-computer reads one JSON request on stdin and emits one JSON receipt on stdout.",
+    "flags": ["--help", "-h"],
+    "ops": [
+        "app.list", "app.current", "app.select", "app.open", "app.activate",
+        "display.list",
+        "window.list", "window.focus", "window.move", "window.resize",
+        "element.list", "element.find", "element.read", "element.press",
+        "text.set"
+    ]
+]
+
+let cliFlagTable: [String: () throws -> Never] = [
+    "--help": { try emit(usagePayload); exit(0) },
+    "-h": { try emit(usagePayload); exit(0) },
+]
+
+func tableURL() throws -> URL {
     let root = try require(Bundle.main.executableURL).resolvingSymlinksInPath().deletingLastPathComponent()
-    let rules = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("nn-computer.operations.json")))
+    return root.appendingPathComponent("nn-computer.operations.json")
+}
+
+func loadAndValidateRules() throws -> [[String: Any]] {
+    let url = try tableURL()
+    guard let data = try? Data(contentsOf: url) else {
+        throw Failure("TABLE_FILE_MISSING", 4)
+    }
+    guard let parsed = try? JSONSerialization.jsonObject(with: data),
+          let rules = parsed as? [[String: Any]], !rules.isEmpty else {
+        throw Failure("TABLE_FILE_INVALID", 4)
+    }
+    let keys: [Data] = try rules.map { rule in
+        guard let when = rule["when"] as? [String: Any],
+              let canonical = try? JSONSerialization.data(withJSONObject: when, options: [.sortedKeys]) else {
+            throw Failure("TABLE_FILE_INVALID", 4)
+        }
+        return canonical
+    }
+    var seen = Set<Data>()
+    guard !keys.contains(where: { !seen.insert($0).inserted }) else {
+        throw Failure("TABLE_RULE_AMBIGUOUS", 4)
+    }
+    return rules
+}
+
+func decodeRequest(_ data: Data) throws -> Request {
+    guard !data.isEmpty,
+          let text = String(data: data, encoding: .utf8),
+          !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          let raw = (try? JSONSerialization.jsonObject(with: data)) as? Object else {
+        throw Failure("INVALID_JSON_INPUT", 4)
+    }
+    guard let request = try? JSONDecoder().decode(Request.self, from: data) else {
+        throw Failure("INVALID_JSON_INPUT", 4)
+    }
+    let fields = Mirror(reflecting: request).children.compactMap(\.label)
+    guard Set(raw.keys).isSubset(of: fields) else {
+        throw Failure("UNKNOWN_FIELD", 4)
+    }
+    return request
+}
+
+func plan(_ request: Request, rules: [[String: Any]]) throws -> String {
     var facts = ["op":request.op]
     facts["role"] = request.role
     let input = try JSONSerialization.data(withJSONObject: ["facts":facts,"rules":rules])
+    let engineURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cargo/bin/appsdk-table-engine")
+    guard FileManager.default.isExecutableFile(atPath: engineURL.path) else {
+        throw Failure("TABLE_ENGINE_MISSING", 4)
+    }
     let engine = Process(), stdin = Pipe(), stdout = Pipe()
-    engine.executableURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cargo/bin/appsdk-table-engine")
+    engine.executableURL = engineURL
     engine.standardInput = stdin
     engine.standardOutput = stdout
     engine.standardError = stdout
@@ -302,17 +367,22 @@ func emit(_ value: Object) throws {
     print()
 }
 do {
+    let args = Array(CommandLine.arguments.dropFirst())
+    if let first = args.first {
+        guard args.count == 1, let handler = cliFlagTable[first] else {
+            throw Failure("UNKNOWN_ARGUMENT", 4)
+        }
+        try handler()
+    }
+    let rules = try loadAndValidateRules()
     let data = FileHandle.standardInput.readDataToEndOfFile()
-    let request = try JSONDecoder().decode(Request.self,from:data)
-    let fields = Mirror(reflecting:request).children.compactMap(\.label)
-    guard let raw = try JSONSerialization.jsonObject(with:data) as? Object,
-          Set(raw.keys).isSubset(of:fields) else { throw Failure("UNKNOWN_FIELD",4) }
-    let action = try plan(request)
-    var receipt = try execute(action,request)
+    let request = try decodeRequest(data)
+    let action = try plan(request, rules: rules)
+    var receipt = try execute(action, request)
     receipt["op"] = request.op
     try emit(receipt)
 } catch {
     let failure = error as? Failure ?? Failure(String(describing:error),4)
-    try emit(["error":failure.code])
+    try emit(["ok":false,"error":failure.code])
     exit(failure.exitCode)
 }
