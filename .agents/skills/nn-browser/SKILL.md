@@ -46,6 +46,26 @@ description: "单一全局表、纯视口感知（[0, vw] x [0, vh]）与 12 算
 
 适配新页面的搜索框、提交、结果列表或续取锚点时，先用 [nn-page-search](../nn-page-search/SKILL.md)。只填写页面目标并回放验收。缺少通用算子时单独交回开发，不在适配过程中修改驱动或规则表。
 
+## Installation (schedule-neutral option)
+
+Default install keeps the 2-hour flywheel LaunchAgent. To install the same binaries and driver without registering any timer or LaunchAgent, use the supported installer flag:
+
+```sh
+node application/browser-runner/install-global.mjs --skip-build --no-timer
+```
+
+`--no-timer` still copies the binary, the driver, `search-routes.mjs`, `kinematics.mjs`, the model, and the Skill. It skips plist staging and the `~/Library/LaunchAgents` write, and the JSON receipt reports `launchAgentPlist: null`, `intervalSec: null`, and `scheduleMode: null`. Copy the reported `driverPath`, `modelPath`, and binary paths as the installed identity. `package.json` `deploy:global` still installs both timers.
+
+## Public publisher listings
+
+Contract A supports these exact homepage URLs: `https://www.ithome.com/`, `https://www.theverge.com/`, and `https://techcrunch.com/`. Use the existing command:
+
+```sh
+nn browser extract_items '{"profileId":"iso-search","url":"https://www.ithome.com/","targetCount":1,"maxSteps":24}'
+```
+
+The Rust route data in `scripts/native/publisher-routes.json` contains article path grammars, not selectors. The Table Engine assigns canonical same-origin article URLs to exposed links. Query strings and fragments are excluded, not removed. This is read-only and does not follow article links or pagination. Existing STOP requirements still apply. Report the actual count and stop reason, and inspect the returned `data.runId` with `nn browser trace` and `items: true`.
+
 ## `page_read` — structured page content
 
 Use `page_read` for a read-only extraction of visible content blocks from an HTTP(S) page. It returns ordered `heading`, `paragraph`, `code`, `table`, and `list_item` blocks collected from the main readable content. Navigation, header, footer, aside, and other page chrome are excluded. Repeated paragraphs are preserved in page order. The character budget is controlled by `maxChars` (default 12000; accepted range 1–60000).
@@ -278,3 +298,30 @@ goal='{"profileId":"iso-search","goalKind":"web_search","url":"https://duckduckg
 ### 搜索结果回放
 
 只读取 `observed` 条目的 `fieldsJson`，核对 `engine`、`query`、可见标题片段 `label` 和去重键 `key`。`linkKind=redirect` 仅表示引擎跳转引用，可能依赖原页面。`direct` 表示直接地址。两类均未验证落地页。开启翻页后按 `page` 分组，在 `trace.json` 中用 `navigation[].receiptId` 对应实际操作，核对 `source`、`href`、`arrived` 的查询词与连续页码或偏移量。回执省略引擎临时参数，维基百科可能追加 `ns0=1`。另查 `refusalCount`，如实报告中途拒绝。
+
+## Full-Lifecycle v2 Capabilities (Phases B1–B6)
+
+- **Waterfall Feed Cruise & Selective Card Drill-Down (`browse`)**:
+  `nn-browser browse --url <http(s)://...> [--profile-id <isolated-id>] [--cards <1..50>] [--drill-top <0..10>] [--filter <kw>] [--max-slides <1..12>] [--comments-top <0..20>] [--resume-token <tok>]`
+- **3-Tier Profile Isolation & Zero-Plaintext `vault://` Handles**:
+  Personal browser profiles (`Default`, `Profile 1`, `Personal`, `System`, `User`) are hard-refused (`RC=4`). Use `isolated-*` (`Tier0_Ephemeral`) for anonymous runs and `scoped-*` (`Tier1_ScopedAccount`) with `vault://<namespace>/<key>` handles (resolved exclusively at driver typing time via `NN_BROWSER_VAULT_JSON`) for authenticated sessions.
+- **4 Modular `NNBIN v2` (`16+64` FiLM) Cartridges (`chips`)**:
+  `nn-browser chips <status|sync|permute-check> [--chips-dir <p>] [--foundry-dir <p>] [--rounds <n>]` manages `op-slot-bind`, `op-trigger-actuate`, `op-card-disambig`, and `op-stack-and-phase` in `~/.nn-node/chips/nn-browser/`.
+- **Online `oMLX` Pure-Viewport Teacher & Closed-Loop Foundry Flywheel (`foundry`)**:
+  Pass `--teacher-url <http://127.0.0.1:PORT/v1/chat/completions>` (or `NN_BROWSER_TEACHER_URL`), `--teacher-tau <0..1>`, optional `--teacher-force`, and `--teacher-timeout-ms <500..120000>` on `nn-browser run` to escalate low-margin/stalled (or forced) competing steps via zero-secret, zero-URL `nnanything.nn-browser.teacher-viewport-ir.v1` with non-thinking fast JSON (`chat_template_kwargs.enable_thinking = false`, `<think>` stripping, and `teacherFailureReason` trace diagnostics). Distill and evolve cartridges via `nn-browser foundry <harvest|amplify|evolve> [--foundry-dir /Volumes/Intel/nn-browser-foundry] [--chips-dir ~/.nn-node/chips/nn-browser]`.
+- **Bounded Flywheel Incomplete-Step Growth Control (`flywheel compact`)**:
+  `FLYWHEEL_INCOMPLETE_RETENTION_RULES` enforces a hard cap on `incompleteSteps` (`incompleteCap = 32` by default, configurable via `NN_BROWSER_MAX_INCOMPLETE_STEPS` or `--max-incomplete <n>`) automatically on every `run`, `flywheel label`, and `flywheel tick`, while preserving 100% of curriculum anchors and verified `labeledSteps`. Run `nn-browser flywheel compact [--max-incomplete <n>] [--max-failed-episodes <n>] [--vacuum] [--db-path <p>]` for explicit compaction + `.memory` orphan sweep + SQLite `VACUUM`.
+- **Isolated `read --profile-id` & Inner Scroll Pane Kinematics**:
+  `nn-browser read --url <http(s)://...> [--profile-id <isolated-id>]` accepts explicit isolated profile aliases (refusing personal profiles with `RC=4`) and automatically scrolls mdBook / SPA inner `overflow-y: auto|scroll` primary panes when `document.documentElement` is `overflow: hidden`.
+
+### Sealed installer and page_read evidence
+
+Use `node application/browser-runner/install-global.mjs --skip-build --no-timer --from-commit <reviewed-sha>` (or `--no-schedule`) only after review. The installer rejects dirty sources, source input hash mismatches, and a dist binary that differs from the revision-recorded `DIST_SHA256`. `--verify-source-only` checks the seal and exits without copying. The receipt binds source and installed hashes. Before any live replacement, the full real foundry set must pass isolated sync and permute-check. There is no foundry bypass flag. A denied evaluator receipt must be repaired through foundry evaluation/publication, never by editing `allowed`.
+
+`page_read` blocks expose `contentRoot` (`article`, `main`, `[role="main"]`, or `body`) and raw `landedUrl`. Semantic regions never carry `contentFallback: body`. `publishedAt` and `publishedSource` use observed article:published_time metadata first, then visible datePublished time datetime, then publication-labelled visible text. Values are raw; no timezone is assigned. `publishedMeta` is separate metadata evidence. `publishedVisible` and `publishedVisibleSource` expose a visible timestamp in the semantic region, which alone does not establish original publication. `publicationEvidence` reports observed/absent metadata, visibleTimestamp and originalVisibleTimestamp. Missing timestamp values are omitted. Generic dates do not become publishedAt.
+
+### Declared publisher read region
+
+Some publishers wrap the article in a plain `div` and expose no native `article`, `main`, or `[role="main"]` element. `scripts/native/publisher-read-regions.json` holds the declarative read-region rows; each row is an exact landed origin, an article path grammar, one region selector, and one timestamp field selector. The Rust Table Engine selects a row uniquely for the landed URL of a `page_read` goal; the driver only applies the declaration and reports the observation. A selector never leaves the table.
+
+`contentRoot` then reports `declared_region` and no `contentFallback` field is present. The declared timestamp field contributes `publishedDeclared` / `publishedDeclaredSource: "declared_region:publication_field"` and `publicationEvidence.declaredField`. A declaration applies only when the page has no native semantic element and the selector matches exactly one visible element; zero or several matches leave the existing native scope, including `contentFallback: body`. A query string or fragment on the landed URL never selects a region.

@@ -1838,7 +1838,8 @@ const FLYWHEEL_INCOMPLETE_RETENTION_RULES: &[(
     FlywheelIncompleteDisposition,
 )] = &[
     (Some(true), None, None, FlywheelIncompleteDisposition::RetainProtectedStep),
-    (Some(false), Some(true), None, FlywheelIncompleteDisposition::RetainActiveRunTrace),
+    (Some(false), Some(true), Some(true), FlywheelIncompleteDisposition::RetainActiveRunTrace),
+    (Some(false), Some(true), Some(false), FlywheelIncompleteDisposition::PruneExcessIncompleteStep),
     (Some(false), Some(false), Some(true), FlywheelIncompleteDisposition::RetainWithinIncompleteBudget),
     (Some(false), Some(false), Some(false), FlywheelIncompleteDisposition::PruneExcessIncompleteStep),
 ];

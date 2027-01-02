@@ -400,6 +400,7 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
 
     let needs_reveal = !missing_required_slots(&ctx.ledger, &ctx.elements).is_empty();
     let mut pending_fill_by_slot: HashMap<String, String> = HashMap::new();
+    let mut named_fill_slots: HashSet<String> = HashSet::new();
     let mut first_pending_fill_expected: Option<String> = None;
     let mut echoed_fill_slots: HashSet<String> = HashSet::new();
     let mut satisfied_fill_values: HashSet<String> = HashSet::new();
@@ -422,6 +423,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         }
         match cond.cond_kind.as_str() {
             "fill_slot" => {
+                if !cond.slot_name.is_empty() {
+                    named_fill_slots.insert(cond.slot_name.clone());
+                }
                 if cond.status != "satisfied" {
                     pending_fill_count += 1;
                     if first_pending_fill_expected.is_none() && !cond.expected_value.is_empty() {
@@ -430,7 +434,9 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
                     pending_fill_by_slot
                         .insert(cond.slot_name.clone(), cond.expected_value.clone());
                 } else {
-                    echoed_fill_slots.insert(cond.slot_name.clone());
+                    if !cond.slot_name.is_empty() {
+                        echoed_fill_slots.insert(cond.slot_name.clone());
+                    }
                     if !cond.expected_value.is_empty() {
                         satisfied_fill_values.insert(cond.expected_value.clone());
                     }
@@ -497,6 +503,21 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
     let active_role_requires_pwd = ctx.lifecycle.as_ref().is_some_and(|lc| {
         lc.active_slot_role == Some(crate::browser_tables::SlotRole::SecretVaultRef)
     }) && any_exposed_password_input;
+    let has_unnamed_pending_fill = pending_fill_by_slot.contains_key("");
+    let any_exact_pending_fill_exposed = ctx.elements.iter().any(|e| {
+        e.editable
+            && e.exposure_state == "exposed"
+            && !e.target_slot_name.is_empty()
+            && pending_fill_by_slot.contains_key(&e.target_slot_name)
+    });
+    let is_role_bindable_input = |e: &ElementSnapshot| -> bool {
+        e.editable
+            && !named_fill_slots.contains(&e.target_slot_name)
+            && !matches!(
+                e.input_type.to_ascii_lowercase().as_str(),
+                "time" | "date" | "datetime-local" | "month" | "week" | "range" | "color" | "file"
+            )
+    };
     for el in &ctx.elements {
         let is_exposed = el.exposure_state == "exposed";
         let fg_ok = !ctx.frame.has_blocking_modal || el.in_modal;
@@ -562,17 +583,18 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
                 !el.current_value.is_empty() && satisfied_fill_values.contains(&el.current_value);
             let unbound_pwd_type_ok =
                 !active_role_requires_pwd || el.input_type.eq_ignore_ascii_case("password");
-            let resolved_expected = pending_fill_by_slot.get(&el.target_slot_name).or_else(|| {
-                (el.target_slot_name.is_empty()
+            let exact_slot = (!el.target_slot_name.is_empty())
+                .then(|| pending_fill_by_slot.get(&el.target_slot_name))
+                .flatten();
+            let resolved_expected = exact_slot.or_else(|| {
+                let eligible_unbound = el.target_slot_name.is_empty()
+                    || (has_unnamed_pending_fill && is_role_bindable_input(el));
+                (eligible_unbound
                     && !unbound_holds_satisfied
                     && unbound_pwd_type_ok
-                    && !ctx.elements.iter().any(|e| {
-                        e.editable
-                            && e.exposure_state == "exposed"
-                            && pending_fill_by_slot.contains_key(&e.target_slot_name)
-                    }))
-                .then_some(first_pending_fill_expected.as_ref())
-                .flatten()
+                    && !any_exact_pending_fill_exposed)
+                    .then_some(first_pending_fill_expected.as_ref())
+                    .flatten()
             });
             if let Some(expected) = resolved_expected {
                 if el.current_value != *expected {
@@ -587,11 +609,6 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             }
         }
     }
-    let any_exact_pending_fill_exposed = ctx.elements.iter().any(|e| {
-        e.editable
-            && e.exposure_state == "exposed"
-            && pending_fill_by_slot.contains_key(&e.target_slot_name)
-    });
     let any_reveal_trigger_exposed = needs_reveal
         && ctx.elements.iter().any(|e| {
             e.exposure_state == "exposed"
@@ -722,10 +739,10 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             el.surface_kind.as_str(),
             "control" | "input" | "dismiss" | "payment" | "auth" | "load_more"
         ) || el.editable
-            || el.role == "button"
-            || el.role == "link"
-            || el.role == "textbox"
-            || el.role == "menuitem_trigger";
+            || matches!(
+                el.role.as_str(),
+                "button" | "link" | "textbox" | "menuitem_trigger" | "checkbox" | "radio" | "switch"
+            );
         if !interactive_surface {
             continue;
         }
@@ -733,23 +750,27 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
         let is_exposed = el.exposure_state == "exposed";
         let is_occluded = el.exposure_state == "occluded";
         let hist = ctx.history_by_elem.get(&el.elem_key);
-        let unbound_already_echoed = el.editable
-            && el.target_slot_name.is_empty()
+        let eligible_unbound_input = el.editable
+            && (el.target_slot_name.is_empty()
+                || (has_unnamed_pending_fill && is_role_bindable_input(el)));
+        let unbound_already_echoed = eligible_unbound_input
             && !el.current_value.is_empty()
             && (satisfied_fill_values.contains(&el.current_value)
                 || first_pending_fill_expected
                     .as_ref()
                     .is_some_and(|exp| el.current_value == *exp));
-        let matches_pending_fill = pending_fill_by_slot
-            .get(&el.target_slot_name)
-            .map(|exp| el.current_value != *exp)
-            .unwrap_or(false);
-        let fill_already_echoed = echoed_fill_slots.contains(&el.target_slot_name)
-            || unbound_already_echoed
-            || pending_fill_by_slot
+        let matches_pending_fill = !el.target_slot_name.is_empty()
+            && pending_fill_by_slot
                 .get(&el.target_slot_name)
-                .map(|exp| !exp.is_empty() && el.current_value == *exp)
+                .map(|exp| el.current_value != *exp)
                 .unwrap_or(false);
+        let fill_already_echoed = (!el.target_slot_name.is_empty()
+            && (echoed_fill_slots.contains(&el.target_slot_name)
+                || pending_fill_by_slot
+                    .get(&el.target_slot_name)
+                    .map(|exp| !exp.is_empty() && el.current_value == *exp)
+                    .unwrap_or(false)))
+            || unbound_already_echoed;
         let container_confirmed = el.container_match_state == "confirmed";
         let container_excluded = el.container_match_state == "excluded";
         let container_unresolved = el.container_match_state == "unresolved";
@@ -961,8 +982,8 @@ pub fn candidates_with_timer(ctx: &DecisionContext, armed: bool) -> Vec<ActionCa
             } else {
                 (true, "open_focus_pending_input", 0.91)
             }
-        } else if el.editable
-            && el.target_slot_name.is_empty()
+        } else if eligible_unbound_input
+            && (!active_role_requires_pwd || el.input_type.eq_ignore_ascii_case("password"))
             && !el.focused
             && pending_fill_count > 0
             && !any_exact_pending_fill_exposed

@@ -1381,6 +1381,11 @@ fn refresh_goal_ledger_from_observation(
         &[SqlParam::Text(run_id.to_string())],
     )?;
 
+    let named_fill_slots: HashSet<String> = rows
+        .iter()
+        .filter(|r| r[1].as_str() == "fill_slot" && !r[2].as_str().is_empty())
+        .map(|r| r[2].as_str().to_string())
+        .collect();
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let cond_id = r[0].as_str().to_string();
@@ -1452,8 +1457,11 @@ fn refresh_goal_ledger_from_observation(
                         )?;
                     }
                 }
-                let has_explicit_slot_elem =
-                    parsed.elements.iter().any(|e| e.editable && e.target_slot_name == slot_name);
+                let has_explicit_slot_elem = !slot_name.is_empty()
+                    && parsed
+                        .elements
+                        .iter()
+                        .any(|e| e.editable && e.target_slot_name == slot_name);
                 let has_exposed_password_elem = parsed.elements.iter().any(|e| {
                     e.editable
                         && e.exposure_state == "exposed"
@@ -1465,12 +1473,19 @@ fn refresh_goal_ledger_from_observation(
                         m.slot_role == Some(browser_tables::SlotRole::SecretVaultRef)
                     });
                 for el in &parsed.elements {
-                    let slot_bound = el.target_slot_name == slot_name
-                        || (!has_explicit_slot_elem
-                            && el.editable
-                            && el.target_slot_name.is_empty()
+                    let slot_bound = if slot_name.is_empty() {
+                        el.editable
+                            && !named_fill_slots.contains(&el.target_slot_name)
                             && (!requires_pwd_elem
-                                || el.input_type.eq_ignore_ascii_case("password")));
+                                || el.input_type.eq_ignore_ascii_case("password"))
+                    } else {
+                        el.target_slot_name == slot_name
+                            || (!has_explicit_slot_elem
+                                && el.editable
+                                && el.target_slot_name.is_empty()
+                                && (!requires_pwd_elem
+                                    || el.input_type.eq_ignore_ascii_case("password")))
+                    };
                     if slot_bound && !expected_value.is_empty() && el.current_value == expected_value {
                         current_count = 1;
                         status = "satisfied".to_string();

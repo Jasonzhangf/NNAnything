@@ -1818,15 +1818,16 @@ pub fn compact_flywheel_incomplete_growth(
     }
 
     // 2. Enforce strict cap on `label_status = 'incomplete'` via FLYWHEEL_INCOMPLETE_RETENTION_RULES.
-    //    Order newest first, prioritizing `Achieved` episodes over failed episodes.
+    //    Order active run first so its trace is preserved up to `max_inc`, then `Achieved` episodes, newest first.
+    let active_rid = protect_run_id.unwrap_or("");
     let inc_rows = db.query(
         "SELECT d.decision_id, d.run_id, d.is_anchor, d.label_status,
                 COALESCE(e.status, ''), LENGTH(d.candidates_json)
          FROM decision_steps d
          LEFT JOIN episodes e ON e.run_id = d.run_id
          WHERE d.label_status = 'incomplete'
-         ORDER BY CASE WHEN e.status = 'Achieved' THEN 0 ELSE 1 END ASC, d.decision_id DESC",
-        &[],
+         ORDER BY CASE WHEN ?1 <> '' AND d.run_id = ?1 THEN 0 WHEN e.status = 'Achieved' THEN 1 ELSE 2 END ASC, d.decision_id DESC",
+        &[SqlParam::Text(active_rid.to_string())],
     )?;
 
     let recent_runs: HashSet<String> = db

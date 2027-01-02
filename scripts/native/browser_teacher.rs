@@ -1270,38 +1270,46 @@ pub fn amplify_foundry_counterfactual_shards(foundry_dir: &Path) -> Result<Ampli
                     };
                     if cands_by_role.len() >= 2 {
                         for (rk, (role, gold_indices)) in &cands_by_role {
-                            let mut ctx_r = base_ctx.clone();
                             let gold_keys: BTreeSet<&str> = gold_indices
                                 .iter()
                                 .map(|&idx| cands[idx].target_elem_key.as_str())
                                 .collect();
-                            for el in &mut ctx_r.elements {
-                                if el.editable {
-                                    el.goal_match_score = if gold_keys.contains(el.elem_key.as_str()) { 0.94 } else { 0.0 };
-                                }
-                            }
-                            ctx_r.lifecycle = Some(LifecycleContext {
-                                active_slot_role: Some(*role),
-                                ..Default::default()
-                            });
-                            let (g, vecs) = project_browser_boundary(spec.id, &ctx_r, &cands);
                             let allowed: Vec<bool> = (0..cands.len())
                                 .map(|i| gold_indices.contains(&i) && !hard_neg_mask[i])
                                 .collect();
-                            let gid = format!("{shard_id}-cf-role{rk}");
-                            if seen_group_ids.insert(gid.clone()) {
-                                if let Some(val) = serialize_projected_group(
-                                    &gid,
-                                    part_fam,
-                                    blob_sha,
-                                    &g,
-                                    &cands,
-                                    &vecs,
-                                    &allowed,
-                                    &hard_neg_mask,
-                                ) {
-                                    written_for_op.push(val.to_string());
-                                    emitted_this_shard += 1;
+                            for (suffix, inject_goal_match) in [("-pure", false), ("", true)] {
+                                let mut ctx_r = base_ctx.clone();
+                                for el in &mut ctx_r.elements {
+                                    if el.editable {
+                                        el.goal_match_score = if inject_goal_match
+                                            && gold_keys.contains(el.elem_key.as_str())
+                                        {
+                                            0.94
+                                        } else {
+                                            0.0
+                                        };
+                                    }
+                                }
+                                ctx_r.lifecycle = Some(LifecycleContext {
+                                    active_slot_role: Some(*role),
+                                    ..Default::default()
+                                });
+                                let (g, vecs) = project_browser_boundary(spec.id, &ctx_r, &cands);
+                                let gid = format!("{shard_id}-cf-role{rk}{suffix}");
+                                if seen_group_ids.insert(gid.clone()) {
+                                    if let Some(val) = serialize_projected_group(
+                                        &gid,
+                                        part_fam,
+                                        blob_sha,
+                                        &g,
+                                        &cands,
+                                        &vecs,
+                                        &allowed,
+                                        &hard_neg_mask,
+                                    ) {
+                                        written_for_op.push(val.to_string());
+                                        emitted_this_shard += 1;
+                                    }
                                 }
                             }
                         }

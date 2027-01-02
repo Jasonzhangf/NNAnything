@@ -30,8 +30,11 @@ test('installer fails closed on dirty/mismatched source and passes on clean seal
     git(probe,['config','user.email','installer-fixture@example.invalid']);
     const files = ['application/browser-runner/driver.mjs','application/browser-runner/search-routes.mjs',
       'application/browser-runner/kinematics.mjs','application/browser-runner/install-global.mjs',
-      'scripts/lib/macos-codesign.mjs','docs/skills/nn-browser/SKILL.md'];
-    for (const path of files) copyFileSync(join(root,path),join(probe,path));
+      'scripts/lib/macos-codesign.mjs','docs/skills/nn-browser/SKILL.md','.agents/skills/nn-browser/SKILL.md'];
+    for (const path of files) {
+      mkdirSync(join(probe, path, '..'), {recursive: true});
+      copyFileSync(join(root,path),join(probe,path));
+    }
     // Isolated fixture commit, carrying the exact recorded binary and reviewed source.
     mkdirSync(join(probe,'dist/bin'),{recursive:true});
     copyFileSync(join(root,'dist/bin/nn-browser'),join(probe,'dist/bin/nn-browser'));

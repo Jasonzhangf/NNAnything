@@ -45,6 +45,7 @@ const SOURCE_INPUTS = [
   "application/browser-runner/install-global.mjs",
   "scripts/lib/macos-codesign.mjs",
   "docs/skills/nn-browser/SKILL.md",
+  ".agents/skills/nn-browser/SKILL.md",
 ];
 export function verifySourceRevision(root, revision = "HEAD") {
   const git = args => execFileSync("git", args, {cwd:root});
@@ -58,6 +59,9 @@ export function verifySourceRevision(root, revision = "HEAD") {
       throw new Error(`UNSEALED_SOURCE: input mismatch: ${path}`);
     return [path, expected];
   }));
+  if (inputs["docs/skills/nn-browser/SKILL.md"] !== inputs[".agents/skills/nn-browser/SKILL.md"]) {
+    throw new Error("UNSEALED_SOURCE: repo-local .agents/skills/nn-browser/SKILL.md drifted from docs/skills/nn-browser/SKILL.md");
+  }
   const recordedInstaller = git(["show", `${sourceRevision}:application/browser-runner/install-global.mjs`]).toString();
   const digest = /export const DIST_SHA256 = "([a-f0-9]{64})";/.exec(recordedInstaller)?.[1];
   const binaryPath = `dist/bin/nn-browser${process.platform === "win32" ? ".exe" : ""}`;

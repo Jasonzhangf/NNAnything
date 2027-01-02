@@ -431,6 +431,9 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
   let modalAnchorScrollY = null;
   let lastRootScrollY = initialScrollY;
   const pendingChildPages = [];
+  const sameTabAnchorStack = [];
+  let beforeClickHref = "";
+  let childDepthBeforeClick = 1;
   const browserCtx = typeof page.context === "function" ? page.context() : space.context;
   if (browserCtx && typeof browserCtx.on === "function") {
     browserCtx.on("page", (childPage) => {
@@ -568,6 +571,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         });
       }
       const st = window.__nnViewportState;
+      st.docEpoch = pageNumber;
       const observedRevision=st.revision;
       st.frameRev += 1;
 
@@ -730,7 +734,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
       };
       const allNodes = Array.from(
         document.querySelectorAll(
-          "button, a[href], input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='menuitem'], [data-surface-kind], [data-item-key], [data-scrollable-axes], article, h1, h2, h3, [role='status']" +
+          "button, a[href], input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='menuitem'], [role='checkbox'], [role='radio'], [role='switch'], [data-surface-kind], [data-item-key], [data-scrollable-axes], article, h1, h2, h3, [role='status']" +
           (reading ? ", "+blockSelector : "") +
           (goalSpec?.goalKind === "feed_cruise" ? ", [data-card], [data-comment], [data-slide], [role='article'], [role='comment'], figure, li[id], li.story, tr.athing, tr.comtr, .comment, .commtext" : "") +
           (observeProperties ? ", [aria-label]" : ""),
@@ -1038,20 +1042,34 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         const exposureState = witnessPt ? "exposed" : "occluded";
         const tag = el.tagName.toLowerCase();
         const inputType = (el.getAttribute("type") || "").toLowerCase();
+        const nonTextInputTypes = ["button", "submit", "reset", "checkbox", "radio", "hidden", "file", "range", "color", "image"];
         const editable =
-          (tag === "input" && !["button", "submit", "checkbox", "radio", "hidden"].includes(inputType)) ||
+          (tag === "input" && !nonTextInputTypes.includes(inputType)) ||
           tag === "textarea" ||
           el.isContentEditable;
         const role =
           el.getAttribute("data-role") ||
           el.getAttribute("role") ||
-          (editable ? "textbox" : tag === "a" ? "link" : tag === "button" ? "button" : "generic");
+          (editable
+            ? "textbox"
+            : tag === "a"
+              ? "link"
+              : tag === "button" || (tag === "input" && ["button", "submit", "reset"].includes(inputType))
+                ? "button"
+                : tag === "input" && (inputType === "checkbox" || inputType === "radio")
+                  ? inputType
+                  : "generic");
+        const toggleLabel =
+          tag === "input" && (inputType === "checkbox" || inputType === "radio")
+            ? el.labels?.[0]?.innerText || el.closest("label")?.innerText || el.getAttribute("value") || ""
+            : "";
         const label = (
           el.getAttribute("aria-label") ||
           el.getAttribute("placeholder") ||
           el.innerText ||
           el.textContent ||
-          (inputType === "password" ? "" : el.value) ||
+          toggleLabel ||
+          (inputType === "password" || inputType === "checkbox" || inputType === "radio" ? "" : el.value) ||
           ""
         )
           .replace(/\s+/g, " ")
@@ -1142,7 +1160,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           } else if (inputType === "password" || /(captcha|verify human|扫码登录|安全验证)/i.test(label)) {
             surfaceKind = "auth";
           } else if (itemKey) surfaceKind = "item";
-          else if (["button", "a", "select"].includes(tag) || ["button", "link", "menuitem_trigger"].includes(role)) {
+          else if (["button", "a", "select"].includes(tag) || ["button", "link", "menuitem_trigger", "checkbox", "radio", "switch"].includes(role)) {
             surfaceKind = "control";
           } else {
             surfaceKind = "content";
@@ -1155,12 +1173,15 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           if (/(captcha|验证码|verify human)/i.test(label)) hasCaptchaBarrier = true;
         }
 
-        const containerEl = el.closest("[data-card], article, li, tr, section");
+        const semanticContainerEl = el.closest("[data-card], article, li, tr, section");
+        const containerEl =
+          semanticContainerEl ||
+          (!statusTo && goalSpec?.goalKind !== "feed_cruise" ? el.closest("form") : null);
         const containerElemKey = containerEl && containerEl !== el ? keyFor(containerEl) : "";
         const containerText = containerEl ? (containerEl.innerText || containerEl.textContent || "") : "";
         let containerMatchState = "none";
         const filter = goalSpec?.containerFilter;
-        if (filter && containerEl) {
+        if (filter && semanticContainerEl) {
           const inc = Array.isArray(filter.mustInclude) ? filter.mustInclude : [];
           const exc = Array.isArray(filter.mustExclude) ? filter.mustExclude : [];
           const low = containerText.toLowerCase();
@@ -1188,7 +1209,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
             startParsed &&
             currentUrl.origin === startParsed.origin &&
             (currentUrl.pathname !== startParsed.pathname || currentUrl.search !== startParsed.search) &&
-            (/(?:item\?id=|\/s\/|\/comments?\/|\/posts?\/|\/p\/|\/t\/)/i.test(currentUrl.href) ||
+            (/(?:item\?id=|\/s\/|\/comments?\/|\/posts?\/|\/stor(?:y|ies)\/|\/details?\/|\/articles?\/|\/p\/|\/t\/|[?&](?:id|post|story)=)/i.test(currentUrl.href) ||
               Boolean(document.querySelector("[data-comment], [role='comment'], .commtext, tr.comtr, .comment"))),
           );
           const inDetailNow = inModalNow || stackDepthArg > 1;
@@ -1302,6 +1323,18 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
               const cmOwner = el.closest("tr.comtr[id], li[id], .comment[id]") || el;
               const cmid = el.getAttribute("data-comment") || cmOwner.id || el.id || elemKey;
               itemKey = `comment:${postScope}:${cmid}`;
+              surfaceKind = "item";
+            } else if (
+              !itemKey &&
+              surfaceKind !== "control" &&
+              ((tag === "tr" && el.classList.contains("athing") && !el.classList.contains("comtr")) ||
+                (tag === "li" && el.classList.contains("story") && !el.classList.contains("comments_subtree")) ||
+                ((tag === "article" || tag === "h1" || el.hasAttribute("data-detail-header")) &&
+                  !el.closest("nav, header, footer, [role='comment'], .comment, tr.comtr"))) &&
+              (el.innerText || "").trim().length >= 6
+            ) {
+              const did = el.getAttribute("data-detail-header") || el.getAttribute("data-card") || el.id || postScope;
+              itemKey = `detail:${postScope}:${did}`;
               surfaceKind = "item";
             }
             if (commentsTop === 0 && itemKey.startsWith("comment:")) {
@@ -1834,12 +1867,17 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           const tag = el.tagName.toLowerCase();
           if (req.expectedTag && tag !== req.expectedTag) return { fresh: false };
           const inputType = (el.getAttribute("type") || "").toLowerCase();
+          const toggleLabel =
+            tag === "input" && (inputType === "checkbox" || inputType === "radio")
+              ? el.labels?.[0]?.innerText || el.closest("label")?.innerText || el.getAttribute("value") || ""
+              : "";
           const label = (
             el.getAttribute("aria-label") ||
             el.getAttribute("placeholder") ||
             el.innerText ||
             el.textContent ||
-            (inputType === "password" ? "" : el.value) ||
+            toggleLabel ||
+            (inputType === "password" || inputType === "checkbox" || inputType === "radio" ? "" : el.value) ||
             ""
           )
             .replace(/\s+/g, " ")
@@ -1862,7 +1900,28 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           if (!el.contains(topHit ?? null)) {
             return { fresh: false };
           }
-          return { fresh: true, left, top, cw, ch, hitX: cx, hitY: cy, domCount: document.getElementsByTagName("*").length };
+          const navAnchor = el.closest("a[href]");
+          const rawHref = navAnchor ? (navAnchor.getAttribute("href") || "").trim() : "";
+          const navTarget = navAnchor ? (navAnchor.getAttribute("target") || "").trim().toLowerCase() : "";
+          const willNavigateSameTab = Boolean(
+            navAnchor &&
+              rawHref &&
+              !rawHref.startsWith("#") &&
+              !/^javascript:/i.test(rawHref) &&
+              !navAnchor.hasAttribute("download") &&
+              (!navTarget || navTarget === "_self"),
+          );
+          return {
+            fresh: true,
+            left,
+            top,
+            cw,
+            ch,
+            hitX: cx,
+            hitY: cy,
+            domCount: document.getElementsByTagName("*").length,
+            willNavigateSameTab,
+          };
         }, cmd);
 
         if (!liveCheck.fresh || (cmd.revealTrigger && !sameRevealTarget(priorElements, frameNow.elements, cmd.targetElemKey))) {
@@ -1948,9 +2007,68 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
             });
           }
           pendingChildPages.length = 0;
+          beforeClickHref = typeof page.url === "function" ? page.url() : "";
+          childDepthBeforeClick = windowStack.length;
           let chooserPromise = null;
           if (cmd.attachmentPath && typeof page.waitForEvent === "function") {
             chooserPromise = page.waitForEvent("filechooser", { timeout: 1200 }).catch(() => null);
+          }
+          let waitSameTabNav = null;
+          if (
+            liveCheck.willNavigateSameTab &&
+            !cmd.attachmentPath &&
+            typeof page.on === "function" &&
+            typeof page.off === "function" &&
+            typeof page.mainFrame === "function"
+          ) {
+            const mf = page.mainFrame();
+            let navReqSeen = false;
+            let frameNavSeen = false;
+            let notify = null;
+            const onReq = (r) => {
+              if (typeof r.isNavigationRequest === "function" && r.isNavigationRequest() && r.frame() === mf) {
+                navReqSeen = true;
+                notify?.();
+              }
+            };
+            const onFrameNav = (f) => {
+              if (f === mf) {
+                frameNavSeen = true;
+                notify?.();
+              }
+            };
+            page.on("request", onReq);
+            page.on("framenavigated", onFrameNav);
+            waitSameTabNav = async () => {
+              try {
+                if (!navReqSeen && !frameNavSeen) {
+                  await new Promise((res) => {
+                    const t = setTimeout(res, 180);
+                    notify = () => {
+                      clearTimeout(t);
+                      res();
+                    };
+                  });
+                }
+                if (navReqSeen && !frameNavSeen) {
+                  await new Promise((res) => {
+                    const t = setTimeout(res, 8000);
+                    notify = () => {
+                      if (frameNavSeen) {
+                        clearTimeout(t);
+                        res();
+                      }
+                    };
+                  });
+                }
+                if ((navReqSeen || frameNavSeen) && typeof page.waitForLoadState === "function") {
+                  await page.waitForLoadState("domcontentloaded", { timeout: 8000 }).catch(() => {});
+                }
+              } finally {
+                page.off("request", onReq);
+                page.off("framenavigated", onFrameNav);
+              }
+            };
           }
           await page.mouse.down();
           await sleepMs(Math.max(2, Math.round(traj.holdMs * moveScale)));
@@ -1958,6 +2076,9 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           if (chooserPromise) {
             const chooser = await chooserPromise;
             if (chooser) await chooser.setFiles(cmd.attachmentPath);
+          }
+          if (waitSameTabNav) {
+            await waitSameTabNav();
           }
           if(loadingMore){
             loadedThrough=extracted.size;
@@ -2021,14 +2142,38 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
             pageNumber = nextDocEpoch;
           }
         }
-        if (cmd.revealTrigger) {
-          const navigation = await page.evaluate(() => ({newDocument: !window.__nnViewportState, origin: location.origin}));
-          if (navigation.newDocument) {
+        if (op === "MOUSE_CLICK_AT" && windowStack.length === childDepthBeforeClick) {
+          const navigation = await page
+            .evaluate(() => ({
+              newDocument: !window.__nnViewportState,
+              origin: location.origin,
+              href: location.href,
+            }))
+            .catch(() => ({ newDocument: false, origin: "", href: "" }));
+          if (cmd.revealTrigger && navigation.newDocument) {
             if (cmd.expectedTag !== "a" || goal.allowRevealNav === false || navigation.origin !== new URL(url).origin)
               throw new Error("REVEAL_NAVIGATION_NOT_ALLOWED");
+          }
+          const stripHash = (u) => String(u || "").split("#")[0];
+          const urlChanged =
+            Boolean(beforeClickHref) &&
+            Boolean(navigation.href) &&
+            stripHash(navigation.href) !== stripHash(beforeClickHref);
+          if (navigation.newDocument || urlChanged) {
+            sameTabAnchorStack.push({
+              scrollX: frameNow.scrollX || 0,
+              scrollY: frameNow.scrollY || 0,
+            });
             nextDocEpoch += 1;
             pageNumber = nextDocEpoch;
             windowStack[windowStack.length - 1].docEpoch = pageNumber;
+            if (!navigation.newDocument) {
+              await page
+                .evaluate((ep) => {
+                  if (window.__nnViewportState) window.__nnViewportState.docEpoch = ep;
+                }, pageNumber)
+                .catch(() => {});
+            }
           }
         }
         const afterDomCount = await page.evaluate(() => document.getElementsByTagName("*").length).catch(() => liveCheck.domCount);
@@ -2389,6 +2534,21 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
             .catch(() => {});
         } else {
           await page.goBack({ waitUntil: "domcontentloaded" }).catch(() => {});
+          nextDocEpoch += 1;
+          pageNumber = nextDocEpoch;
+          windowStack[windowStack.length - 1].docEpoch = pageNumber;
+          const anchorPt = sameTabAnchorStack.pop() || null;
+          await page
+            .evaluate(
+              ({ ep, anchor }) => {
+                if (window.__nnViewportState) window.__nnViewportState.docEpoch = ep;
+                if (anchor && Math.abs((window.scrollY || 0) - anchor.scrollY) > 2) {
+                  window.scrollTo(anchor.scrollX || 0, anchor.scrollY || 0);
+                }
+              },
+              { ep: pageNumber, anchor: anchorPt },
+            )
+            .catch(() => {});
         }
         const frame = await observeInPage();
         return {
@@ -2516,6 +2676,7 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
   let activeNodeObj = null;
   let visualLoadingSteps = Number(spec.visualLoadingSteps || 0);
   const navHistory = [url];
+  const sameTabHistory = [];
   const waitEffectsQueue = Array.isArray(spec.waitEffects) ? [...spec.waitEffects] : [];
   const pendingPreActuationReplace = new Set(
     Array.isArray(spec.replaceBeforeFirstClickIds) ? spec.replaceBeforeFirstClickIds : [],
@@ -2525,14 +2686,27 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
   const nodeToKey = new WeakMap();
   const keyToWeak = new Map();
   let liveNodes = [];
+  const nonTextMockTypes = ["button", "submit", "reset", "checkbox", "radio", "hidden", "file", "range", "color", "image"];
 
   const instantiateNode = (raw) => {
+    const normTag = String(raw.tag || "button").toLowerCase();
+    const normInputType = String(raw.inputType || "").toLowerCase();
+    const defaultRole =
+      normTag === "textarea" || Boolean(raw.contentEditable) || (normTag === "input" && !nonTextMockTypes.includes(normInputType))
+        ? "textbox"
+        : normTag === "a"
+          ? "link"
+          : normTag === "input" && (normInputType === "checkbox" || normInputType === "radio")
+            ? normInputType
+            : normTag === "button" || (normTag === "input" && ["button", "submit", "reset"].includes(normInputType))
+              ? "button"
+              : "generic";
     const obj = {
       id: String(raw.id || `n-${nextKeySeq}`),
       connected: true,
-      tag: String(raw.tag || "button").toLowerCase(),
-      role: String(raw.role || (raw.tag === "input" || raw.contentEditable ? "textbox" : "button")),
-      inputType: String(raw.inputType || ""),
+      tag: normTag,
+      role: String(raw.role || defaultRole),
+      inputType: normInputType,
       contentEditable: Boolean(raw.contentEditable),
       surfaceKind: String(raw.surfaceKind || ""),
       visibleLabel: String(raw.label ?? raw.visibleLabel ?? ""),
@@ -2727,7 +2901,7 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
       const exposureState = witness ? "exposed" : "occluded";
 
       const editable =
-        (n.tag === "input" && !["button", "submit", "checkbox", "radio", "hidden"].includes(n.inputType)) ||
+        (n.tag === "input" && !nonTextMockTypes.includes(n.inputType)) ||
         n.tag === "textarea" ||
         n.contentEditable;
       let surfaceKind = n.surfaceKind;
@@ -2740,7 +2914,7 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
           surfaceKind = "payment";
         } else if (n.inputType === "password" || /(captcha|验证码|扫码登录)/i.test(n.visibleLabel)) {
           surfaceKind = "auth";
-        } else if (["button", "a"].includes(n.tag) || ["button", "link", "menuitem_trigger"].includes(n.role)) {
+        } else if (["button", "a", "select"].includes(n.tag) || ["button", "link", "menuitem_trigger", "checkbox", "radio", "switch"].includes(n.role)) {
           surfaceKind = "control";
         } else {
           surfaceKind = "content";
@@ -3157,8 +3331,7 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
           domAddedCount += applyEffect(target.onHoverEffect);
         } else {
           if (
-            (target.tag === "input" &&
-              !["button", "submit", "checkbox", "radio", "hidden"].includes(target.inputType)) ||
+            (target.tag === "input" && !nonTextMockTypes.includes(target.inputType)) ||
             target.tag === "textarea" ||
             target.contentEditable
           ) {
@@ -3218,6 +3391,24 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
             domAddedCount += liveNodes.length;
           } else if (clickEff?.closeChildWindow && parentStack.length > 0) {
             domAddedCount += popChildWindow(clickEff.parentEffect || null);
+          } else if (clickEff?.openSameTabPage) {
+            sameTabHistory.push({
+              liveNodes,
+              extraVisibleTexts: [...extraVisibleTexts],
+              scrollX,
+              scrollY,
+              activeNodeObj,
+            });
+            const pageSpec = clickEff.openSameTabPage;
+            navHistory.push(String(pageSpec.url || `${url}#detail-${nextDocEpoch + 1}`));
+            nextDocEpoch += 1;
+            docEpoch = nextDocEpoch;
+            scrollX = 0;
+            scrollY = 0;
+            activeNodeObj = null;
+            liveNodes = (Array.isArray(pageSpec.nodes) ? pageSpec.nodes : []).map(instantiateNode);
+            extraVisibleTexts = Array.isArray(pageSpec.visibleTexts) ? [...pageSpec.visibleTexts] : [];
+            domAddedCount += liveNodes.length;
           } else {
             domAddedCount += applyEffect(clickEff);
           }
@@ -3307,7 +3498,7 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
           activeNodeObj &&
             activeNodeObj.connected &&
             ((activeNodeObj.tag === "input" &&
-              !["button", "submit", "checkbox", "radio", "hidden"].includes(activeNodeObj.inputType)) ||
+              !nonTextMockTypes.includes(activeNodeObj.inputType)) ||
               activeNodeObj.tag === "textarea" ||
               activeNodeObj.contentEditable),
         );
@@ -3544,6 +3735,14 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
           popChildWindow(null);
         } else {
           if (navHistory.length > 1) navHistory.pop();
+          if (sameTabHistory.length > 0) {
+            const prev = sameTabHistory.pop();
+            liveNodes = prev.liveNodes;
+            extraVisibleTexts = prev.extraVisibleTexts;
+            scrollX = prev.scrollX;
+            scrollY = prev.scrollY;
+            activeNodeObj = prev.activeNodeObj;
+          }
           nextDocEpoch += 1;
           docEpoch = nextDocEpoch;
         }
