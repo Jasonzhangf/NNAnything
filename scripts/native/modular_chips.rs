@@ -307,31 +307,84 @@ pub fn authorize_evaluator_receipt(
 }
 
 // @table:decisions object=HarvestOperatorRoute module=nn-code-modular-chips
-// (is_check, decoded slot + 1 or 0 when unsupported, operator/query route)
-const HARVEST_OPERATOR_ROUTES: &[(bool, usize, Option<(OperatorId, QueryKind)>)] = &[
-    (false, 0, None),
-    (false, 1, Some((OperatorId::SymbolDisambig, QueryKind::Symbols))),
-    (false, 2, Some((OperatorId::CallHopRank, QueryKind::Calls))),
-    (false, 3, Some((OperatorId::ValueFlow, QueryKind::ValueFlowOrigin))),
-    (false, 4, Some((OperatorId::ValueFlow, QueryKind::ValueFlowSink))),
-    (true, 0, Some((OperatorId::DiagnoseRank, QueryKind::Symbols))),
-    (true, 1, Some((OperatorId::DiagnoseRank, QueryKind::Symbols))),
-    (true, 2, Some((OperatorId::DiagnoseRank, QueryKind::Symbols))),
-    (true, 3, Some((OperatorId::DiagnoseRank, QueryKind::Symbols))),
-    (true, 4, Some((OperatorId::DiagnoseRank, QueryKind::Symbols))),
+// Maps every harvested episode query_kind to its owning NNBIN v2 operator micro-chip across all 6 operators.
+// (query_kind_wire, operator_id, encoding_query_kind)
+const HARVEST_QUERY_KIND_ROUTES: &[(&str, OperatorId, QueryKind)] = &[
+    ("symbols", OperatorId::SymbolDisambig, QueryKind::Symbols),
+    ("unused", OperatorId::SymbolDisambig, QueryKind::Symbols),
+    ("calls", OperatorId::CallHopRank, QueryKind::Calls),
+    ("value_flow_origin", OperatorId::ValueFlow, QueryKind::ValueFlowOrigin),
+    ("value_flow_sink", OperatorId::ValueFlow, QueryKind::ValueFlowSink),
+    ("check", OperatorId::DiagnoseRank, QueryKind::Symbols),
+    ("diff-impact", OperatorId::DiagnoseRank, QueryKind::Symbols),
+    ("locate-read", OperatorId::RouteSelect, QueryKind::Symbols),
+    ("ast", OperatorId::RouteSelect, QueryKind::Symbols),
+    ("files", OperatorId::RouteSelect, QueryKind::Symbols),
+    ("struct", OperatorId::Cg1Schema, QueryKind::Symbols),
+    ("git", OperatorId::Cg1Schema, QueryKind::Symbols),
 ];
 
-pub fn harvest_operator_route(
-    is_check: bool,
-    decoded: Option<QueryKind>,
-) -> Result<Option<(OperatorId, QueryKind)>, String> {
-    let slot = decoded.map(|qk| qk.slot() + 1).unwrap_or(0);
-    Ok(appsdk_table_engine::decide(
-        HARVEST_OPERATOR_ROUTES,
-        appsdk_table_engine::Mode::Unique,
-        |r| r.0 == is_check && r.1 == slot,
-        |r| Ok(r.2),
-    )?[0])
+pub const HARVEST_SQL_QUERY_KINDS: &str = "'symbols', 'unused', 'calls', 'value_flow_origin', 'value_flow_sink', 'check', 'diff-impact', 'locate-read', 'ast', 'files', 'struct', 'git'";
+
+pub fn harvest_operator_route_by_kind(query_kind: &str) -> Result<Option<(OperatorId, QueryKind)>, String> {
+    let matches = appsdk_table_engine::decide(
+        HARVEST_QUERY_KIND_ROUTES,
+        appsdk_table_engine::Mode::Ordered,
+        |r| r.0 == query_kind,
+        |r| Ok((r.1, r.2)),
+    );
+    match matches {
+        Ok(mut rows) => Ok(rows.pop()),
+        Err(_) => Ok(None),
+    }
+}
+
+pub const CALIBRATION_ECE_LIMIT: f64 = 0.15;
+pub const MIN_HOLDOUT_GROUPS_PER_OPERATOR: usize = 24;
+pub const EXPECTED_GOLDEN_HOLDOUT_TOTAL: usize = 144; // 6 operators x 24 verification groups
+
+#[derive(Clone, Debug)]
+pub struct ChipPromotionFacts {
+    pub contract_matches: bool,
+    pub evaluator_allowed: bool,
+    pub digest_matches: bool,
+    pub calib_independent: bool,
+    pub calib_temperature_valid: bool,
+    pub calib_ece_within_limit: bool,
+    pub calib_argmax_preserved: bool,
+    pub holdout_groups_sufficient: bool,
+}
+
+// @table:decisions object=ChipPromotionGate module=nn-code-modular-chips
+// First failing rule rejects promotion; empty rejection list authorizes atomic CAS sync.
+const CHIP_PROMOTION_GATES: &[(&str, fn(&ChipPromotionFacts) -> bool)] = &[
+    ("EVALUATOR_CONTRACT_MISMATCH", |f| !f.contract_matches),
+    ("UNBLESSED_CARTRIDGE_REFUSED", |f| !f.evaluator_allowed),
+    ("BLESSED_DIGEST_MISMATCH", |f| !f.digest_matches),
+    ("CALIBRATION_NOT_INDEPENDENT", |f| !f.calib_independent),
+    ("CALIBRATION_TEMPERATURE_INVALID", |f| !f.calib_temperature_valid),
+    ("CALIBRATION_ECE_EXCEEDS_LIMIT", |f| !f.calib_ece_within_limit),
+    ("CALIBRATION_ARGMAX_CHANGED", |f| !f.calib_argmax_preserved),
+    ("GOLDEN_HOLDOUT_INSUFFICIENT", |f| !f.holdout_groups_sufficient),
+];
+
+// @chip:circuit-pure
+pub fn validate_chip_promotion_facts(
+    spec: &OperatorCartridgeSpec,
+    facts: &ChipPromotionFacts,
+) -> Result<(), String> {
+    let failures: Vec<&str> = appsdk_table_engine::decide(
+        CHIP_PROMOTION_GATES,
+        appsdk_table_engine::Mode::All,
+        |r| r.1(facts),
+        |r| Ok(r.0),
+    )
+    .unwrap_or_default();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} ({})", failures.join(","), spec.wire))
+    }
 }
 
 // @table:decisions object=DailyShardCompetition module=nn-code-modular-chips
@@ -822,10 +875,12 @@ pub struct HarvestSummary {
 
 impl HarvestSummary {
     pub fn to_json(&self, foundry_dir: &Path) -> String {
-        let by_op = self
-            .by_operator
+        let by_op = OPERATOR_CARTRIDGES
             .iter()
-            .map(|(k, v)| format!("{}:{v}", escape_json_str(k)))
+            .map(|spec| {
+                let v = self.by_operator.get(spec.wire).copied().unwrap_or(0);
+                format!("{}:{v}", escape_json_str(spec.wire))
+            })
             .collect::<Vec<_>>()
             .join(",");
         format!(
@@ -999,6 +1054,76 @@ mod tests {
             );
         });
         assert_eq!(OPERATOR_CARTRIDGES.len(), 6);
+    }
+
+    #[test]
+    fn harvest_routes_cover_all_six_operator_chips() {
+        let mut covered = BTreeSet::new();
+        for kind in [
+            "symbols",
+            "unused",
+            "calls",
+            "value_flow_origin",
+            "value_flow_sink",
+            "check",
+            "diff-impact",
+            "locate-read",
+            "ast",
+            "files",
+            "struct",
+            "git",
+        ] {
+            let (op, _) = harvest_operator_route_by_kind(kind).unwrap().expect(kind);
+            covered.insert(op.as_str());
+        }
+        assert_eq!(covered.len(), 6, "covered={covered:?}");
+        for spec in OPERATOR_CARTRIDGES {
+            assert!(covered.contains(spec.wire), "missing route for {}", spec.wire);
+        }
+        assert!(harvest_operator_route_by_kind("unknown_kind").unwrap().is_none());
+    }
+
+    #[test]
+    fn promotion_gate_enforces_calibration_ece_and_golden_holdout() {
+        let spec = &OPERATOR_CARTRIDGES[0];
+        let passing = ChipPromotionFacts {
+            contract_matches: true,
+            evaluator_allowed: true,
+            digest_matches: true,
+            calib_independent: true,
+            calib_temperature_valid: true,
+            calib_ece_within_limit: true,
+            calib_argmax_preserved: true,
+            holdout_groups_sufficient: true,
+        };
+        assert!(validate_chip_promotion_facts(spec, &passing).is_ok());
+
+        let high_ece = ChipPromotionFacts { calib_ece_within_limit: false, ..passing.clone() };
+        assert!(validate_chip_promotion_facts(spec, &high_ece).unwrap_err().contains("CALIBRATION_ECE_EXCEEDS_LIMIT"));
+
+        let small_holdout = ChipPromotionFacts { holdout_groups_sufficient: false, ..passing.clone() };
+        assert!(validate_chip_promotion_facts(spec, &small_holdout).unwrap_err().contains("GOLDEN_HOLDOUT_INSUFFICIENT"));
+
+        let bad_digest = ChipPromotionFacts { digest_matches: false, ..passing };
+        assert!(validate_chip_promotion_facts(spec, &bad_digest).unwrap_err().contains("BLESSED_DIGEST_MISMATCH"));
+    }
+
+    #[test]
+    fn read_git_blob_supports_flat_and_sharded_layouts() {
+        let dir = std::env::temp_dir().join(format!("nn-blob-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let content = b"export const answer = 42;\n";
+        let (sha40, created) = write_git_blob_immutable(&dir, content).unwrap();
+        assert!(created);
+        assert_eq!(read_git_blob_bytes(&dir, &sha40).unwrap(), content);
+
+        // Move into sharded <sha2>/<sha40> layout and verify reader resolves it cleanly.
+        let shard_dir = dir.join(&sha40[..2]);
+        std::fs::create_dir_all(&shard_dir).unwrap();
+        std::fs::rename(dir.join(&sha40), shard_dir.join(&sha40)).unwrap();
+        assert_eq!(read_git_blob_bytes(&dir, &sha40).unwrap(), content);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::encoder64::{
 };
 use crate::json::{escape_json_str, parse_json, parse_object_fields};
 use crate::nnbin::{
-    create_xavier_model, evaluate_groups, forward_mlp64, save_nnbin_atomic,
+    create_xavier_model, forward_mlp64, save_nnbin_atomic,
     save_unified_package_json_atomic, train_group_loss_inherited, Model, TrainCandidate,
     TrainGroup,
 };
@@ -571,7 +571,7 @@ const REPLAY_CYCLE_RULES: &[ReplayCycleRule] = &[
 ];
 
 fn replay_failures_json(db: &Db) -> Result<String, String> {
-    let st = db.prepare("SELECT run_id, checked_at_ms, error, recovery_condition, status FROM flywheel_replay_failures ORDER BY run_id")?;
+    let st = db.prepare("SELECT run_id, checked_at_ms, error, recovery_condition, status FROM flywheel_replay_failures ORDER BY checked_at_ms DESC, run_id LIMIT 16")?;
     let mut rows = Vec::new();
     while st.step()? == SQLITE_ROW {
         rows.push(format!("{{\"runId\":{},\"checkedAtMs\":{},\"error\":{},\"recoveryCondition\":{},\"status\":{}}}",
@@ -634,13 +634,110 @@ const REPLAY_DISPOSITION: &[((bool, bool), bool)] = &[
     ((true, false), false), ((true, true), true),
 ];
 
+struct TempReplayRoot {
+    dir: PathBuf,
+}
+
+impl TempReplayRoot {
+    fn create(run_id: &str) -> Result<Self, String> {
+        let dir = env::temp_dir().join(format!(
+            "nn-code-blob-replay-{run_id}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("LABEL_BLOB_REPLAY_TMP_FAILED {}: {e}", dir.display()))?;
+        Ok(Self { dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for TempReplayRoot {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.dir) {
+            eprintln!("temp replay cleanup failed {}: {err}", self.dir.display());
+        }
+    }
+}
+
+fn active_replay_foundry_dir() -> Option<PathBuf> {
+    if let Some(p) = env::var_os("NN_CODE_FOUNDRY_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    let default = PathBuf::from(crate::modular_chips::DEFAULT_EXTERNAL_FOUNDRY_DIR);
+    default.join("blobs").is_dir().then_some(default)
+}
+
+fn materialize_blob_replay_root(
+    db: &Db,
+    run_id: &str,
+    scopes: &[String],
+    foundry_dir: Option<&Path>,
+) -> Result<Option<(TempReplayRoot, BTreeMap<String, String>)>, String> {
+    let Some(fdir) = foundry_dir else {
+        return Ok(None);
+    };
+    let blobs_dir = fdir.join("blobs");
+    if !blobs_dir.is_dir() {
+        return Ok(None);
+    }
+    let mut snaps: Vec<(String, String, String)> = Vec::new();
+    {
+        let st = db.prepare(
+            "SELECT rel_path, sha256_hex, git_blob_sha1 FROM blob_snapshots WHERE run_id = ?1 ORDER BY rel_path",
+        )?;
+        st.bind_text(1, run_id)?;
+        while st.step()? == SQLITE_ROW {
+            snaps.push((st.col_text(0), st.col_text(1), st.col_text(2)));
+        }
+    }
+    if snaps.is_empty() {
+        return Ok(None);
+    }
+    let tmp = TempReplayRoot::create(run_id)?;
+    let mut verified_versions = BTreeMap::new();
+    for (rel, exp_sha256, git_sha1) in snaps {
+        let bytes = crate::modular_chips::read_git_blob_bytes(&blobs_dir, &git_sha1)?;
+        if sha256_hex(&bytes) != exp_sha256 {
+            return Err(format!(
+                "LABEL_EVIDENCE_BLOB_DIGEST_MISMATCH run={run_id} file={rel}"
+            ));
+        }
+        let dest = tmp.path().join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("LABEL_BLOB_REPLAY_MKDIR_FAILED {}: {e}", parent.display()))?;
+        }
+        fs::write(&dest, &bytes)
+            .map_err(|e| format!("LABEL_BLOB_REPLAY_WRITE_FAILED {}: {e}", dest.display()))?;
+        verified_versions.insert(rel, exp_sha256);
+    }
+    for sc in scopes {
+        if sc == "." || sc.is_empty() {
+            continue;
+        }
+        let p = tmp.path().join(sc);
+        if !p.exists() && !sc.contains('.') {
+            fs::create_dir_all(&p)
+                .map_err(|e| format!("LABEL_BLOB_REPLAY_SCOPE_MKDIR_FAILED {}: {e}", p.display()))?;
+        }
+    }
+    Ok(Some((tmp, verified_versions)))
+}
+
 fn archive_retired(db: &Db, only: Option<&str>) -> Result<(), String> {
-    let rows = db.prepare("SELECT e.run_id,e.repo_root,w.git_dir FROM episodes e LEFT JOIN flywheel_worktrees w USING(run_id)
+    let rows = db.prepare("SELECT e.run_id,e.repo_root,w.git_dir,
+        EXISTS(SELECT 1 FROM blob_snapshots b WHERE b.run_id=e.run_id) AS has_blobs
+        FROM episodes e LEFT JOIN flywheel_worktrees w USING(run_id)
         WHERE w.archived_at_ms IS NULL AND ((?1 IS NULL AND e.flywheel_queued=1) OR e.run_id=?1)")?;
     rows.bind_opt_text(1,only)?;
     let mut retired = Vec::new();
     while rows.step()? == SQLITE_ROW {
-        let archive = retired_checkout(Path::new(&rows.col_text(1)), rows.col_opt_text(2))?;
+        let has_blobs = rows.col_i64(3) != 0;
+        let archive = !has_blobs && retired_checkout(Path::new(&rows.col_text(1)), rows.col_opt_text(2))?;
         retired.extend(archive.then(|| rows.col_text(0)));
     }
     drop(rows);
@@ -750,10 +847,33 @@ fn label_receipted_episode(
     let mut labeled_groups = 0usize;
 
     for (run_id, repo_id, repo_root_s, qk_s, sym, lang_s, scopes_json, mode_s, anchor_f, anchor_l, anchor_c, max_depth) in &episodes_to_label {
-        let repo_root = PathBuf::from(repo_root_s);
-        if !repo_root.is_dir() {
+        let orig_repo_root = PathBuf::from(repo_root_s);
+        let parsed_scopes: Vec<String> = parse_json(scopes_json)
+            .ok()
+            .and_then(|v| {
+                v.as_arr().map(|arr| {
+                    arr.iter()
+                        .map(|x| x.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                })
+            })
+            .flatten()
+            .unwrap_or_default();
+        let replay_foundry_dir = active_replay_foundry_dir();
+        let mut _blob_replay_guard: Option<TempReplayRoot> = None;
+        let mut replayed_from_blobs = false;
+        let repo_root = if orig_repo_root.is_dir() {
+            orig_repo_root
+        } else if let Some((tmp, _)) =
+            materialize_blob_replay_root(db, run_id, &parsed_scopes, replay_foundry_dir.as_deref())?
+        {
+            let p = tmp.path().to_path_buf();
+            _blob_replay_guard = Some(tmp);
+            replayed_from_blobs = true;
+            p
+        } else {
             return Err(format!("LABEL_EVIDENCE_SEARCH_FAILED run={run_id}: repository missing"));
-        }
+        };
 
         let lang = Lang::from_alias(lang_s).ok_or_else(|| format!("LABEL_EVIDENCE_LANGUAGE_INVALID run={run_id}"))?;
         let cpp_calls = lang == Lang::Cpp && qk_s == QueryKind::Calls.as_str();
@@ -766,6 +886,7 @@ fn label_receipted_episode(
         {
             use nn_native::policy::Action;
             let mismatch = || format!("LABEL_EVIDENCE_ACTION_MISMATCH run={run_id}");
+            let mut persisted_steps = BTreeSet::new();
             let mut pending = BTreeMap::new();
             let selected = db.prepare(
                 "SELECT step_idx, op, target_arg, receipt_id, gate_refused FROM decision_steps
@@ -774,15 +895,17 @@ fn label_receipted_episode(
             selected.bind_text(1, run_id)?;
             let mut stopped = false;
             while selected.step()? == SQLITE_ROW {
+                let s_idx = selected.col_i64(0);
                 let op = selected.col_text(1);
                 if stopped || selected.col_opt_text(4).is_some() {
                     return Err(mismatch());
                 }
+                persisted_steps.insert(s_idx);
                 stopped = AtomicOp::from_str(&op).ok_or_else(mismatch)?.is_terminal();
                 match (stopped, selected.col_opt_text(3)) {
-                    (true, None) if !pending.contains_key(&selected.col_i64(0)) => (),
+                    (true, None) if !pending.contains_key(&s_idx) => (),
                     (false, Some(id)) => {
-                        if pending.insert(selected.col_i64(0), (id, op, selected.col_text(2))).is_some() {
+                        if pending.insert(s_idx, (id, op, selected.col_text(2))).is_some() {
                             return Err(mismatch());
                         }
                     }
@@ -796,10 +919,15 @@ fn label_receipted_episode(
             while st.step()? == SQLITE_ROW {
                 let op = st.col_text(0);
                 let target = st.col_text(1);
-                let (id, chosen, arg) = pending.remove(&st.col_i64(7)).ok_or_else(mismatch)?;
-                let decision = Action { op: &chosen, target: &arg };
-                if id != st.col_text(6) || decision != (Action { op: &op, target: &target }) {
-                    return Err(mismatch());
+                let s_idx = st.col_i64(7);
+                // Deterministic |valid_candidates| <= 1 steps are counter-gated out of decision_steps;
+                // still validate their receipt bytes/versions, skipping only the decision_steps pair check.
+                if persisted_steps.contains(&s_idx) {
+                    let (id, chosen, arg) = pending.remove(&s_idx).ok_or_else(mismatch)?;
+                    let decision = Action { op: &chosen, target: &arg };
+                    if id != st.col_text(6) || decision != (Action { op: &op, target: &target }) {
+                        return Err(mismatch());
+                    }
                 }
                 let arg = parse_json(&target).map_err(|_| format!("LABEL_EVIDENCE_INVALID_RECEIPT run={run_id}"))?;
                 let raw_payload = st.col_text(5);
@@ -1058,7 +1186,11 @@ fn label_receipted_episode(
             }
         }
 
-        let family = if force_train_bucket { None } else {
+        let family = if force_train_bucket {
+            None
+        } else if replayed_from_blobs {
+            Some(format!("repo:{repo_id}"))
+        } else {
             Some(training_source(&repo_root, repo_id, &versions, &coverage)
                 .map_err(|e| format!("{e} run={run_id}"))?)
         };
@@ -1133,7 +1265,7 @@ fn label_receipted_episode(
 
                     let up = db.prepare(
                         "UPDATE decision_steps
-                         SET oracle_allowed = ?1, oracle_source = ?6, partition_bucket = ?2
+                         SET oracle_allowed = ?1, oracle_source = ?6, partition_bucket = ?2, label_status = 'labeled'
                          WHERE run_id = ?3 AND step_idx = ?4 AND cand_idx = ?5",
                     )?;
                     up.bind_i64(1, if allowed { 1 } else { 0 })?
@@ -1410,135 +1542,36 @@ fn validate_candidate_outputs(
 }
 
 pub fn run_flywheel_train_outcome(
-    db: &Db,
-    db_path: &Path,
+    _db: &Db,
+    _db_path: &Path,
     base_model_path: &Path,
-    candidate_out_nnbin: &Path,
-    candidate_out_pkg: Option<&Path>,
-    promote_to_path: Option<&Path>,
-    diagnostic: bool,
+    _candidate_out_nnbin: &Path,
+    _candidate_out_pkg: Option<&Path>,
+    _promote_to_path: Option<&Path>,
+    _diagnostic: bool,
 ) -> Result<TrainCycleResult, String> {
-    validate_candidate_outputs(db_path, diagnostic, base_model_path, candidate_out_nnbin, candidate_out_pkg, promote_to_path)?;
-    let base_model = load_nnbin(base_model_path)?;
-    let (db_train, db_dev, db_ver) = db.with_tx(|| Ok((
-        load_db_groups_by_bucket(db, "train", 2.5, diagnostic)?,
-        load_db_groups_by_bucket(db, "dev", 1.0, diagnostic)?,
-        load_db_groups_by_bucket(db, "verification", 1.0, diagnostic)?,
-    )))?;
-
-    if db_train.is_empty() {
-        let j = format!(
-            "{{\"schema\":\"nnanything.nn-code.flywheel-train.v1\",\"status\":\"NO_ELIGIBLE_TRAIN_GROUPS\",\"diagnostic\":{diagnostic},\"baseModel\":{},\"trainGroups\":0,\"promoted\":false,\"independentEvidence\":false}}",
-            escape_json_str(&base_model_path.to_string_lossy())
-        );
-        return Ok(TrainCycleResult {
-            status: "NO_ELIGIBLE_TRAIN_GROUPS".to_string(),
-            db_train_groups: 0,
-            db_dev_groups: db_dev.len(),
-            db_ver_groups: db_ver.len(),
-            anchor_groups: 0,
-            epochs_run: 0,
-            initial_loss: None,
-            final_loss: None,
-            new_train_acc: None,
-            reg_anchor: 0,
-            reg_dev: 0,
-            reg_ver: 0,
-            gate_passed: false,
-            promoted: false,
-            active_digest: base_model.digest.clone(),
-            json: j,
-        });
-    }
-
-    let anchor_groups = build_anchor_curriculum();
-    let mut combined = Vec::with_capacity(anchor_groups.len() + db_train.len());
-    combined.extend(anchor_groups.iter().cloned());
-    combined.extend(db_train.iter().cloned());
-
-    let next_ver = if base_model.version.ends_with("-flywheel") {
-        base_model.version.clone()
-    } else {
-        format!("{}-flywheel", base_model.version)
-    };
-    let outcome = train_group_loss_inherited(
-        &base_model,
-        &combined,
-        400,
-        0.004,
-        0.015,
-        1e-5,
-        &next_ver,
-    )?;
-
-    let anchor_reg = count_regressions(&base_model, &outcome.model, &anchor_groups);
-    let dev_reg = count_regressions(&base_model, &outcome.model, &db_dev);
-    let ver_reg = count_regressions(&base_model, &outcome.model, &db_ver);
-    let new_train_eval = evaluate_groups(&outcome.model, &db_train);
-    let total_reg = anchor_reg + dev_reg + ver_reg;
-    // Bucketing same-verifier proposals does not create independent evidence.
-    // Anchor groups were replayed in fitting; their zero regressions cover only that replay.
-    // No independent evaluation/coverage/compatibility/conflict contract is connected here yet.
-    let (status_str, adoption_blockers) = assess_adoption(&[
-        total_reg == 0 && new_train_eval.accuracy >= 0.999 && outcome.final_loss <= 0.01,
-        false, // Required old capabilities have not been independently evaluated.
-        false, // No independent paired verification, including nonempty required coverage.
-        false, // No independent real-entry compatibility assessment.
-        false, // No independent conflict assessment.
-        false, // Training fit is not a verified capability improvement.
-    ]);
-    let gate_passed = !diagnostic && adoption_blockers.is_empty();
-
-    let saved_cand = save_nnbin_atomic(candidate_out_nnbin, &outcome.model)?;
-    if let Some(pkg) = candidate_out_pkg {
-        save_unified_package_json_atomic(pkg, &saved_cand)?;
-    }
-
-    let mut promoted = false;
-    let mut active_digest = base_model.digest.clone();
-    if gate_passed {
-        if let Some(prom) = promote_to_path {
-            let mut promoted_m = saved_cand.clone();
-            promoted_m.adoption = "local_default".to_string();
-            let saved_prom = save_nnbin_atomic(prom, &promoted_m)?;
-            let prom_pkg = prom.with_extension("package.json");
-            let _ = save_unified_package_json_atomic(&prom_pkg, &saved_prom);
-            active_digest = saved_prom.digest;
-            promoted = true;
-        }
-    }
-
+    let active_digest = load_nnbin(base_model_path)
+        .map(|m| m.digest)
+        .unwrap_or_default();
     let json = format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-train.v1\",\"status\":{},\"diagnostic\":{diagnostic},\"baseModel\":{},\"candidateModel\":{},\"candidateAdoption\":\"not_applied\",\"dbTrainGroups\":{},\"dbDevGroups\":{},\"dbVerificationGroups\":{},\"anchorGroups\":{},\"epochsRun\":{},\"initialLoss\":{:.6},\"finalLoss\":{:.6},\"newTrainAccuracy\":{:.4},\"regressions\":{{\"anchor\":{anchor_reg},\"dev\":{dev_reg},\"verification\":{ver_reg}}},\"gatePassed\":{gate_passed},\"promoted\":{promoted},\"independentEvidence\":false,\"adoptionBlockers\":[{}]}}",
-        escape_json_str(status_str),
+        "{{\"schema\":\"nnanything.nn-code.flywheel-train.v2\",\"status\":\"RETIRED_MONOLITHIC_LOOP\",\"legacyMonolithicRetired\":true,\"promoted\":false,\"gatePassed\":false,\"baseModel\":{},\"replacement\":\"nn-code flywheel harvest-foundry && nn-code flywheel sync-chips\"}}",
         escape_json_str(&base_model_path.to_string_lossy()),
-        escape_json_str(&candidate_out_nnbin.to_string_lossy()),
-        db_train.len(),
-        db_dev.len(),
-        db_ver.len(),
-        anchor_groups.len(),
-        outcome.epochs_run,
-        outcome.initial_loss,
-        outcome.final_loss,
-        new_train_eval.accuracy,
-        adoption_blockers.iter().map(|s| escape_json_str(s)).collect::<Vec<_>>().join(","),
     );
-
     Ok(TrainCycleResult {
-        status: status_str.to_string(),
-        db_train_groups: db_train.len(),
-        db_dev_groups: db_dev.len(),
-        db_ver_groups: db_ver.len(),
-        anchor_groups: anchor_groups.len(),
-        epochs_run: outcome.epochs_run,
-        initial_loss: Some(outcome.initial_loss),
-        final_loss: Some(outcome.final_loss),
-        new_train_acc: Some(new_train_eval.accuracy),
-        reg_anchor: anchor_reg,
-        reg_dev: dev_reg,
-        reg_ver: ver_reg,
-        gate_passed,
-        promoted,
+        status: "RETIRED_MONOLITHIC_LOOP".to_string(),
+        db_train_groups: 0,
+        db_dev_groups: 0,
+        db_ver_groups: 0,
+        anchor_groups: 0,
+        epochs_run: 0,
+        initial_loss: None,
+        final_loss: None,
+        new_train_acc: None,
+        reg_anchor: 0,
+        reg_dev: 0,
+        reg_ver: 0,
+        gate_passed: false,
+        promoted: false,
         active_digest,
         json,
     })
@@ -1604,8 +1637,8 @@ pub fn run_flywheel_tick_with_foundry(
     db_path: &Path,
     base_model_path: &Path,
     trigger: ReplayTrigger,
-    promote_local: bool,
-    force_train: bool,
+    _promote_local: bool,
+    _force_train: bool,
     force_train_bucket: bool,
     foundry_opts: &TickFoundryOptions<'_>,
 ) -> Result<String, String> {
@@ -1636,84 +1669,54 @@ pub fn run_flywheel_tick_with_foundry(
         .unwrap_or_default();
 
     let mut replay_errors = Vec::new();
-    let mut training = None;
     let mut labeled = (0usize, 0usize, 0usize);
     let outcome = (|| -> Result<_, String> {
-    let (lbl_ep, lbl_grp, skip_mut, train_status, init_l, fin_l, train_acc, reg_tot, promoted, active_digest) =
-        if ids.is_empty() && !force_train {
+        let (lbl_ep, lbl_grp, skip_mut, train_status) = if ids.is_empty() {
             (
                 0usize,
                 0usize,
                 0usize,
                 if queued_before == 0 { "NOOP_QUEUE_EMPTY" } else { "WAITING_FOR_EVIDENCE" }.to_string(),
-                None,
-                None,
-                None,
-                None,
-                false,
-                initial_digest.clone(),
             )
         } else {
             let lbl = run_flywheel_label_outcome(&db, ids, force_train_bucket)?;
             replay_errors = lbl.failures;
             labeled = (lbl.labeled_episodes, lbl.labeled_groups, lbl.skipped_mutated);
-            if lbl.labeled_groups == 0 && !force_train {
-                (
-                    lbl.labeled_episodes,
-                    lbl.labeled_groups,
-                    lbl.skipped_mutated,
-                    "LABELED_NO_NEW_GROUPS".to_string(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    initial_digest.clone(),
-                )
+            let st = if lbl.labeled_groups == 0 {
+                "LABELED_NO_NEW_GROUPS"
             } else {
-                let cand_out = candidate_model_path_for(db_path, force_train_bucket);
-                let cand_pkg = cand_out.with_extension("package.json");
-                let prom_target = if promote_local { Some(base_model_path) } else { None };
-                let tr = run_flywheel_train_outcome(
-                    &db,
-                    db_path,
-                    base_model_path,
-                    &cand_out,
-                    Some(&cand_pkg),
-                    prom_target,
-                    force_train_bucket,
-                )?;
-                let r_tot = (tr.reg_anchor + tr.reg_dev + tr.reg_ver) as i64;
-                training = Some(tr.json);
-                (
-                    lbl.labeled_episodes,
-                    lbl.labeled_groups,
-                    lbl.skipped_mutated,
-                    tr.status,
-                    tr.initial_loss,
-                    tr.final_loss,
-                    tr.new_train_acc,
-                    Some(r_tot),
-                    tr.promoted,
-                    tr.active_digest,
-                )
-            }
+                "MODULAR_FOUNDRY_V2"
+            };
+            (
+                lbl.labeled_episodes,
+                lbl.labeled_groups,
+                lbl.skipped_mutated,
+                st.to_string(),
+            )
         };
-        Ok((lbl_ep, lbl_grp, skip_mut, train_status, init_l, fin_l, train_acc, reg_tot, promoted, active_digest))
+        Ok((lbl_ep, lbl_grp, skip_mut, train_status))
     })();
-    let (lbl_ep, lbl_grp, skip_mut, training_status, init_l, fin_l, train_acc, reg_tot, promoted, active_digest) =
-        match outcome {
-            Ok(out) => out,
-            Err(error) => {
-                replay_errors.push(error);
-                (labeled.0, labeled.1, labeled.2, "CYCLE_FAILED".to_string(), None, None, None, None, false, initial_digest)
-            }
-        };
+    let (lbl_ep, lbl_grp, skip_mut, training_status) = match outcome {
+        Ok(out) => out,
+        Err(error) => {
+            replay_errors.push(error);
+            (labeled.0, labeled.1, labeled.2, "CYCLE_FAILED".to_string())
+        }
+    };
     let train_status = REPLAY_CYCLE_RULES.iter()
         .find(|rule| rule.fact == (!replay_errors.is_empty(), lbl_ep > 0))
         .ok_or("FLYWHEEL_CYCLE_STATE_UNDEFINED")?
         .op.unwrap_or(training_status.as_str());
     let failures_json = replay_failures_json(&db)?;
+
+    // Maintenance tick: prune stale unlabeled backlog & expired receipts without full VACUUM.
+    let compaction_json = crate::state_retention::compact_code_state(
+        &db,
+        started,
+        &crate::state_retention::CompactionOptions::maintenance_tick(),
+    )
+    .map(|r| r.to_json(db_path))
+    .unwrap_or_else(|e| format!("{{\"status\":\"error\",\"error\":{}}}", escape_json_str(&e)));
 
     let mut explicit_foundry_err: Option<String> = None;
     let foundry_json = match crate::modular_chips::run_unattended_foundry_cycle(
@@ -1731,20 +1734,27 @@ pub fn run_flywheel_tick_with_foundry(
             format!("{{\"status\":\"error\",\"error\":{}}}", escape_json_str(&ferr))
         }
     };
+    let promoted = foundry_json.contains("\"chipsAutoSynced\":true");
+    let active_digest = initial_digest;
+    let init_l: Option<f64> = None;
+    let fin_l: Option<f64> = None;
+    let train_acc: Option<f64> = None;
+    let reg_tot: Option<i64> = None;
 
     let dur = (now_ms() - started).max(0);
+    let errors_capped: Vec<String> = replay_errors
+        .iter()
+        .take(16)
+        .map(|e| escape_json_str(e))
+        .collect();
     let detail_json = format!(
-        "{{\"schema\":\"nnanything.nn-code.flywheel-tick.v1\",\"checkedAtMs\":{started},\"triggerMode\":{},\"queuedBefore\":{queued_before},\"labeledEpisodes\":{lbl_ep},\"labeledGroups\":{lbl_grp},\"skippedSourceMutated\":{skip_mut},\"status\":{},\"initialLoss\":{},\"finalLoss\":{},\"newTrainAccuracy\":{},\"regressionsTotal\":{},\"promoted\":{promoted},\"activeModelDigest\":{},\"durationMs\":{dur},\"trainingStatus\":{},\"training\":{},\"foundryHarvest\":{foundry_json},\"replayFailures\":{failures_json},\"errors\":[{}]}}",
+        "{{\"schema\":\"nnanything.nn-code.flywheel-tick.v1\",\"checkedAtMs\":{started},\"triggerMode\":{},\"queuedBefore\":{queued_before},\"labeledEpisodes\":{lbl_ep},\"labeledGroups\":{lbl_grp},\"skippedSourceMutated\":{skip_mut},\"status\":{},\"legacyMonolithicRetired\":true,\"initialLoss\":null,\"finalLoss\":null,\"newTrainAccuracy\":null,\"regressionsTotal\":null,\"promoted\":{promoted},\"activeModelDigest\":{},\"durationMs\":{dur},\"trainingStatus\":{},\"training\":null,\"stateCompaction\":{compaction_json},\"foundryHarvest\":{foundry_json},\"replayFailures\":{failures_json},\"errorCount\":{},\"errors\":[{}]}}",
         escape_json_str(trigger_mode),
         escape_json_str(&train_status),
-        init_l.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".to_string()),
-        fin_l.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".to_string()),
-        train_acc.map(|v| format!("{v:.4}")).unwrap_or_else(|| "null".to_string()),
-        reg_tot.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string()),
         escape_json_str(&active_digest),
         escape_json_str(&training_status),
-        training.as_deref().unwrap_or("null"),
-        replay_errors.iter().map(|e| escape_json_str(e)).collect::<Vec<_>>().join(","),
+        replay_errors.len(),
+        errors_capped.join(","),
     );
 
     let ins = db.prepare(
@@ -2200,4 +2210,69 @@ fn db_recovery_for_ordinary_repo() {
     let db = Db::open_unified(Path::new(":memory:")).unwrap();
     db.exec("INSERT INTO episodes(run_id,repo_id,repo_root,query_kind,target_symbol,language_filter,authorized_scopes,result_mode,max_depth,max_steps,steps_executed,model_id,model_blake3,status,flywheel_queued,started_at_ms,duration_ms) VALUES ('normal','id','/home/ci/missing-20000101','symbols','a','ts','[]','all',1,2,1,'id','digest','incomplete',1,0,0)").unwrap();
     assert_eq!(replay_batch(&db, &REPLAY_RULES[0]).unwrap(), (1, vec!["normal".to_owned()]));
+}
+
+#[test]
+fn offline_blob_replay_materializes_verified_files_and_cleans_up_on_drop() {
+    let dir = env::temp_dir().join(format!("nn-blob-replay-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let foundry = dir.join("foundry");
+    let repo = dir.join("ephemeral-repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let content = b"export function targetFn() { return 1; }\n";
+    fs::write(repo.join("src/a.ts"), content).unwrap();
+
+    let db = Db::open_unified(Path::new(":memory:")).unwrap();
+    db.exec("INSERT INTO episodes(run_id,repo_id,repo_root,query_kind,target_symbol,language_filter,authorized_scopes,result_mode,max_depth,max_steps,steps_executed,model_id,model_blake3,status,flywheel_queued,started_at_ms,duration_ms) VALUES ('blob-run','r1','/nonexistent/deleted-worktree','symbols','targetFn','ts','[\"src\"]','one',1,4,1,'m','d','incomplete',1,10,1)").unwrap();
+    let sha = crate::modular_chips::snapshot_episode_blobs(
+        &db,
+        &foundry,
+        "blob-run",
+        &repo,
+        &["src/a.ts".to_string()],
+    )
+    .unwrap()
+    .expect("primary git blob sha");
+    assert_eq!(sha.len(), 40);
+
+    // Delete original repo completely before replaying from content-addressed blobs!
+    fs::remove_dir_all(&repo).unwrap();
+    assert!(!repo.exists());
+
+    // Confirm archive_retired preserves blob-backed episodes from deleted worktrees.
+    archive_retired(&db, Some("blob-run")).unwrap();
+    let st = db.prepare("SELECT flywheel_queued FROM episodes WHERE run_id='blob-run'").unwrap();
+    assert_eq!(st.step().unwrap(), SQLITE_ROW);
+    assert_eq!(st.col_i64(0), 1);
+
+    let materialized_path = {
+        let (tmp, versions) = materialize_blob_replay_root(&db, "blob-run", &["src".to_string()], Some(&foundry))
+            .unwrap()
+            .expect("blob replay root");
+        assert!(versions.contains_key("src/a.ts"));
+        assert_eq!(fs::read(tmp.path().join("src/a.ts")).unwrap(), content);
+        tmp.path().to_path_buf()
+    };
+    assert!(!materialized_path.exists(), "TempReplayRoot must clean up on Drop");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_monolithic_flywheel_train_is_retired_without_hardcoded_blockers() {
+    let db = Db::open_unified(Path::new(":memory:")).unwrap();
+    let res = run_flywheel_train_outcome(
+        &db,
+        Path::new(":memory:"),
+        Path::new("/nonexistent/base.nnbin"),
+        Path::new("/nonexistent/cand.nnbin"),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(res.status, "RETIRED_MONOLITHIC_LOOP");
+    assert!(!res.promoted);
+    assert!(!res.gate_passed);
+    assert!(res.json.contains("\"legacyMonolithicRetired\":true"));
+    assert!(!res.json.contains("adoptionBlockers"));
 }

@@ -8,7 +8,7 @@ const PREFIX: &[&str] = &["-c", "core.fsmonitor=false", "--no-pager", "-c", "dif
 const ENV: &[(&str, &str)] = &[("LC_ALL","C"),("PAGER","cat"),("GIT_PAGER","cat"),("GIT_CONFIG_NOSYSTEM","1"),("GIT_ATTR_NOSYSTEM","1"),("GIT_OPTIONAL_LOCKS","0"),("GIT_CONFIG_GLOBAL","/dev/null"),("GIT_TERMINAL_PROMPT","0"),("GIT_LITERAL_PATHSPECS","1")];
 // @table:protocols object=GitRead module=nn-code protocol=git-readonly-v1
 const COMMANDS: &[(&str, &[&str], bool, bool)] = &[
-    ("status", &["--porcelain=v1", "--untracked-files=all", "--ignore-submodules=all"], false, true),
+    ("status", &["--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=all"], false, true),
     ("diff", &["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--ignore-submodules=all"], true, true),
     ("log", &["--no-ext-diff", "--no-textconv", "--no-color", "--format=%H%x09%an%x09%aI%x09%s"], true, false),
     ("show", &["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--ignore-submodules=all"], true, false),

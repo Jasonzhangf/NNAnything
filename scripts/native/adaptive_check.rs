@@ -429,11 +429,27 @@ pub(crate) fn is_path_obviously_test(rel_path: &str) -> bool {
         || low.contains("/tests/")
         || low.starts_with("test/")
         || low.contains("/test/")
+        || low == "tests.rs"
+        || low.ends_with("/tests.rs")
+        || low == "test.rs"
+        || low.ends_with("/test.rs")
         || low.ends_with("_test.rs")
         || low.ends_with("_tests.rs")
         || low.contains(".test.")
         || low.contains(".spec.")
         || low.rsplit('/').next().is_some_and(|f| f.starts_with("test_"))
+}
+
+const IDIOMATIC_RUST_DISCARD_EXPRS: &[(&str, &str)] = &[
+    (".try_for_each(", ""),
+    (".map(", ".map_err("),
+];
+
+fn is_idiomatic_discard(rule_id: &str, text: &str) -> bool {
+    rule_id == "silent-swallow"
+        && IDIOMATIC_RUST_DISCARD_EXPRS.iter().any(|&(needle, exclude)| {
+            text.contains(needle) && (exclude.is_empty() || !text.contains(exclude))
+        })
 }
 
 pub(crate) fn is_line_in_test_context(repo_root: &Path, rel_path: &str, target_line: usize) -> bool {
@@ -802,8 +818,8 @@ fn score_and_record_adaptive_choice(
         let ins = env.session.db.prepare(
             "INSERT INTO decision_steps (
                run_id, step_idx, cand_idx, candidate_ref, op, target_arg,
-               features_blob, model_score, is_selected, gate_refused, candidate_costs_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+               features_blob, model_score, is_selected, gate_refused, candidate_costs_json, label_status
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'unlabeled')",
         )?;
         ins.bind_text(1, &env.run_id)?
             .bind_i64(2, env.step_idx as i64)?
@@ -815,7 +831,7 @@ fn score_and_record_adaptive_choice(
             .bind_f64(8, raw_scores[c_idx])?
             .bind_i64(9, i64::from(c_idx == chosen_idx))?
             .bind_opt_text(10, gate_refused)?
-            .bind_text(11, &costs_json)?
+            .bind_opt_text(11, (c_idx == 0).then_some(costs_json.as_str()))?
             .exec_done()?;
     }
 
@@ -983,6 +999,9 @@ fn stage_probe_ast(env: &mut CheckRuntimeEnv<'_>, mut state: Value) -> Result<Va
                     continue;
                 }
                 if is_allowed_by_rule_scopes(&hit.file, &rule.allowed_scopes) {
+                    continue;
+                }
+                if is_idiomatic_discard(&rule.id, &hit.matched_text) {
                     continue;
                 }
                 let touched = if diff_active {

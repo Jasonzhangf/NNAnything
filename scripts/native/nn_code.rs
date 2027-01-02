@@ -21,6 +21,7 @@ mod sqlite;
 mod table_policy;
 mod locate_read;
 mod modular_chips;
+mod state_retention;
 mod ast_query;
 mod adaptive_check;
 mod unused_verify;
@@ -579,6 +580,7 @@ Usage:
   nn-code symbols         --scope <rel_path> --list [--max-results <n>]
   nn-code trace           <--run-id <run_id>|--last [--repo <dir>] [--caller <app>]> [--compact]
   nn-code table           <status|query|episodes|forget> [--repo <dir>] [--file <rel_path>] [--symbol <name>] [--limit <n>]
+  nn-code state           <status|compact> [--db-path <sqlite3>] [--max-labeled <n>] [--max-unlabeled <n>] [--retention-days <n>] [--max-receipt-episodes <n>] [--no-vacuum]
   nn-code flywheel        <status|history|tick|daemon|label|train|bootstrap|chips-status|sync-chips|harvest-foundry> [options]
   nn-code telemetry summary [--since-hours 24] [--caller APP]
   nn-code --version
@@ -750,7 +752,7 @@ fn run_single_symbol_episode_raw<'a>(
     db_path: &Path,
     model: &'a Model,
     chips: Option<&'a modular_chips::OperatorChipBundle>,
-    foundry_dir: Option<&Path>,
+    foundry_dir: Option<&'a Path>,
     repo_root: &Path,
     repo_id: &str,
     query_kind: QueryKind,
@@ -832,6 +834,7 @@ fn run_single_symbol_episode_raw<'a>(
         db,
         model,
         chips,
+        foundry_dir,
         declarations_only,
         ep,
     };
@@ -924,7 +927,7 @@ fn run_single_symbol_episode<'a>(
     db_path: &Path,
     model: &'a Model,
     chips: Option<&'a modular_chips::OperatorChipBundle>,
-    foundry_dir: Option<&Path>,
+    foundry_dir: Option<&'a Path>,
     repo_root: &Path,
     repo_id: &str,
     query_kind: QueryKind,
@@ -2078,6 +2081,74 @@ fn handle_table_subcommand(args: &[String]) -> ExitCode {
     }
 }
 
+fn handle_state_subcommand(args: &[String]) -> ExitCode {
+    let action = args.first().map(String::as_str).unwrap_or("status");
+    let mut db_raw: Option<String> = None;
+    let mut opts = state_retention::CompactionOptions::explicit_compact();
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db-path" if i + 1 < args.len() => {
+                db_raw = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--max-labeled" if i + 1 < args.len() => {
+                opts.max_labeled_steps = args[i + 1].parse().unwrap_or(opts.max_labeled_steps);
+                i += 2;
+            }
+            "--max-unlabeled" if i + 1 < args.len() => {
+                opts.max_unlabeled_steps = args[i + 1].parse().unwrap_or(opts.max_unlabeled_steps);
+                i += 2;
+            }
+            "--retention-days" if i + 1 < args.len() => {
+                opts.retention_days = args[i + 1].parse().unwrap_or(opts.retention_days);
+                i += 2;
+            }
+            "--max-receipt-episodes" if i + 1 < args.len() => {
+                opts.max_receipt_episodes = args[i + 1].parse().unwrap_or(opts.max_receipt_episodes);
+                i += 2;
+            }
+            "--no-vacuum" => {
+                opts.vacuum = false;
+                i += 1;
+            }
+            other => {
+                return reject_json(
+                    "ARGUMENTS_INVALID",
+                    &format!("unrecognized or incomplete state flag: {other}"),
+                );
+            }
+        }
+    }
+
+    let db_path = resolve_db_path(db_raw.as_deref());
+    let db = match Db::open_unified(&db_path) {
+        Ok(d) => d,
+        Err(e) => return reject_json("DB_OPEN_FAILED", &e),
+    };
+    match action {
+        "status" => match state_retention::query_state_status(&db, &db_path) {
+            Ok(j) => {
+                println!("{j}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => reject_json("STATE_STATUS_FAILED", &e),
+        },
+        "compact" => match state_retention::compact_code_state(&db, now_ms(), &opts) {
+            Ok(rep) => {
+                println!("{}", rep.to_json(&db_path));
+                ExitCode::SUCCESS
+            }
+            Err(e) => reject_json("STATE_COMPACT_FAILED", &e),
+        },
+        _ => reject_json(
+            "UNKNOWN_STATE_ACTION",
+            &format!("unknown state action: {action} (valid: status, compact)"),
+        ),
+    }
+}
+
 fn handle_flywheel_subcommand(args: &[String]) -> ExitCode {
     let action = args.first().map(String::as_str).unwrap_or("status");
     let mut daemon_sub_action: Option<String> = None;
@@ -2456,6 +2527,7 @@ pub(crate) fn dispatch_read_in(session: &mut CodeSession, cmd: &str, argv: &[Str
         ("git", cmd_git_in), ("diff-impact", cmd_diff_impact_in),
         ("ast", ast_query::run_in), ("check", adaptive_check::run_in), ("unused", unused_verify::run_in),
         ("files", files::run_in), ("slice", code_slice::run_in), ("struct", struct_query::run_in),
+        ("locate-read", locate_read::run_in),
     ];
     if let Some((_, run)) = READS.iter().find(|(name, _)| *name == cmd) {
         return run(session, argv);
@@ -2520,6 +2592,9 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
             };
         }
         return handle_table_subcommand(&argv[1..]);
+    }
+    if sub == "state" {
+        return handle_state_subcommand(&argv[1..]);
     }
     if sub == "flywheel" {
         return handle_flywheel_subcommand(&argv[1..]);
@@ -2837,7 +2912,11 @@ fn command_main(argv: Vec<String>, supplied: Option<&mut CodeSession>) -> ExitCo
         Ok((src, _, _)) => Some(session.modular_chips(chips_raw.as_deref(), src)),
         Err(_) => None,
     };
-    let active_foundry_dir = resolve_foundry_dir(foundry_raw.as_deref());
+    let active_foundry_dir = resolve_foundry_dir(foundry_raw.as_deref()).or_else(|| {
+        is_using_default_global_db(db_raw.as_deref())
+            .then(|| PathBuf::from(modular_chips::DEFAULT_EXTERNAL_FOUNDRY_DIR))
+            .filter(|p| p.join("blobs").is_dir())
+    });
     let CodeSession { context, db, .. } = session;
     if let Some(caller) = caller { context.caller = caller; }
     let fail=|context:&mut telemetry::Context,code:&str,error:&str| {
