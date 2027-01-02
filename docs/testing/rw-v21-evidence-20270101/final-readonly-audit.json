@@ -1,0 +1,49 @@
+{
+  "version": {
+    "command": [
+      "/Users/fanzhang/.nn-node/bin/nn-browser",
+      "--version"
+    ],
+    "cwd": "/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231",
+    "rc": 0,
+    "wallMs": 5.604459001915529,
+    "stdout": "{\"binaryVersion\":\"0.1.0+5f49cf5210178916f92c25d9c5c42ee9c7dbfa0d\",\"driverSource\":\"embedded_cached\",\"modelDigest\":\"6eb3be643754917d4ab808e577c55acde404d73d51dd3377237e7f5f749b56aa\",\"modelSource\":\"local_flywheel\",\"ok\":true}\n",
+    "stderr": ""
+  },
+  "strictSignature": {
+    "command": [
+      "codesign",
+      "--verify",
+      "--strict",
+      "/Users/fanzhang/.nn-node/bin/nn-browser"
+    ],
+    "cwd": "/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231",
+    "rc": 0,
+    "wallMs": 518.0145419726614,
+    "stdout": "",
+    "stderr": ""
+  },
+  "scheduleInventory": {
+    "command": [
+      "launchctl",
+      "list"
+    ],
+    "cwd": "/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231",
+    "rc": 0,
+    "wallMs": 14.540125004714355,
+    "stdout": "-\t0\tcom.nnanything.nn-browser-flywheel",
+    "stderr": ""
+  },
+  "worktrees": {
+    "command": [
+      "git",
+      "worktree",
+      "list"
+    ],
+    "cwd": "/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231",
+    "rc": 0,
+    "wallMs": 49.75787500734441,
+    "stdout": "/Volumes/extension/code/NNAnything                                                    80c194d [main]\n/Volumes/extension/playground/proj-cb4a27fd/bug0032-diagnostic-hints-20261231         0566c43 [feat/bug0032-diagnostic-hints-20261231]\n/Volumes/extension/playground/proj-cb4a27fd/bug0033-h1-successor-20270101             ed0d142 [bug0033-h1-successor-20270101]\n/Volumes/extension/playground/proj-cb4a27fd/goal-d-native-recovery-20270101           d17c00b [fix/goal-d-native-recovery-20270101]\n/Volumes/extension/playground/proj-cb4a27fd/publisher-listing-20270101                87650f8 [feat/publisher-listing-20270101]\n/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231   34eea2b [feat/nnbrowser-full-lifecycle-foundry-20261231]\n/Volumes/Intel/playground/nnanything/feat-nncode-modular-foundry-governance-20261231  fad7d67 [fix/nncode-adversarial-p0-p1-closures-20261231]\n",
+    "stderr": ""
+  }
+}

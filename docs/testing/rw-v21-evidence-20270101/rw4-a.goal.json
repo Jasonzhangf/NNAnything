@@ -1,0 +1,31 @@
+{
+  "profileId": "isolated-rw4-a-v21",
+  "url": "https://httpbin.org/forms/post",
+  "maxSteps": 18,
+  "conditions": [
+    {
+      "id": "name",
+      "kind": "fill_slot",
+      "slotRole": "principal",
+      "slotName": "custname",
+      "expectedValue": "RW45 clean name",
+      "required": true
+    },
+    {
+      "id": "phone",
+      "kind": "fill_slot",
+      "slotRole": "otp_channel_ref",
+      "slotName": "custtel",
+      "expectedValue": "2025550100",
+      "required": true
+    },
+    {
+      "id": "comments",
+      "kind": "fill_slot",
+      "slotRole": "rich_content",
+      "slotName": "comments",
+      "expectedValue": "RW45 clean delivery text",
+      "required": true
+    }
+  ]
+}

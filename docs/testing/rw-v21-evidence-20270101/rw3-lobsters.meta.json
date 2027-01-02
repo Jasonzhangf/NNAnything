@@ -1,0 +1,25 @@
+{
+  "command": [
+    "/Users/fanzhang/.nn-node/bin/nn-browser",
+    "browse",
+    "--url",
+    "https://lobste.rs",
+    "--profile-id",
+    "isolated-rw3-lobsters-v21",
+    "--cards",
+    "5",
+    "--drill-top",
+    "1",
+    "--filter",
+    "rust",
+    "--comments-top",
+    "2",
+    "--max-steps",
+    "24"
+  ],
+  "cwd": "/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231",
+  "rc": 3,
+  "wallMs": 8944.560625008307,
+  "backend": "ego-browser",
+  "playwright": "1"
+}

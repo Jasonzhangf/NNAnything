@@ -1,0 +1,19 @@
+nn-browser (single-table pure-viewport browser engine)
+Usage:
+  nn-browser --version [--model <p>] [--driver <p>]
+  nn-browser telemetry summary [--since-hours 24] [--caller <app>]
+  nn-browser search --engine <engine> --query <text> [--top <1..50>] [--follow-next-page|--load-more] [--read-top <1..5>] [--compact] [--db-path <p>]
+  nn-browser read --url <http(s)://...> [--profile-id <id>] [--max-chars <n>] [--max-steps <n>] [--db-path <p>]
+  nn-browser browse --url <http(s)://...> [--profile-id <id>] [--cards <1..50>] [--drill-top <0..10>] [--filter <kw>] [--max-slides <1..12>] [--comments-top <0..20>] [--max-steps <1..300>] [--resume-token <tok>] [--compact] [--db-path <p>]
+  nn-browser run --goal <json-or-file> [--inline-items] [--caller <app>] [--model <p>] [--driver <p>] [--chips-dir <p>] [--teacher-url <u|env>] [--teacher-cmd <p>] [--teacher-model <m>] [--teacher-tau <0..1>] [--teacher-force] [--teacher-timeout-ms <ms>] [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
+  nn-browser trace --run-id <id> [--db-path <p>] [--items]
+  nn-browser memory --split <train|dev|verification> [--db-path <p>] [--rebuild]
+  nn-browser doctor --profile-id <isolated-alias>
+  nn-browser verify-features [--db-path <p>] [--model-path <p>] [--no-seed]
+  nn-browser behavior-report --model-path <p>
+  nn-browser table status [--db-path <p>] [--model-path <p>]
+  nn-browser table properties
+  nn-browser table relations
+  nn-browser chips <status|sync|permute-check> [--chips-dir <p>] [--foundry-dir <p>] [--rounds <n>]
+  nn-browser foundry <harvest|amplify|evolve> [--db-path <p>] [--foundry-dir <p>] [--chips-dir <p>] [--nn-infer-bin <p>] [--operator <op-id>] [--run-id <id>] [--limit <n>]
+  nn-browser flywheel <bootstrap|label|tick|compact|status|history|conflicts> [--promote-local] [--max-incomplete <n>] [--max-failed-episodes <n>] [--vacuum] [--db-path <p>] [--model-path <p>]

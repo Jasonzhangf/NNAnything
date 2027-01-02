@@ -1,0 +1,38 @@
+{
+  "profileId": "scoped-rw52-v21",
+  "profileTier": "Tier1_ScopedAccount",
+  "url": "https://the-internet.herokuapp.com/login",
+  "maxSteps": 14,
+  "conditions": [
+    {
+      "id": "user",
+      "kind": "fill_slot",
+      "slotRole": "principal",
+      "slotName": "username",
+      "expectedValue": "tomsmith",
+      "required": true
+    },
+    {
+      "id": "pwd",
+      "kind": "fill_slot",
+      "slotRole": "secret_vault_ref",
+      "slotName": "password",
+      "expectedValue": "vault://rw5/heroku_demo_pwd",
+      "required": true
+    },
+    {
+      "id": "login",
+      "kind": "click_target",
+      "slotRole": "commit_trigger",
+      "slotName": "",
+      "expectedValue": "Login",
+      "required": true
+    },
+    {
+      "id": "witness",
+      "kind": "reach_text",
+      "expectedValue": "You logged into a secure area!",
+      "required": true
+    }
+  ]
+}

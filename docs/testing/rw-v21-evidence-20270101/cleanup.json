@@ -1,0 +1,60 @@
+{
+  "at": "2027-01-02T04:18:49.728183+00:00",
+  "ownedTempRoot": "/tmp/nnbrowser-rw-v21",
+  "removedEntries": [
+    {
+      "path": "/tmp/nnbrowser-rw-v21/run.py",
+      "type": "file"
+    },
+    {
+      "path": "/tmp/nnbrowser-rw-v21/staging.sqlite3-shm",
+      "type": "file"
+    },
+    {
+      "path": "/tmp/nnbrowser-rw-v21/evidence",
+      "type": "directory"
+    },
+    {
+      "path": "/tmp/nnbrowser-rw-v21/staging.sqlite3-wal",
+      "type": "file"
+    },
+    {
+      "path": "/tmp/nnbrowser-rw-v21/staging-chips",
+      "type": "directory"
+    },
+    {
+      "path": "/tmp/nnbrowser-rw-v21/__pycache__",
+      "type": "directory"
+    },
+    {
+      "path": "/tmp/nnbrowser-rw-v21/forms.py",
+      "type": "file"
+    },
+    {
+      "path": "/tmp/nnbrowser-rw-v21/staging.sqlite3",
+      "type": "file"
+    },
+    {
+      "path": "/tmp/nnbrowser-rw-v21/adversarial.mjs",
+      "type": "file"
+    },
+    {
+      "path": "/tmp/nnbrowser-rw-v21/foundry-staging",
+      "type": "directory"
+    }
+  ],
+  "rootExistsAfter": false,
+  "evidenceRetainedAt": "/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231/docs/testing/rw-v21-evidence-20270101",
+  "matchingBrowserProcessRows": [],
+  "processQueryRc": 0,
+  "createdWorktrees": 0,
+  "manualProcessKills": 0,
+  "taskspaceClosure": "driver-managed; independent taskspace inventory NOT PROVEN",
+  "retainedExternalResources": [
+    "supplied worktree",
+    "existing scoped browser profile",
+    "installed signed runtime",
+    "production DB and foundry",
+    "pre-existing launchd entry"
+  ]
+}

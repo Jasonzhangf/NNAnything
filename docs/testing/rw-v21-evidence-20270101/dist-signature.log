@@ -1,0 +1,14 @@
+Executable=/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231/dist/bin/nn-browser
+Identifier=org.nnanything.nn-browser
+Format=Mach-O thin (arm64)
+CodeDirectory v=20500 size=9029 flags=0x10000(runtime) hashes=276+2 location=embedded
+Signature size=4782
+Authority=Apple Development: 2094423@qq.com (KP5U6FRSFY)
+Authority=Apple Worldwide Developer Relations Certification Authority
+Authority=Apple Root CA
+Signed Time=Jan 1, 2027 at 19:58:05
+Info.plist=not bound
+TeamIdentifier=7UH9F8D28A
+Runtime Version=26.2.0
+Sealed Resources=none
+Internal requirements count=1 size=192

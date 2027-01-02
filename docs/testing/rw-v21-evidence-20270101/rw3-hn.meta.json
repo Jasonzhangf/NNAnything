@@ -1,0 +1,23 @@
+{
+  "command": [
+    "/Users/fanzhang/.nn-node/bin/nn-browser",
+    "browse",
+    "--url",
+    "https://news.ycombinator.com",
+    "--profile-id",
+    "isolated-rw3-hn-v21",
+    "--cards",
+    "6",
+    "--drill-top",
+    "1",
+    "--comments-top",
+    "2",
+    "--max-steps",
+    "24"
+  ],
+  "cwd": "/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231",
+  "rc": 3,
+  "wallMs": 44957.48475001892,
+  "backend": "ego-browser",
+  "playwright": "1"
+}

@@ -1,0 +1,134 @@
+{
+  "ok": true,
+  "sourceIdentity": {
+    "sourceRevision": "34eea2bc3062cb55258071fd6c06484e59bbe93c",
+    "inputs": {
+      "application/browser-runner/driver.mjs": "19e1dcd9da18af653f21a4cbba7313edc4bcf31468b38bd550a9ed0abac81ab4",
+      "application/browser-runner/search-routes.mjs": "cc2a8d9adf0c88aae2ee62521dba610cac4daa03f23b5d31855785feba78d0b8",
+      "application/browser-runner/kinematics.mjs": "27c8741c466d37eb80380082ad57cf512499f4b75977a6d9dc2350c9fc1a7117",
+      "application/browser-runner/install-global.mjs": "387201e0ca1951582bb1ef0f8c908b9d18c7af3b2592043cda7d7d460f4e059a",
+      "scripts/lib/macos-codesign.mjs": "776231adf992f97b64091309b7bcce7877d128e2f058043231abeca0cfcd1b8e",
+      "docs/skills/nn-browser/SKILL.md": "189dfe9efbd2bbb84f7e875ed41ada4ccbc068b500843fb293007fbfb5b6db30"
+    },
+    "binaryPath": "dist/bin/nn-browser",
+    "binarySha256": "b89cd166badf26ccad8d12f26828942f7266bf902db69c93a3ee04c306a5af05",
+    "revisionLabel": "5f49cf5210178916f92c25d9c5c42ee9c7dbfa0d"
+  },
+  "installedIdentity": {
+    "/Users/fanzhang/.nn-node/bin/nn-browser": "b89cd166badf26ccad8d12f26828942f7266bf902db69c93a3ee04c306a5af05",
+    "/Users/fanzhang/.nn-node/share/nn-browser/driver.mjs": "19e1dcd9da18af653f21a4cbba7313edc4bcf31468b38bd550a9ed0abac81ab4",
+    "/Users/fanzhang/.nn-node/share/nn-browser/search-routes.mjs": "cc2a8d9adf0c88aae2ee62521dba610cac4daa03f23b5d31855785feba78d0b8",
+    "/Users/fanzhang/.nn-node/share/nn-browser/kinematics.mjs": "27c8741c466d37eb80380082ad57cf512499f4b75977a6d9dc2350c9fc1a7117"
+  },
+  "nnNodeHome": "/Users/fanzhang/.nn-node",
+  "installedBins": {
+    "nn-browser": {
+      "canonical": "/Users/fanzhang/.nn-node/bin/nn-browser",
+      "link": "/Users/fanzhang/.local/bin/nn-browser"
+    }
+  },
+  "driverPath": "/Users/fanzhang/.nn-node/share/nn-browser/driver.mjs",
+  "dbPath": "/Users/fanzhang/.nn-node/nn_browser_state.sqlite3",
+  "modelPath": "/Users/fanzhang/.nn-node/models/nn-browser-policy.nnbin",
+  "chipsDir": "/Users/fanzhang/.nn-node/chips/nn-browser",
+  "modularChipsSync": {
+    "schema": "nnanything.nn-browser.foundry-sync-chips.v1",
+    "ok": true,
+    "foundryDir": "/Volumes/Intel/nn-browser-foundry",
+    "chipsDir": "/Users/fanzhang/.nn-node/chips/nn-browser",
+    "syncedCount": 4,
+    "synced": [
+      {
+        "operatorId": "op-slot-bind",
+        "dest": "/Users/fanzhang/.nn-node/chips/nn-browser/op-slot-bind.nnbin",
+        "bytes": 102104,
+        "encoderVersion": "nnanything.browser.modular-film.encoder.v2",
+        "digest": "00aad930e6f00ecd7cbe6e7420febb3400c9eb142b33984262cb1dbb9f023ebf"
+      },
+      {
+        "operatorId": "op-trigger-actuate",
+        "dest": "/Users/fanzhang/.nn-node/chips/nn-browser/op-trigger-actuate.nnbin",
+        "bytes": 102110,
+        "encoderVersion": "nnanything.browser.modular-film.encoder.v2",
+        "digest": "4dc2bd87a8727a9c97dcdb24480511d3b69be37bfb8fde32c5c9444b7d460057"
+      },
+      {
+        "operatorId": "op-card-disambig",
+        "dest": "/Users/fanzhang/.nn-node/chips/nn-browser/op-card-disambig.nnbin",
+        "bytes": 102108,
+        "encoderVersion": "nnanything.browser.modular-film.encoder.v2",
+        "digest": "3c1ace3d9173df932b574631df864514b660dfd3c5bc95d2a244c13861d45d14"
+      },
+      {
+        "operatorId": "op-stack-and-phase",
+        "dest": "/Users/fanzhang/.nn-node/chips/nn-browser/op-stack-and-phase.nnbin",
+        "bytes": 102110,
+        "encoderVersion": "nnanything.browser.modular-film.encoder.v2",
+        "digest": "a4f45499b10808254eff09cf6ae42c4d8a0f600fa02ffcd259975ac2aab27cf8"
+      }
+    ],
+    "missingBlessed": []
+  },
+  "modularChipsPermute": {
+    "schema": "nnanything.nn-browser.chips-permute-check.v1",
+    "ok": true,
+    "chipsDir": "/Users/fanzhang/.nn-node/chips/nn-browser",
+    "roundsPerChip": 25,
+    "checkedChips": 4,
+    "maxAbsLogitDiff": 0,
+    "results": [
+      {
+        "operatorId": "op-slot-bind",
+        "legalCount": 5,
+        "rounds": 25,
+        "passedRounds": 25,
+        "maxAbsLogitDiff": 0,
+        "winnerGoalA": "MOUSE_CLICK_AT:main_email",
+        "winnerGoalB": "MOUSE_CLICK_AT:main_pwd",
+        "goalFlipVerified": true
+      },
+      {
+        "operatorId": "op-trigger-actuate",
+        "legalCount": 3,
+        "rounds": 25,
+        "passedRounds": 25,
+        "maxAbsLogitDiff": 0,
+        "winnerGoalA": "MOUSE_CLICK_AT:btn_upload",
+        "winnerGoalB": "MOUSE_CLICK_AT:btn_export",
+        "goalFlipVerified": true
+      },
+      {
+        "operatorId": "op-card-disambig",
+        "legalCount": 3,
+        "rounds": 25,
+        "passedRounds": 25,
+        "maxAbsLogitDiff": 0,
+        "winnerGoalA": "MOUSE_CLICK_AT:c2_open",
+        "winnerGoalB": "MOUSE_CLICK_AT:c1_open",
+        "goalFlipVerified": true
+      },
+      {
+        "operatorId": "op-stack-and-phase",
+        "legalCount": 3,
+        "rounds": 25,
+        "passedRounds": 25,
+        "maxAbsLogitDiff": 0,
+        "winnerGoalA": "WAIT_VISUAL_SETTLE:",
+        "winnerGoalB": "MOUSE_CLICK_AT:cta_apply",
+        "goalFlipVerified": true
+      }
+    ]
+  },
+  "launchAgentPlist": null,
+  "intervalSec": null,
+  "scheduleMode": null,
+  "skillInstalledPath": "/Users/fanzhang/.agents/skills/nn-browser/SKILL.md",
+  "featureVerification": {
+    "ok": true,
+    "encoderVersion": "nnanything.browser.single-table-policy.encoder.v1",
+    "featureDim": 64,
+    "slotCount": 64,
+    "labeledGroups": 442,
+    "collisionCount": 0
+  }
+}

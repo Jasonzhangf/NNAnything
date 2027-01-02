@@ -1,0 +1,20 @@
+{
+  "command": [
+    "/Users/fanzhang/.nn-node/bin/nn-browser",
+    "run",
+    "--goal",
+    "{\"profileId\": \"isolated-rw6-v21\", \"url\": \"https://httpbin.org/forms/post\", \"maxSteps\": 18, \"conditions\": [{\"id\": \"name\", \"kind\": \"fill_slot\", \"slotRole\": \"principal\", \"slotName\": \"custname\", \"expectedValue\": \"RW45 clean name\", \"required\": true}, {\"id\": \"comments\", \"kind\": \"fill_slot\", \"slotRole\": \"rich_content\", \"slotName\": \"comments\", \"expectedValue\": \"RW45 clean delivery text\", \"required\": true}]}",
+    "--teacher-force",
+    "--teacher-url",
+    "http://127.0.0.1:8100/v1/chat/completions",
+    "--teacher-model",
+    "Qwen4-35B-A3B-oQ4e-mtp",
+    "--teacher-timeout-ms",
+    "90000"
+  ],
+  "cwd": "/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231",
+  "rc": 0,
+  "wallMs": 11477.158458001213,
+  "backend": "ego-browser",
+  "playwright": "1"
+}

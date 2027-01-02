@@ -1,0 +1,378 @@
+[
+  {
+    "case": "rw2b",
+    "runId": "run-1798862537543-75761",
+    "rc": 0,
+    "ms": 13586.145,
+    "status": "Achieved",
+    "steps": 8,
+    "chips": {
+      "null": 8
+    },
+    "teacherCalls": 0,
+    "teacherAccepted": 0,
+    "ledger": [
+      {
+        "currentCount": 22,
+        "evidence": "max_chars",
+        "expectedValue": "",
+        "id": "blocks",
+        "kind": "extract_items",
+        "required": true,
+        "slotName": "",
+        "status": "satisfied",
+        "targetCount": 60
+      }
+    ]
+  },
+  {
+    "case": "rw3-hn",
+    "runId": "run-1798862551136-76259",
+    "rc": 3,
+    "ms": 44957.485,
+    "status": "Unachievable",
+    "steps": 21,
+    "chips": {
+      "null": 20,
+      "op-card-disambig": 1
+    },
+    "teacherCalls": null,
+    "teacherAccepted": null,
+    "ledger": null
+  },
+  {
+    "case": "rw3-lobsters",
+    "runId": "run-1798862596113-78683",
+    "rc": 3,
+    "ms": 8944.561,
+    "status": "Unachievable",
+    "steps": 7,
+    "chips": {
+      "null": 7
+    },
+    "teacherCalls": null,
+    "teacherAccepted": null,
+    "ledger": null
+  },
+  {
+    "case": "rw4-a-corrected",
+    "runId": "run-1798862690133-85213",
+    "rc": 0,
+    "ms": 10455.721,
+    "status": "Achieved",
+    "steps": 7,
+    "chips": {
+      "op-slot-bind": 2,
+      "null": 5
+    },
+    "teacherCalls": 0,
+    "teacherAccepted": 0,
+    "ledger": [
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-1",
+        "expectedValue": "RW45 clean name",
+        "id": "name",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "custname",
+        "status": "satisfied",
+        "targetCount": 1
+      },
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-2",
+        "expectedValue": "vault://rw4/demo_phone",
+        "id": "phone",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "custtel",
+        "status": "satisfied",
+        "targetCount": 1
+      },
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-12",
+        "expectedValue": "RW45 clean delivery text",
+        "id": "comments",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "comments",
+        "status": "satisfied",
+        "targetCount": 1
+      }
+    ]
+  },
+  {
+    "case": "rw4-a",
+    "runId": null,
+    "rc": 1,
+    "ms": 4.883,
+    "status": "Rejected",
+    "steps": null,
+    "chips": {},
+    "teacherCalls": null,
+    "teacherAccepted": null,
+    "ledger": null
+  },
+  {
+    "case": "rw4-b",
+    "runId": "run-1798862650203-82802",
+    "rc": 3,
+    "ms": 5866.674,
+    "status": "Unachievable",
+    "steps": 3,
+    "chips": {
+      "null": 3
+    },
+    "teacherCalls": 0,
+    "teacherAccepted": 0,
+    "ledger": [
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-12",
+        "expectedValue": "RW45 clean delivery text",
+        "id": "comments",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "comments",
+        "status": "satisfied",
+        "targetCount": 1
+      },
+      {
+        "currentCount": 0,
+        "evidence": "",
+        "expectedValue": "Bacon",
+        "id": "checkbox",
+        "kind": "click_target",
+        "required": true,
+        "slotName": "topping",
+        "status": "pending",
+        "targetCount": 1
+      },
+      {
+        "currentCount": 0,
+        "evidence": "",
+        "expectedValue": "Submit order",
+        "id": "submit",
+        "kind": "click_target",
+        "required": true,
+        "slotName": "",
+        "status": "pending",
+        "targetCount": 1
+      }
+    ]
+  },
+  {
+    "case": "rw52",
+    "runId": "run-1798862656079-83346",
+    "rc": 0,
+    "ms": 10078.504,
+    "status": "Achieved",
+    "steps": 6,
+    "chips": {
+      "op-slot-bind": 1,
+      "null": 5
+    },
+    "teacherCalls": 0,
+    "teacherAccepted": 0,
+    "ledger": [
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-3",
+        "expectedValue": "tomsmith",
+        "id": "user",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "username",
+        "status": "satisfied",
+        "targetCount": 1
+      },
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-4",
+        "expectedValue": "vault://rw5/heroku_demo_pwd",
+        "id": "pwd",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "password",
+        "status": "satisfied",
+        "targetCount": 1
+      },
+      {
+        "currentCount": 1,
+        "evidence": "clicked_live_target:el-5",
+        "expectedValue": "Login",
+        "id": "login",
+        "kind": "click_target",
+        "required": true,
+        "slotName": "",
+        "status": "satisfied",
+        "targetCount": 1
+      },
+      {
+        "currentCount": 1,
+        "evidence": "visible_text_matched:You logged into a secure area!",
+        "expectedValue": "You logged into a secure area!",
+        "id": "witness",
+        "kind": "reach_text",
+        "required": true,
+        "slotName": "",
+        "status": "satisfied",
+        "targetCount": 1
+      }
+    ]
+  },
+  {
+    "case": "rw6-adversarial-corrected",
+    "runId": "run-1798862874050-5007",
+    "rc": 0,
+    "ms": 9240.929,
+    "status": "Achieved",
+    "steps": 5,
+    "chips": {
+      "op-slot-bind": 1,
+      "null": 4
+    },
+    "teacherCalls": 1,
+    "teacherAccepted": 0,
+    "ledger": [
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-1",
+        "expectedValue": "RW45 clean name",
+        "id": "name",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "custname",
+        "status": "satisfied",
+        "targetCount": 1
+      },
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-12",
+        "expectedValue": "RW45 clean delivery text",
+        "id": "comments",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "comments",
+        "status": "satisfied",
+        "targetCount": 1
+      }
+    ]
+  },
+  {
+    "case": "rw6-adversarial",
+    "runId": "run-1798862735256-93189",
+    "rc": 0,
+    "ms": 8598.273,
+    "status": "Achieved",
+    "steps": 5,
+    "chips": {
+      "op-slot-bind": 1,
+      "null": 4
+    },
+    "teacherCalls": 1,
+    "teacherAccepted": 0,
+    "ledger": [
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-1",
+        "expectedValue": "RW45 clean name",
+        "id": "name",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "custname",
+        "status": "satisfied",
+        "targetCount": 1
+      },
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-12",
+        "expectedValue": "RW45 clean delivery text",
+        "id": "comments",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "comments",
+        "status": "satisfied",
+        "targetCount": 1
+      }
+    ]
+  },
+  {
+    "case": "rw6-live-timeout90",
+    "runId": "run-1798862883300-5183",
+    "rc": 0,
+    "ms": 11477.158,
+    "status": "Achieved",
+    "steps": 5,
+    "chips": {
+      "op-slot-bind": 1,
+      "null": 4
+    },
+    "teacherCalls": 1,
+    "teacherAccepted": 1,
+    "ledger": [
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-1",
+        "expectedValue": "RW45 clean name",
+        "id": "name",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "custname",
+        "status": "satisfied",
+        "targetCount": 1
+      },
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-12",
+        "expectedValue": "RW45 clean delivery text",
+        "id": "comments",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "comments",
+        "status": "satisfied",
+        "targetCount": 1
+      }
+    ]
+  },
+  {
+    "case": "rw6-live",
+    "runId": "run-1798862700596-92141",
+    "rc": 0,
+    "ms": 34652.592,
+    "status": "Achieved",
+    "steps": 5,
+    "chips": {
+      "op-slot-bind": 1,
+      "null": 4
+    },
+    "teacherCalls": 1,
+    "teacherAccepted": 0,
+    "ledger": [
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-1",
+        "expectedValue": "RW45 clean name",
+        "id": "name",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "custname",
+        "status": "satisfied",
+        "targetCount": 1
+      },
+      {
+        "currentCount": 1,
+        "evidence": "echoed_in_el-12",
+        "expectedValue": "RW45 clean delivery text",
+        "id": "comments",
+        "kind": "fill_slot",
+        "required": true,
+        "slotName": "comments",
+        "status": "satisfied",
+        "targetCount": 1
+      }
+    ]
+  }
+]

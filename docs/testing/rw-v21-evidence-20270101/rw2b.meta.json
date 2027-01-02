@@ -1,0 +1,19 @@
+{
+  "command": [
+    "/Users/fanzhang/.nn-node/bin/nn-browser",
+    "read",
+    "--url",
+    "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+    "--profile-id",
+    "isolated-rw2b-v21",
+    "--max-chars",
+    "6000",
+    "--max-steps",
+    "16"
+  ],
+  "cwd": "/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231",
+  "rc": 0,
+  "wallMs": 13586.144792003324,
+  "backend": "ego-browser",
+  "playwright": "1"
+}

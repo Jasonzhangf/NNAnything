@@ -1,0 +1,16 @@
+{
+  "dbBytes": 16556032,
+  "sqliteTables": 18,
+  "sqliteRows": 18273,
+  "sqliteSecretHits": 0,
+  "captureFiles": 73,
+  "captureSecretHits": 0,
+  "stagingFiles": 89,
+  "stagingPatternHits": {
+    "demo_secret": 0,
+    "vault_handle": 0,
+    "heroku_host": 0,
+    "httpbin_host": 0
+  },
+  "scope": "logical SQLite values + retained evidence files + staged file bytes; no memory/encodings/deleted pages claim"
+}

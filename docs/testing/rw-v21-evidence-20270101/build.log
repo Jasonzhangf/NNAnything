@@ -1,0 +1,150 @@
+
+> nnanything@0.0.0 build
+> tsc -p tsconfig.json && node scripts/build-tables.mjs && node scripts/build-kotlin-symbol-jvm.mjs && node scripts/build-java-symbol-jvm.mjs && node scripts/build-native-infer.mjs
+
+warning: stripping debug info with `rust-objcopy` failed: signal: 6 (SIGABRT)
+  |
+  = note: dyld[72242]: Library not loaded: @rpath/libLLVM.dylib
+            Referenced from: <0CD2A5EB-71C0-36E9-A5D6-21645D10A1A1> /Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/rust-objcopy
+            Reason: tried: '/Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/../lib/libLLVM.dylib' (no such file), '/Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/../lib/libLLVM.dylib' (no such file), '/Users/fanzhang/.gemini/users/user1/lib/libLLVM.dylib' (no such file), '/usr/local/lib/libLLVM.dylib' (no such file), '/usr/lib/libLLVM.dylib' (no such file, not in dyld cache)
+          
+
+warning: `nn-browser` (build script) generated 1 warning
+   Compiling nn-browser v0.1.0 (/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231/scripts/native)
+warning: unused variable: `rx`
+   --> computer_ir.rs:597:10
+    |
+597 |     let [rx, ry, rw, rh] = norm_box;
+    |          ^^ help: if this is intentional, prefix it with an underscore: `_rx`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `ry`
+   --> computer_ir.rs:597:14
+    |
+597 |     let [rx, ry, rw, rh] = norm_box;
+    |              ^^ help: if this is intentional, prefix it with an underscore: `_ry`
+
+warning: unused variable: `geometry_missing_candidates`
+   --> computer_ir.rs:720:9
+    |
+720 |     let geometry_missing_candidates = missing_geometry_records.len();
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_geometry_missing_candidates`
+
+warning: type `Group` is more private than the item `export_forward`
+   --> train_entry.rs:593:1
+    |
+593 | pub fn export_forward(model: &Model, groups: &[Group]) -> Result<Value, String> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `export_forward` is reachable at visibility `pub`
+    |
+note: but type `Group` is only usable at visibility `pub(crate)`
+   --> train_entry.rs:171:1
+    |
+171 | pub(crate) struct Group {
+    | ^^^^^^^^^^^^^^^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: type `Group` is more private than the item `verify_reload`
+   --> train_entry.rs:613:1
+    |
+613 | / pub fn verify_reload(
+614 | |     frozen: &Value,
+615 | |     groups: &[Group],
+616 | |     live: &[(String, Vec<f64>)],
+617 | | ) -> Result<Value, String> {
+    | |__________________________^ function `verify_reload` is reachable at visibility `pub`
+    |
+note: but type `Group` is only usable at visibility `pub(crate)`
+   --> train_entry.rs:171:1
+    |
+171 | pub(crate) struct Group {
+    | ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `conflict_unresolved_count` is never used
+    --> computer_ir.rs:1619:8
+     |
+1619 |     fn conflict_unresolved_count(conn: &Conn) -> Result<i64, String> {
+     |        ^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `number` is never used
+  --> domain_encoders.rs:91:4
+   |
+91 | fn number(row: &Value, key: &str) -> Option<f64> {
+   |    ^^^^^^
+
+warning: `nn-browser` (lib) generated 7 warnings (run `cargo fix --lib -p nn-browser` to apply 3 suggestions)
+warning: stripping debug info with `rust-objcopy` failed: signal: 6 (SIGABRT)
+  |
+  = note: dyld[61673]: Library not loaded: @rpath/libLLVM.dylib
+            Referenced from: <0CD2A5EB-71C0-36E9-A5D6-21645D10A1A1> /Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/rust-objcopy
+            Reason: tried: '/Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/../lib/libLLVM.dylib' (no such file), '/Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/../lib/libLLVM.dylib' (no such file), '/Users/fanzhang/lib/libLLVM.dylib' (no such file), '/usr/local/lib/libLLVM.dylib' (no such file), '/usr/lib/libLLVM.dylib' (no such file, not in dyld cache)
+          
+
+warning: `nn-browser` (bin "nn-infer") generated 1 warning
+warning: variable `db_raw` is assigned to, but never used
+   --> locate_read.rs:118:9
+    |
+118 |     let mut db_raw = None; let mut caller = None; let mut i = 0;
+    |         ^^^^^^^^^^
+    |
+    = note: consider using `_db_raw` instead
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `db_raw` is never read
+   --> locate_read.rs:127:97
+    |
+127 |             "--max-total-lines" => budget = value.parse().unwrap_or(usize::MAX), "--db-path" => db_raw = Some(value.clone()),
+    |                                                                                                 ^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> nn_code.rs:1829:9
+     |
+1829 |     let mut shim = SessionBackend { session };
+     |         ----^^^^
+     |         |
+     |         help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> nn_code.rs:2885:14
+     |
+2885 |         let (mut out, status, reason, exit, truncated) = result.unwrap_or_else(|(code, message)| {
+     |              ----^^^
+     |              |
+     |              help: remove this `mut`
+
+warning: stripping debug info with `rust-objcopy` failed: signal: 6 (SIGABRT)
+  |
+  = note: dyld[61695]: Library not loaded: @rpath/libLLVM.dylib
+            Referenced from: <0CD2A5EB-71C0-36E9-A5D6-21645D10A1A1> /Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/rust-objcopy
+            Reason: tried: '/Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/../lib/libLLVM.dylib' (no such file), '/Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/../lib/libLLVM.dylib' (no such file), '/Users/fanzhang/lib/libLLVM.dylib' (no such file), '/usr/local/lib/libLLVM.dylib' (no such file), '/usr/lib/libLLVM.dylib' (no such file, not in dyld cache)
+          
+
+warning: `nn-browser` (bin "nn-gui") generated 1 warning
+warning: stripping debug info with `rust-objcopy` failed: signal: 6 (SIGABRT)
+  |
+  = note: dyld[62434]: Library not loaded: @rpath/libLLVM.dylib
+            Referenced from: <0CD2A5EB-71C0-36E9-A5D6-21645D10A1A1> /Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/rust-objcopy
+            Reason: tried: '/Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/../lib/libLLVM.dylib' (no such file), '/Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/../lib/libLLVM.dylib' (no such file), '/Users/fanzhang/lib/libLLVM.dylib' (no such file), '/usr/local/lib/libLLVM.dylib' (no such file), '/usr/lib/libLLVM.dylib' (no such file, not in dyld cache)
+          
+
+warning: `nn-browser` (bin "nn-browser") generated 1 warning
+warning: stripping debug info with `rust-objcopy` failed: signal: 6 (SIGABRT)
+  |
+  = note: dyld[62449]: Library not loaded: @rpath/libLLVM.dylib
+            Referenced from: <0CD2A5EB-71C0-36E9-A5D6-21645D10A1A1> /Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/rust-objcopy
+            Reason: tried: '/Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/../lib/libLLVM.dylib' (no such file), '/Users/fanzhang/.rustup/toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/../lib/libLLVM.dylib' (no such file), '/Users/fanzhang/lib/libLLVM.dylib' (no such file), '/usr/local/lib/libLLVM.dylib' (no such file), '/usr/lib/libLLVM.dylib' (no such file, not in dyld cache)
+          
+
+warning: `nn-browser` (bin "nn-code") generated 5 warnings (run `cargo fix --bin "nn-code" -p nn-browser` to apply 2 suggestions)
+    Finished `release` profile [optimized] target(s) in 11.56s
+/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231/dist/bin/nn-infer.61121: replacing existing signature
+/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231/dist/bin/nn-code.61121: replacing existing signature
+/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231/dist/bin/nn-browser.61121: replacing existing signature
+/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231/dist/bin/nn-gui.61121: replacing existing signature
