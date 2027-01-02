@@ -1336,6 +1336,7 @@ pub(crate) fn run_flywheel_tick(
     }
 
     let _ = label_unlabeled_decisions(db)?;
+    let _compaction = compact_flywheel_incomplete_growth(db, Some(&paths.db_path), None, None, None, false)?;
     // Audit contradictory evidence before restricting membership to verified groups.
     let mut all_groups = load_labeled_groups(db)?;
     let collisions = detect_feature_collisions(&all_groups);
@@ -1640,4 +1641,289 @@ pub(crate) fn run_flywheel_tick(
     };
     record_cycle(db, started_ms, &rep)?;
     Ok(rep)
+}
+
+pub const DEFAULT_MAX_INCOMPLETE_STEPS: usize = 32;
+pub const DEFAULT_MAX_FAILED_EPISODES: usize = 24;
+pub const DEFAULT_ELEMENT_TRACE_WINDOW_EPISODES: usize = 32;
+
+#[derive(Clone, Debug, Default)]
+pub struct FlywheelCompactionSummary {
+    pub max_incomplete_steps: usize,
+    pub max_failed_episodes: usize,
+    pub incomplete_before: usize,
+    pub incomplete_after: usize,
+    pub incomplete_pruned: usize,
+    pub candidate_blobs_trimmed: usize,
+    pub failed_episodes_pruned: usize,
+    pub historical_elements_pruned: usize,
+    pub memory_files_pruned: usize,
+    pub vacuumed: bool,
+}
+
+impl FlywheelCompactionSummary {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"ok\":true,\"maxIncompleteSteps\":{},\"maxFailedEpisodes\":{},\"incompleteBefore\":{},\"incompleteAfter\":{},\"incompletePruned\":{},\"candidateBlobsTrimmed\":{},\"failedEpisodesPruned\":{},\"historicalElementsPruned\":{},\"memoryFilesPruned\":{},\"vacuumed\":{}}}",
+            self.max_incomplete_steps,
+            self.max_failed_episodes,
+            self.incomplete_before,
+            self.incomplete_after,
+            self.incomplete_pruned,
+            self.candidate_blobs_trimmed,
+            self.failed_episodes_pruned,
+            self.historical_elements_pruned,
+            self.memory_files_pruned,
+            self.vacuumed
+        )
+    }
+}
+
+pub fn resolve_max_incomplete_steps(override_cap: Option<usize>) -> usize {
+    override_cap
+        .or_else(|| {
+            std::env::var("NN_BROWSER_MAX_INCOMPLETE_STEPS")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(DEFAULT_MAX_INCOMPLETE_STEPS)
+        .min(2_000)
+}
+
+/// Enforces strict bounded growth on incomplete flywheel steps, failed diagnostic episodes,
+/// and historical `viewport_elements` / `candidates_json` blobs while preserving 100% of
+/// curriculum anchors (`is_anchor = 1`), verified labeled steps (`label_status = 'labeled'`),
+/// and the active episode's full trace.
+pub fn compact_flywheel_incomplete_growth(
+    db: &BrowserDb,
+    db_path: Option<&Path>,
+    max_incomplete_override: Option<usize>,
+    max_failed_override: Option<usize>,
+    protect_run_id: Option<&str>,
+    run_vacuum: bool,
+) -> Result<FlywheelCompactionSummary, String> {
+    let max_inc = resolve_max_incomplete_steps(max_incomplete_override);
+    let max_failed = max_failed_override
+        .or_else(|| {
+            std::env::var("NN_BROWSER_MAX_FAILED_EPISODES")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(DEFAULT_MAX_FAILED_EPISODES)
+        .min(1_000);
+
+    let inc_before = db
+        .query_i64(
+            "SELECT COUNT(*) FROM decision_steps WHERE label_status = 'incomplete'",
+            &[],
+        )?
+        .max(0) as usize;
+
+    let mut summary = FlywheelCompactionSummary {
+        max_incomplete_steps: max_inc,
+        max_failed_episodes: max_failed,
+        incomplete_before: inc_before,
+        ..Default::default()
+    };
+
+    // 1. Prune excess historical failed/unachievable/rejected episodes beyond `max_failed`
+    //    that carry zero verified labeled steps.
+    let failed_eps = db.query(
+        "SELECT e.run_id, e.split_bucket FROM episodes e
+         WHERE e.stop_reason <> ''
+           AND e.status NOT IN ('Achieved', 'PausedHuman', 'Evaluating')
+           AND e.goal_kind <> 'curriculum_anchor'
+           AND NOT EXISTS (
+               SELECT 1 FROM decision_steps d
+               WHERE d.run_id = e.run_id AND (d.is_anchor = 1 OR d.label_status = 'labeled')
+           )
+         ORDER BY e.created_at_ms DESC, e.run_id DESC",
+        &[],
+    )?;
+    let mut kept_failed = 0usize;
+    let mut deleted_run_ids: Vec<(String, String)> = Vec::new();
+    for row in failed_eps {
+        let rid = row[0].as_str().to_string();
+        let split = row[1].as_str().to_string();
+        if protect_run_id.is_some_and(|p| p == rid) {
+            continue;
+        }
+        if kept_failed < max_failed {
+            kept_failed += 1;
+            continue;
+        }
+        db.execute(
+            "DELETE FROM viewport_elements WHERE run_id = ?1",
+            &[SqlParam::Text(rid.clone())],
+        )?;
+        db.execute(
+            "DELETE FROM receipts WHERE run_id = ?1",
+            &[SqlParam::Text(rid.clone())],
+        )?;
+        db.execute(
+            "DELETE FROM decision_steps WHERE run_id = ?1 AND is_anchor = 0 AND label_status <> 'labeled'",
+            &[SqlParam::Text(rid.clone())],
+        )?;
+        db.execute(
+            "DELETE FROM viewport_frames WHERE run_id = ?1",
+            &[SqlParam::Text(rid.clone())],
+        )?;
+        db.execute(
+            "DELETE FROM goal_ledger WHERE run_id = ?1",
+            &[SqlParam::Text(rid.clone())],
+        )?;
+        db.execute(
+            "DELETE FROM extracted_items WHERE run_id = ?1",
+            &[SqlParam::Text(rid.clone())],
+        )?;
+        db.execute(
+            "DELETE FROM episodes WHERE run_id = ?1",
+            &[SqlParam::Text(rid.clone())],
+        )?;
+        deleted_run_ids.push((rid, split));
+        summary.failed_episodes_pruned += 1;
+    }
+
+    // Reconcile orphaned .memory/<split>/*.json files against live SQLite episodes
+    if let Some(dbp) = db_path {
+        let mut mem_root = dbp.as_os_str().to_owned();
+        mem_root.push(".memory");
+        let mem_root = std::path::PathBuf::from(mem_root);
+        if mem_root.is_dir() {
+            let live_keys: HashSet<(String, String)> = db
+                .query(
+                    "SELECT e.split_bucket,
+                            CAST(e.created_at_ms AS TEXT) || '-' || CAST(COALESCE((SELECT MIN(g.cond_row_id) FROM goal_ledger g WHERE g.run_id = e.run_id), 0) AS TEXT) || '.json'
+                     FROM episodes e",
+                    &[],
+                )?
+                .into_iter()
+                .map(|r| (r[0].as_str().to_string(), r[1].as_str().to_string()))
+                .collect();
+            for split in ["train", "dev", "verification"] {
+                let sdir = mem_root.join(split);
+                if let Ok(rd) = fs::read_dir(&sdir) {
+                    for entry in rd.flatten() {
+                        let fname = entry.file_name().to_string_lossy().to_string();
+                        if fname.ends_with(".json")
+                            && !live_keys.contains(&(split.to_string(), fname))
+                            && fs::remove_file(entry.path()).is_ok()
+                        {
+                            summary.memory_files_pruned += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Enforce strict cap on `label_status = 'incomplete'` via FLYWHEEL_INCOMPLETE_RETENTION_RULES.
+    //    Order newest first, prioritizing `Achieved` episodes over failed episodes.
+    let inc_rows = db.query(
+        "SELECT d.decision_id, d.run_id, d.is_anchor, d.label_status,
+                COALESCE(e.status, ''), LENGTH(d.candidates_json)
+         FROM decision_steps d
+         LEFT JOIN episodes e ON e.run_id = d.run_id
+         WHERE d.label_status = 'incomplete'
+         ORDER BY CASE WHEN e.status = 'Achieved' THEN 0 ELSE 1 END ASC, d.decision_id DESC",
+        &[],
+    )?;
+
+    let recent_runs: HashSet<String> = db
+        .query(
+            "SELECT run_id FROM episodes WHERE goal_kind <> 'curriculum_anchor'
+             ORDER BY created_at_ms DESC LIMIT 8",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| r[0].as_str().to_string())
+        .collect();
+
+    let mut budget_used = 0usize;
+    for row in inc_rows {
+        let dec_id = row[0].as_i64();
+        let rid = row[1].as_str();
+        let is_protected = row[2].as_i64() != 0 || row[3].as_str() == "labeled";
+        let in_active = protect_run_id.is_some_and(|p| p == rid);
+        let within_budget = budget_used < max_inc;
+        let disp = crate::browser_tables::decide_flywheel_incomplete_retention(
+            is_protected,
+            in_active,
+            within_budget,
+        )?;
+        match disp {
+            crate::browser_tables::FlywheelIncompleteDisposition::RetainProtectedStep => {}
+            crate::browser_tables::FlywheelIncompleteDisposition::RetainActiveRunTrace => {
+                budget_used = budget_used.saturating_add(1);
+            }
+            crate::browser_tables::FlywheelIncompleteDisposition::RetainWithinIncompleteBudget => {
+                budget_used += 1;
+                if !recent_runs.contains(rid) && row[5].as_i64() > 16 {
+                    db.execute(
+                        "UPDATE decision_steps SET candidates_json = '[]' WHERE decision_id = ?1",
+                        &[SqlParam::Int(dec_id)],
+                    )?;
+                    summary.candidate_blobs_trimmed += 1;
+                }
+            }
+            crate::browser_tables::FlywheelIncompleteDisposition::PruneExcessIncompleteStep => {
+                db.execute(
+                    "DELETE FROM decision_progress WHERE decision_id = ?1",
+                    &[SqlParam::Int(dec_id)],
+                )?;
+                db.execute(
+                    "DELETE FROM decision_steps WHERE decision_id = ?1 AND is_anchor = 0 AND label_status = 'incomplete'",
+                    &[SqlParam::Int(dec_id)],
+                )?;
+                summary.incomplete_pruned += 1;
+            }
+        }
+    }
+
+    // 3. Prune historical `viewport_elements` rows older than the most recent 32 episodes
+    //    so multi-hundred-element pages never bloat SQLite indefinitely.
+    let elem_pruned = db.query_i64(
+        "SELECT COUNT(*) FROM viewport_elements
+         WHERE run_id NOT IN (
+             SELECT run_id FROM episodes
+             WHERE goal_kind = 'curriculum_anchor'
+             UNION
+             SELECT run_id FROM (
+                 SELECT run_id FROM episodes
+                 WHERE goal_kind <> 'curriculum_anchor'
+                 ORDER BY created_at_ms DESC LIMIT ?1
+             )
+         )",
+        &[SqlParam::Int(DEFAULT_ELEMENT_TRACE_WINDOW_EPISODES as i64)],
+    )?.max(0) as usize;
+    if elem_pruned > 0 {
+        db.execute(
+            "DELETE FROM viewport_elements
+             WHERE run_id NOT IN (
+                 SELECT run_id FROM episodes
+                 WHERE goal_kind = 'curriculum_anchor'
+                 UNION
+                 SELECT run_id FROM (
+                     SELECT run_id FROM episodes
+                     WHERE goal_kind <> 'curriculum_anchor'
+                     ORDER BY created_at_ms DESC LIMIT ?1
+                 )
+             )",
+            &[SqlParam::Int(DEFAULT_ELEMENT_TRACE_WINDOW_EPISODES as i64)],
+        )?;
+        summary.historical_elements_pruned = elem_pruned;
+    }
+
+    if run_vacuum {
+        db.exec_batch("VACUUM;")?;
+        summary.vacuumed = true;
+    }
+
+    summary.incomplete_after = db
+        .query_i64(
+            "SELECT COUNT(*) FROM decision_steps WHERE label_status = 'incomplete'",
+            &[],
+        )?
+        .max(0) as usize;
+    Ok(summary)
 }

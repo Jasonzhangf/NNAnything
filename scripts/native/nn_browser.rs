@@ -1918,19 +1918,23 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
             let progress=match r[17] {SqlParam::Int(1)=>"true",SqlParam::Int(0)=>"false",_=>"null"};
             let count=browser_flywheel::deserialize_candidates_json(r[20].as_str())
                 .map(|(_,g,_)|g.iter().filter(|x|**x).count().to_string()).unwrap_or_else(|_|"null".into());
-            let (t_esc, t_acc, raw_digest) = if let Some(rest) = r[22].as_str().strip_prefix("teacher_ok:") {
-                (true, true, rest)
+            let (t_esc, t_acc, t_fail_json, raw_digest) = if let Some(rest) = r[22].as_str().strip_prefix("teacher_ok:") {
+                (true, true, "null".to_string(), rest)
             } else if let Some(rest) = r[22].as_str().strip_prefix("teacher_fb:") {
-                (true, false, rest)
+                if let Some((fcode, tail)) = rest.split_once(':').filter(|(fc, _)| !fc.starts_with("op-")) {
+                    (true, false, escape_json_str(fcode), tail)
+                } else {
+                    (true, false, "\"fallback\"".to_string(), rest)
+                }
             } else {
-                (false, false, r[22].as_str())
+                (false, false, "null".to_string(), r[22].as_str())
             };
             let chip_json = raw_digest
                 .split_once(':')
                 .filter(|(w, _)| w.starts_with("op-"))
                 .map_or_else(|| "null".to_string(), |(w, _)| escape_json_str(w));
             format!(
-                "{{\"decisionId\":{},\"chosenIndex\":{},\"legalCount\":{},\"scoringChip\":{},\"teacherEscalated\":{t_esc},\"teacherAccepted\":{t_acc},\"labelReason\":{},\"goalProgress\":{},\"subProgress\":{},\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{},\"beforeFrameId\":{},\"receiptId\":{},\"afterFrameId\":{}}}",
+                "{{\"decisionId\":{},\"chosenIndex\":{},\"legalCount\":{},\"scoringChip\":{},\"teacherEscalated\":{t_esc},\"teacherAccepted\":{t_acc},\"teacherFailureReason\":{t_fail_json},\"labelReason\":{},\"goalProgress\":{},\"subProgress\":{},\"stepIdx\":{},\"op\":{},\"targetElemKey\":{},\"labelStatus\":{},\"actuationStatus\":{},\"refusalCode\":{},\"focusAcquired\":{},\"echoMatched\":{},\"popupDelta\":{},\"scrollDelta\":{},\"domAddedCount\":{},\"extractedDelta\":{},\"noEffect\":{},\"beforeFrameId\":{},\"receiptId\":{},\"afterFrameId\":{}}}",
                 r[18].as_i64(),r[19].as_i64(),count,chip_json,escape_json_str(r[16].as_str()),progress,r[21].as_i64()!=0,
                 r[0].as_i64(),
                 escape_json_str(r[1].as_str()),
@@ -2084,7 +2088,7 @@ fn project_trace(db: &BrowserDb, run_id: &str, output: ItemOutput<'_>) -> Result
 // @table:protocols
 const SUBCOMMAND_SPECS: &[(&str, &str, &[&str])] = &[
     ("search", "web_search", &["--engine", "--query", "--top", "--follow-next-page", "--load-more", "--read-top", "--allow-loopback-fixture", "--fixture-search-url"]),
-    ("read", "page_read", &["--url", "--max-chars", "--max-steps", "--allow-loopback-fixture"]),
+    ("read", "page_read", &["--url", "--profile-id", "--max-chars", "--max-steps", "--allow-loopback-fixture"]),
     ("browse", "feed_cruise", &["--url", "--profile-id", "--cards", "--drill-top", "--filter", "--max-slides", "--comments-top", "--max-steps", "--resume-token", "--allow-loopback-fixture"]),
 ];
 
@@ -2368,7 +2372,8 @@ fn shortcut(kind: &str, allowed: &[&str], args: &[String]) -> Result<i32, &'stat
     if kind == "page_read" {
         let url = flags.get("--url").ok_or(INVALID)?;
         if !safe_http_url(url) { return Err(INVALID); }
-        let mut goal = serde_json::json!({"goalKind":kind,"profileId":"iso-search","url":url});
+        let profile_id = flags.get("--profile-id").copied().unwrap_or("iso-search");
+        let mut goal = serde_json::json!({"goalKind":kind,"profileId":profile_id,"url":url});
         if allow_loopback {
             goal["allowLoopbackFixture"] = true.into();
         }
@@ -2461,6 +2466,7 @@ fn run_episode_internal(
     capture: bool,
 ) -> (i32, Option<String>, Option<String>) {
     let mut inline = search.is_some();
+    let mut teacher_force = false;
     let mut opts = HashMap::new();
     let mut args = args.iter();
     let mut invalid = None;
@@ -2471,9 +2477,13 @@ fn run_episode_internal(
                 inline = true;
                 continue;
             }
+            "--teacher-force" => {
+                teacher_force = true;
+                continue;
+            }
             "--model-path" => "--model",
             "--driver-path" => "--driver",
-            "--model" | "--driver" | "--db-path" | "--chips-dir" | "--caller" | "--goal" | "--run-id" | "--resume-token" | "--teacher-url" | "--teacher-cmd" | "--teacher-model" | "--teacher-tau" => k.as_str(),
+            "--model" | "--driver" | "--db-path" | "--chips-dir" | "--caller" | "--goal" | "--run-id" | "--resume-token" | "--teacher-url" | "--teacher-cmd" | "--teacher-model" | "--teacher-tau" | "--teacher-timeout-ms" => k.as_str(),
             _ => {
                 invalid = Some(k);
                 break;
@@ -2525,11 +2535,13 @@ fn run_episode_internal(
         }
         return (i32::from(body["ok"] != true), None, capture.then_some(text));
     }
-    let teacher_cfg = match browser_teacher::TeacherConfig::from_flags_and_env(
+    let teacher_cfg = match browser_teacher::TeacherConfig::from_flags_and_env_ext(
         get("--teacher-url"),
         get("--teacher-cmd"),
         get("--teacher-model"),
         get("--teacher-tau"),
+        teacher_force,
+        get("--teacher-timeout-ms"),
     ) {
         Ok(cfg) => cfg,
         Err(e) => return reject("INVALID_TEACHER_CONFIG", &e, EXIT_USAGE_OR_ERROR),
@@ -2822,6 +2834,21 @@ fn run_episode_internal(
             r#"{{"errorCode":"MEMORY_INDEX_WRITE_ERROR","recovery":"memory --split {} --rebuild"}}"#,
             goal.split_bucket
         );
+    }
+    if saved.is_ok() {
+        if let Err(err) = browser_flywheel::compact_flywheel_incomplete_growth(
+            &db,
+            Some(&paths.db_path),
+            None,
+            None,
+            Some(&run_id),
+            false,
+        ) {
+            eprintln!(
+                "{{\"errorCode\":\"FLYWHEEL_COMPACT_WARN\",\"message\":{}}}",
+                escape_json_str(&err)
+            );
+        }
     }
     finish(Some(run_id), body, exit, saved)
 }
@@ -3868,7 +3895,8 @@ fn run_steps(
                     teacher_pacing_override = t_out.pacing_override;
                     step_model_digest = format!("teacher_ok:{routed_wire}:{base_digest}");
                 } else {
-                    step_model_digest = format!("teacher_fb:{routed_wire}:{base_digest}");
+                    let fc = t_out.failure_code.unwrap_or("fallback");
+                    step_model_digest = format!("teacher_fb:{fc}:{routed_wire}:{base_digest}");
                 }
             }
         }
@@ -4673,6 +4701,9 @@ fn cmd_flywheel(args: &[String]) -> i32 {
     let mut pkg_flag: Option<String> = None;
     let mut promote_local = false;
     let mut no_seed = false;
+    let mut max_incomplete_flag: Option<usize> = None;
+    let mut max_failed_flag: Option<usize> = None;
+    let mut vacuum = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -4690,6 +4721,26 @@ fn cmd_flywheel(args: &[String]) -> i32 {
                 pkg_flag = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--max-incomplete" if i + 1 < args.len() => {
+                let Ok(v) = args[i + 1].parse::<usize>() else {
+                    println!(r#"{{"ok":false,"errorCode":"ARGUMENTS_INVALID"}}"#);
+                    return EXIT_USAGE_OR_ERROR;
+                };
+                max_incomplete_flag = Some(v);
+                i += 2;
+            }
+            "--max-failed-episodes" if i + 1 < args.len() => {
+                let Ok(v) = args[i + 1].parse::<usize>() else {
+                    println!(r#"{{"ok":false,"errorCode":"ARGUMENTS_INVALID"}}"#);
+                    return EXIT_USAGE_OR_ERROR;
+                };
+                max_failed_flag = Some(v);
+                i += 2;
+            }
+            "--vacuum" => {
+                vacuum = true;
+                i += 1;
+            }
             "--promote-local" => {
                 promote_local = true;
                 i += 1;
@@ -4698,7 +4749,13 @@ fn cmd_flywheel(args: &[String]) -> i32 {
                 no_seed = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                println!(
+                    "{{\"ok\":false,\"errorCode\":\"ARGUMENTS_INVALID\",\"flag\":{}}}",
+                    escape_json_str(other)
+                );
+                return EXIT_USAGE_OR_ERROR;
+            }
         }
     }
 
@@ -4738,6 +4795,17 @@ fn cmd_flywheel(args: &[String]) -> i32 {
         }
         "label" => match label_unlabeled_decisions(&db) {
             Ok((labeled, incomplete)) => {
+                if let Err(e) = browser_flywheel::compact_flywheel_incomplete_growth(
+                    &db,
+                    Some(&paths.db_path),
+                    max_incomplete_flag,
+                    max_failed_flag,
+                    None,
+                    vacuum,
+                ) {
+                    eprintln!("{}", e);
+                    return EXIT_USAGE_OR_ERROR;
+                }
                 println!(
                     "{{\"ok\":true,\"labeled\":{},\"incomplete\":{}}}",
                     labeled, incomplete
@@ -4747,6 +4815,35 @@ fn cmd_flywheel(args: &[String]) -> i32 {
             Err(e) => {
                 eprintln!("{}", e);
                 EXIT_USAGE_OR_ERROR
+            }
+        },
+        "compact" => {
+            if let Err(e) = label_unlabeled_decisions(&db) {
+                println!(
+                    "{{\"ok\":false,\"errorCode\":\"FLYWHEEL_LABEL_FAILED\",\"message\":{}}}",
+                    escape_json_str(&e)
+                );
+                return EXIT_USAGE_OR_ERROR;
+            }
+            match browser_flywheel::compact_flywheel_incomplete_growth(
+                &db,
+                Some(&paths.db_path),
+                max_incomplete_flag,
+                max_failed_flag,
+                None,
+                vacuum,
+            ) {
+                Ok(summary) => {
+                    println!("{}", summary.to_json());
+                    EXIT_OK
+                }
+                Err(e) => {
+                    println!(
+                        "{{\"ok\":false,\"errorCode\":\"FLYWHEEL_COMPACT_FAILED\",\"message\":{}}}",
+                        escape_json_str(&e)
+                    );
+                    EXIT_USAGE_OR_ERROR
+                }
             }
         },
         "tick" | "train" => {
@@ -4871,7 +4968,8 @@ fn cmd_flywheel(args: &[String]) -> i32 {
                 .query_i64("SELECT COUNT(*) FROM conflict_records", &[])
                 .unwrap_or(0);
             let release=Release::resolve(&paths);
-            let mut body=json!({"labeledSteps":labeled,"unlabeledSteps":unlabeled,"incompleteSteps":incomplete,"cyclesRun":cycles,"conflictRecords":conflicts,"scheduleIntervalSec":7200,"scheduleMode":"launchd_single_shot_tick"});
+            let inc_cap = browser_flywheel::resolve_max_incomplete_steps(max_incomplete_flag);
+            let mut body=json!({"labeledSteps":labeled,"unlabeledSteps":unlabeled,"incompleteSteps":incomplete,"incompleteCap":inc_cap,"cyclesRun":cycles,"conflictRecords":conflicts,"scheduleIntervalSec":7200,"scheduleMode":"launchd_single_shot_tick"});
             release.stamp(&mut body);
             if let Err(e)=release.model {
                 body["ok"]=json!(false);body["errorCode"]=json!("POLICY_MODEL_INVALID");body["message"]=json!(e);
@@ -4903,7 +5001,13 @@ fn cmd_chips(args: &[String]) -> i32 {
                 rounds = args[i + 1].parse::<usize>().unwrap_or(100).clamp(1, 10_000);
                 i += 2;
             }
-            _ => i += 1,
+            other => {
+                println!(
+                    "{{\"ok\":false,\"errorCode\":\"ARGUMENTS_INVALID\",\"flag\":{}}}",
+                    escape_json_str(other)
+                );
+                return EXIT_USAGE_OR_ERROR;
+            }
         }
     }
     let paths = resolve_paths_with_chips(None, None, None, chips_flag.as_deref());
@@ -4978,7 +5082,13 @@ fn cmd_foundry(args: &[String]) -> i32 {
                 limit = args[i + 1].parse::<usize>().unwrap_or(200).clamp(1, 10_000);
                 i += 2;
             }
-            _ => i += 1,
+            other => {
+                println!(
+                    "{{\"ok\":false,\"errorCode\":\"ARGUMENTS_INVALID\",\"flag\":{}}}",
+                    escape_json_str(other)
+                );
+                return EXIT_USAGE_OR_ERROR;
+            }
         }
     }
     let paths = resolve_paths_with_chips(db_flag.as_deref(), None, None, chips_flag.as_deref());
@@ -5124,9 +5234,9 @@ Usage:
   nn-browser --version [--model <p>] [--driver <p>]
   nn-browser telemetry summary [--since-hours 24] [--caller <app>]
   nn-browser search --engine <engine> --query <text> [--top <1..50>] [--follow-next-page|--load-more] [--read-top <1..5>] [--compact] [--db-path <p>]
-  nn-browser read --url <http(s)://...> [--max-chars <n>] [--max-steps <n>] [--db-path <p>]
+  nn-browser read --url <http(s)://...> [--profile-id <id>] [--max-chars <n>] [--max-steps <n>] [--db-path <p>]
   nn-browser browse --url <http(s)://...> [--profile-id <id>] [--cards <1..50>] [--drill-top <0..10>] [--filter <kw>] [--max-slides <1..12>] [--comments-top <0..20>] [--max-steps <1..300>] [--resume-token <tok>] [--compact] [--db-path <p>]
-  nn-browser run --goal <json-or-file> [--inline-items] [--caller <app>] [--model <p>] [--driver <p>] [--chips-dir <p>] [--teacher-url <u|env>] [--teacher-cmd <p>] [--teacher-model <m>] [--teacher-tau <0..1>] [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
+  nn-browser run --goal <json-or-file> [--inline-items] [--caller <app>] [--model <p>] [--driver <p>] [--chips-dir <p>] [--teacher-url <u|env>] [--teacher-cmd <p>] [--teacher-model <m>] [--teacher-tau <0..1>] [--teacher-force] [--teacher-timeout-ms <ms>] [--run-id <id>] [--db-path <p>] [--model-path <p>] [--driver-path <p>]
   nn-browser trace --run-id <id> [--db-path <p>] [--items]
   nn-browser memory --split <train|dev|verification> [--db-path <p>] [--rebuild]
   nn-browser doctor --profile-id <isolated-alias>
@@ -5137,7 +5247,7 @@ Usage:
   nn-browser table relations
   nn-browser chips <status|sync|permute-check> [--chips-dir <p>] [--foundry-dir <p>] [--rounds <n>]
   nn-browser foundry <harvest|amplify|evolve> [--db-path <p>] [--foundry-dir <p>] [--chips-dir <p>] [--nn-infer-bin <p>] [--operator <op-id>] [--run-id <id>] [--limit <n>]
-  nn-browser flywheel <bootstrap|label|tick|status|history|conflicts> [--promote-local] [--db-path <p>] [--model-path <p>]"
+  nn-browser flywheel <bootstrap|label|tick|compact|status|history|conflicts> [--promote-local] [--max-incomplete <n>] [--max-failed-episodes <n>] [--vacuum] [--db-path <p>] [--model-path <p>]"
     );
 }
 
@@ -5146,6 +5256,10 @@ fn main() {
     if argv.len() < 2 {
         print_help();
         std::process::exit(EXIT_USAGE_OR_ERROR);
+    }
+    if argv.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        print_help();
+        std::process::exit(EXIT_OK);
     }
     if matches!(argv[1].as_str(), "run" | "search" | "read" | "browse" | "verify-features" | "flywheel" | "behavior-report" | "chips" | "foundry") {
         if let Err(error) = browser_tables::validate_policies()

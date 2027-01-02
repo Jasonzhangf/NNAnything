@@ -1112,6 +1112,9 @@ pub fn validate_policies() -> Result<(), String> {
     for [flip_seen, post_active, err_alert] in boolean_inputs() {
         decide_optimistic_witness(flip_seen, post_active, err_alert)?;
     }
+    for [is_protected, in_active_run, within_budget] in boolean_inputs() {
+        decide_flywheel_incomplete_retention(is_protected, in_active_run, within_budget)?;
+    }
     Ok(())
 }
 
@@ -1817,6 +1820,45 @@ pub fn read_region(url: &str) -> Result<Option<ReadRegion>, String> {
         |row| Ok(ReadRegion { region: row.2.clone(), timestamp: row.3.clone() }))
         .map(|plans| plans.into_iter().next())
         .or_else(|error| if error == "TABLE_NO_MATCH" { Ok(None) } else { Err(error.into()) })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlywheelIncompleteDisposition {
+    RetainProtectedStep,
+    RetainActiveRunTrace,
+    RetainWithinIncompleteBudget,
+    PruneExcessIncompleteStep,
+}
+
+// @table:decisions — Bounded retention for incomplete flywheel supervision steps.
+const FLYWHEEL_INCOMPLETE_RETENTION_RULES: &[(
+    Option<bool>,
+    Option<bool>,
+    Option<bool>,
+    FlywheelIncompleteDisposition,
+)] = &[
+    (Some(true), None, None, FlywheelIncompleteDisposition::RetainProtectedStep),
+    (Some(false), Some(true), None, FlywheelIncompleteDisposition::RetainActiveRunTrace),
+    (Some(false), Some(false), Some(true), FlywheelIncompleteDisposition::RetainWithinIncompleteBudget),
+    (Some(false), Some(false), Some(false), FlywheelIncompleteDisposition::PruneExcessIncompleteStep),
+];
+
+pub fn decide_flywheel_incomplete_retention(
+    is_protected: bool,
+    in_active_run: bool,
+    within_budget: bool,
+) -> Result<FlywheelIncompleteDisposition, String> {
+    let rows = appsdk_table_engine::decide(
+        FLYWHEEL_INCOMPLETE_RETENTION_RULES,
+        appsdk_table_engine::Mode::Unique,
+        |row| {
+            row.0.is_none_or(|v| v == is_protected)
+                && row.1.is_none_or(|v| v == in_active_run)
+                && row.2.is_none_or(|v| v == within_budget)
+        },
+        |row| Ok(row.3),
+    )?;
+    Ok(rows[0])
 }
 
 #[cfg(test)]

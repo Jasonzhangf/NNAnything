@@ -110,13 +110,18 @@ function isVaultHandle(val) {
   return rest.length > 0 && !/\s/.test(rest) && [...rest].every((c) => c >= "!" && c <= "~");
 }
 
+let injectedVaultJson = null;
+let injectedVaultFile = null;
+
 async function loadVaultMap() {
   let rawObj = null;
-  if (process.env.NN_BROWSER_VAULT_JSON) {
-    rawObj = JSON.parse(process.env.NN_BROWSER_VAULT_JSON);
+  const envJson = process.env.NN_BROWSER_VAULT_JSON ?? injectedVaultJson;
+  if (envJson) {
+    rawObj = JSON.parse(envJson);
   } else {
     const vaultPath =
       process.env.NN_BROWSER_VAULT_FILE ||
+      injectedVaultFile ||
       join(process.env.NN_NODE_HOME || join(homedir(), ".nn-node"), "vault.json");
     try {
       rawObj = JSON.parse(await readFile(vaultPath, "utf8"));
@@ -469,7 +474,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
       }),{ms:watchMs,revision});
     }
-    const snapshot = await page.evaluate(async ({goalSpec, wordSource, textSource, pathSource, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber,batch,measureLinks,readRegion}) => {
+    const snapshot = await page.evaluate(async ({goalSpec, wordSource, textSource, pathSource, riskSource, statusTo, startUrl, submitted, query, prior,media,pageNumber,batch,measureLinks,readRegion,stackDepthArg}) => {
       const revealWord = new RegExp(wordSource, "i");
       const riskText = new RegExp(textSource, "i");
       const riskPath = new RegExp(pathSource, "i");
@@ -494,14 +499,40 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 800;
       const scrollX = window.scrollX || 0;
-      const scrollY = window.scrollY || 0;
+      let scrollY = window.scrollY || 0;
       const docEl = document.documentElement;
-      const scrollHeight = Math.max(
+      const docScrollHeight = Math.max(
         docEl ? docEl.scrollHeight : vh,
         document.body ? document.body.scrollHeight : vh,
         vh,
       );
-      const maxScrollY = Math.max(0, scrollHeight - vh);
+      let maxScrollY = Math.max(0, docScrollHeight - vh);
+      const docOverflowHidden = Boolean(
+        docEl && getComputedStyle(docEl).overflowY === "hidden" &&
+        (!document.body || getComputedStyle(document.body).overflowY === "hidden"),
+      );
+      if (maxScrollY <= 4 || docOverflowHidden) {
+        let bestPane = null;
+        let bestArea = 0;
+        for (const cand of document.querySelectorAll("#page-wrapper, main, [role='main'], article, div, section")) {
+          if (cand.scrollHeight <= cand.clientHeight + 8) continue;
+          const cs = getComputedStyle(cand);
+          if (cs.overflowY !== "auto" && cs.overflowY !== "scroll") continue;
+          const rect = cand.getBoundingClientRect();
+          const cw = Math.min(vw, rect.right) - Math.max(0, rect.left);
+          const ch = Math.min(vh, rect.bottom) - Math.max(0, rect.top);
+          if (cw < vw * 0.4 || ch < vh * 0.4) continue;
+          const area = cw * ch;
+          if (area > bestArea) {
+            bestArea = area;
+            bestPane = cand;
+          }
+        }
+        if (bestPane) {
+          scrollY = bestPane.scrollTop || 0;
+          maxScrollY = Math.max(0, bestPane.scrollHeight - bestPane.clientHeight);
+        }
+      }
 
       if (!window.__nnViewportState) {
         window.__nnViewportState = {
@@ -701,6 +732,7 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         document.querySelectorAll(
           "button, a[href], input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='menuitem'], [data-surface-kind], [data-item-key], [data-scrollable-axes], article, h1, h2, h3, [role='status']" +
           (reading ? ", "+blockSelector : "") +
+          (goalSpec?.goalKind === "feed_cruise" ? ", [data-card], [data-comment], [data-slide], [role='article'], [role='comment'], figure, li[id], li.story, tr.athing, tr.comtr, .comment, .commtext" : "") +
           (observeProperties ? ", [aria-label]" : ""),
         ),
       );
@@ -1151,15 +1183,39 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           const commentsTop = Number(cs.commentsTop ?? 5);
           const filterTokens = String(cs.filter || "").toLowerCase().split(/\s+/).filter(Boolean);
           const inModalNow = Boolean(modalRoot && modalRoot.contains(el));
+          const startParsed = startUrl ? URL.parse(startUrl) : null;
+          const inSameTabDetail = Boolean(
+            startParsed &&
+            currentUrl.origin === startParsed.origin &&
+            (currentUrl.pathname !== startParsed.pathname || currentUrl.search !== startParsed.search) &&
+            (/(?:item\?id=|\/s\/|\/comments?\/|\/posts?\/|\/p\/|\/t\/)/i.test(currentUrl.href) ||
+              Boolean(document.querySelector("[data-comment], [role='comment'], .commtext, tr.comtr, .comment"))),
+          );
           const inDetailNow = inModalNow || stackDepthArg > 1;
+          const inFeedDetailNow = inDetailNow || inSameTabDetail;
           const postScope =
             (modalRoot && (modalRoot.getAttribute("data-post-id") || modalRoot.id)) ||
-            location.pathname.replace(/[^a-zA-Z0-9_-]/g, "_") ||
+            (currentUrl.searchParams.get("id") || location.pathname).replace(/[^a-zA-Z0-9_-]/g, "_") ||
             "post";
-          if (!inDetailNow && !editable) {
-            const isCardRoot =
+          if (!inFeedDetailNow && !editable) {
+            const isSemanticListStory =
+              tag === "li" &&
+              !el.closest("nav, header, footer") &&
+              !el.classList.contains("comments_subtree") &&
+              (el.classList.contains("story") || Boolean(el.id)) &&
+              ch >= 24 &&
+              Boolean(el.querySelector("a[href]"));
+            const isTableStoryRow =
+              tag === "tr" &&
+              el.classList.contains("athing") &&
+              !el.classList.contains("comtr") &&
+              ch >= 14 &&
+              Boolean(el.querySelector("a[href]"));
+            const isArticleCard =
               (tag === "article" || role === "article" || el.hasAttribute("data-card")) &&
-              ch >= 48 &&
+              ch >= 36;
+            const isCardRoot =
+              (isArticleCard || isSemanticListStory || isTableStoryRow) &&
               (el.innerText || "").trim().length >= 8;
             if (isCardRoot && !itemKey && surfaceKind !== "control") {
               const cid = el.getAttribute("data-card") || el.id || elemKey;
@@ -1167,27 +1223,53 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
               surfaceKind = "item";
             }
             if (!targetSlotName && surfaceKind === "control" && containerEl) {
-              const cid =
-                containerEl.getAttribute("data-card") ||
-                (containerEl.getAttribute("data-item-key") || "").replace(/^card:/, "") ||
-                containerEl.id ||
-                containerElemKey;
-              if (cid) targetSlotName = `drill:card:${cid.replace(/^card:/, "")}`;
+              const ownerEl =
+                containerEl.tagName === "TR" &&
+                !containerEl.id &&
+                containerEl.previousElementSibling?.tagName === "TR" &&
+                containerEl.previousElementSibling.classList.contains("athing")
+                  ? containerEl.previousElementSibling
+                  : containerEl;
+              const linkHref = tag === "a" ? el.getAttribute("href") || "" : "";
+              const linkUrl = linkHref ? URL.parse(linkHref, document.baseURI) : null;
+              const sameOriginLink = !linkUrl || linkUrl.origin === currentUrl.origin;
+              const isNavChrome = Boolean(el.closest("nav, header, footer")) ||
+                /^(?:hide|past|new|threads|comments|ask|show|jobs|submit|login|up|vote|flag|user|domain)$/i.test(label.trim());
+              const isDiscussionCue =
+                /(?:\b\d+\s+comments?\b|\bdiscuss\b|\bcomments?\b|item\?id=|\/s\/|\/comments\/)/i.test(
+                  `${label} ${linkHref}`,
+                );
+              const tableFeedNeedsSameOrigin = ownerEl.tagName === "TR" && ownerEl.classList.contains("athing");
+              if (!isNavChrome && (!tableFeedNeedsSameOrigin || (sameOriginLink && isDiscussionCue)) && (sameOriginLink || tag === "button" || !ownerEl.querySelector(`a[href^="/"], a[href^="item?"], a[href^="${currentUrl.origin}"]`))) {
+                const cid =
+                  ownerEl.getAttribute("data-card") ||
+                  (ownerEl.getAttribute("data-item-key") || "").replace(/^card:/, "") ||
+                  ownerEl.id ||
+                  (ownerEl === containerEl ? containerElemKey : keyFor(ownerEl));
+                if (cid) targetSlotName = `drill:card:${cid.replace(/^card:/, "")}`;
+              }
             }
             if (targetSlotName.startsWith("drill:card:")) {
-              const hay = `${containerText} ${label}`.toLowerCase();
+              const ownerText =
+                containerEl?.tagName === "TR" &&
+                !containerEl.id &&
+                containerEl.previousElementSibling?.classList.contains("athing")
+                  ? `${containerEl.previousElementSibling.innerText || ""} ${containerText}`
+                  : containerText;
+              const hay = `${ownerText} ${label}`.toLowerCase();
+              const discBonus = /(?:\b\d+\s+comments?\b|\bdiscuss\b|item\?id=|\/s\/)/i.test(`${label} ${el.getAttribute("href") || ""}`) ? 0.06 : 0;
               if (filterTokens.length === 0) {
                 containerMatchState = "confirmed";
-                goalMatchScore = Math.max(goalMatchScore, 0.80);
+                goalMatchScore = Math.max(goalMatchScore, Math.min(0.96, 0.80 + discBonus));
               } else if (filterTokens.every((tk) => hay.includes(tk))) {
                 containerMatchState = "confirmed";
-                goalMatchScore = Math.max(goalMatchScore, Math.min(0.98, 0.86 + 0.04 * filterTokens.length));
+                goalMatchScore = Math.max(goalMatchScore, Math.min(0.98, 0.86 + discBonus + 0.04 * filterTokens.length));
               } else {
                 containerMatchState = "excluded";
                 goalMatchScore = 0.05;
               }
             }
-          } else if (inDetailNow && !editable) {
+          } else if (inFeedDetailNow && !editable) {
             const ariaLbl = el.getAttribute("aria-label") || "";
             if (
               targetSlotName === "carousel_next" ||
@@ -1210,9 +1292,15 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
             } else if (
               !itemKey &&
               commentsTop > 0 &&
-              (el.hasAttribute("data-comment") || role === "comment")
+              (el.hasAttribute("data-comment") ||
+                role === "comment" ||
+                ((el.classList.contains("commtext") ||
+                  (tag === "tr" && el.classList.contains("comtr")) ||
+                  (el.classList.contains("comment") && !el.closest("form"))) &&
+                  (el.innerText || "").trim().length >= 4))
             ) {
-              const cmid = el.getAttribute("data-comment") || el.id || elemKey;
+              const cmOwner = el.closest("tr.comtr[id], li[id], .comment[id]") || el;
+              const cmid = el.getAttribute("data-comment") || cmOwner.id || el.id || elemKey;
               itemKey = `comment:${postScope}:${cmid}`;
               surfaceKind = "item";
             }
@@ -2084,19 +2172,20 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         const totalDx = Number(cmd.scrollDx || 0);
         const totalDy = Number(cmd.scrollDy ?? (totalDx === 0 ? 480 : 0));
         let containerBefore = null;
-        if (cmd.targetElemKey) {
-          containerBefore = await page.evaluate((key) => {
+        containerBefore = await page.evaluate((key) => {
+          const vw = window.innerWidth || 1280;
+          const vh = window.innerHeight || 800;
+          if (key) {
             const el = window.__nnViewportState?.keyToWeak.get(key)?.deref();
             if (!el || !el.isConnected) return null;
             const r = el.getBoundingClientRect();
-            const vw = window.innerWidth || 1280;
-            const vh = window.innerHeight || 800;
             const left = Math.max(0, r.left);
             const top = Math.max(0, r.top);
             const cw = Math.min(vw, r.right) - left;
             const ch = Math.min(vh, r.bottom) - top;
             if (cw < 4 || ch < 4) return null;
             return {
+              mode: "elem",
               cx: left + cw * 0.5,
               cy: top + ch * 0.5,
               cw,
@@ -2104,20 +2193,70 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
               scrollLeft: el.scrollLeft,
               scrollTop: el.scrollTop,
             };
-          }, cmd.targetElemKey);
-          if (containerBefore) {
-            const hoverTraj = planFittsTrajectory(
-              cursorPos,
-              { x: containerBefore.cx, y: containerBefore.cy },
-              Math.min(containerBefore.cw, containerBefore.ch),
-              pacingProfile,
-            );
-            for (const pt of hoverTraj.points) {
-              await page.mouse.move(pt.x, pt.y);
-              await sleepMs(Math.max(1, Math.round(pt.dtMs * timeScale)));
-            }
-            cursorPos = { x: containerBefore.cx, y: containerBefore.cy };
           }
+          const docEl = document.documentElement;
+          const docMax = Math.max(
+            docEl ? docEl.scrollHeight : vh,
+            document.body ? document.body.scrollHeight : vh,
+            vh,
+          ) - vh;
+          const docHidden = Boolean(
+            docEl && getComputedStyle(docEl).overflowY === "hidden" &&
+            (!document.body || getComputedStyle(document.body).overflowY === "hidden"),
+          );
+          if (docMax <= 4 || docHidden) {
+            let bestPane = null;
+            let bestArea = 0;
+            for (const cand of document.querySelectorAll("#page-wrapper, main, [role='main'], article, div, section")) {
+              if (cand.scrollHeight <= cand.clientHeight + 8) continue;
+              const cs = getComputedStyle(cand);
+              if (cs.overflowY !== "auto" && cs.overflowY !== "scroll") continue;
+              const rect = cand.getBoundingClientRect();
+              const left = Math.max(0, rect.left);
+              const top = Math.max(0, rect.top);
+              const cw = Math.min(vw, rect.right) - left;
+              const ch = Math.min(vh, rect.bottom) - top;
+              if (cw < vw * 0.4 || ch < vh * 0.4) continue;
+              const area = cw * ch;
+              if (area > bestArea) {
+                bestArea = area;
+                bestPane = { cand, left, top, cw, ch };
+              }
+            }
+            if (bestPane) {
+              return {
+                mode: "primary_pane",
+                cx: bestPane.left + bestPane.cw * 0.5,
+                cy: bestPane.top + bestPane.ch * 0.5,
+                cw: bestPane.cw,
+                ch: bestPane.ch,
+                scrollLeft: bestPane.cand.scrollLeft,
+                scrollTop: bestPane.cand.scrollTop,
+              };
+            }
+          }
+          return {
+            mode: "window",
+            cx: vw * 0.55,
+            cy: vh * 0.5,
+            cw: vw * 0.5,
+            ch: vh * 0.5,
+            scrollLeft: window.scrollX || 0,
+            scrollTop: window.scrollY || 0,
+          };
+        }, cmd.targetElemKey || "");
+        if (containerBefore && (cmd.targetElemKey || containerBefore.mode === "primary_pane" || (cursorPos.x < 16 && cursorPos.y < 16))) {
+          const hoverTraj = planFittsTrajectory(
+            cursorPos,
+            { x: containerBefore.cx, y: containerBefore.cy },
+            Math.min(containerBefore.cw, containerBefore.ch),
+            pacingProfile,
+          );
+          for (const pt of hoverTraj.points) {
+            await page.mouse.move(pt.x, pt.y);
+            await sleepMs(Math.max(1, Math.round(pt.dtMs * timeScale)));
+          }
+          cursorPos = { x: containerBefore.cx, y: containerBefore.cy };
         }
         const pulses = planInertialWheelPulses(totalDx, totalDy, pacingProfile);
         for (const p of pulses) {
@@ -2125,9 +2264,29 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
           await sleepMs(Math.max(1, Math.round(p.dtMs * timeScale)));
         }
         let containerScrollDelta = 0;
-        if (cmd.targetElemKey && containerBefore) {
-          containerScrollDelta = await page.evaluate(({ key, beforeLeft, beforeTop, dx, dy }) => {
-            const el = window.__nnViewportState?.keyToWeak.get(key)?.deref();
+        if (containerBefore && (cmd.targetElemKey || containerBefore.mode === "primary_pane")) {
+          containerScrollDelta = await page.evaluate(({ key, mode, beforeLeft, beforeTop, dx, dy }) => {
+            let el = null;
+            if (mode === "elem" && key) {
+              el = window.__nnViewportState?.keyToWeak.get(key)?.deref() || null;
+            } else if (mode === "primary_pane") {
+              const vw = window.innerWidth || 1280;
+              const vh = window.innerHeight || 800;
+              let bestArea = 0;
+              for (const cand of document.querySelectorAll("#page-wrapper, main, [role='main'], article, div, section")) {
+                if (cand.scrollHeight <= cand.clientHeight + 8) continue;
+                const cs = getComputedStyle(cand);
+                if (cs.overflowY !== "auto" && cs.overflowY !== "scroll") continue;
+                const rect = cand.getBoundingClientRect();
+                const cw = Math.min(vw, rect.right) - Math.max(0, rect.left);
+                const ch = Math.min(vh, rect.bottom) - Math.max(0, rect.top);
+                if (cw < vw * 0.4 || ch < vh * 0.4) continue;
+                if (cw * ch > bestArea) {
+                  bestArea = cw * ch;
+                  el = cand;
+                }
+              }
+            }
             if (!el || !el.isConnected) return 0;
             let dLeft = el.scrollLeft - beforeLeft;
             let dTop = el.scrollTop - beforeTop;
@@ -2144,7 +2303,8 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
             }
             return Math.abs(dTop) >= Math.abs(dLeft) ? dTop : dLeft;
           }, {
-            key: cmd.targetElemKey,
+            key: cmd.targetElemKey || "",
+            mode: containerBefore.mode,
             beforeLeft: containerBefore.scrollLeft,
             beforeTop: containerBefore.scrollTop,
             dx: totalDx,
@@ -3422,7 +3582,8 @@ const SEARCH_READ_OPS=new Set(["OBSERVE_VIEWPORT","EXTRACT_VIEWPORT_BATCH","WHEE
 const isWebSearch=goal=>(goal?.goalKind ?? goal?.goal_kind)==="web_search";
 
 async function egoProfile({profile,url,goal},{bindings,dedicated}) {
-  let id=Object.hasOwn(bindings,profile) ? bindings[profile] : undefined;
+  let id=Object.hasOwn(bindings,profile) ? bindings[profile] :
+    (Object.hasOwn(bindings,"") && profile!=="media-default" && validateIsolatedProfile(profile).ok ? bindings[""] : undefined);
   const media=profile==="media-default";
   const web=isWebSearch(goal);
   let route;
@@ -3489,8 +3650,10 @@ async function bridgeEgo() {
     if (error.code!=="ENOENT") dedicated=false;
   }
   // An explicit environment map is authoritative, including an empty map.
-  if (process.env.NN_BROWSER_EGO_PROFILES===undefined && dedicated?.alias==="iso-search")
-    bindings["iso-search"]="nn-browser";
+  if (process.env.NN_BROWSER_EGO_PROFILES===undefined) {
+    if (dedicated?.alias==="iso-search") bindings["iso-search"]="nn-browser";
+    else if (dedicated===null) bindings[""]="nn-browser";
+  }
   const dir=await mkdtemp("/tmp/nn-ego-");
   const path=dir+"/driver";
   const server=createServer();
@@ -3513,7 +3676,7 @@ async function bridgeEgo() {
       stream.once("close",disconnected);
       process.stdin.once("end",disconnected);
       // The SDK does not inherit custom environment variables.
-      stream.write(JSON.stringify({bindings,dedicated})+"\n");
+      stream.write(JSON.stringify({bindings,dedicated,vaultJson:process.env.NN_BROWSER_VAULT_JSON ?? null,vaultFile:process.env.NN_BROWSER_VAULT_FILE ?? null})+"\n");
       process.stdin.pipe(stream);
       stream.pipe(process.stdout,{end:false});
     });
@@ -3574,6 +3737,8 @@ async function runDriverLoop(input,output,pageHost) {
     for await (const line of rl) {
       if (pageHost===egoSpace) {
         bindings=JSON.parse(line);
+        injectedVaultJson=bindings.vaultJson ?? null;
+        injectedVaultFile=bindings.vaultFile ?? null;
         pageHost=options=>egoSpace(options,bindings);
         continue;
       }

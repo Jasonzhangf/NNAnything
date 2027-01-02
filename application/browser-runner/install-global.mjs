@@ -108,7 +108,7 @@ function parseArgs(argv) {
     if (arg === "--from-commit" && argv[i + 1]) opts.sourceRevision = argv[++i];
     else if (arg === "--verify-source-only") opts.verifySourceOnly = true;
     else if (arg === "--skip-build") opts.skipBuild = true;
-    else if (arg === "--no-timer") opts.installTimer = false;
+    else if (arg === "--no-timer" || arg === "--no-schedule") opts.installTimer = false;
     else if (arg === "--no-skill") opts.installSkill = false;
     else if (arg === "--reset-model") opts.resetModel = true;
     else if (arg === "--interval-sec" && argv[i + 1]) {

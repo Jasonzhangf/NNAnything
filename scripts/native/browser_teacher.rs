@@ -48,6 +48,7 @@ pub struct TeacherConfig {
     pub teacher_model: String,
     pub tau: f64,
     pub timeout_ms: u64,
+    pub force_consult: bool,
 }
 
 impl TeacherConfig {
@@ -56,6 +57,17 @@ impl TeacherConfig {
         cmd_flag: Option<&str>,
         model_flag: Option<&str>,
         tau_flag: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::from_flags_and_env_ext(url_flag, cmd_flag, model_flag, tau_flag, false, None)
+    }
+
+    pub fn from_flags_and_env_ext(
+        url_flag: Option<&str>,
+        cmd_flag: Option<&str>,
+        model_flag: Option<&str>,
+        tau_flag: Option<&str>,
+        force_flag: bool,
+        timeout_flag: Option<&str>,
     ) -> Result<Self, String> {
         let teacher_url = url_flag
             .map(str::trim)
@@ -102,12 +114,30 @@ impl TeacherConfig {
                 .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
                 .ok_or_else(|| format!("INVALID_TEACHER_TAU: '{s}' must be in [0.0, 1.0]"))?,
         };
+        let raw_timeout = timeout_flag.map(str::to_string).or_else(|| {
+            env::var("NN_BROWSER_TEACHER_TIMEOUT_MS")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        let timeout_ms = match raw_timeout {
+            None => 25_000,
+            Some(s) => s
+                .parse::<u64>()
+                .ok()
+                .filter(|v| (500..=120_000).contains(v))
+                .ok_or_else(|| format!("INVALID_TEACHER_TIMEOUT_MS: '{s}' must be in [500, 120000]"))?,
+        };
+        let env_force = env::var("NN_BROWSER_TEACHER_FORCE")
+            .ok()
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
         Ok(Self {
             teacher_url,
             teacher_cmd,
             teacher_model,
             tau,
-            timeout_ms: 12_000,
+            timeout_ms,
+            force_consult: force_flag || env_force,
         })
     }
 
@@ -415,14 +445,28 @@ pub struct TeacherStepOutcome {
     pub chosen_idx: usize,
     pub pacing_override: Option<PacingProfile>,
     pub reason: String,
+    pub failure_code: Option<&'static str>,
 }
 
 fn strip_markdown_json_fence(raw: &str) -> &str {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
+    while let Some(after_open) = trimmed.strip_prefix("<think>") {
+        if let Some((_, rest)) = after_open.split_once("</think>") {
+            trimmed = rest.trim();
+        } else {
+            break;
+        }
+    }
     if let Some(rest) = trimmed.strip_prefix("```json") {
         rest.trim_end_matches("```").trim()
     } else if let Some(rest) = trimmed.strip_prefix("```") {
         rest.trim_end_matches("```").trim()
+    } else if let (Some(lb), Some(rb)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if lb < rb {
+            &trimmed[lb..=rb]
+        } else {
+            trimmed
+        }
     } else {
         trimmed
     }
@@ -553,7 +597,8 @@ fn query_teacher_transport(cfg: &TeacherConfig, viewport_ir: &Value) -> Result<S
     let chat_req = json!({
         "model": cfg.teacher_model,
         "temperature": 0.0,
-        "max_tokens": 160,
+        "max_tokens": 512,
+        "chat_template_kwargs": { "enable_thinking": false },
         "response_format": { "type": "json_object" },
         "messages": [
             { "role": "system", "content": system_prompt },
@@ -661,14 +706,15 @@ pub fn maybe_consult_teacher(
             .values()
             .any(|h| !h.last_op_no_effect.is_empty() || h.last_refused_stale);
 
+    let low_or_forced = teacher_cfg.force_consult || calibrated_margin < teacher_cfg.tau;
     let esc = decide_teacher_escalation(
         teacher_cfg.is_enabled(),
         competing,
         loaded.is_some(),
-        calibrated_margin < teacher_cfg.tau,
+        low_or_forced,
         prior_stall,
     )?;
-    let Some(esc_reason) = esc.escalation_reason() else {
+    let Some(base_esc_reason) = esc.escalation_reason() else {
         return Ok((
             TeacherStepOutcome {
                 escalated: false,
@@ -676,9 +722,15 @@ pub fn maybe_consult_teacher(
                 chosen_idx: local_idx,
                 pacing_override: None,
                 reason: "local_confident_or_non_competing".to_string(),
+                failure_code: None,
             },
             spec.wire,
         ));
+    };
+    let esc_reason = if teacher_cfg.force_consult && calibrated_margin >= teacher_cfg.tau && loaded.is_some() {
+        "forced_consult"
+    } else {
+        base_esc_reason
     };
 
     let ir = build_sanitized_teacher_viewport_ir(
@@ -690,6 +742,11 @@ pub fn maybe_consult_teacher(
         candidates,
     );
     let raw_resp = query_teacher_transport(teacher_cfg, &ir);
+    let transport_fail_code = match &raw_resp {
+        Ok(_) => None,
+        Err(err) if err.contains("TEACHER_TIMEOUT") => Some("timeout"),
+        Err(_) => Some("transport_error"),
+    };
     let parsed_prop = raw_resp
         .as_ok_str()
         .and_then(parse_teacher_response_payload);
@@ -713,19 +770,29 @@ pub fn maybe_consult_teacher(
                 chosen_idx: idx,
                 pacing_override: prop.pacing_profile,
                 reason: format!("teacher_accepted:{esc_reason}"),
+                failure_code: None,
             },
             spec.wire,
         )),
-        (other, _, _) => Ok((
-            TeacherStepOutcome {
-                escalated: true,
-                accepted: false,
-                chosen_idx: local_idx,
-                pacing_override: None,
-                reason: format!("teacher_fallback:{other:?}"),
-            },
-            spec.wire,
-        )),
+        (other, _, _) => {
+            let fcode = transport_fail_code.unwrap_or(match other {
+                TeacherProposalVerdict::FallbackParseOrTimeoutError => "invalid_json",
+                TeacherProposalVerdict::FallbackUnknownCandidateTarget => "unmatched_candidate",
+                TeacherProposalVerdict::FallbackIllegalSoundnessGate => "gate_blocked",
+                TeacherProposalVerdict::AcceptVerifiedLegalCandidate => "fallback",
+            });
+            Ok((
+                TeacherStepOutcome {
+                    escalated: true,
+                    accepted: false,
+                    chosen_idx: local_idx,
+                    pacing_override: None,
+                    reason: format!("teacher_fallback:{fcode}"),
+                    failure_code: Some(fcode),
+                },
+                spec.wire,
+            ))
+        }
     }
 }
 
@@ -1196,9 +1263,23 @@ pub fn amplify_foundry_counterfactual_shards(foundry_dir: &Path) -> Result<Ampli
                             }
                         }
                     }
+                    let single_role_siblings: Vec<usize> = if cands_by_role.len() == 1 {
+                        cands_by_role.values().next().map(|(_, v)| v.clone()).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     if cands_by_role.len() >= 2 {
                         for (rk, (role, gold_indices)) in &cands_by_role {
                             let mut ctx_r = base_ctx.clone();
+                            let gold_keys: BTreeSet<&str> = gold_indices
+                                .iter()
+                                .map(|&idx| cands[idx].target_elem_key.as_str())
+                                .collect();
+                            for el in &mut ctx_r.elements {
+                                if el.editable {
+                                    el.goal_match_score = if gold_keys.contains(el.elem_key.as_str()) { 0.94 } else { 0.0 };
+                                }
+                            }
                             ctx_r.lifecycle = Some(LifecycleContext {
                                 active_slot_role: Some(*role),
                                 ..Default::default()
@@ -1208,6 +1289,48 @@ pub fn amplify_foundry_counterfactual_shards(foundry_dir: &Path) -> Result<Ampli
                                 .map(|i| gold_indices.contains(&i) && !hard_neg_mask[i])
                                 .collect();
                             let gid = format!("{shard_id}-cf-role{rk}");
+                            if seen_group_ids.insert(gid.clone()) {
+                                if let Some(val) = serialize_projected_group(
+                                    &gid,
+                                    part_fam,
+                                    blob_sha,
+                                    &g,
+                                    &cands,
+                                    &vecs,
+                                    &allowed,
+                                    &hard_neg_mask,
+                                ) {
+                                    written_for_op.push(val.to_string());
+                                    emitted_this_shard += 1;
+                                }
+                            }
+                        }
+                    } else if single_role_siblings.len() >= 2 {
+                        let role = cands_by_role
+                            .values()
+                            .next()
+                            .map(|(r, _)| *r)
+                            .unwrap_or(SlotRole::Principal);
+                        for &sib_i in &single_role_siblings {
+                            if hard_neg_mask[sib_i] {
+                                continue;
+                            }
+                            let target_ek = cands[sib_i].target_elem_key.as_str();
+                            let mut ctx_s = base_ctx.clone();
+                            for el in &mut ctx_s.elements {
+                                if el.editable {
+                                    el.goal_match_score = if el.elem_key == target_ek { 0.94 } else { 0.0 };
+                                }
+                            }
+                            ctx_s.lifecycle = Some(LifecycleContext {
+                                active_slot_role: Some(role),
+                                ..Default::default()
+                            });
+                            let (g, vecs) = project_browser_boundary(spec.id, &ctx_s, &cands);
+                            let allowed: Vec<bool> = (0..cands.len())
+                                .map(|i| i == sib_i && !hard_neg_mask[i])
+                                .collect();
+                            let gid = format!("{shard_id}-cf-slot{sib_i}");
                             if seen_group_ids.insert(gid.clone()) {
                                 if let Some(val) = serialize_projected_group(
                                     &gid,
@@ -1492,6 +1615,33 @@ pub fn amplify_foundry_counterfactual_shards(foundry_dir: &Path) -> Result<Ampli
                             ) {
                                 written_for_op.push(val.to_string());
                                 emitted_this_shard += 1;
+                            }
+                        }
+                        if let Some(w_scroll_i) = cands.iter().position(|c| c.op == BrowserOp::WheelScroll && !hard_neg_mask[cands.iter().position(|x| x.op == c.op && x.target_elem_key == c.target_elem_key).unwrap_or(0)]) {
+                            let mut ctx_scr = ctx_ext.clone();
+                            for el in &ctx_scr.elements {
+                                if !el.item_key.is_empty() {
+                                    ctx_scr.collected_item_keys.insert(el.item_key.clone());
+                                }
+                            }
+                            ctx_scr.frame.max_scroll_y = ctx_scr.frame.max_scroll_y.max(ctx_scr.frame.scroll_y + 800.0);
+                            let (gs, vs_vecs) = project_browser_boundary(spec.id, &ctx_scr, &cands);
+                            let alw_s: Vec<bool> = (0..cands.len()).map(|i| i == w_scroll_i).collect();
+                            let gid_s = format!("{shard_id}-cf-phase-scroll");
+                            if seen_group_ids.insert(gid_s.clone()) {
+                                if let Some(val) = serialize_projected_group(
+                                    &gid_s,
+                                    part_fam,
+                                    blob_sha,
+                                    &gs,
+                                    &cands,
+                                    &vs_vecs,
+                                    &alw_s,
+                                    &hard_neg_mask,
+                                ) {
+                                    written_for_op.push(val.to_string());
+                                    emitted_this_shard += 1;
+                                }
                             }
                         }
                     }
