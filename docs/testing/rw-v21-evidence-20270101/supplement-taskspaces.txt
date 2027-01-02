@@ -1,0 +1,2 @@
+[ego-browser:notice] ego lite update is available (current 0.6.6.28). Finish the current browser task, then ask the user before running `ego-browser upgrade`; run `ego-browser skill` again afterward.
+[{"createdBy":"user","id":74,"name":"","ownership":"user","pinned":false,"profileId":"xingchi28@agent-pi.com","profileName":"Person 7","recentTabTitles":["HumanAgent V2 · CEO 全局总控 (并行验证)"],"taskId":""}]

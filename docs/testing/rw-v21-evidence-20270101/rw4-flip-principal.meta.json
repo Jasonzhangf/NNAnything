@@ -1,0 +1,13 @@
+{
+  "command": [
+    "/Users/fanzhang/.nn-node/bin/nn-browser",
+    "run",
+    "--goal",
+    "{\"profileId\": \"isolated-rw4-flip-v21\", \"url\": \"https://httpbin.org/forms/post\", \"maxSteps\": 18, \"conditions\": [{\"id\": \"slot\", \"kind\": \"fill_slot\", \"slotRole\": \"principal\", \"expectedValue\": \"RW21 counterfactual text\", \"required\": true}]}"
+  ],
+  "cwd": "/Volumes/Intel/playground/nnanything/feat-nnbrowser-full-lifecycle-foundry-20261231",
+  "rc": 3,
+  "wallMs": 1912.9904590081424,
+  "backend": "ego-browser",
+  "playwright": "1"
+}

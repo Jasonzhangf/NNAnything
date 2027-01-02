@@ -1,0 +1,14 @@
+{
+  "profileId": "isolated-rw4-flip-v21",
+  "url": "https://httpbin.org/forms/post",
+  "maxSteps": 18,
+  "conditions": [
+    {
+      "id": "slot",
+      "kind": "fill_slot",
+      "slotRole": "rich_content",
+      "expectedValue": "RW21 counterfactual text",
+      "required": true
+    }
+  ]
+}
