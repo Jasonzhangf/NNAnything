@@ -626,11 +626,22 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         }
       }
 
+      const isCruiseGoal = goalSpec?.goalKind === "feed_cruise";
       const modalRoot = Array.from(
         document.querySelectorAll("[role='dialog'], [aria-modal='true'], dialog[open], [data-modal='true']"),
       ).find((m) => {
         const r = m.getBoundingClientRect();
-        return r.width >= 20 && r.height >= 20 && effOpacity(m) > 0.05;
+        if (r.width < 20 || r.height < 20 || effOpacity(m) <= 0.05) return false;
+        if (!isCruiseGoal) return true;
+        // Exclude ephemeral filter/menu/listbox popovers from blocking feed_cruise or masquerading as card drawers.
+        const isExplicitModal =
+          m.matches("[aria-modal='true'], dialog[open], [data-modal='true']");
+        if (isExplicitModal) return true;
+        const areaRatio = (r.width * r.height) / Math.max(1, window.innerWidth * window.innerHeight);
+        const isPopoverRole = Boolean(
+          m.querySelector("[role='menu'], [role='listbox'], [role='option'], [role='menuitem']"),
+        );
+        return areaRatio >= 0.15 && !isPopoverRole;
       }) || null;
 
       const hasBlockingModal = Boolean(modalRoot);
@@ -808,9 +819,22 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
       }
       // Resolve all foreground witnesses before combining text. Hidden siblings
       // must neither complete a prompt nor mask a visible one.
-      const requestedText = (goalSpec?.conditions ?? [])
-        .filter(c => c.kind === "reach_text" && typeof c.expectedValue === "string" && c.expectedValue)
-        .map(c => c.expectedValue.toLowerCase()).filter(q=>q.trim());
+      const requestedTextSet = new Set();
+      const pushRequested = (val) => {
+        if (typeof val === "string") {
+          const norm = val.toLowerCase().trim();
+          if (norm) requestedTextSet.add(norm);
+        }
+      };
+      pushRequested(goalSpec?.idempotentAnchor);
+      for (const c of goalSpec?.conditions ?? []) {
+        if (c.kind === "reach_text" || c.kind === "await_stream") {
+          pushRequested(c.expectedValue);
+        }
+        pushRequested(c.alreadySatisfiedText);
+        pushRequested(c.confirmedText);
+      }
+      const requestedText = [...requestedTextSet];
       const search = goalSpec.searchResults;
       const linkText = new Map();
       const triggerText=new Map();
@@ -1153,7 +1177,9 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
         if (!surfaceKind) {
           if (itemKey && !search) surfaceKind = "item";
           else if (editable) surfaceKind = "input";
-          else if (modalRoot && modalRoot.contains(el) && /(close|dismiss|cancel|got it|关闭|跳过|取消|×)/i.test(label)) {
+          else if (modalRoot && modalRoot.contains(el) && /^(?:close|dismiss|cancel|got it|ok|agree|allow|accept(?:\s+(?:all|cookies?|selected))?|关闭|跳过|取消|同意|接受|全部接受|确定|×)$/i.test(label.trim())) {
+            surfaceKind = "dismiss";
+          } else if (modalRoot && modalRoot.contains(el) && /(?:close|dismiss|cancel|got it|accept(?:\s+(?:all|cookies?))?|关闭|跳过|取消|同意|接受|全部接受|×)/i.test(label)) {
             surfaceKind = "dismiss";
           } else if (/(pay now|confirm payment|立即支付|确认付款|place order & pay)/i.test(label)) {
             surfaceKind = "payment";
@@ -1256,12 +1282,17 @@ async function openPageBackend(spaceFn, profileId, url, goal, statusTo, sessionO
               const sameOriginLink = !linkUrl || linkUrl.origin === currentUrl.origin;
               const isNavChrome = Boolean(el.closest("nav, header, footer")) ||
                 /^(?:hide|past|new|threads|comments|ask|show|jobs|submit|login|up|vote|flag|user|domain)$/i.test(label.trim());
+              const linkRel = (el.getAttribute("rel") || "").toLowerCase();
+              const linkPath = linkUrl ? linkUrl.pathname.toLowerCase() : "";
+              const isSecondaryMetadataLink =
+                /\b(?:tag|author|bookmark)\b/.test(linkRel) ||
+                /^\/(?:domains?|origins?|tags?|topics?|labels?|authors?|users?|profiles?|categor(?:y|ies)|sections?|channels?|members?|badges?)\//i.test(linkPath);
               const isDiscussionCue =
                 /(?:\b\d+\s+comments?\b|\bdiscuss\b|\bcomments?\b|item\?id=|\/s\/|\/comments\/)/i.test(
                   `${label} ${linkHref}`,
                 );
               const tableFeedNeedsSameOrigin = ownerEl.tagName === "TR" && ownerEl.classList.contains("athing");
-              if (!isNavChrome && (!tableFeedNeedsSameOrigin || (sameOriginLink && isDiscussionCue)) && (sameOriginLink || tag === "button" || !ownerEl.querySelector(`a[href^="/"], a[href^="item?"], a[href^="${currentUrl.origin}"]`))) {
+              if (!isNavChrome && !isSecondaryMetadataLink && (!tableFeedNeedsSameOrigin || (sameOriginLink && isDiscussionCue)) && (sameOriginLink || tag === "button" || !ownerEl.querySelector(`a[href^="/"], a[href^="item?"], a[href^="${currentUrl.origin}"]`))) {
                 const cid =
                   ownerEl.getAttribute("data-card") ||
                   (ownerEl.getAttribute("data-item-key") || "").replace(/^card:/, "") ||
@@ -2908,7 +2939,7 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
       if (!surfaceKind) {
         if (n.itemKey) surfaceKind = "item";
         else if (editable) surfaceKind = "input";
-        else if (n.inModal && /(close|dismiss|cancel|关闭|跳过|×)/i.test(n.visibleLabel)) {
+        else if (n.inModal && /(?:close|dismiss|cancel|got it|accept(?:\s+(?:all|cookies?))?|agree|allow|ok|关闭|跳过|取消|同意|接受|全部接受|确定|×)/i.test(n.visibleLabel)) {
           surfaceKind = "dismiss";
         } else if (/(pay now|confirm payment|立即支付|确认付款)/i.test(n.visibleLabel)) {
           surfaceKind = "payment";
@@ -3339,7 +3370,7 @@ async function openHttpViewportEngine(profileId, url, goal, sessionOpts = {}) {
           } else {
             activeNodeObj = null;
           }
-          if (target.inModal && /(close|dismiss|cancel|关闭|跳过|×)/i.test(target.visibleLabel)) {
+          if (target.inModal && /(?:close|dismiss|cancel|got it|accept(?:\s+(?:all|cookies?))?|agree|allow|ok|关闭|跳过|取消|同意|接受|全部接受|确定|×)/i.test(target.visibleLabel)) {
             for (const n of liveNodes) {
               if (n.inModal || n.isModalBackdrop) n.connected = false;
             }
