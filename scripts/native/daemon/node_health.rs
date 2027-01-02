@@ -23,13 +23,13 @@ struct ModularChipSpec {
 
 // @table:chips object=ModularChipSpec module=nn_daemon_health
 const MODULAR_CHIP_TABLE: &[ModularChipSpec] = &[
-    // `code` domain: 6 NNBIN v2 FiLM micro-chips under ~/.nn-node/models/chips/
-    ModularChipSpec { domain: "code", chip_id: "op-call-hop-rank", rel_nnbin: "models/chips/op-call-hop-rank.nnbin", rel_calib: None },
-    ModularChipSpec { domain: "code", chip_id: "op-cg1-schema", rel_nnbin: "models/chips/op-cg1-schema.nnbin", rel_calib: None },
-    ModularChipSpec { domain: "code", chip_id: "op-diagnose-rank", rel_nnbin: "models/chips/op-diagnose-rank.nnbin", rel_calib: None },
-    ModularChipSpec { domain: "code", chip_id: "op-route-select", rel_nnbin: "models/chips/op-route-select.nnbin", rel_calib: None },
-    ModularChipSpec { domain: "code", chip_id: "op-symbol-disambig", rel_nnbin: "models/chips/op-symbol-disambig.nnbin", rel_calib: None },
-    ModularChipSpec { domain: "code", chip_id: "op-value-flow", rel_nnbin: "models/chips/op-value-flow.nnbin", rel_calib: None },
+    // `code` domain: 6 NNBIN v2 FiLM micro-chips + calibration sidecars under ~/.nn-node/models/chips/
+    ModularChipSpec { domain: "code", chip_id: "op-call-hop-rank", rel_nnbin: "models/chips/op-call-hop-rank.nnbin", rel_calib: Some("models/chips/op-call-hop-rank.calib.json") },
+    ModularChipSpec { domain: "code", chip_id: "op-cg1-schema", rel_nnbin: "models/chips/op-cg1-schema.nnbin", rel_calib: Some("models/chips/op-cg1-schema.calib.json") },
+    ModularChipSpec { domain: "code", chip_id: "op-diagnose-rank", rel_nnbin: "models/chips/op-diagnose-rank.nnbin", rel_calib: Some("models/chips/op-diagnose-rank.calib.json") },
+    ModularChipSpec { domain: "code", chip_id: "op-route-select", rel_nnbin: "models/chips/op-route-select.nnbin", rel_calib: Some("models/chips/op-route-select.calib.json") },
+    ModularChipSpec { domain: "code", chip_id: "op-symbol-disambig", rel_nnbin: "models/chips/op-symbol-disambig.nnbin", rel_calib: Some("models/chips/op-symbol-disambig.calib.json") },
+    ModularChipSpec { domain: "code", chip_id: "op-value-flow", rel_nnbin: "models/chips/op-value-flow.nnbin", rel_calib: Some("models/chips/op-value-flow.calib.json") },
     // `browser` domain: 4 NNBIN v2 FiLM micro-chips + calibration sidecars under ~/.nn-node/chips/nn-browser/
     ModularChipSpec { domain: "browser", chip_id: "op-card-disambig", rel_nnbin: "chips/nn-browser/op-card-disambig.nnbin", rel_calib: Some("chips/nn-browser/op-card-disambig.calib.json") },
     ModularChipSpec { domain: "browser", chip_id: "op-slot-bind", rel_nnbin: "chips/nn-browser/op-slot-bind.nnbin", rel_calib: Some("chips/nn-browser/op-slot-bind.calib.json") },
@@ -79,6 +79,19 @@ const CALIB_KEY_ALIASES: &[CalibKeyAliasRow] = &[
     CalibKeyAliasRow { canonical: "eceAfter", keys: &["eceAfter", "ece_after"] },
     CalibKeyAliasRow { canonical: "digest", keys: &["candidateDigest", "digest"] },
     CalibKeyAliasRow { canonical: "operatorId", keys: &["operatorId", "operator_id"] },
+];
+
+#[derive(Debug, Clone, Copy)]
+struct CalibSchemaAliasRow {
+    schema: &'static str,
+    domain: &'static str,
+}
+
+// @table:protocols object=CalibSchemaAliasRow module=nn_daemon_health protocol=chip_calib_schema
+const CALIB_SCHEMA_ALIASES: &[CalibSchemaAliasRow] = &[
+    CalibSchemaAliasRow { schema: "nnanything.nn-browser.chip-calibration.v1", domain: "browser" },
+    CalibSchemaAliasRow { schema: "nnanything.browser-operator-cartridge.calib.v1", domain: "browser" },
+    CalibSchemaAliasRow { schema: "nnanything.nn-code.chip-calib.v1", domain: "code" },
 ];
 
 const WATERMARK_TABLE: &[(&str, bool, bool)] = &[
@@ -179,10 +192,14 @@ fn inspect_calib_sidecar(path: &Path) -> Value {
         Ok(v) => v,
         Err(e) => return json!({ "present": true, "status": "invalid_json", "error": e.to_string() }),
     };
+    let schema_str = parsed.get("schema").and_then(Value::as_str).unwrap_or("");
+    let schema_row = CALIB_SCHEMA_ALIASES.iter().find(|r| r.schema == schema_str);
+    let status = if schema_row.is_some() { "ok" } else { "unknown_schema" };
     json!({
         "present": true,
-        "status": "ok",
+        "status": status,
         "schema": parsed.get("schema").cloned().unwrap_or(Value::Null),
+        "schemaDomain": schema_row.map(|r| json!(r.domain)).unwrap_or(Value::Null),
         "operatorId": lookup_alias(&parsed, "operatorId"),
         "temperature": lookup_alias(&parsed, "temperature"),
         "eceAfter": lookup_alias(&parsed, "eceAfter"),
@@ -431,20 +448,35 @@ mod tests {
             r#"{"schema":"nnanything.nn-browser.chip-calibration.v1","operatorId":"op-card-disambig","candidateDigest":"aaa","temperature":0.02,"eceAfter":0.0}"#,
         )
         .unwrap();
-        // Cartridge sidecar schema
+        // Cartridge sidecar schema (browser)
         fs::write(
             dir.join("chips/nn-browser/op-stack-and-phase.calib.json"),
             r#"{"schema":"nnanything.browser-operator-cartridge.calib.v1","operator_id":"op-stack-and-phase","digest":"bbb","temperature":0.01,"ece_after":0.0}"#,
+        )
+        .unwrap();
+        // Code chip-calib sidecar schema
+        fs::write(
+            dir.join("models/chips/op-symbol-disambig.calib.json"),
+            r#"{"schema":"nnanything.nn-code.chip-calib.v1","operatorId":"op-symbol-disambig","candidateDigest":"ccc","temperature":0.05,"eceAfter":0.1074}"#,
         )
         .unwrap();
 
         let report = inspect_modular_chips(&dir);
         assert_eq!(report["expectedTotal"], 10);
         assert_eq!(report["healthyTotal"], 10);
-        assert_eq!(report["calibratedTotal"], 2);
+        assert_eq!(report["calibratedTotal"], 3);
+        assert_eq!(report["domains"]["code"]["calibratedCount"], 1);
         assert_eq!(report["domains"]["code"]["status"], "healthy");
         assert_eq!(report["domains"]["browser"]["status"], "healthy");
         assert_eq!(report["domains"]["computer"]["status"], "slot_uninitialized");
+        let code_chips = report["domains"]["code"]["chips"].as_array().unwrap();
+        let sym = code_chips
+            .iter()
+            .find(|c| c["chipId"] == "op-symbol-disambig")
+            .unwrap();
+        assert_eq!(sym["calibration"]["digest"], "ccc");
+        assert_eq!(sym["calibration"]["eceAfter"], 0.1074);
+        assert!(CALIB_SCHEMA_ALIASES.iter().any(|r| r.schema == "nnanything.nn-code.chip-calib.v1"));
         let browser_chips = report["domains"]["browser"]["chips"].as_array().unwrap();
         let stack = browser_chips
             .iter()
